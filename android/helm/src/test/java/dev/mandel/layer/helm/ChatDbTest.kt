@@ -70,7 +70,7 @@ class ChatDbTest {
         original.close()
         val upgraded = db(root)
         val swarm = SwarmStore(upgraded)
-        assertEquals(10, upgraded.db { version })
+        assertEquals(11, upgraded.db { version })
         assertTrue(swarm.assignments().isEmpty())
         swarm.beginAssignment("root", "claim")
         assertEquals(listOf("root" to "claim"), swarm.assignments())
@@ -171,7 +171,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(10, it.version)
+            assertEquals(11, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'agent_%'"))
             assertEquals(back, it.chat("test", true))
         }

@@ -137,8 +137,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..10) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 10 }
+            check(d.version in 0..11) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 11 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -196,6 +196,14 @@ class ChatDb(val file: File, private val old: File) {
                 if (columns.isNotEmpty() && "scheduled_claim" !in columns)
                     execSQL("alter table agent_groups add column scheduled_claim text")
                 version = 10
+            }
+            if (d.version < 11) d.transact {
+                // Earlier deliveries did not distinguish explicit recipients from any-post subscribers.
+                // Preserve them as addressed without reinterpreting historical message text.
+                val columns = all("pragma table_info(agent_deliveries)") { getString(1) }
+                if (columns.isNotEmpty() && "addressed" !in columns)
+                    execSQL("alter table agent_deliveries add column addressed integer not null default 1")
+                version = 11
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -530,7 +538,7 @@ class ChatDb(val file: File, private val old: File) {
                 created_at integer not null, root_unreported integer not null default 0, primary key(root_id, seq))""",
             "create index if not exists unreported_board on agent_messages(root_id, seq) where root_unreported = 1",
             """create table if not exists agent_deliveries(root_id text not null, seq integer not null,
-                recipient_id text not null, delivered_entry_id text, primary key(root_id, seq, recipient_id))""",
+                recipient_id text not null, delivered_entry_id text, addressed integer not null default 1, primary key(root_id, seq, recipient_id))""",
             "create index if not exists pending_messages on agent_deliveries(recipient_id, seq) where delivered_entry_id is null",
             "create index if not exists child_chats on chats(agent_root_id)",
         )

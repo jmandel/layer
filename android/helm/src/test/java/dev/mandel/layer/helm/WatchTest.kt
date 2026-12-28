@@ -10,6 +10,13 @@ import org.junit.Test
 class WatchTest {
     private fun options() = JSONObject().put("purpose", "Waiting").put("on", JSONObject().put("screen", true)).put("check", "return false")
 
+    @Test fun screenListShowsChecksWithoutPredicateData() {
+        val json = WatchView("chat", "id", "Export", WatchTrigger.Screen, "secret", 1000L, checks = 3).json()
+        assertEquals(3, json.getInt("checks"))
+        assertEquals(0, json.getInt("droppedCount"))
+        assertFalse(json.has("state") || "secret" in json.toString())
+    }
+
     @Test fun initialStateIsAPrivateBoundedJsonSnapshot() = runBlocking {
         assertEquals("{}", WatchSpec.parse(options()).initialState)
         for (bad in listOf(JSONObject.NULL, "{}", 1, org.json.JSONArray(), JSONObject().put("x", "é".repeat(32768))))
@@ -73,7 +80,7 @@ class WatchTest {
             const sample = ui.snapshot()
             if (!Object.isFrozen(event) || !Object.isFrozen(sample) || !Object.isFrozen(sample.lines)) throw Error()
             if ([typeof ui.tap,typeof live,typeof sh,typeof keep,typeof scratch,typeof now,
-                typeof schedule,typeof routine,typeof db,typeof _call].some(x=>x!=="undefined")) throw Error()
+                typeof schedule,typeof routine,typeof notify,typeof db,typeof _call].some(x=>x!=="undefined")) throw Error()
             return sample.lines.includes("Complete") ? {status: "Complete"} : false
         """)
         assertEquals("Complete", JSONObject(result!!).getString("status"))

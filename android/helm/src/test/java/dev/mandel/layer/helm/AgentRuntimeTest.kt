@@ -24,10 +24,11 @@ class AgentRuntimeTest : World {
     private val store = Store(chats.db)
     private val active = File(dir, "active.json")
     private val ended = CopyOnWriteArrayList<String>()
+    private val notices = CopyOnWriteArrayList<String>()
     private val attached = CopyOnWriteArrayList<String>()
     private val worker = Worker(scope, store, Drafts(File(dir, "drafts.json"), scope, { false }, {}),
-        Unread(File(dir, "unread.json")), this, System::currentTimeMillis, {}, ended = { ended.add(it) },
-        active = ActiveRuns(active))
+        Unread(File(dir, "unread.json")), this, System::currentTimeMillis, {}, ended = { id, _ -> ended.add(id) },
+        notice = { _, _, body -> notices.add(body) }, active = ActiveRuns(active))
     private val agents = worker.agents
     private val root = "root"
     private val requested = CompletableDeferred<Unit>()
@@ -69,6 +70,35 @@ class AgentRuntimeTest : World {
         dir.deleteRecursively()
     }
 
+    @Test fun idleIsStrictAndOnlyAppliesToSingleSwarmRoles() {
+        fun args() = JSONObject("""{"name":"reader","brief":"read","task":"read"}""")
+        assertFalse(args().swarmSpec(null).idle)
+        for (bad in listOf<Any>("true", 1, JSONObject.NULL))
+            assertTrue(runCatching { args().put("idle", bad).swarmSpec(null) }.isFailure)
+        for (flag in listOf(true, false))
+            assertTrue(runCatching { args().put("idle", flag).directSpec(null) }.isFailure)
+        val idle = args().put("idle", true)
+        assertTrue(idle.swarmSpec(null).idle)
+        assertTrue(runCatching { idle.put("n", 1).swarmSpec(null) }.isFailure)
+        idle.remove("n")
+        assertTrue(runCatching { idle.put("tasks", org.json.JSONArray().put("one")).swarmSpec(null) }.isFailure)
+    }
+
+    @Test fun standingRolesKeepForkAndLimitsWithoutStartingRuns() {
+        val model = ModelChoice("other", "cloud", "test")
+        val spec = SwarmSpec("reader", "Read closely", model, fork = true, tools = ChildTools(web = false), idle = true)
+        val role = agents.swarmSpawn(root, spec).single()
+        val chat = store.chat(role.chatId)!!
+        assertEquals(model, chat.model)
+        assertEquals(listOf("delegate", spec.brief), chat.path.map { it.text })
+        assertFalse(agents.describe(role).getJSONObject("tools").getBoolean("web"))
+        assertTrue(runCatching { agents.swarmSpawn(root, spec) }.isFailure)
+        repeat(7) { agents.swarmSpawn(root, spec.copy(name = "role$it")) }
+        assertTrue(runCatching { agents.swarmSpawn(root, spec.copy(name = "extra")) }.isFailure)
+        assertTrue(asks.isEmpty() && attached.isEmpty() && ended.isEmpty())
+        assertTrue(store.runs.value.isEmpty())
+    }
+
     @Test fun privateWatchLimitsSurviveReopeningTheBoard() {
         store.swarm.restrict(root, Restrictions(setOf(Tools.Group.PHONE), true))
         store.swarm.restrict(root, Restrictions(emptySet(), false))
@@ -88,7 +118,7 @@ class AgentRuntimeTest : World {
                 if (roles.size == 1) {
                     agents.swarmSpawn(root, SwarmSpec("poet", "Write couplets"))
                     agents.postBoard(root, "Use a short title")
-                }
+                } else worker.queueNotice(root, "Poetry", "Worker replied")
             }
             val task = async {
                 worker.admitWatch(WatchWake(root, "w-news", "New stories", "match"), true) { true }
@@ -102,6 +132,7 @@ class AgentRuntimeTest : World {
             release.complete(Unit)
             assertTrue(task.await())
             assertTrue(roles.size >= 2)
+            assertEquals(listOf("Worker replied"), notices.toList())
             assertTrue(roles.all { it == TurnAuthority.Resumption })
             assertFalse(ActiveRuns.hasPending(active))
         }

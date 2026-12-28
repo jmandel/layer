@@ -347,17 +347,33 @@ class RunService : Service() {
             ctx, chat.hashCode(), MainActivity.intent(ctx, chat), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
+        private fun NotificationManager.acceptsNotices() = areNotificationsEnabled() &&
+            getNotificationChannel(DONE)?.importance != NotificationManager.IMPORTANCE_NONE
+
+        internal fun noticesEnabled(ctx: Context) = manager(ctx).acceptsNotices()
+
+        internal fun notice(ctx: Context, chatId: String, title: String, body: String): Boolean = runCatching {
+            val nm = manager(ctx)
+            if (!nm.acceptsNotices()) return@runCatching false
+            nm.postChat(ctx, chatId, title, body)
+            true
+        }.getOrDefault(false)
+
         /** Tells the owner how a run ended, unless they're looking at it. */
         fun finished(ctx: Context, chat: Chat?) {
             if (chat?.agent != null) return
             val last = chat?.path?.lastOrNull() ?: return
             if (MainActivity.showing == chat.id || last.text == Agent.STOPPED) return
             val text = chat.pendingQuestions()?.tool?.questions?.title ?: plain(last.text)
-            manager(ctx).notify(
-                chat.id, 2,
-                Notification.Builder(ctx, DONE).setSmallIcon(R.drawable.ic_helm_status).setContentTitle(chat.title)
+            manager(ctx).postChat(ctx, chat.id, chat.title, text)
+        }
+
+        private fun NotificationManager.postChat(ctx: Context, chatId: String, title: String, text: String) {
+            notify(
+                chatId, 2,
+                Notification.Builder(ctx, DONE).setSmallIcon(R.drawable.ic_helm_status).setContentTitle(title)
                     .setVisibility(Notification.VISIBILITY_PRIVATE).setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
-                    .setAutoCancel(true).setContentIntent(open(ctx, chat.id)).build(),
+                    .setAutoCancel(true).setContentIntent(open(ctx, chatId)).build(),
             )
         }
 

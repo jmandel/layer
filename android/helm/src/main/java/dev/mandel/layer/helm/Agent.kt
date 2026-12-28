@@ -80,16 +80,30 @@ private fun JSONObject.childTools(): ChildTools {
     return ChildTools(web = tools.optBoolean("web", true), linux = tools.optBoolean("linux", false))
 }
 
-internal fun JSONObject.directSpec(model: ModelChoice?) =
-    DirectSpec(getString("name"), getString("task"), model, optBoolean("fork"), childTools())
+internal fun JSONObject.chatNotice(): Pair<String, String> {
+    fun field(key: String, limit: Int): String {
+        val value = opt(key)
+        require(value is String && value.isNotBlank()) { "$key must be a nonblank string" }
+        return value.take(limit)
+    }
+    return field("title", 120) to field("body", 2000)
+}
+
+internal fun JSONObject.directSpec(model: ModelChoice?): DirectSpec {
+    require(!has("idle")) { "idle is only available on swarm.spawn" }
+    return DirectSpec(getString("name"), getString("task"), model, optBoolean("fork"), childTools())
+}
 
 internal fun JSONObject.swarmSpec(model: ModelChoice?): SwarmSpec {
+    require(!has("idle") || opt("idle") is Boolean) { "idle must be a boolean" }
+    val idle = optBoolean("idle")
+    require(!idle || (!has("tasks") && !has("n"))) { "idle cannot be combined with tasks or n" }
     val tools = childTools()
     val tasks = if (isNull("tasks")) null else getJSONArray("tasks").let { values ->
         List(values.length()) { values.getString(it) }
     }
     return SwarmSpec(getString("name"), getString("brief"), model, optBoolean("fork"), tools, tasks,
-        if (isNull("n")) null else getInt("n"))
+        if (isNull("n")) null else getInt("n"), idle)
 }
 
 internal fun Skills.childGuide(access: AgentPolicy.ChildAccess, name: String, info: Boolean, section: String? = null) =
@@ -391,9 +405,11 @@ class Agent(private val app: Context) {
                 (snapshot != null || open.value[chatId] === chat)) emit(reading)
         }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
-    private val worker = Worker(scope, store, drafts, unread, OnPhone(), SystemClock::elapsedRealtime, ::discard, began = { RunService.start(app) }, ended = { id ->
+    private val worker = Worker(scope, store, drafts, unread, OnPhone(), SystemClock::elapsedRealtime, ::discard, began = { RunService.start(app) }, notice = { id, title, body ->
+        RunService.notice(app, id, title, body)
+    }, ended = { id, notified ->
         if (!guests.containsKey(id)) {
-            RunService.finished(app, chat(id))
+            if (!notified) RunService.finished(app, chat(id))
             syncNow()
         }
     }, active = activeRuns, appUpdateTime = appUpdateTime).apply { foreground = false }
@@ -1968,7 +1984,7 @@ class Agent(private val app: Context) {
                     "swarmModel" -> JSONObject().put("changed", JSONArray(agents.swarmModel(id,
                         a.getString("name"), requireNotNull(resolved) { "Expected a model" })))
                     "swarmKill" -> { agents.swarmKill(id, a.getString("name")); JSONObject().put("killed", true) }
-                    "boardPost" -> JSONObject().put("seq", agents.postBoard(id, a.getString("text")).seq)
+                    "boardPost" -> agents.boardPost(id, a)
                     "boardRead" -> agents.readBoard(id, a.optInt("since"), a.optInt("limit", 20),
                         a.optJSONArray("seqs")?.let { values -> List(values.length()) { values.getInt(it) } })
                     "boardWait" -> agents.waitBoard(id, a.optInt("since"), a.optBoolean("mentionsOnly", true))
@@ -2109,7 +2125,13 @@ class Agent(private val app: Context) {
                     run.effects.notify(a.getString("title"), a.getString("body"))
                     return ""
                 }
-                return "error: notify is only available inside a routine"
+                check(Tools.canNotify(authority, disabled(id), worker.restrictions(id)?.privateData == true)) {
+                    "notify is unavailable in this run"
+                }
+                val (title, body) = a.chatNotice()
+                check(RunService.noticesEnabled(app)) { "Helm notifications are disabled" }
+                worker.queueNotice(id, title, body)
+                return ""
             }
             return "error: only available in a scheduled script"
         }
@@ -2835,3 +2857,12 @@ object Apps {
 }
 
 internal fun quoted(s: String) = "'" + s.replace("'", "'\\''") + "'"
+
+internal fun AgentRuntime.boardPost(id: String, args: JSONObject): JSONObject {
+    val text = requireNotNull(args.opt("text") as? String) { "board.post requires a string" }
+    val targets = args.getJSONArray("to")
+    val posted = postBoard(id, text, List(targets.length()) {
+        requireNotNull(targets.get(it) as? String) { "board.post requires string recipients" }
+    })
+    return JSONObject().put("seq", posted.seq).put("recipients", JSONArray(posted.recipientNames))
+}

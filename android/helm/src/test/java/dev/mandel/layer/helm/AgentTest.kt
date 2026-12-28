@@ -38,7 +38,9 @@ class AgentTest {
         assert(sys.contains("never call them as top-level tools"))
         for (toolsForModel in listOf(tools, Tools.offered(emptySet()))) {
             val guide = toolsForModel.single().description
+            assert("board.post(text, {to})" in guide && "never scanned for mentions" in guide)
             assert("Live agents coordinate workers" in guide)
+            assert("notify(title,body)" in guide)
             assert("THIS_CHAT" in guide && "NEW_CHAT" in guide && "llm.askAll" in guide)
         }
         val totalChars = sys.length + tools.single().description.length + tools.single().parameters.length

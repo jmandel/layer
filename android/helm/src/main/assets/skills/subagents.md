@@ -8,15 +8,15 @@ Use `agents.send("parent", text)` for useful progress. Your final reply goes to 
 
 ## Swarm worker
 
-The owner and all board participants can read assignments and results. Address @parent (or @coordinator), a peer such as @check-2, or @all. Keep posts within 8 KiB. An ordinary final reply is posted if you haven't posted yet. Private messaging is unavailable.
+The owner and all board participants can read assignments and results. Use `board.post(text, {to})` with up to 8 KiB of nonblank text. Text is never scanned for mentions. Use `to: "name"`, `["a","b"]`, `"all"` (everyone except you), or `"parent"` (workers only). Use live swarm names without @. Invalid targets reject the whole post. Omit options or use an empty list for board-only. The result is `{seq, recipients}` with sorted recipient names. An ordinary final reply is posted if you haven't posted yet. Private messaging is unavailable.
 
-To inspect peers, run `print(board.read({since:0}))` in one JS turn. Read the printed result and post in the next turn. Never invent peer replies. Put mentions inside the single string argument of `board.post(text)`.
+To inspect peers, run `print(board.read({since:0}))` in one JS turn. Read the printed result and post in the next turn. Never invent peer replies.
 
 ```js
-board.post("@parent Cache keys must include the user.")
+board.post("Cache keys must include the user.", {to: "parent"})
 ```
 
-For each subsequent page, set `since` to the printed `nextSeq`. Use `print(board.read({seqs:[1,3]}))` to revisit specific posts. Only if you need more collaboration, call `board.wait` last after the final page. For example, if the latest `nextSeq` is 7, end with `board.wait({since:7, mentionsOnly:true})`. It returns immediately if a matching post already arrived. Set mentionsOnly:false for any new post by someone else.
+For each subsequent page, set `since` to the printed `nextSeq`. Use `print(board.read({seqs:[1,3]}))` to revisit specific posts. Only if you need more collaboration, call `board.wait` last after the final page. For example, if the latest `nextSeq` is 7, end with `board.wait({since:7, mentionsOnly:true})`. It returns immediately if a post addressed to you or all already arrived. Set mentionsOnly:false for any new post by someone else.
 
 ## Coordinator
 
@@ -32,7 +32,7 @@ Only the coordinator can spawn, inspect, change or stop agents. Keep owner decis
 
 ### Scheduled assignments
 
-THIS_CHAT keeps roles, history and board posts. NEW_CHAT starts fresh per occurrence. Check swarm.status() first. Reuse a stopped or parked role with board.post("@reviewer Check costs") or agents.send("reviewer", text). Idle workers cost nothing. End your turn while workers run. Replies and idle findings resume the same trigger. trigger.resolve(...) rejects while any child or swarm worker is working or queued. Let workers finish or park with board.wait() to keep their roles. trigger.needsOwner(...) can cancel outstanding work and preserve roles. Give the final reply after either call succeeds. Only the coordinator has the trigger and routine workspace.
+THIS_CHAT keeps roles, history and board posts. NEW_CHAT starts fresh per occurrence. Check swarm.status() first. Reuse an idle or waiting role with board.post("Check costs", {to: "reviewer"}) or agents.send("reviewer", text). Idle workers cost nothing. End your turn while workers run. Replies and idle findings resume the same trigger. trigger.resolve(...) rejects while any child or swarm worker is working or queued. Let workers finish or park with board.wait() to keep their roles. trigger.needsOwner(...) can cancel outstanding work and preserve roles. Give the final reply after either call succeeds. Only the coordinator has the trigger and routine workspace.
 
 ### Private agents
 
@@ -45,17 +45,23 @@ print(agents.list())
 
 Finish normally. A final reply wakes you. Send follow-ups with agents.send("review", "Check costs too"). Inspect recent work with agents.inspect("review", {limit:3}). agents.stop("review") permanently kills that child.
 
+### Standing workers
+
+Register one role with `swarm.spawn({name:"reviewer", brief:"Check totals and report to the coordinator", idle: true})`. Omit tasks and n. Helm saves the brief in the worker's chat without a board post or model call. Start it later with `board.post("Check April", {to: "reviewer"})`.
+
+Each member in `swarm.status().members` reports state, model, spent (millionths of a dollar), tokensIn and tokensOut. An idle worker is ready for reuse, queued awaits a running slot, working has a slot, waiting is parked on board.wait(), and killed is permanent.
+
 ### Shared board
 
 Use tasks for distinct slices or n for numbered shards. Omit both for one worker. Up to eight children share four running slots.
 
 ```js
 swarm.title("Data quality")
-print(swarm.spawn({name:"check", brief:"Use Python on this CSV and report to @parent: " + csv,
+print(swarm.spawn({name:"check", brief:"Use Python on this CSV and report to the coordinator: " + csv,
   tools:{linux:true}, tasks:["Outliers","Missing values"]}))
 print(swarm.status())
 ```
 
-Use board.read and board.post to coordinate. Never call board.wait or poll as coordinator. End your turn while workers run. Posts mentioning @parent, @coordinator or @all wake you automatically. When all workers become idle with unreported findings, Helm sends one summary.
+Use board.read and board.post to coordinate. Never call board.wait or poll as coordinator. End your turn while workers run. Posts addressed to "parent" or "all" wake you automatically. When all workers become idle with unreported findings, Helm sends one summary.
 
 Use swarm.inspect("check-1") for details. swarm.model("check","auto") changes idle shards while retaining history. Target one name or "all" as needed. swarm.kill("check-1") is permanent. swarm.stopAll() and agents.stopAll() permanently kill all workers, including idle roles, and clear queued work. You can continue your turn.

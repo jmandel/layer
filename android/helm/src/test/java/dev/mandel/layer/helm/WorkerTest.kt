@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.ContextWrapper
 import dev.mandel.layer.helm.server.IHelmServer
 import android.database.sqlite.SQLiteDatabase
@@ -35,6 +37,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import java.io.File
 import java.nio.file.Files
 import java.util.Collections
@@ -45,6 +49,95 @@ import kotlin.random.Random
 /** What becomes of what the owner says to a chat that's working. */
 @RunWith(RobolectricTestRunner::class)
 class WorkerTest {
+    @Test fun explicitNoticeUsesOnePrivateChatSlotEvenWhenVisible() {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = app.getSystemService(NotificationManager::class.java)
+        val previous = MainActivity.showing
+        val enabled = manager.areNotificationsEnabled()
+        try {
+            MainActivity.showing = C
+            shadowOf(manager).setNotificationsEnabled(true)
+            assertTrue(RunService.notice(app, C, "first", "old"))
+            assertTrue(RunService.notice(app, C, "final", "ready"))
+            val posted = manager.activeNotifications.single { it.tag == C }.notification
+            assertEquals("done", posted.channelId)
+            assertEquals(Notification.VISIBILITY_PRIVATE, posted.visibility)
+            assertEquals("final", posted.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+            assertEquals("ready", posted.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+            assertEquals(C, shadowOf(requireNotNull(posted.contentIntent)).savedIntent.getStringExtra("chat"))
+            RunService.clear(app, C)
+            assertFalse(manager.activeNotifications.any { it.tag == C })
+            shadowOf(manager).setNotificationsEnabled(false)
+            assertFalse(RunService.notice(app, C, "disabled", "ignored"))
+        } finally {
+            shadowOf(manager).setNotificationsEnabled(enabled)
+            MainActivity.showing = previous
+            RunService.clear(app, C)
+        }
+    }
+
+    @Test fun lastNoticePostsBeforeChainedWakeAndSuppressesGenericCompletion() = test {
+        val h = Helm()
+        val wake = h.event()
+        val seen = mutableListOf<TurnAuthority>()
+        h.model = { n ->
+            seen += h.worker.authority(C)
+            if (n == 1) {
+                h.worker.queueNotice(C, "old", "first")
+                h.worker.queueNotice(C, "new", "last")
+                h.worker.wake(wake)
+            } else assertEquals(listOf("new" to "last"), h.notices)
+            says("done")
+        }
+        h.say("start")
+        assertTrue(withTimeout(5000) { h.completion.await() })
+        assertEquals(listOf(TurnAuthority.Interactive, TurnAuthority.Resumption), seen)
+        assertEquals(listOf("new" to "last"), h.notices)
+    }
+
+    @Test fun onlyPublicResumptionsCanQueueNotices() = test {
+        for (privateData in listOf(false, true)) {
+            val h = Helm()
+            h.store.add(Chat(C, "Watch"))
+            val accepted = CompletableDeferred<Boolean>()
+            h.model = {
+                accepted.complete(runCatching { h.worker.queueNotice(C, "Report", "ready") }.isSuccess)
+                says("done")
+            }
+            val wake = WatchWake(C, "w", "Report", "match", privateData = privateData)
+            withTimeout(5000) {
+                assertTrue(h.worker.admitWatch(wake, false) { true })
+                assertEquals(!privateData, accepted.await())
+                assertEquals(!privateData, h.completion.await())
+            }
+            assertEquals(privateData, h.notices.isEmpty())
+        }
+    }
+
+    @Test fun failedCancelledAndQuestionRunsDiscardCustomNotices() = test {
+        for (ending in listOf("failure", "cancel", "question")) {
+            val h = Helm()
+            val ready = CompletableDeferred<Unit>()
+            h.model = {
+                h.worker.queueNotice(C, "stale", "discard")
+                when (ending) {
+                    "failure" -> error("failure")
+                    "cancel" -> flow<InferenceEvent> { ready.complete(Unit); awaitCancellation() }
+                    else -> questions(Questions.NAME)
+                }
+            }
+            h.say("start")
+            if (ending == "cancel") {
+                withTimeout(5000) { ready.await() }
+                h.worker.stop(C)
+            }
+            assertFalse(withTimeout(5000) { h.completion.await() })
+            assertTrue(h.notices.isEmpty())
+            if (ending == "question") assertTrue(h.chat.pendingQuestions() != null)
+            if (ending == "failure") assertEquals(Entry.Kind.PROBLEM, h.chat.path.last().kind)
+        }
+    }
+
     @Test fun watchFailedInstallationUnwindsAndOwnerCanStopDuringBaseline() = test {
         for (stop in listOf(false, true)) {
             val h = Helm()
@@ -116,8 +209,13 @@ class WorkerTest {
         val attempts = AtomicInteger()
         d.predicate = {
             when (attempts.incrementAndGet()) {
-                3 -> { d.text = "next"; d.manager.dirty(7, d.view.id); null }
-                6 -> "true"
+                3 -> {
+                    assertEquals(1, d.view.checks)
+                    d.text = "next"
+                    d.manager.dirty(7, d.view.id)
+                    null
+                }
+                6 -> { assertEquals(2, d.view.checks); "true" }
                 else -> throw TransientWatchFailure("Probe busy")
             }
         }
@@ -686,7 +784,11 @@ class WorkerTest {
         val deleted: MutableList<String> = Collections.synchronizedList(ArrayList())
         val drafts = Drafts(File(root, "drafts.json"), scope, { false }, { deleted += it.id })
         val unread = Unread(File(root, "unread.json"))
-        val worker = Worker(scope, store, drafts, unread, this, System::currentTimeMillis, { deleted += it.id })
+        val notices = mutableListOf<Pair<String, String>>()
+        val completion = CompletableDeferred<Boolean>()
+        val worker = Worker(scope, store, drafts, unread, this, System::currentTimeMillis, { deleted += it.id },
+            notice = { _, title, body -> notices.add(title to body) },
+            ended = { _, notified -> completion.complete(notified) })
         val history = History(chats, { true }, { false })
         @Volatile var limit = 1_000_000
         val compactor = Compactor(store, history, { limit }) { "" to listOf(Compactor.TOOL) }

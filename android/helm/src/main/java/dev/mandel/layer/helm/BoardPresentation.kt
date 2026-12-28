@@ -8,7 +8,7 @@ internal val GroupSummary.active get() = members.any { it.state.active }
 internal fun GroupSummary.counts(activeOnly: Boolean = false): String {
     val counts = members.groupingBy { it.state }.eachCount()
     return MemberState.entries.mapNotNull { state ->
-        if (activeOnly && !state.active) null else counts[state]?.let { "$it ${state.name.lowercase()}" }
+        if (activeOnly && !state.active) null else counts[state]?.let { "$it ${state.label}" }
     }.joinToString(" · ")
 }
 

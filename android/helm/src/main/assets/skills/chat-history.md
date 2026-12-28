@@ -30,6 +30,20 @@ Words in any chat, newest first. All must be there; "in quotes" for a phrase, wo
 The latest chats:
   db("select id, title, summary, datetime(updated_at / 1000, 'unixepoch', 'localtime') as at from chats order by updated_at desc limit 20")
 
+## Team activity (coordinator with Memory enabled)
+
+Inspect recent model and tool attempts for this chat and its children. For delivery receipts, delivered_entry_id identifies the recipient's transcript entry. A null receipt means delivery is pending.
+
+```js
+print(db(`select c.agent_name, t.kind, t.model_id, t.duration_ms, t.outcome,
+    t.input_tokens, t.output_tokens
+    from turn_traces t join chats c on c.id = t.chat_id
+    where c.id = ?1 or c.agent_root_id = ?1
+    order by t.started_at desc limit 40`, db.chat))
+print(db(`select seq, recipient_id, delivered_entry_id from agent_deliveries
+    where root_id = ? order by seq desc limit 40`, db.chat))
+```
+
 ## Current branch
 
 A chat as the owner sees it. An edited question or a second answer starts another branch, and this follows the one being shown:

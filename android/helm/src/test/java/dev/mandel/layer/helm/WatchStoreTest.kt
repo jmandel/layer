@@ -27,6 +27,28 @@ class WatchStoreTest {
         assertTrue(store.commitCheck(c, WatchEvaluation(state, fresh, true, false)))
     }
 
+    @Test fun versionEightPreservesWatchesAndCountsOnlySuccessfulCommits() {
+        sample("old")
+        jobs.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(root.resolve("scheduled.db"), null).use { db ->
+            val columns = db.all("PRAGMA table_info(watches)") { getString(1) }.filterNot { it == "checks" }
+            db.execSQL("CREATE TABLE legacy AS SELECT ${columns.joinToString()} FROM watches")
+            db.execSQL("DROP TABLE watches")
+            db.execSQL("ALTER TABLE legacy RENAME TO watches")
+            db.version = 8
+        }
+        jobs = open()
+        assertEquals(0, store.get(id)!!.checks)
+        assertTrue(store.get(id)!!.state.contains("old"))
+        sample("old")
+        sample("new")
+        val failed = store.claimCheck(id, "manual")!!
+        store.recordFailure(failed, IllegalStateException("broken"))
+        assertFalse(store.commitCheck(failed, WatchEvaluation("{}", null, true, false)))
+        reopen()
+        assertEquals(2, store.get(id)!!.view().json().getInt("checks"))
+    }
+
     @Test fun baselineAndEventSurviveTogether() {
         sample("ABC")
         sample("ABD")
@@ -85,8 +107,13 @@ class WatchStoreTest {
         repeat(70) { sample("more$it") }
         assertNull(store.claimDelivery("chat"))
         assertEquals(64, store.get(id)!!.pending)
+        assertEquals(6, store.list().single().view().json().getInt("droppedCount"))
         now += HOUR
-        assertEquals(6, store.claimDelivery("chat")!!.droppedCount)
+        val batch = store.claimDelivery("chat")!!
+        assertEquals(6, batch.droppedCount)
+        assertTrue(store.admitDelivery(batch))
+        assertEquals(0, store.get(id)!!.view().json().getInt("droppedCount"))
+        store.finishDelivery(batch)
         now += 24 * HOUR
         store.expire()
         store.renew(id)

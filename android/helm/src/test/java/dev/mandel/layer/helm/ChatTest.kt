@@ -7,6 +7,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatTest {
+    @Test fun coordinatorNoticePolicyMatchesBothPromptsAndCapabilities() {
+        for (role in TurnAuthority.entries) for (privateData in listOf(true, false)) {
+            val allowed = role == TurnAuthority.Interactive || (role == TurnAuthority.Resumption && !privateData)
+            val off = emptySet<Tools.Group>()
+            assertEquals(allowed, Tools.canNotify(role, off, privateData))
+            val caps = Tools.capabilities(off, false, Linux.State.NONE, authority = role, privateData = privateData)
+            assertEquals(allowed, "notify" in caps.getJSONArray("tools").toString())
+            for (tools in listOf(Tools.offered(off, role, privateData = privateData),
+                Tools.localOffered(off, role, privateData = privateData)))
+                assertEquals(allowed, "notify(title,body)" in tools.single().description)
+        }
+        assertFalse(Tools.canNotify(TurnAuthority.Interactive, setOf(Tools.Group.PHONE), false))
+    }
+
     @Test fun watchAndScheduleDocumentationCoversAdvertisedMethods() {
         fun guide(name: String, limit: Int) = java.io.File("src/main/assets/skills/$name.md").also {
             assertTrue(name, it.length() in 1L..limit.toLong())

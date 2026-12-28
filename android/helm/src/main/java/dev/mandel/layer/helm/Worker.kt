@@ -64,7 +64,8 @@ class Worker(
     private val clock: () -> Long,
     private val delete: (Attached) -> Unit,
     private val began: () -> Unit = {},
-    private val ended: (String) -> Unit = {},
+    private val ended: (String, Boolean) -> Unit = { _, _ -> },
+    private val notice: (String, String, String) -> Boolean = { _, _, _ -> false },
     private val active: ActiveRuns? = null,
     private val appUpdateTime: Long = 0L,
 ) {
@@ -174,7 +175,7 @@ class Worker(
         run.signal?.trySend(Unit)
     }
 
-    private fun deliver(id: String): Boolean {
+    private fun deliver(id: String, notified: Boolean = false): Boolean {
         if (id in busy || id in deferred || (id !in screens && id !in messages)) return false
         val chat = store.chat(id) ?: return false
         if (chat.pendingQuestions() != null) return false
@@ -188,7 +189,8 @@ class Worker(
         } else pending != null
         val event = screens.remove(id)?.event?.takeIf(ready)
         if (event == null && !hasMessages) return false
-        launchRun(id, emptyList(), null, resumable = false, wake = event, automatic = true) { work(id) }
+        launchRun(id, emptyList(), null, resumable = false, wake = event, automatic = true,
+            notified = notified) { work(id) }
         return true
     }
 
@@ -227,6 +229,8 @@ class Worker(
         val background: Boolean, val execution: Execution?, val resumable: Boolean,
         val wake: WatchWake?, val budget: ProgramBudget?,
     ) {
+        var pendingNotice: Pair<String, String>? = null
+        var notified = false
         var posted = false
         var reason: YieldReason? = null
         val scheduled get() = execution?.spec
@@ -381,6 +385,12 @@ class Worker(
         return false
     }
 
+    internal fun queueNotice(id: String, title: String, body: String) = synchronized(lock) {
+        val run = busy.getValue(id)
+        check(!run.stopped && Tools.canNotify(run.authority, store.chat(id)?.off.orEmpty(), run.limits?.privateData == true))
+        run.pendingNotice = title to body
+    }
+
     /** Reads what has waited long enough, one at a time of what's for when the work is [done]. False if there was nothing. */
     private fun readNext(id: String, done: Boolean = false): Boolean = synchronized(lock) {
         val b = busy.getValue(id)
@@ -389,6 +399,8 @@ class Worker(
         val asks = (b.now + q.filter { it.how == How.NEXT }).ifEmpty { if (done) q.take(1) else emptyList() }
         if (asks.isEmpty()) return false
         read(id, asks)
+        b.notified = false
+        b.pendingNotice = null
         b.now = emptyList()
         queue(id) { it - asks.toSet() }
         true
@@ -673,6 +685,7 @@ class Worker(
         wake: WatchWake? = null,
         automatic: Boolean = false,
         budget: ProgramBudget? = null,
+        notified: Boolean = false,
         doing: suspend () -> Unit,
     ): Busy {
         val child = store.chat(id)?.agent
@@ -693,6 +706,7 @@ class Worker(
         val b = Busy(child, authority, limits, owner != null || spec?.background == true, spec,
             resumable = child == null && spec == null && resumable, wake = wake,
             budget = budget ?: child?.let { busy[it.rootId]?.budget })
+        b.notified = notified
         busy[id] = b
         val run = Run(id, startedAt, "Starting", statusAt = clock(), queued = queued, routineModel = spec?.spec?.model)
         store.begin(if (spec == null && child == null) attachScreen(run) else run)
@@ -756,6 +770,15 @@ class Worker(
         }
     }
 
+    // A chained wake bypasses ended(). Post before admission and carry only
+    // suppression of the ordinary completion through the automatic chain.
+    private fun postNotice(id: String, run: Busy): Boolean {
+        if (run.stopped || run.outcome != null || run.reason == YieldReason.Questions) return false
+        val (title, body) = run.pendingNotice ?: return run.notified
+        if (run.job.isCancelled) return false
+        return notice(id, title, body) || run.notified
+    }
+
     private suspend fun finish(id: String, b: Busy) {
         if (b.scheduled != null) synchronized(lock) {
             closeAssignment(id, b)
@@ -771,6 +794,7 @@ class Worker(
                 messages.remove(id)
                 owners.remove(id)
             }
+            b.notified = postNotice(id, b)
             busy.remove(id)
             val retiring = b.child?.let { busy[it.rootId]?.closing } == true
             if (retiring) {
@@ -793,7 +817,7 @@ class Worker(
                 if (rest.isNotEmpty()) read(id, rest)
             }
             if (b.resumable) active?.clear(id)
-            if (deliver(id)) return
+            if (deliver(id, b.notified)) return
             b.child?.let { link ->
                 if (b.reason != YieldReason.AgentWait)
                     runCatching { store.swarm.setMemberState(link.rootId, id, MemberState.Stopped) }
@@ -807,7 +831,7 @@ class Worker(
             }
             b.child?.let { agents.maybeWakeQuiescent(it.rootId) }
         }
-        if (b.scheduled == null && b.child == null) ended(id)
+        if (b.scheduled == null && b.child == null) ended(id, b.notified)
     }
 
     private suspend fun awaitAssignment(id: String): Boolean {

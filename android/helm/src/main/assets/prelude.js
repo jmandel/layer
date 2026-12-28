@@ -55,12 +55,16 @@ const swarm = !_coordinator ? undefined : Object.freeze({
   kill: name => JSON.parse(_op('swarmKill', {name})),
   stopAll: () => JSON.parse(_op('swarmStopAll')),
 });
-const _boardOptions = (method, args) => {
+const _boardObject = (signature, args) => {
   if (!args.length) return {};
   const options = args[0];
   if (args.length !== 1 || !options || typeof options !== 'object' || Array.isArray(options) ||
       ![Object.prototype, null].includes(Object.getPrototypeOf(options)))
-    throw new TypeError('board.' + method + '(options?) takes at most one plain object');
+    throw new TypeError('board.' + signature + ' expects a plain options object');
+  return options;
+};
+const _boardOptions = (method, args) => {
+  const options = _boardObject(method + '(options?)', args);
   const integer = (n, min) => Number.isInteger(n) && n >= min && n <= 2147483647;
   const out = {};
   for (const key of Reflect.ownKeys(options)) {
@@ -79,10 +83,23 @@ const _boardOptions = (method, args) => {
   return out;
 };
 const board = !_coordinator && _role !== 'worker' ? undefined : Object.freeze({
-  post(text) {
-    if (arguments.length !== 1 || typeof text !== 'string')
-      throw new TypeError('board.post(text) takes one string; include @parent or @name inside text');
-    return JSON.parse(_op('boardPost', {text}));
+  post(text, ...args) {
+    if (typeof text !== 'string' || !text.trim())
+      throw new TypeError('board.post requires nonblank text up to 8 KiB');
+    const options = _boardObject('post(text, {to})', args);
+    let to = [];
+    for (const key of Reflect.ownKeys(options)) {
+      if (key !== 'to') throw new TypeError('board.post: unknown option ' + String(key));
+      const value = options.to;
+      to = Array.isArray(value) ? Array.from(value) : [value];
+      for (const name of to) {
+        if (typeof name !== 'string' || !name.trim())
+          throw new TypeError('board.post: to must be a name or an array of nonempty names');
+        if (name.startsWith('@'))
+          throw new TypeError('board.post: pass "' + name.slice(1) + '" without @');
+      }
+    }
+    return JSON.parse(_op('boardPost', {text, to}));
   },
   read() { return JSON.parse(_op('boardRead', _boardOptions('read', arguments))); },
   ...(_role === 'worker' ? {wait() { return JSON.parse(_op('boardWait', _boardOptions('wait', arguments))); }} : {}),

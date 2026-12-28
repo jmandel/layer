@@ -37,7 +37,7 @@ class SwarmStoreTest {
         }
         val before = db.read("root")!!
         assertNull(before.agent)
-        assertEquals(10, db.db { version })
+        assertEquals(11, db.db { version })
         val after = before.copy(pinnedAt = 3, archivedAt = 6)
         db.write(before, after)
         assertEquals(after.head, db.heads().single())
@@ -62,11 +62,25 @@ class SwarmStoreTest {
             old.version = 6
         }
         db.db {
-            assertEquals(10, version)
+            assertEquals(11, version)
             assertEquals(0L, count("select root_unreported from agent_messages"))
             assertEquals(1L, count("select count(*) from sqlite_master where name='unreported_board'"))
         }
         assertEquals("historical", swarm.readBoard("root").single().body)
+    }
+
+    @Test fun migrateTenPreservesDeliveredAddresses() {
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { old ->
+            ChatDb.TABLES.forEach(old::execSQL)
+            old.execSQL("""create table agent_deliveries(root_id text, seq integer, recipient_id text,
+                delivered_entry_id text, primary key(root_id,seq,recipient_id))""")
+            old.execSQL("insert into agent_deliveries values('root',1,'child','entry')")
+            old.version = 10
+        }
+        db.db {
+            assertEquals(11, version)
+            assertEquals(1L, count("select addressed from agent_deliveries where delivered_entry_id='entry'"))
+        }
     }
 
     private fun board() {
@@ -81,7 +95,7 @@ class SwarmStoreTest {
         swarm.beginAssignment(root.id, "active")
         swarm.beginAssignment("other", "unrelated")
         swarm.postBoard(root.id, child.id, "finding")
-        swarm.postBoard(root.id, child.id, "@parent pending")
+        swarm.postBoard(root.id, child.id, "pending", listOf("parent"))
         val before = swarm.readBoard(root.id)
         swarm.endAssignment(root.id, "stale")
         assertTrue(swarm.hasUnreported(root.id))
@@ -98,15 +112,15 @@ class SwarmStoreTest {
         val member = restored.groupSummary(root.id).value.members.single()
         assertEquals(MemberState.Stopped, member.state)
         assertEquals("reader", member.name)
-        assertEquals(setOf(child.id), restored.postBoard(root.id, root.id, "@reader again").recipients)
+        assertEquals(setOf(child.id), restored.postBoard(root.id, root.id, "again", listOf("reader")).recipients)
     }
 
     @Test fun routingAndExactPageAcknowledgement() {
         board()
         swarm.postBoard("root", "root", "assignment")
-        swarm.postBoard("root", "owner", "@reader follow up")
+        swarm.postBoardAsOwner("root", "@reader follow up")
         swarm.postMessage("root", "child", "direct", "root", "private")
-        for (mention in listOf("@all", "@parent", "@coordinator")) swarm.postBoard("root", "child", mention)
+        for (target in listOf("all", "parent")) swarm.postBoard("root", "child", "update", listOf(target))
         val seqs = List(3) { swarm.postBoard("root", "child", "finding $it").seq }
         swarm.observeBoard("root")
         swarm.readBoard("root")

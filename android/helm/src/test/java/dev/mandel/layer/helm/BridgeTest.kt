@@ -6,6 +6,28 @@ import org.junit.Test
 import java.io.File
 
 class BridgeTest {
+    @Test fun chatNoticeValidatesBothArgumentsAndCapsText() = runBlocking {
+        val notices = mutableListOf<Pair<String, String>>()
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+            check(op == "notify")
+            notices += args.chatNotice()
+            ""
+        }
+        try {
+            val result = js.run("""
+                let rejected = 0
+                for (const bad of [" ", "", 1, null, {}, false, undefined]) {
+                    try { notify(bad, "body") } catch (_) { rejected++ }
+                    try { notify("title", bad) } catch (_) { rejected++ }
+                }
+                notify("a".repeat(121), "b".repeat(2001))
+                print(rejected)
+            """, 5000) {}
+            assertEquals("14", result)
+            assertEquals(listOf("a".repeat(120) to "b".repeat(2000)), notices)
+        } finally { js.close() }
+    }
+
     @Test fun rejectsLossyValuesBeforeCallingTheBridge() = runBlocking {
         val values = mutableMapOf<String, String>()
         val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, a ->

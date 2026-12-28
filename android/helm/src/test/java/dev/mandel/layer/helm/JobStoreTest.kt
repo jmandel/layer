@@ -173,7 +173,7 @@ class JobStoreTest {
             reopen()
         }
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(8, it.version)
+            assertEquals(9, it.version)
             assertEquals(1L, it.count("select count(*) from quarantine"))
         }
     }
@@ -204,12 +204,12 @@ class JobStoreTest {
                 assertEquals(p.id, store.snapshot().issues.single().id)
             }
         }
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 9 }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { it.version = 10 }
         assertTrue(runCatching { JobStore(file) }.isFailure)
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(9, it.version)
+            assertEquals(10, it.version)
             assertEquals(1L, it.count("select count(*) from jobs"))
-            it.version = 8
+            it.version = 9
         }
         db = JobStore(file)
     }
@@ -530,14 +530,14 @@ class JobStoreTest {
         val p = phased()
         db.close()
         android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
-            assertEquals(8, it.version)
+            assertEquals(9, it.version)
             it.execSQL("ALTER TABLE jobs DROP COLUMN previousShortWake")
             it.execSQL("ALTER TABLE jobs DROP COLUMN lastShortWake")
             it.version = 5
         }
         db = JobStore(file)
         assertEquals(p, db.get(p.id))
-        checkVersionEight()
+        checkVersionNine()
     }
 
     @Test fun versionSevenDropsOldWaitingRowsBeforeValidation() {
@@ -569,8 +569,8 @@ class JobStoreTest {
         }
     }
 
-    private fun checkVersionEight() {
-        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { assertEquals(8, it.version) }
+    private fun checkVersionNine() {
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { assertEquals(9, it.version) }
     }
 
     @Test fun phasedInstallReservesOnceAndRejectsStaleApprovals() {
@@ -655,7 +655,7 @@ class JobStoreTest {
             sql.version = 4
         }
         db = JobStore(file)
-        checkVersionEight()
+        checkVersionNine()
         assertEquals(proposal.token, db.pendingProposals().single().token)
         assertEquals(0L, db.get(p.id)!!.armGeneration)
         assertTrue(db.timeline(task.id).last().finishRoutine)

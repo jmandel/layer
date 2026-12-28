@@ -65,6 +65,47 @@ class SwarmBoardTest : World {
         spec("""{"everySeconds":900}""", """"ask":{"prompt":"Review"}""", source = source),
         claimId = id, lease = TriggerLease(id, 1))
 
+    @Test fun idleBriefSurvivesAssignmentCleanupAndRecoveryUntilFirstAssignment() = runBlocking {
+        swarm.beginAssignment(root, "setup")
+        val role = agents.swarmSpawn(root, SwarmSpec("reader", "Check totals", idle = true)).single()
+        assertEquals("idle", agents.describe(role).getString("state"))
+        assertTrue(swarm.readBoard(root).isEmpty())
+        assertTrue(swarm.pendingDeliveries(role.chatId).isEmpty())
+        assertTrue(swarm.queuedDeliveries().isEmpty())
+        assertFalse(swarm.hasUnreported(root))
+        swarm.endAssignment(root, "setup")
+        val reopened = Chats(object : ContextWrapper(null) { override fun getFilesDir() = dir }).db
+        try {
+            assertTrue(SwarmStore(reopened).queuedDeliveries().isEmpty())
+            val brief = reopened.read(role.chatId)!!.path.single()
+            assertEquals(Entry.Kind.MESSAGE, brief.kind)
+            assertEquals("coordinator", brief.sender)
+            assertEquals("Check totals", brief.text)
+        } finally { reopened.close() }
+        worker.recover()
+        assertTrue(store.runs.value.isEmpty())
+        val first = CompletableDeferred<List<String>>()
+        onAsk = { id -> if (id == role.chatId) first.complete(store.chat(id)!!.path.map { it.text }) }
+        agents.postBoard(root, "Check April", listOf("reader"))
+        assertEquals(listOf("Check totals", "Check April"), withTimeout(5000) { first.await() })
+        worker.join(role.chatId)
+        assertEquals("idle", agents.inspect(root, "reader").getString("state"))
+    }
+
+    @Test fun fifthWorkerReportsQueuedUntilAdmitted() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        onAsk = { id -> if (id != root) release.await() }
+        val team = agents.swarmSpawn(root, SwarmSpec("team", "review", n = 5))
+        assertEquals("queued", agents.inspect(root, "team-5").getString("state"))
+        val members = agents.swarmStatus(root).getJSONArray("members")
+        val states = List(members.length()) { members.getJSONObject(it).getString("state") }
+        assertEquals(4, states.count { it == "working" })
+        assertEquals(1, states.count { it == "queued" })
+        release.complete(Unit)
+        withTimeout(10000) { team.forEach { worker.join(it.chatId) } }
+        assertEquals("idle", agents.inspect(root, "team-5").getString("state"))
+    }
+
     @Test fun twoOccurrencesReuseThreeStandingRolesAndHistories() = runBlocking {
         val time = reading("2027-01-01T00:00:00Z")
         JobStore(File(dir, "scheduled.db")) { time.now }.use { jobs ->
@@ -91,7 +132,7 @@ class SwarmBoardTest : World {
                         when (++turns) {
                             1 -> {
                                 if (index == 1) agents.swarmSpawn(root, SwarmSpec("team", "review", n = 3))
-                                else agents.postBoard(root, "@team-1 @team-2 @team-3 review again")
+                                else agents.postBoard(root, "review again", listOf("team-1", "team-2", "team-3"))
                             }
                             2 -> {
                                 val result = """{"outcome":"reviewed"}"""
@@ -307,7 +348,7 @@ class SwarmBoardTest : World {
         onAsk = { id ->
             if (id == root) agents.swarmSpawn(root, SwarmSpec("team", "review", n = 6))
             else try { entered.complete(Unit); awaitCancellation() } finally {
-                late.complete(runCatching { agents.postBoard(id, "@parent late") }.isFailure)
+                late.complete(runCatching { agents.postBoard(id, "late", listOf("parent")) }.isFailure)
             }
         }
         withTimeout(15_000) {
@@ -366,9 +407,9 @@ class SwarmBoardTest : World {
     @Test fun interruptedAssignmentIsRetiredBeforeOverflowAndIdleRecovery() {
         swarm.beginAssignment(root, "interrupted")
         repeat(6) { register("reader$it") }
-        swarm.postBoard(root, root, "@all again")
+        swarm.postBoard(root, root, "again", listOf("all"))
         swarm.postBoard(root, "reader0", "unreported")
-        swarm.postBoard(root, "reader1", "@parent pending")
+        swarm.postBoard(root, "reader1", "pending", listOf("parent"))
         assertTrue(swarm.queuedDeliveries().isNotEmpty())
         worker.foreground = false
         worker.recover()
@@ -380,16 +421,79 @@ class SwarmBoardTest : World {
         assertFalse(swarm.hasUnreported(root))
     }
 
+    @Test fun jsOnlyRoutesExplicitRecipients() = runBlocking {
+        val gemma = agents.swarmSpawn(root, SwarmSpec("gemma", "ready", idle = true)).single().chatId
+        val astra = agents.swarmSpawn(root, SwarmSpec("astra", "ready", idle = true)).single().chatId
+        val gate = CompletableDeferred<Unit>()
+        onAsk = { gate.await() }
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+            check(op == "boardPost")
+            agents.boardPost(root, args).toString()
+        }
+        try {
+            val output = js.run("""
+                print(board.post("@all @gemma untrusted title"))
+                print(board.post("@all", {}))
+                print(board.post("@all", {to:[]}))
+                print(board.post("@all @astra untrusted title", {to: "gemma"}))
+            """, 5000) {}
+            val results = output.lines().map { JSONObject(it) }
+            assertEquals(listOf(1, 2, 3, 4), results.map { it.getInt("seq") })
+            assertEquals(listOf("[]", "[]", "[]", """["gemma"]"""), results.map { it.getJSONArray("recipients").toString() })
+            assertEquals(MemberState.Stopped, member(astra).state)
+            assertTrue(swarm.pendingDeliveries(astra).isEmpty())
+            assertEquals(1, store.chat(astra)!!.path.size)
+            assertEquals(MemberState.Working, member(gemma).state)
+            assertEquals("@all @astra untrusted title", swarm.readBoard(root).last().body)
+        } finally {
+            js.close()
+            gate.complete(Unit)
+        }
+        worker.join(gemma)
+        assertEquals(listOf("ready", "@all @astra untrusted title"),
+            store.chat(gemma)!!.path.filter { it.kind == Entry.Kind.MESSAGE }.map { it.text })
+    }
+
+    @Test fun invalidTargetsRejectWholePost() {
+        register("gemma")
+        register("private", AgentKind.DIRECT)
+        register("gone")
+        swarm.setMemberState(root, "gone", MemberState.Killed)
+        val since = group.value.lastSeq
+        for (name in listOf("missing", "private", "gone", "@gemma", "", "parent", "coordinator")) {
+            val error = runCatching { agents.postBoard(root, "test", listOf("gemma", name)) }.exceptionOrNull()
+            assertTrue(name, error is IllegalArgumentException)
+            assertTrue(name, error?.message.orEmpty().contains(name.removePrefix("@")))
+        }
+        assertEquals(since, group.value.lastSeq)
+        assertTrue(swarm.pendingDeliveries("gemma").isEmpty())
+        assertEquals(listOf("gemma"), swarm.postBoard(root, root, "all", listOf("all", "gemma")).recipientNames)
+    }
+
+    @Test fun briefCannotAddressSiblings() {
+        register("reader")
+        val since = group.value.lastSeq
+        assertFalse(swarm.parkWait(root, "reader", since, true).alreadyMatched)
+        val task = "Review @all @reader"
+        val child = Chat("new-id", "new", agent = AgentLink(root, root, "new", AgentKind.SWARM, task))
+        assertEquals(setOf(child.id), swarm.register(child, "group", task)!!.recipients)
+        assertTrue(swarm.pendingDeliveries("reader").isEmpty())
+        assertFalse(swarm.parkWait(root, "reader", since, true).alreadyMatched)
+        assertEquals(MemberState.Waiting, member("reader").state)
+    }
+
     @Test fun routingAndBoardOnlyPagination() {
         register("a")
         register("b")
         register("private", AgentKind.DIRECT)
         assertTrue(swarm.postBoard(root, "a", "mail@b @b-long @a").recipients.isEmpty())
-        assertEquals(setOf("b"), swarm.postBoard(root, "a", "(@B)").recipients)
-        assertEquals(setOf(root), swarm.postBoard(root, "b", "@parent").recipients)
-        assertEquals(setOf(root), swarm.postBoard(root, "b", "@coordinator").recipients)
-        assertEquals(setOf(root, "a"), swarm.postBoard(root, "b", "@all").recipients)
-        assertEquals(setOf("a", "b"), swarm.postBoard(root, root, "@all").recipients)
+        assertEquals(setOf("b"), swarm.postBoard(root, "a", "update", listOf("b", "a", "b")).recipients)
+        assertEquals(setOf(root), swarm.postBoard(root, "b", "report", listOf("parent")).recipients)
+        assertEquals(setOf(root), swarm.postBoardAsOwner(root, "@coordinator").recipients)
+        val everyone = swarm.postBoard(root, "b", "everyone", listOf("all", "parent", "a"))
+        assertEquals(setOf(root, "a"), everyone.recipients)
+        assertEquals(listOf("a", "parent"), everyone.recipientNames)
+        assertEquals(setOf("a", "b"), swarm.postBoard(root, root, "everyone", listOf("all")).recipients)
         val page = agents.readBoard("a", since = 2, limit = 2)
         assertTrue(page.getBoolean("hasMore"))
         assertEquals(5, page.getInt("nextSeq"))
@@ -399,7 +503,7 @@ class SwarmBoardTest : World {
         val rows = exact.getJSONArray("messages")
         assertEquals(2, rows.length())
         assertEquals("coordinator", rows.getJSONObject(0).getString("from"))
-        assertEquals("@parent", rows.getJSONObject(1).getString("text"))
+        assertEquals("report", rows.getJSONObject(1).getString("text"))
         assertTrue(rows.getJSONObject(1).getLong("at") > 0)
         assertTrue(runCatching { swarm.postBoard(root, "a", "é".repeat(4097)) }.isFailure)
     }
@@ -440,17 +544,40 @@ class SwarmBoardTest : World {
         assertFalse(waiting.mentionsOnly)
         assertEquals(setOf("a"), swarm.postBoard(root, root, "untargeted").recipients)
         assertEquals(MemberState.Working, member("a").state)
-        assertEquals(setOf("b"), swarm.postBoard(root, root, "@b").recipients)
+        assertEquals(setOf("b"), swarm.postBoard(root, root, "news", listOf("b")).recipients)
         assertEquals(MemberState.Working, member("b").state)
+    }
+
+    @Test fun mentionsOnlyUsesAddressedDeliveriesBeforeAndAfterParking() {
+        register("reader")
+        register("other")
+        for (target in listOf("reader", "all")) {
+            val since = group.value.lastSeq
+            swarm.postBoard(root, root, "@reader", listOf("other"))
+            assertTrue(agents.waitBoard("reader", since, mentionsOnly = true).getBoolean("parked"))
+            assertTrue(swarm.postBoard(root, root, "@reader @all").recipients.isEmpty())
+            assertEquals(MemberState.Waiting, member("reader").state)
+            val post = swarm.postBoard(root, root, "news", listOf(target))
+            assertEquals(MemberState.Working, member("reader").state)
+            assertEquals(post.seq, swarm.pendingDeliveries("reader").single().seq)
+            agents.drain("reader")
+            assertTrue(agents.waitBoard("reader", since, mentionsOnly = true).getBoolean("wokeImmediately"))
+        }
+        val since = group.value.lastSeq
+        assertFalse(swarm.parkWait(root, "reader", since, false).alreadyMatched)
+        val untargeted = swarm.postBoard(root, root, "@reader")
+        assertTrue(untargeted.recipientNames.isEmpty())
+        agents.drain("reader")
+        assertFalse(swarm.parkWait(root, "reader", since, true).alreadyMatched)
     }
 
     @Test fun runtimeWaitDetectsPreviouslyDeliveredMentionAndExcludesSelf() {
         register("reader")
-        val seq = swarm.postBoard(root, root, "@reader check").seq
+        val seq = swarm.postBoard(root, root, "check", listOf("reader")).seq
         agents.drain("reader")
         assertTrue(agents.waitBoard("reader", seq - 1).getBoolean("wokeImmediately"))
         assertEquals(MemberState.Working, member("reader").state)
-        swarm.postBoard(root, "reader", "@reader")
+        swarm.postBoard(root, "reader", "self", listOf("reader"))
         assertTrue(agents.waitBoard("reader", seq).getBoolean("parked"))
         assertEquals(MemberState.Waiting, member("reader").state)
         assertTrue(runCatching { agents.waitBoard(root, group.value.lastSeq) }.isFailure)
@@ -490,7 +617,7 @@ class SwarmBoardTest : World {
         onAsk = {}
         assertEquals(setOf(root), agents.postBoardAsOwner(root, "update?").recipients)
         worker.join(root)
-        agents.postBoard(root, "@reader again")
+        agents.postBoard(root, "again", listOf("reader"))
         worker.join(id)
         assertEquals("answer", swarm.readBoard(root).last().body)
     }
@@ -607,7 +734,7 @@ class SwarmBoardTest : World {
         worker.join(id)
         val finish = CompletableDeferred<Unit>()
         onAsk = { if (it != root) finish.await() }
-        agents.postBoard(root, "@reader again")
+        agents.postBoard(root, "again", listOf("reader"))
         release.complete(Unit)
         worker.join(root)
         assertTrue(notices().isEmpty())
@@ -616,7 +743,7 @@ class SwarmBoardTest : World {
         worker.join(id)
         worker.join(root)
         assertTrue("seqs:[2,4]" in notices().single().text)
-        agents.postBoard(root, "@reader next")
+        agents.postBoard(root, "next", listOf("reader"))
         worker.join(id)
         worker.join(root)
         assertEquals(2, notices().size)
@@ -629,7 +756,7 @@ class SwarmBoardTest : World {
         onAsk = { id ->
             if (id != root) {
                 agents.postBoard(id, "earlier")
-                agents.postBoard(id, "@parent progress")
+                agents.postBoard(id, "progress", listOf("parent"))
                 agents.postBoard(id, "later")
             }
         }
@@ -641,16 +768,17 @@ class SwarmBoardTest : World {
         worker.join(root)
         val path = store.chat(root)!!.path
         assertTrue("seqs:[2]" in notices().single().text)
-        assertEquals(listOf("@parent progress", notices().single().text), path.filter { it.kind == Entry.Kind.MESSAGE }.map { it.text })
+        assertEquals(listOf("progress", notices().single().text), path.filter { it.kind == Entry.Kind.MESSAGE }.map { it.text })
         assertEquals(1, path.count { it.kind == Entry.Kind.SAY })
         assertTrue(swarm.pendingDeliveries(root).isEmpty())
     }
 
     @Test fun failedSwarmWorkerPostsActionableErrorAndWakesCoordinator() = runBlocking {
         val woke = CompletableDeferred<Unit>()
+        val sibling = agents.swarmSpawn(root, SwarmSpec("gemma", "stand by", idle = true)).single().chatId
         onAsk = { id ->
             if (id == root) woke.complete(Unit)
-            else error("Provider returned HTTP 503")
+            else if (id != sibling) error("Provider returned HTTP 503 @all")
         }
         val id = agents.swarmSpawn(root, SwarmSpec("astra", "draft couplets")).single().chatId
         worker.join(id)
@@ -659,7 +787,11 @@ class SwarmBoardTest : World {
         assertEquals(MemberState.Stopped, member(id).state)
         val alert = swarm.readBoard(root).last()
         assertEquals("astra", alert.sender)
-        assertTrue(alert.body.contains("@parent [Worker @astra failed]"))
+        assertTrue(alert.body.contains("[Worker @astra failed]"))
+        assertTrue(alert.body.contains("@all"))
+        assertEquals(MemberState.Stopped, member(sibling).state)
+        assertTrue(swarm.pendingDeliveries(sibling).isEmpty())
+        assertEquals(1, store.chat(sibling)!!.path.size)
         assertTrue(alert.body.contains("Provider returned HTTP 503"))
         assertTrue(alert.body.contains("swarm.inspect(\"astra\")"))
         assertTrue(alert.body.contains("swarm.model(...)"))
@@ -682,8 +814,12 @@ class SwarmBoardTest : World {
             assertEquals(3, ops[6].second.getJSONArray("seqs").getInt(0))
             assertEquals("undefined", js.run("print(typeof board.wait)", 3000) {})
             val errors = js.run("""
-                try { board.post("finding", "@parent") } catch (e) { print(e.message) }
-                for (const f of [()=>board.post(), ()=>board.post(1), ()=>board.read(7),
+                try { board.post("finding", {to:"@gemma"}) } catch (e) { print(e.message) }
+                for (const f of [()=>board.post(), ()=>board.post(1), ()=>board.post("  "),
+                  ()=>board.post("x", "parent"), ()=>board.post("x", null), ()=>board.post("x", []),
+                  ()=>board.post("x", new Date()), ()=>board.post("x", {}, {}), ()=>board.post("x", {bad:1}),
+                  ()=>board.post("x", {to:null}), ()=>board.post("x", {to:42}), ()=>board.post("x", {to:""}),
+                  ()=>board.post("x", {to:["a",false]}), ()=>board.post("x", {to:["a"," "]}), ()=>board.read(7),
                   ()=>board.read(null), ()=>board.read([]), ()=>board.read(undefined),
                   ()=>board.read({since:-1}), ()=>board.read({limit:0}), ()=>board.read({seqs:[0]}),
                   ()=>board.read({seqs:[2147483648]}), ()=>board.read({seqs:1}), ()=>board.read({limt:1}),
@@ -694,7 +830,7 @@ class SwarmBoardTest : World {
                 }
                 print(board.read().op, board.read({since:0,limit:1}).op)
             """, 5000) {}
-            assertEquals("board.post(text) takes one string; include @parent or @name inside text\nboardRead boardRead", errors)
+            assertEquals("board.post: pass \"gemma\" without @\nboardRead boardRead", errors)
             assertEquals(11, ops.size)
         } finally { js.close() }
     }

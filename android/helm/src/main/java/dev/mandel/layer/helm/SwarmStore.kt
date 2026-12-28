@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.StateFlow
 
 internal enum class MemberState { Working, Waiting, Stopped, Killed }
 
+internal val MemberState.label get() = if (this == MemberState.Stopped) "idle" else name.lowercase()
+
 internal data class AgentMember(
     val rootId: String, val chatId: String, val parentId: String, val name: String,
     val kind: AgentKind, val role: String, val state: MemberState, val generation: Int,
@@ -27,9 +29,7 @@ internal data class AgentMessage(
 
 internal data class ParkResult(val alreadyMatched: Boolean)
 
-private fun mentions(text: String) = boardMention.findAll(text.lowercase()).map { it.groupValues[1] }.toSet()
-
-internal data class Posted(val seq: Int, val recipients: Set<String>)
+internal data class Posted(val seq: Int, val recipients: Set<String>, val recipientNames: List<String> = emptyList())
 
 /** All mutations and projection updates are serialized on ChatDb's queue. */
 internal class SwarmStore(private val db: ChatDb, private val store: Store? = null) {
@@ -109,14 +109,17 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     private fun SQLiteDatabase.lastSeq(root: String) =
         count("select coalesce(max(seq),0) from agent_messages where root_id=?", root).toInt()
 
-    /** The chat, roster entry, first message and inbox appear together. */
-    fun register(child: Chat, title: String, task: String): Posted = db.on {
+    /** Commit the role with its chat. Only active assignments create deliveries. */
+    fun register(child: Chat, title: String, task: String, idle: Boolean = false): Posted? = db.on {
         val link = requireNotNull(child.agent)
         val root = link.rootId
         AgentPolicy.validateName(link.name)
         AgentPolicy.validateBody(task)
-        lateinit var posted: Posted
-        db.write(null, child, listOf({
+        require(!idle || link.kind == AgentKind.SWARM)
+        val initialChat = if (idle) child.with(Entry(parent = child.leaf, kind = Entry.Kind.MESSAGE,
+            sender = "coordinator", channel = "board", text = task)) else child
+        var posted: Posted? = null
+        db.write(null, initialChat, listOf({
             val now = System.currentTimeMillis()
             execSQL("insert or ignore into agent_groups(root_id,title,updated_at) values(?,?,?)", arrayOf<Any?>(root, title, now))
             val group = summary(root)
@@ -128,9 +131,11 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
                 values(?,?,?,?,?,?,?,?,?,?)""",
                 arrayOf<Any?>(root, child.id, link.parentId, link.name, link.kind.name, link.role, initial, group.generation, now, now))
             if (link.forkEntryId != null) branched(link.parentId, child.id)
-            posted = if (link.kind == AgentKind.SWARM)
-                board(root, root, "@${link.name} $task", false)
-            else post(root, link.parentId, "direct", child.id, task, setOf(child.id))
+            posted = when {
+                idle -> null
+                link.kind == AgentKind.SWARM -> board(root, root, "@${link.name} $task", summary(root), setOf(child.id))
+                else -> post(root, link.parentId, "direct", child.id, task, setOf(child.id))
+            }
         }))
         refresh(root)
         posted
@@ -164,12 +169,13 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     }
 
     private fun SQLiteDatabase.post(root: String, sender: String, channel: String, target: String?,
-                                    body: String, recipients: Set<String>, unreported: Boolean = false): Posted {
+                                    body: String, recipients: Set<String>, addressed: Set<String> = recipients, unreported: Boolean = false): Posted {
         val seq = lastSeq(root) + 1
         val now = System.currentTimeMillis()
         execSQL("""insert into agent_messages(root_id,seq,sender_id,channel,recipient_id,body,created_at,root_unreported)
             values(?,?,?,?,?,?,?,?)""", arrayOf<Any?>(root, seq, sender, channel, target, body.sound(), now, if (unreported) 1 else 0))
-        for (id in recipients) execSQL("insert into agent_deliveries values(?,?,?,null)", arrayOf<Any?>(root, seq, id))
+        for (id in recipients) execSQL("insert into agent_deliveries(root_id,seq,recipient_id,addressed) values(?,?,?,?)",
+            arrayOf<Any?>(root, seq, id, if (id in addressed) 1 else 0))
         execSQL("update agent_groups set updated_at=? where root_id=?", arrayOf<Any?>(now, root))
         return Posted(seq, recipients)
     }
@@ -253,36 +259,63 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         it.generation == generation && it.kind == AgentKind.SWARM && it.state != MemberState.Killed
     }
 
-    fun postBoard(rootId: String, senderId: String, body: String, fromOwner: Boolean = false) =
-        change(rootId) { board(rootId, senderId, body, fromOwner) }
-
-    private fun SQLiteDatabase.board(root: String, senderId: String, body: String, fromOwner: Boolean): Posted {
-        AgentPolicy.validateBody(body)
-        val owner = fromOwner || senderId == "owner"
-        val sender = if (owner) "owner" else senderId
-        require(!owner || senderId == "owner" || senderId == root)
-        execSQL("insert or ignore into agent_groups(root_id,updated_at) values(?,?)",
-            arrayOf<Any?>(root, System.currentTimeMillis()))
-        val group = summary(root)
-        val live = group.live()
-        check(owner || sender == root || live.any { it.chatId == sender }) { "Board requires a live swarm member" }
-        val names = mentions(body)
-        val recipients = linkedSetOf<String>()
-        var slots = AgentPolicy.MAX_RUNNING - group.members.count { it.state == MemberState.Working }
-        for (m in live) {
-            if (m.chatId == sender) continue
-            if (m.name in names || "all" in names || (m.state == MemberState.Waiting && !m.mentionsOnly)) {
-                recipients += m.chatId
-                if (m.state != MemberState.Working && slots > 0) {
-                    state(m.chatId, MemberState.Working)
-                    slots--
-                }
+    fun postBoard(rootId: String, senderId: String, body: String, to: List<String> = emptyList()) = change(rootId) {
+        val group = summary(rootId)
+        val live = group.live().associateBy { it.name }
+        check(senderId == rootId || live.values.any { it.chatId == senderId }) { "Board requires a live swarm member" }
+        val addressed = linkedSetOf<String>()
+        for (name in to) when (name) {
+            "parent" -> {
+                require(senderId != rootId) { "Only swarm workers can address parent" }
+                addressed += rootId
+            }
+            "all" -> {
+                addressed += rootId
+                addressed += live.values.map { it.chatId }
+            }
+            else -> {
+                require(!name.startsWith("@")) { "Pass '${name.drop(1)}' without @" }
+                addressed += requireNotNull(live[name]) { "No live swarm worker named '$name'" }.chatId
             }
         }
-        if (sender != root && ("parent" in names || "coordinator" in names || "all" in names ||
-                (owner && live.none { it.name in names }))) recipients += root
-        return post(root, sender, "board", null, body, recipients,
+        addressed.remove(senderId)
+        board(rootId, senderId, body, group, addressed)
+    }
+
+    fun postBoardAsOwner(rootId: String, body: String) = change(rootId) {
+        val group = summary(rootId)
+        val names = boardMention.findAll(body.lowercase()).map { it.groupValues[1] }.toSet()
+        val addressed = group.live().filter { "all" in names || it.name in names }.mapTo(linkedSetOf()) { it.chatId }
+        if (addressed.isEmpty() || "all" in names || "parent" in names || "coordinator" in names) addressed += rootId
+        board(rootId, "owner", body, group, addressed)
+    }
+
+    private fun SQLiteDatabase.board(root: String, sender: String, body: String, group: GroupSummary,
+                                     addressed: Set<String>): Posted {
+        AgentPolicy.validateBody(body)
+        execSQL("insert or ignore into agent_groups(root_id,updated_at) values(?,?)",
+            arrayOf<Any?>(root, System.currentTimeMillis()))
+        // Any-post subscribers receive a delivery but are not addressed by this post.
+        val recipients = linkedSetOf<String>()
+        val names = mutableListOf<String>()
+        var slots = AgentPolicy.MAX_RUNNING - group.members.count { it.state == MemberState.Working }
+        for (m in group.live()) {
+            if (m.chatId == sender) continue
+            if (m.chatId in addressed) names += m.name
+            else if (m.state != MemberState.Waiting || m.mentionsOnly) continue
+            recipients += m.chatId
+            if (m.state != MemberState.Working && slots > 0) {
+                state(m.chatId, MemberState.Working)
+                slots--
+            }
+        }
+        if (root in addressed) {
+            recipients += root
+            names += "parent"
+        }
+        return post(root, sender, "board", null, body, recipients, addressed,
             unreported = sender != root && sender != "owner" && root !in recipients)
+            .copy(recipientNames = names.sorted())
     }
 
     /** Snapshot overflow before interrupted Working members are reconciled to Stopped. */
@@ -304,26 +337,29 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
 
     fun parkWait(rootId: String, chatId: String, since: Int, mentionsOnly: Boolean): ParkResult = change(rootId) {
         val coordinator = rootId == chatId
-        val member = if (coordinator) null else summary(rootId).live().single { it.chatId == chatId }
-        val matches = all("""select seq,body from agent_messages where root_id=? and channel='board'
-            and seq>? and sender_id!=?""", rootId, since.toString(), chatId) {
-            val names = mentions(getString(1))
-            getInt(0).takeIf { !mentionsOnly || "all" in names ||
-                (if (coordinator) "parent" in names || "coordinator" in names else member!!.name in names) }
-        }.filterNotNull()
-        for (seq in matches) execSQL("insert or ignore into agent_deliveries values(?,?,?,null)",
-            arrayOf<Any?>(rootId, seq, chatId))
-        if (matches.isEmpty() && !coordinator) {
+        if (!coordinator) check(summary(rootId).live().any { it.chatId == chatId })
+        val matches = if (mentionsOnly) {
+            count("""select exists(select 1 from agent_deliveries d join agent_messages m using(root_id,seq)
+                where d.root_id=? and d.recipient_id=? and d.addressed=1 and d.seq>? and m.channel='board'
+                and m.sender_id!=?)""", rootId, chatId, since.toString(), chatId) != 0L
+        } else {
+            val seqs = all("""select seq from agent_messages where root_id=? and channel='board'
+                and seq>? and sender_id!=?""", rootId, since.toString(), chatId) { getInt(0) }
+            for (seq in seqs) execSQL("""insert or ignore into agent_deliveries(root_id,seq,recipient_id,addressed)
+                values(?,?,?,0)""", arrayOf<Any?>(rootId, seq, chatId))
+            seqs.isNotEmpty()
+        }
+        if (!matches && !coordinator) {
             execSQL("""update agent_members set state='waiting',wait_since=?,mentions_only=?,updated_at=?
                 where chat_id=?""", arrayOf<Any?>(since, if (mentionsOnly) 1 else 0, System.currentTimeMillis(), chatId))
         }
-        ParkResult(matches.isNotEmpty())
+        ParkResult(matches)
     }
 
     fun switchModel(rootId: String, chatId: String, model: ModelChoice) = db.on {
         val group = db.db { summary(rootId) }
         val m = group.members.single { it.chatId == chatId && it.generation == group.generation }
-        check(m.state == MemberState.Waiting || m.state == MemberState.Stopped) { "Worker must be waiting or stopped" }
+        check(m.state == MemberState.Waiting || m.state == MemberState.Stopped) { "Worker must be waiting or idle" }
         checkNotNull(store).edit(chatId) { it.copy(model = model) }
     }
 

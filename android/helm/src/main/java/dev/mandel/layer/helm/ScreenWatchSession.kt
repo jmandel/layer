@@ -275,10 +275,16 @@ internal class ScreenWatchSession(
         synchronized(lock) {
             check(active === w && w.revoked == null && w.wake == null && running())
             check(w.groups.none { it in disabled(w.id) }) { "Watch capability unavailable" }
-            publish(w, w.view.copy(checks = w.view.checks + 1))
         }
         w.saved = requireNotNull(w.runtime).check(event.put("now", System.currentTimeMillis()), sample, w.saved)
         val value = w.saved.observation
+        synchronized(lock) {
+            if (active === w && w.revoked == null && w.wake == null) {
+                val at = System.currentTimeMillis()
+                publish(w, w.view.copy(checks = w.view.checks + 1, lastChecked = at,
+                    lastMatched = if (value != null) at else w.view.lastMatched))
+            }
+        }
         w.last = raw
         return Evaluation(value)
     }

@@ -175,7 +175,7 @@ private fun RosterRow(member: AgentMember?, model: String, gutter: Dp, selected:
                 if (model.isNotBlank()) Text(model, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
-            Text(member.state.name, maxLines = 1, style = MaterialTheme.typography.labelMedium, color = tint)
+            Text(member.state.label, maxLines = 1, style = MaterialTheme.typography.labelMedium, color = tint)
         }
         if (selected == null) Text(" ›", style = MaterialTheme.typography.titleLarge)
     }

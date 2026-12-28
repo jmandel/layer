@@ -185,7 +185,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
     init {
         db.enableWriteAheadLogging()
         try {
-            check(db.version in 0..8) { "Unsupported schedule database" }
+            check(db.version in 0..9) { "Unsupported schedule database" }
             transaction { upgrade() }
         } catch (e: Throwable) {
             db.close()
@@ -254,6 +254,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
             revision INTEGER NOT NULL, generation INTEGER NOT NULL, due INTEGER NOT NULL, desired INTEGER NOT NULL)""")
         if (db.version < 8) discardLegacyWaits()
         watches.create()
+        if (db.version < 9) add("watches", "checks INTEGER NOT NULL DEFAULT 0")
         if (db.version < 7) migrateConversationModes()
         if (db.version == 0) backfill()
         db.execSQL("UPDATE proposals SET stage='Pending' WHERE stage='Installing'")
@@ -314,7 +315,7 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         // Rebuild desired identities and retain any interrupted installation for cancellation.
         db.execSQL("UPDATE alarm_registrations SET desired=0")
         rows("SELECT $columns FROM jobs WHERE timeoutAt IS NOT NULL") { plan() }.forEach { journal(it, true) }
-        db.version = 8
+        db.version = 9
     }
 
     private fun discardLegacyWaits() {

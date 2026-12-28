@@ -14,7 +14,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
             web INTEGER NOT NULL, privateData INTEGER NOT NULL, disabled TEXT NOT NULL, used TEXT NOT NULL,
             epoch INTEGER, expires INTEGER NOT NULL, due INTEGER, checked INTEGER, matched INTEGER,
             failures INTEGER DEFAULT 0, claim TEXT, dropped INTEGER DEFAULT 0, elapsed INTEGER, boot INTEGER,
-            created INTEGER, deferred INTEGER DEFAULT 0)""")
+            created INTEGER, deferred INTEGER DEFAULT 0, checks INTEGER NOT NULL DEFAULT 0)""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS watch_inputs(
             watch TEXT,event TEXT,observed INTEGER,data TEXT,PRIMARY KEY(watch,event))""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS watch_events(
@@ -40,7 +40,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     private fun rows(where: String, vararg args: String) = db.all("""SELECT id,chat,spec,status,revision,seq,state,
         web,privateData,disabled,used,epoch,expires,due,checked,matched,failures,claim,dropped,
         (SELECT count(*) FROM watch_events WHERE watch=id AND admitted=0),
-        (SELECT count(*) FROM watch_starts WHERE watch=id AND at>?)
+        (SELECT count(*) FROM watch_starts WHERE watch=id AND at>?),checks
         FROM watches WHERE $where ORDER BY created,rowid""", (now() - HOUR).toString(), *args) {
         fun long(i: Int) = if (isNull(i)) null else getLong(i)
         fun flag(i: Int) = when (getString(i)) {
@@ -50,7 +50,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         }
         WatchRecord(getString(0), getString(1), WatchSpec.decode(getString(2)), WatchStatus.valueOf(getString(3)),
             getLong(4), getLong(5), getString(6), flag(7), flag(8), groups(getString(9)), groups(getString(10)),
-            long(11), getLong(12), long(13), long(14), long(15), getInt(16), getInt(19), getInt(20), !isNull(17), getInt(18)).also { r ->
+            long(11), getLong(12), long(13), long(14), long(15), getInt(16), getInt(19), getInt(20), !isNull(17), getInt(18), getInt(21)).also { r ->
             require(!(r.web && r.privateData))
             require(Tools.Group.WEB !in r.used || r.web)
             require(r.privateData || (r.spec.on !is WatchTrigger.Notification &&
@@ -153,7 +153,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         val status = if (done && r.active) WatchStatus.Completed else r.status
         val next = (at + 900000).takeIf { !done && r.spec.on is WatchTrigger.Poll }
         sql("""UPDATE watches SET state=?,web=?,privateData=?,used=?,checked=?,matched=?,due=?,status=?,
-            failures=0,seq=seq+1,claim=NULL,elapsed=NULL WHERE id=?""", result.state, if (web) 1 else 0,
+            failures=0,checks=checks+1,seq=seq+1,claim=NULL,elapsed=NULL WHERE id=?""", result.state, if (web) 1 else 0,
             if (privateData) 1 else 0, used.joinToString(","), at, if (match) at else r.lastMatched, next, status.name, r.id)
         if (done) sql("DELETE FROM watch_inputs WHERE watch=?", r.id)
         else c.input?.let { sql("DELETE FROM watch_inputs WHERE watch=? AND event=?", r.id, it) }

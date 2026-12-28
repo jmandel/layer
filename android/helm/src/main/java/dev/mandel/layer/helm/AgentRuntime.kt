@@ -11,7 +11,7 @@ internal data class DirectSpec(
 internal data class SwarmSpec(
     val name: String, val brief: String, val model: ModelChoice? = null,
     val fork: Boolean = false, val tools: ChildTools = ChildTools(),
-    val tasks: List<String>? = null, val n: Int? = null,
+    val tasks: List<String>? = null, val n: Int? = null, val idle: Boolean = false,
 )
 
 /** Roster transitions and wake admission share Worker.lock. Never wait for a run to finish here. */
@@ -32,7 +32,7 @@ internal class AgentRuntime(
         spawn(root(parentId), spec, AgentKind.DIRECT)
     }
 
-    private fun spawn(parent: Chat, spec: DirectSpec, kind: AgentKind): AgentMember {
+    private fun spawn(parent: Chat, spec: DirectSpec, kind: AgentKind, idle: Boolean = false): AgentMember {
         val parentId = parent.id
         worker.checkAssignment(parentId)
         AgentPolicy.validateName(spec.name)
@@ -54,7 +54,7 @@ internal class AgentRuntime(
             off = AgentPolicy.disabled(parent, spec.tools) + swarm.limits(parentId).effective, updatedAt = System.currentTimeMillis(),
             originRoutineId = null, originRunId = null,
             spent = 0, tokensIn = 0, tokensOut = 0)
-        dispatch(parentId, swarm.register(child, parent.title, spec.task))
+        swarm.register(child, parent.title, spec.task, idle)?.let { dispatch(parentId, it) }
         return member(parentId, spec.name)
     }
 
@@ -116,6 +116,7 @@ internal class AgentRuntime(
 
     fun swarmSpawn(rootId: String, spec: SwarmSpec): List<AgentMember> = synchronized(worker.lock) {
         val parent = root(rootId)
+        require(!spec.idle || (spec.tasks == null && spec.n == null)) { "idle cannot be combined with tasks or n" }
         require(spec.tasks == null || spec.n == null) { "Choose tasks or n" }
         AgentPolicy.validateName(spec.name)
         AgentPolicy.validateBody(spec.brief)
@@ -132,7 +133,7 @@ internal class AgentRuntime(
             AgentPolicy.validateBody("@$name $task")
             DirectSpec(name, task, spec.model, spec.fork, spec.tools)
         }
-        specs.map { spawn(parent, it, AgentKind.SWARM) }
+        specs.map { spawn(parent, it, AgentKind.SWARM, spec.idle) }
     }
 
     fun swarmStatus(rootId: String): JSONObject = synchronized(worker.lock) {
@@ -166,17 +167,17 @@ internal class AgentRuntime(
         return link.rootId
     }
 
-    fun postBoard(senderChatId: String, text: String): Posted = synchronized(worker.lock) {
+    fun postBoard(senderChatId: String, text: String, to: List<String> = emptyList()): Posted = synchronized(worker.lock) {
         val rootId = boardRoot(senderChatId)
         worker.checkAssignment(rootId)
-        val posted = dispatch(rootId, swarm.postBoard(rootId, senderChatId, text))
+        val posted = dispatch(rootId, swarm.postBoard(rootId, senderChatId, text, to))
         worker.boardPosted(senderChatId)
         posted
     }
 
     fun postBoardAsOwner(rootId: String, text: String): Posted = synchronized(worker.lock) {
         worker.checkAssignment(rootId, fromOwner = true)
-        dispatch(rootId, swarm.postBoard(root(rootId).id, "owner", text, fromOwner = true))
+        dispatch(rootId, swarm.postBoardAsOwner(root(rootId).id, text))
     }
 
     fun readBoard(callerChatId: String, since: Int = 0, limit: Int = 20, seqs: List<Int>? = null) =
@@ -188,7 +189,7 @@ internal class AgentRuntime(
     fun waitBoard(callerChatId: String, since: Int = 0, mentionsOnly: Boolean = true): JSONObject = synchronized(worker.lock) {
         val caller = checkNotNull(store.chat(callerChatId)) { "Chat deleted" }
         check(caller.agent?.kind == AgentKind.SWARM) {
-            "Only swarm workers call board.wait(); as coordinator, end your turn while workers run. Posts mentioning @parent or @all wake you automatically."
+            "Only swarm workers call board.wait(); as coordinator, end your turn while workers run. Posts addressed to parent or all wake you automatically."
         }
         val rootId = boardRoot(callerChatId)
         worker.checkAssignment(rootId)
@@ -267,7 +268,7 @@ internal class AgentRuntime(
         if (current.state == MemberState.Killed) return@synchronized
         val reason = why.trim().ifEmpty { "Unknown error" }.take(1024)
         if (link.kind == AgentKind.SWARM) {
-            postBoard(id, capBody("@parent [Worker @${link.name} failed] $reason — inspect with swarm.inspect(\"${link.name}\"), switch model with swarm.model(...), or re-trigger via @${link.name}."))
+            postBoard(id, capBody("[Worker @${link.name} failed] $reason — inspect with swarm.inspect(\"${link.name}\"), switch model with swarm.model(...), or retry with board.post(text, {to: '${link.name}'})."), to = listOf("parent"))
         } else {
             sendDirect(id, "parent", capBody("[Agent @${link.name} failed] $reason — inspect with agents.inspect(\"${link.name}\"), retry with agents.send(...), or stop it."))
         }
@@ -281,12 +282,12 @@ internal class AgentRuntime(
             (parent?.off ?: Tools.Group.entries.toSet()) + swarm.limits(link.parentId).effective, linuxState())
     }
 
-    fun describe(member: AgentMember): JSONObject {
+    fun describe(member: AgentMember): JSONObject = synchronized(worker.lock) {
         val chat = checkNotNull(store.chat(member.chatId))
         val access = access(chat, checkNotNull(chat.agent))
-        return JSONObject().put("name", member.name)
+        JSONObject().put("name", member.name)
             .put("tools", JSONObject().put("web", access.web).put("linux", access.linux))
-            .put("state", member.state.name.lowercase())
+            .put("state", if (member.chatId in queued[member.rootId].orEmpty()) "queued" else member.state.label)
             .put("kind", member.kind.name.lowercase()).put("role", member.role).put("task", member.role)
             .put("model", chat.model.selector()).put("spent", chat.spent)
             .put("tokensIn", chat.tokensIn).put("tokensOut", chat.tokensOut)

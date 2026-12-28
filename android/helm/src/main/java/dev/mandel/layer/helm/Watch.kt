@@ -65,14 +65,15 @@ internal data class WatchRecord(
     val revision: Long, val sequence: Long, val state: String, val web: Boolean, val privateData: Boolean,
     val off: Set<Tools.Group>, val used: Set<Tools.Group>, val epoch: Long?, val expiresAt: Long,
     val nextDue: Long?, val lastChecked: Long?, val lastMatched: Long?, val failures: Int,
-    val pending: Int, val wakes: Int, val checking: Boolean, val dropped: Int,
+    val pending: Int, val wakes: Int, val checking: Boolean, val dropped: Int, val checks: Int = 0,
 ) {
     val subscription get() = "watch/$id/$revision"
     val active get() = status == WatchStatus.Watching
     val visible get() = active || (pending > 0 && status != WatchStatus.Installing) || status == WatchStatus.Expired && spec.repeat
     fun view(until: Long? = null) = WatchView(chatId, id, spec.purpose, spec.on, spec.check.orEmpty(),
         expiresAt, status, checking, repeat = spec.repeat, liveUntil = until, lastChecked = lastChecked,
-        lastMatched = lastMatched, failures = failures, pending = pending, wakes = wakes, due = nextDue)
+        lastMatched = lastMatched, failures = failures, pending = pending, wakes = wakes, due = nextDue,
+        checks = checks, droppedCount = dropped)
 }
 
 internal data class WatchEvaluation(val state: String, val observation: String?, val web: Boolean, val privateData: Boolean,
@@ -109,7 +110,7 @@ internal data class WatchView(
     val checks: Int = 0, val resources: Set<String> = emptySet(), val repeat: Boolean = false,
     val liveUntil: Long? = null, val lastChecked: Long? = null, val lastMatched: Long? = null,
     val powerLimited: Boolean = false,
-    val failures: Int = 0, val pending: Int = 0, val wakes: Int = 0, val due: Long? = null,
+    val failures: Int = 0, val pending: Int = 0, val wakes: Int = 0, val due: Long? = null, val droppedCount: Int = 0,
 ) {
     val mode get() = when (on) {
         is WatchTrigger.Poll -> if (liveUntil != null) WatchMode.Live else WatchMode.Coasting
@@ -124,6 +125,7 @@ internal data class WatchView(
         .put("powerLimited", powerLimited).put("due", due.takeIf { on is WatchTrigger.Timer })
         .put("liveUntil", liveUntil).put("coastSeconds", 900.takeIf { on is WatchTrigger.Poll })
         .put("expiresAt", expiresAt).put("survivesRestart", on != WatchTrigger.Screen)
+        .put("checks", checks).put("droppedCount", droppedCount)
         .put("wakeLimitPerHour", 6).put("wakes", wakes).put("lastChecked", lastChecked)
         .put("lastMatched", lastMatched).put("pending", pending).put("failures", failures).put("checking", checking)
 }

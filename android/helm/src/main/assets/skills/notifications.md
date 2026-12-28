@@ -1,4 +1,10 @@
-Read active notifications or filter app notifications for routines and watches.
+Alert the owner or read and filter other apps' notifications.
+
+## Send a Helm alert
+
+With Phone enabled, interactive coordinators and public watch or worker-result resumptions can call `notify(title, body)`. Use nonblank strings (120 and 2000 characters max). The last call wins on successful completion, even in an open chat. Tap to reopen this chat. Private-data resumptions and children cannot send alerts. For routine delivery see guide("scheduled-jobs").
+
+## Read other apps
 
 - Read current notifications (interactive chat with Phone enabled; needs existing Layer RECENT access for that package):
   print(notifications.recent("com.example.shop", 5)) // limit 1–20, default 10; returns {items, truncated}. Never fall back to dumpsys or polling.

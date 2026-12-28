@@ -34,6 +34,17 @@ class SkillsTest {
         }
     }
 
+    @Test fun guidesExplainStandingRolesTelemetryAndAlerts() {
+        fun covers(name: String, vararg terms: String) {
+            val text = File("src/main/assets/skills/$name.md").readText()
+            for (term in terms) assertTrue("$name needs $term", term in text)
+        }
+        covers("subagents", "idle: true", "queued", "working", "waiting", "killed", "spent", "tokensIn", "tokensOut")
+        covers("watches", "checks", "droppedCount", "wakes", "mode", "lastChecked", "lastMatched", "llm.ask", "standing worker")
+        covers("notifications", "notify(title, body)", "notifications.recent")
+        covers("chat-history", "turn_traces", "duration_ms", "agent_deliveries", "delivered_entry_id")
+    }
+
     @Test fun scheduledGuidesAndCapabilitiesAgree() {
         for (name in listOf("scheduled-jobs", "subagents")) {
             val doc = File("src/main/assets/skills/$name.md").readText()
@@ -119,7 +130,7 @@ class SkillsTest {
                 assertEquals(case, !direct, idiom in doc)
                 if (!direct) {
                     val guide = skills.childGuide(access, "subagents", false)
-                    for (text in listOf(idiom, "Never invent peer replies", "board.post(text)")) {
+                    for (text in listOf(idiom, "Never invent peer replies", "board.post(text, {to})", "never scanned for mentions")) {
                         assertTrue(case, text in guide && text in doc)
                     }
                     assertTrue(case, "one summary" in guide)
