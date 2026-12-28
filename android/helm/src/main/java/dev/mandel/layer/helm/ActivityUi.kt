@@ -10,10 +10,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
@@ -80,9 +82,12 @@ private fun ActivityButton(
         ActivityKind.Watch -> LayerIcons.Visibility
         ActivityKind.Board -> LayerIcons.Board
     }
+    val pill = RoundedCornerShape(10.dp)
     BoxWithConstraints(
-        modifier.height(TouchMin)
-            .then(if (item.selected) Modifier.background(scheme.secondaryContainer) else Modifier)
+        modifier.height(32.dp)
+            .padding(horizontal = 4.dp, vertical = 2.dp)
+            .clip(pill)
+            .then(if (item.selected) Modifier.background(scheme.secondaryContainer, pill) else Modifier)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .clearAndSetSemantics {
                 contentDescription = item.description
@@ -92,9 +97,9 @@ private fun ActivityButton(
         contentAlignment = Alignment.Center,
     ) {
         val label = with(LocalDensity.current) {
-            val gap = 8.dp.roundToPx()
+            val gap = 6.dp.roundToPx()
             val dot = if (item.ready) 4.dp.roundToPx() + 6.dp.roundToPx() else 0
-            val available = constraints.maxWidth - 20.dp.roundToPx() - dot
+            val available = constraints.maxWidth - 16.dp.roundToPx() - dot - 16.dp.roundToPx()
             item.label { text ->
                 val size = measurer.measure(text, style, softWrap = false).size
                 val width = if (text.isEmpty()) 0 else gap + size.width
@@ -103,9 +108,9 @@ private fun ActivityButton(
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(painterResource(icon), null, Modifier.size(20.dp), tint = tint)
+            Icon(painterResource(icon), null, Modifier.size(16.dp), tint = tint)
             if (!label.isNullOrEmpty()) {
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
                 Text(label, style = style, color = tint, maxLines = 1, softWrap = false)
             }
             if (item.ready) {

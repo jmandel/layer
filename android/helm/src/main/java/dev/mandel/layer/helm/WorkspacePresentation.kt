@@ -1,7 +1,5 @@
 package dev.mandel.layer.helm
 
-import kotlin.math.abs
-
 /** At most one companion can occupy the secondary lane. */
 internal sealed interface CompanionPane {
     data class SideChat(val chatId: String) : CompanionPane
@@ -68,6 +66,9 @@ internal data class Workspace(
         returnChat = chatId.takeIf { fromBoard && it != id },
     )
 
+    fun toggleBoard(split: Boolean, boardVisible: Boolean, replacingScreen: Boolean = false) =
+        if (split && boardVisible) closeCompanion() else openBoard(replacingScreen = replacingScreen)
+
     fun closeCompanion() = if (sideOpen) closeSide() else Workspace(rootId, chatId, CompanionPreference.Closed)
 
     fun screenEnded(): Workspace = when {
@@ -98,9 +99,15 @@ internal data class Posture(
 
 internal const val SIDEBAR = 0.26f
 internal const val BALANCED = 0.5f
+internal const val COLLAPSE_AT = 0.08f
+internal const val MIN_PRIMARY_DP = 220f
 
-internal fun snapFraction(fraction: Float, sidebar: Float = SIDEBAR, center: Float = BALANCED): Float =
-    listOf(0f, sidebar, center).minBy { abs(it - fraction) }
+internal fun settleFraction(
+    fraction: Float,
+    minOpen: Float = 0.16f,
+    maxOpen: Float = BALANCED,
+    collapseAt: Float = COLLAPSE_AT,
+): Float = if (fraction < collapseAt) 0f else fraction.coerceIn(minOpen.coerceAtMost(maxOpen), maxOpen)
 
 internal data class PaneRect(val x: Float, val y: Float, val width: Float, val height: Float)
 internal data class PaneLayout(
@@ -166,13 +173,15 @@ internal fun resolvePaneLayout(
     val room = extent - gap
     val crease = if (usable) ((start + end - gap) / 2).coerceIn(0f, room) else room / 2
     val center = if (first) crease / room else 1 - crease / room
-    val requested = fraction ?: center
-    val side = room * requested.coerceIn(0f, center)
-    val boundary = when {
-        fixed || requested >= center -> crease
-        first -> side
-        else -> room - side
+    val balancedSide = if (first) crease else room - crease
+    val maxSide = if (threads) balancedSide else (room - MIN_PRIMARY_DP).coerceAtLeast(balancedSide)
+    val side = when {
+        fixed -> balancedSide
+        fraction == null -> balancedSide
+        fraction <= 0f -> 0f
+        else -> (room * fraction).coerceIn(0f, maxSide)
     }
+    val boundary = if (first) side else room - side
     val before = rect(0f, boundary)
     val after = rect(boundary + gap, room - boundary)
     return PaneLayout(

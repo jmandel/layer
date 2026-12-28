@@ -35,6 +35,7 @@ internal fun PaneRect.modifier() = Modifier.absoluteOffset(x.dp, y.dp).size(widt
 internal class SplitPosition(initial: Float) {
     var target by mutableFloatStateOf(initial)
     var drag by mutableStateOf<Float?>(null)
+    var animate by mutableStateOf(false)
 }
 
 @Composable
@@ -57,11 +58,14 @@ internal fun BoxWithConstraintsScope.workspaceLayout(
     if (!balanced.split || balanced.fixed) return balanced
     val target = if (position.target == BALANCED) balanced.center else position.target
     val animated by key(position) {
-        animateFloatAsState(position.drag ?: target, tween(if (position.drag == null) 160 else 0), label = "Divider")
+        animateFloatAsState(
+            position.drag ?: target,
+            tween(if (position.drag == null && position.animate) 160 else 0),
+            label = "Divider",
+        )
     }
     val fraction = position.drag ?: animated
-    // Keep enough room for the question field even at the narrow snap point.
-    return layout(if (sideChat && fraction > 0) maxOf(fraction, 300f / maxWidth.value) else fraction)
+    return layout(fraction)
 }
 
 @Composable
@@ -76,13 +80,16 @@ internal fun WorkspaceDivider(layout: PaneLayout, lanes: Lanes, position: SplitP
     val extent = layout.primary.width + side.width
     val pixels = extent * LocalDensity.current.density
     val sidebar = minOf(if (threads) SIDEBAR else 0.30f, layout.center)
+    val maxFraction = if (threads) layout.center else maxOf(layout.center, ((extent - MIN_PRIMARY_DP) / extent).coerceAtLeast(layout.center))
+    val minOpen = if (threads) 0.16f else 0.26f
     val collapsed = side.width == 0f && position.drag == null
     val label = when (lanes) {
         Lanes.Threads -> "threads"
         Lanes.Companion -> "companion"
         Lanes.Home -> "wall"
     }
-    fun settle(fraction: Float) {
+    fun settle(fraction: Float, animate: Boolean) {
+        position.animate = animate
         position.drag = null
         position.target = if (fraction == layout.center) BALANCED else fraction
         if (fraction == 0f) onCollapse()
@@ -90,7 +97,7 @@ internal fun WorkspaceDivider(layout: PaneLayout, lanes: Lanes, position: SplitP
     DisposableEffect(position) { onDispose { position.drag = null } }
     val state = rememberDraggableState { delta ->
         val current = position.drag ?: (side.width / extent)
-        position.drag = (current + (if (threads) delta else -delta) / pixels).coerceIn(0f, layout.center)
+        position.drag = (current + (if (threads) delta else -delta) / pixels).coerceIn(0f, maxFraction)
     }
     val center = line.x + line.width / 2
     val left = (center - 24).coerceIn(0f, extent - 47)
@@ -98,14 +105,15 @@ internal fun WorkspaceDivider(layout: PaneLayout, lanes: Lanes, position: SplitP
         Modifier.absoluteOffset(left.dp, (line.height / 2 - 36).dp).size(TouchMin, 72.dp)
             .draggable(state, Orientation.Horizontal, onDragStopped = {
                 val value = position.drag ?: return@draggable
-                settle(snapFraction(value, sidebar, layout.center))
+                val settled = settleFraction(value, minOpen = minOpen, maxOpen = maxFraction)
+                settle(settled, animate = settled == 0f)
             })
-            .clickable { settle(if (collapsed) sidebar else 0f) }
+            .clickable { settle(if (collapsed) sidebar else 0f, animate = true) }
             .semantics {
                 contentDescription = if (collapsed) "Show $label" else "Collapse $label"
                 customActions = listOf(
-                    CustomAccessibilityAction("Sidebar") { settle(sidebar); true },
-                    CustomAccessibilityAction("Equal panes") { settle(layout.center); true },
+                    CustomAccessibilityAction("Sidebar") { settle(sidebar, animate = true); true },
+                    CustomAccessibilityAction("Equal panes") { settle(layout.center, animate = true); true },
                 )
             },
         contentAlignment = Alignment.Center,

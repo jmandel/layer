@@ -305,18 +305,27 @@ internal fun HelmUi(
         BackHandler(current != null, onBack = back)
         fun closeCompanion(collapse: Boolean = false) {
             if (sideOpen) {
-                aside.target = BALANCED
+                if (aside.target == 0f) aside.target = BALANCED
                 navigate(current?.closeSide())
                 return
             }
             agent.handBack()
-            threads.target = if (collapse) 0f else SIDEBAR
-            companion.target = BALANCED
+            if (collapse) {
+                threads.animate = false
+                threads.target = 0f
+            } else if (threads.target == 0f) {
+                threads.animate = false
+                threads.target = SIDEBAR
+            }
+            if (companion.target == 0f) companion.target = BALANCED
             navigate(current?.closeCompanion())
         }
         fun openBoard() {
             agent.handBack()
             navigate(current?.openBoard(replacingScreen = stageVisible))
+        }
+        fun toggleBoard() {
+            if (split && boardVisible) closeCompanion() else openBoard()
         }
         fun openScreen(id: String) {
             navigate(if (current != null && (current.chatId == id || current.rootId == id))
@@ -371,7 +380,7 @@ internal fun HelmUi(
                 chat != null -> slots.SaveableStateProvider("chat/${chat.id}") {
                     ChatPane(host, drafts, reveal, { reveal = null }, chat, runs[chat.id], group, boardVisible, gutter, m, !stageVisible,
                         scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
-                        back, { openBoard() }, { onChat(it) }, { onChat(null); onScheduled(it) }, { viewing = it }) {
+                        back, { toggleBoard() }, { onChat(it) }, { onChat(null); onScheduled(it) }, { viewing = it }) {
                         if (!split) grown = Grown(chat.id, it)
                         openScreen(chat.id)
                     }

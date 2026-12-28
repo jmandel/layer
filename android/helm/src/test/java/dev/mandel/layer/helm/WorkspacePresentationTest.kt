@@ -38,17 +38,21 @@ class WorkspacePresentationTest {
             assertEquals(PaneRect(0f, 0f, 673f, 800f), collapsed.primary)
             assertEquals(0f, collapsed.secondary!!.width, 0f)
             assertTrue(collapsed.split) // keep the restore handle
-            assertEquals(336f, layout(threads = threads, fraction = 2f).primary.width, 0f)
         }
+        assertEquals(336f, layout(threads = true, fraction = 2f).primary.width, 0f)
+        // Companions can grow past 50% while keeping at least MIN_PRIMARY_DP for the main chat.
+        assertEquals(MIN_PRIMARY_DP, layout(threads = false, fraction = 2f).primary.width, 0.001f)
+        assertEquals(672f * 0.62f, layout(threads = false, fraction = 0.62f).secondary!!.width, 0.001f)
     }
 
-    @Test fun releaseSnapsToReadingSidebarOrCrease() {
-        assertEquals(0f, snapFraction(-1f), 0f)
-        assertEquals(0f, snapFraction(.12f), 0f)
-        assertEquals(SIDEBAR, snapFraction(.15f), 0f)
-        assertEquals(SIDEBAR, snapFraction(.36f), 0f)
-        assertEquals(BALANCED, snapFraction(.4f), 0f)
-        assertEquals(.54f, snapFraction(.48f, .30f, .54f), 0f)
+    @Test fun releaseStaysWhereDroppedOrCollapsesAtEdge() {
+        assertEquals(0f, settleFraction(-1f), 0f)
+        assertEquals(0f, settleFraction(0.05f), 0f)
+        assertEquals(0.16f, settleFraction(0.10f, minOpen = 0.16f, maxOpen = 0.50f), 0f)
+        assertEquals(0.31f, settleFraction(0.31f, minOpen = 0.16f, maxOpen = 0.50f), 0f)
+        assertEquals(0.42f, settleFraction(0.42f, minOpen = 0.22f, maxOpen = 0.68f), 0f)
+        assertEquals(0.61f, settleFraction(0.61f, minOpen = 0.22f, maxOpen = 0.68f), 0f)
+        assertEquals(0.68f, settleFraction(0.90f, minOpen = 0.22f, maxOpen = 0.68f), 0f)
     }
 
     @Test fun flatOffsetCreaseIsASnapTargetAndStaleBoundsAreIgnored() {
@@ -99,6 +103,8 @@ class WorkspacePresentationTest {
         assertEquals(CompanionPane.Board, board.resolveCompanion(true, true))
         val closed = board.closeCompanion()
         assertNull(closed.resolveCompanion(true, true))
+        assertEquals(closed, board.toggleBoard(split = true, boardVisible = true))
+        assertEquals(board, closed.toggleBoard(split = true, boardVisible = false))
         assertEquals(CompanionPane.Board, closed.openBoard().resolveCompanion(true, true))
         assertEquals(CompanionPane.Screen("root"), closed.openStage().resolveCompanion(true, true))
     }
@@ -184,6 +190,6 @@ class WorkspacePresentationTest {
         assertEquals(CompanionPane.SideChat("root"), side.resolveCompanion(false, true))
         assertEquals(side, root.openStage().openSide("one").screenEnded())
         assertEquals(CompanionPane.Screen("root"), side.openStage().resolveCompanion(false, true))
-        assertEquals(BALANCED, snapFraction(.48f), .001f)
+        assertEquals(0.48f, settleFraction(.48f, minOpen = 0.22f, maxOpen = 0.68f), .001f)
     }
 }
