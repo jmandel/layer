@@ -255,7 +255,7 @@ class ChatTest {
         val told = Regex("(?<![.\\w])(ui\\.)?([a-z][A-Za-z]+)\\(").findAll(Tools.offered(emptySet()).single().description).map { it.groupValues[1] + it.groupValues[2] }.toSet()
         for (f in told) assertTrue(f, if (f.startsWith("ui.")) Regex("\\b${f.drop(3)}\\b[:,]").containsMatchIn(prelude) else "const $f =" in prelude || Regex("\\n    $f\\(").containsMatchIn(prelude))
         val calls = Regex("_op\\('(\\w+)'").findAll(prelude).map { it.groupValues[1] }.toSet()
-        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities", "llmAsk", "llmAskAll", "agentSpawn", "agentSend", "agentList", "agentInspect", "agentStop", "agentStopAll",
+        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "show", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities", "llmAsk", "llmAskAll", "agentSpawn", "agentSend", "agentList", "agentInspect", "agentStop", "agentStopAll",
             "swarmTitle", "swarmSpawn", "swarmStatus", "swarmInspect", "swarmModel", "swarmKill", "swarmStopAll",
             "boardPost", "boardRead", "boardWait", "modelSearch", "modelAdd", "modelRemove", "watch", "watchList", "watchStop"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
     }
@@ -288,10 +288,10 @@ class ChatTest {
 
     @Test fun adjacentBlocksCanBeUnlabelledEmptyOrStillStreaming() {
         assertEquals(
-            listOf(Block.Code(""), Block.Code("  abc  "), Block.Code("{\n", "json")),
+            listOf(Block.Code(""), Block.Code("  abc  "), Block.Code("{\n", "json", closed = false)),
             parseMarkdown("```\n```\n```\n  abc  \n```\n```json\n{\n"),
         )
-        assertEquals(listOf(Block.Code("", "sh")), parseMarkdown("```sh"))
+        assertEquals(listOf(Block.Code("", "sh", closed = false)), parseMarkdown("```sh"))
     }
 
     @Test fun aMarkdownExampleCanContainShorterFences() {
@@ -306,7 +306,7 @@ class ChatTest {
         assertEquals(
             listOf(
                 Block.Heading(1, "Hi"), Block.Paragraph("One\ntwo"), Block.Item("•", 0, "a more"), Block.Item("1.", 0, "b"),
-                Block.Table(listOf(listOf("x", "y"), listOf("1", "2"))), Block.Code("ls\nstill writing", "sh"),
+                Block.Table(listOf(listOf("x", "y"), listOf("1", "2"))), Block.Code("ls\nstill writing", "sh", closed = false),
             ),
             b,
         )

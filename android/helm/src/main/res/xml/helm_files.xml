@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Where the camera app may write the photo it was asked for. -->
+<!-- Only these cache directories can issue FileProvider grants. -->
 <paths>
+    <cache-path name="handoff" path="handoff/" />
     <cache-path name="captures" path="captures/" />
     <cache-path name="camera" path="camera/" />
 </paths>

@@ -10,8 +10,13 @@ import android.provider.OpenableColumns
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.OutputStream
 
-/** A file the owner gave with a message. What it holds is kept beside the chats as att-<id>. */
+enum class FilePurpose { ATTACHMENT, DELIVERABLE, CHART_DATA }
+
+val Entry.ownerFiles get() = if (kind == Entry.Kind.OWNER) files.filter { it.purpose == FilePurpose.ATTACHMENT } else emptyList()
+
+/** A file on a chat entry. What it holds is kept beside the chats as att-<id>. */
 data class Attached(
     val id: String,
     val name: String,
@@ -21,6 +26,9 @@ data class Attached(
     val pictures: Int = 0,
     /** Pages in a PDF. */
     val pages: Int = 0,
+    val purpose: FilePurpose = FilePurpose.ATTACHMENT,
+    val title: String = "",
+    val ref: String = "",
 ) {
     /** What the names of its files begin with. */
     val key get() = "att-$id"
@@ -30,9 +38,15 @@ data class Attached(
     val path get() = "$SHELL_HOME/$inShell"
     val inShell get() = "in/$id-" + name.replace(Regex("[^A-Za-z0-9._-]+"), "_").takeLast(60)
 
+    val displayTitle get() = title.ifBlank { name }
+    val isHtml get() = mime.equals("text/html", true) || name.endsWith(".html", true) || name.endsWith(".htm", true)
     val isText get() = mime.startsWith("text/") || mime in TEXT
 
-    fun encode(): JSONObject = JSONObject().put("id", id).put("name", name).put("mime", mime).put("size", size).put("pictures", pictures).put("pages", pages)
+    fun encode(): JSONObject = JSONObject().put("id", id).put("name", name).put("mime", mime).put("size", size).put("pictures", pictures).put("pages", pages).apply {
+        if (purpose != FilePurpose.ATTACHMENT) put("purpose", purpose.name)
+        if (title.isNotBlank()) put("title", title)
+        if (ref.isNotBlank()) put("ref", ref)
+    }
 
     companion object {
         const val SHELL_HOME = "/data/local/tmp/helm"
@@ -43,7 +57,48 @@ data class Attached(
 
         fun decode(a: JSONArray?): List<Attached> = List(a?.length() ?: 0) {
             val o = a!!.getJSONObject(it)
-            Attached(o.getString("id"), o.optString("name"), o.optString("mime"), o.optLong("size"), o.optInt("pictures"), o.optInt("pages"))
+            Attached(o.getString("id"), o.optString("name"), o.optString("mime"), o.optLong("size"), o.optInt("pictures"), o.optInt("pages"),
+                FilePurpose.entries.firstOrNull { it.name == o.optString("purpose") } ?: FilePurpose.ATTACHMENT,
+                o.optString("title"), o.optString("ref"))
+        }
+
+        fun deliver(
+            chats: Chats, name: String, mime: String? = null, title: String = "",
+            purpose: FilePurpose = FilePurpose.DELIVERABLE, ref: String = "",
+            maxBytes: Long = 64L * 1024 * 1024, write: (OutputStream) -> Unit,
+        ) = deliverTo(chats::attachment, name, mime, title, purpose, ref, maxBytes, write)
+
+        internal fun deliverTo(
+            destination: (String) -> File, name: String, mime: String?, title: String,
+            purpose: FilePurpose, ref: String, maxBytes: Long, write: (OutputStream) -> Unit,
+        ): Attached {
+            val id = newId()
+            val target = destination(id)
+            val tmp = File.createTempFile("att-", ".tmp", target.parentFile)
+            try {
+                tmp.outputStream().buffered().use { out ->
+                    var remaining = maxBytes
+                    write(object : OutputStream() {
+                        private fun reserve(n: Int) {
+                            require(n <= remaining) { "$name exceeds $maxBytes bytes" }
+                            remaining -= n
+                        }
+                        override fun write(b: Int) { reserve(1); out.write(b) }
+                        override fun write(b: ByteArray, off: Int, len: Int) { reserve(len); out.write(b, off, len) }
+                    })
+                }
+                val safe = safeFileName(name)
+                val type = inferMime(safe, mime)
+                val pages = if (type == "application/pdf") runCatching {
+                    ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                        PdfRenderer(fd).use { it.pageCount }
+                    }
+                }.getOrDefault(0) else 0
+                check(tmp.renameTo(target)) { "Could not store $safe" }
+                return Attached(id, safe, type, target.length(), pages = pages, purpose = purpose, title = title, ref = ref)
+            } finally {
+                tmp.delete()
+            }
         }
 
         /** Copies [uri] in, since the right to read it doesn't last, and makes the pictures the model will see. */

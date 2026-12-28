@@ -120,7 +120,7 @@ internal fun ChatReviewActions(
     var review by remember(chat.id) { mutableStateOf<Review?>(null) }
     var revision by remember(chat.id) { mutableIntStateOf(0) }
     val linked = remember(plans, chat.id) { plans.filter { it.source == chat.id } }
-    val files = chat.path.flatMap { it.files }.distinctBy { it.id }
+    val files = chat.path.flatMap { it.files }.filter { it.purpose != FilePurpose.CHART_DATA }.distinctBy { it.id }
     val pictures = chat.path.flatMap { it.tool?.pictures.orEmpty() }.distinct()
     val captureRevision by agent.captureRevision.collectAsState()
     val captures by produceState(emptyList<File>(), chat.id, captureRevision) {
@@ -174,7 +174,7 @@ private fun prettyValue(json: String): String = runCatching {
     }
 }.getOrDefault(json).take(2048)
 
-private class Preview(val title: String, val path: String, val read: suspend () -> String)
+internal class Preview(val title: String, val path: String, val read: suspend () -> String)
 
 @Composable
 private fun ChatWorkspaceSheet(
@@ -183,6 +183,7 @@ private fun ChatWorkspaceSheet(
     onView: (Viewing) -> Unit, onOpenJob: (String) -> Unit, clear: () -> Unit, delete: (String) -> Unit, dismiss: () -> Unit,
 ) {
     var preview by remember { mutableStateOf<Preview?>(null) }
+    val openArtifact = LocalOpenArtifact.current
     var clearing by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<String?>(null) }
     ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -193,20 +194,14 @@ private fun ChatWorkspaceSheet(
             if (files.isEmpty() && pictures.isEmpty() && captures.isEmpty() && linux.isEmpty()) item {
                 Text("No files on this branch", style = MaterialTheme.typography.bodyMedium)
             }
-            items(files) { file ->
-                ReviewRow(file.name, "${file.mime} · ${bytes(file.size)}") {
-                    val original = agent.chats.attachment(file.id)
-                    when {
-                        file.pages > 0 -> onView(Viewing(List(file.pages) { i ->
-                            Shot("${file.name}, page ${i + 1}", original, i) { Rect.Zero }
-                        }, 0))
-                        file.pictures > 0 || file.mime.startsWith("image/") ->
-                            onView(Viewing(listOf(Shot(file.name, original) { Rect.Zero }), 0))
-                        else -> preview = Preview(file.name, file.path) {
-                            if (file.isText) original.inputStream().use { it.readNBytes(65536).decodeToString() }
-                            else "No text preview for ${file.mime}"
-                        }
-                    }
+            items(files, key = { it.id }) { file ->
+                val context = LocalContext.current
+                val kind = if (file.purpose == FilePurpose.DELIVERABLE) "Result" else "Attachment"
+                ReviewRow(file.displayTitle, "$kind · ${fileBadge(file)} · ${bytes(file.size)}") {
+                    openChatFile(context, agent, chatId, file, onView, onOpenHtml = { id, html ->
+                        dismiss()
+                        openArtifact(ArtifactTarget.Html(id, html.id))
+                    }, onTextPreview = { preview = agent.preview(it) })
                 }
             }
             itemsIndexed(pictures) { i, id ->
@@ -260,22 +255,30 @@ private fun ChatWorkspaceSheet(
         ConfirmRemoval("Delete working value?", "Remove “$key” from every branch of this chat?", "Delete",
             { removing = null }) { delete(key) }
     }
-    preview?.let { file ->
-        val body by produceState("Loading…", file) {
-            value = withContext(Dispatchers.IO) {
-                runCatching { file.read() }.getOrElse { "Unable to read this file." }
-            }
+    preview?.let { FilePreview(host, it) { preview = null } }
+}
+
+internal fun Agent.preview(file: Attached) = Preview(file.displayTitle,
+    if (file.purpose == FilePurpose.ATTACHMENT) file.path else HELM_FILE_PREFIX + file.id) {
+    chats.attachment(file.id).inputStream().use { it.readNBytes(65536).decodeToString() }
+}
+
+@Composable
+internal fun FilePreview(host: Host, file: Preview, dismiss: () -> Unit) {
+    val body by produceState("Loading…", file) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { file.read() }.getOrElse { "Unable to read this file." }
         }
-        AlertDialog(onDismissRequest = { preview = null }, title = {
-            Text(file.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }, text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("Text preview · up to 64 KiB", style = MaterialTheme.typography.labelSmall)
-                SelectionContainer { Text(body, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
-            }
-        }, confirmButton = { TextButton({ host.copy(file.path) }) { Text("Copy path") } },
-            dismissButton = { TextButton({ preview = null }) { Text("Close") } })
     }
+    AlertDialog(onDismissRequest = dismiss, title = {
+        Text(file.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            Text("Text preview · up to 64 KiB", style = MaterialTheme.typography.labelSmall)
+            SelectionContainer { Text(body, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+        }
+    }, confirmButton = { TextButton({ host.copy(file.path) }) { Text(if (file.path.startsWith(HELM_FILE_PREFIX)) "Copy link" else "Copy path") } },
+        dismissButton = { TextButton(dismiss) { Text("Close") } })
 }
 
 @Composable

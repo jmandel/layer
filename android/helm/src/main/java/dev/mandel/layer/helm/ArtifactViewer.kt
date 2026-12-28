@@ -1,0 +1,261 @@
+package dev.mandel.layer.helm
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal val LocalOpenArtifact = compositionLocalOf<(ArtifactTarget) -> Unit> { {} }
+internal data class ChartHost(
+    val agent: Agent, val chat: Chat, val entry: Entry, val streaming: Boolean, val open: (ArtifactTarget) -> Unit,
+)
+internal val LocalChartHost = compositionLocalOf<ChartHost?> { null }
+
+@Composable
+private fun chartStyle(width: Float): ChartStyle {
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val theme = remember(colors) {
+        fun Color.hex() = "#%06x".format(toArgb() and 0xffffff)
+        val dark = colors.surface.luminance() < 0.4
+        val palette = listOf(colors.primary.hex(), colors.tertiary.hex(), colors.secondary.hex()) +
+            if (dark) listOf("#f7bb73", "#87d4a0", "#ef94ae", "#8cc9fb")
+            else listOf("#9b5400", "#21714b", "#af385b", "#1675ad")
+        JSONObject().put("fg", colors.onSurface.hex()).put("muted", colors.onSurfaceVariant.hex())
+            .put("accent", colors.primary.hex()).put("grid", colors.outlineVariant.hex())
+            .put("dark", dark).put("palette", JSONArray(palette)).toString()
+    }
+    return ChartStyle(theme, (width.toInt() / 16 * 16).coerceIn(144, 1600), density.fontScale, density.density.coerceIn(2f, 3f))
+}
+
+@Composable
+private fun TextPreview(title: String, text: String, copy: (String) -> Unit, dismiss: () -> Unit) {
+    AlertDialog(onDismissRequest = dismiss, title = { Text(title) }, text = {
+        SelectionContainer {
+            Text(text, Modifier.verticalScroll(rememberScrollState()), fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall)
+        }
+    }, confirmButton = { TextButton({ copy(text) }) { Text("Copy") } },
+        dismissButton = { TextButton(dismiss) { Text("Close") } })
+}
+
+@Composable
+private fun ArtifactBar(title: String, subtitle: String, close: () -> Unit, actions: List<Pair<String, () -> Unit>> = emptyList()) {
+    var menu by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp).heightIn(min = 60.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (actions.isNotEmpty()) Box {
+            TextButton({ menu = true }) { Text("More") }
+            DropdownMenu(menu, { menu = false }) {
+                actions.forEach { (label, action) ->
+                    DropdownMenuItem({ Text(label) }, { menu = false; action() })
+                }
+            }
+        }
+        TextButton(close) { Text("Close") }
+    }
+    HorizontalDivider()
+}
+
+@Composable
+internal fun ArtifactDestination(agent: Agent, host: Host, target: ArtifactTarget, modifier: Modifier, onClose: () -> Unit) = key(target) {
+    BackHandler(onBack = onClose)
+    var loading by remember { mutableStateOf(true) }
+    val chat by produceState<Chat?>(null, target) {
+        value = withContext(Dispatchers.IO) {
+            agent.chat(when (target) {
+                is ArtifactTarget.Html -> target.chatId
+                is ArtifactTarget.Chart -> target.chatId
+            })
+        }
+        loading = false
+    }
+    Surface(modifier) {
+        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else when (target) {
+                is ArtifactTarget.Html -> {
+                    val file = chat?.path?.flatMap { it.files }?.find {
+                        it.id == target.fileId && it.isHtml && it.purpose != FilePurpose.CHART_DATA &&
+                            runCatching { artifactOrigin(it.id) }.isSuccess
+                    }
+                    if (file != null) key(file.id) { HtmlArtifactWebView(agent, host, file, onClose) }
+                    else ArtifactBar("HTML", "File unavailable", onClose)
+                }
+                is ArtifactTarget.Chart -> {
+                    val entry = chat?.path?.find { it.id == target.entryId && it.kind == Entry.Kind.SAY }
+                    val block = remember(entry) { entry?.let { parseMarkdown(it.text).getOrNull(target.blockIndex) as? Block.Code } }
+                    if (entry != null && block != null && block.closed && isVegaLiteLanguage(block.language))
+                        ExpandedChart(agent, host, requireNotNull(chat), entry, block.text, onClose)
+                    else ArtifactBar("Chart", "Chart unavailable", onClose)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReloadNotice(message: String, reload: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center) {
+        Text(message)
+        TextButton(reload) { Text("Reload") }
+    }
+}
+
+@Composable
+private fun HtmlArtifactWebView(agent: Agent, host: Host, file: Attached, close: () -> Unit) {
+    val context = LocalContext.current
+    var reload by remember { mutableIntStateOf(0) }
+    var source by remember { mutableStateOf(false) }
+    ArtifactBar(file.displayTitle, "Interactive HTML · Offline", close, listOf(
+        "Reload" to { reload++ },
+        "View source" to { source = true },
+        "Save to Downloads" to { saveToDownloads(context, agent.chats, file) },
+        "Share" to { shareFile(context, agent.chats, file) },
+        "Open in another app" to { openExternalFile(context, agent.chats, file) },
+    ))
+    if (source) {
+        val body by produceState("Loading…") {
+            value = withContext(Dispatchers.IO) {
+                runCatching { agent.preview(file).read() }.getOrDefault("File unavailable")
+            }
+        }
+        TextPreview("HTML source · first 64 KiB", body, host.copy) { source = false }
+    }
+    key(reload) {
+        var link by remember { mutableStateOf<Pair<String, String>?>(null) }
+        var failed by remember { mutableStateOf(false) }
+        if (failed) ReloadNotice("The page stopped responding.") { reload++ }
+        else AndroidView(factory = {
+            sandboxWebView(it, artifactOrigin(file.id), agent.chats.attachment(file.id),
+                external = { domain, url -> if (link == null) link = domain to url },
+                gone = { failed = true; link = null })
+        }, modifier = Modifier.fillMaxSize(), onRelease = { it.destroy() })
+        link?.let { (domain, url) ->
+            AlertDialog(onDismissRequest = { link = null }, title = { Text("Open $domain in browser?") },
+                text = { Text(url, Modifier.verticalScroll(rememberScrollState())) },
+                confirmButton = { TextButton({
+                    link = null
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)) }
+                        .onFailure { Toast.makeText(context, "Couldn’t open link", Toast.LENGTH_SHORT).show() }
+                }) { Text("Open") } },
+                dismissButton = { TextButton({ link = null }) { Text("Cancel") } })
+        }
+    }
+}
+
+@Composable
+internal fun VegaChartCard(raw: String, blockIndex: Int, closed: Boolean, onCopy: (String) -> Unit) {
+    val host = LocalChartHost.current ?: return
+    val ready = closed && !host.streaming
+    val summary = remember(raw, ready) { if (ready) extractVegaSummary(raw) else "Chart" }
+    var spec by remember { mutableStateOf(false) }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val style = chartStyle(maxWidth.value - 24)
+        val result by produceState<Result<Bitmap>?>(null, raw, ready, host.entry.files, style) {
+            if (!ready) { value = null; return@produceState }
+            delay(100)
+            val rendered = runCatching {
+                val chart = withContext(Dispatchers.IO) { host.agent.resolveChart(host.chat, host.entry, raw).getOrThrow() }
+                host.agent.chartRenderer.render(chart, style)
+            }
+            ensureActive()
+            value = rendered
+        }
+        val bitmap = result?.getOrNull()
+        Card(onClick = { host.open(ArtifactTarget.Chart(host.chat.id, host.entry.id, blockIndex)) },
+            enabled = bitmap != null, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                Text(summary, style = MaterialTheme.typography.labelLarge)
+                when {
+                    bitmap != null -> {
+                        Image(bitmap.asImageBitmap(), summary, Modifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat() / bitmap.height))
+                        Text("Vega-Lite · Tap to interact", style = MaterialTheme.typography.labelSmall)
+                    }
+                    result == null -> Spacer(Modifier.height(220.dp))
+                    else -> {
+                        Text(result?.exceptionOrNull()?.message?.take(180) ?: "Couldn’t draw chart.", style = MaterialTheme.typography.bodyMedium)
+                        TextButton({ spec = true }) { Text("View spec") }
+                    }
+                }
+            }
+        }
+    }
+    if (spec) TextPreview("Vega-Lite spec", raw, onCopy) { spec = false }
+}
+
+@Composable
+private fun ExpandedChart(agent: Agent, host: Host, chat: Chat, entry: Entry, raw: String, close: () -> Unit) {
+    val context = LocalContext.current
+    val resolved by produceState<Result<ResolvedChartSpec>?>(null) {
+        value = withContext(Dispatchers.IO) { agent.resolveChart(chat, entry, raw) }
+    }
+    val chart = resolved?.getOrNull()
+    var data by remember { mutableStateOf(false) }
+    var reload by remember { mutableIntStateOf(0) }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val style = chartStyle(maxWidth.value)
+        Column {
+            ArtifactBar(extractVegaSummary(raw), "Vega-Lite · Interactive", close, if (chart == null) emptyList() else listOf(
+                "View data" to { data = true },
+                "Copy spec" to { host.copy(raw) },
+                "Save PNG to Downloads" to {
+                    saveToDownloads(context, "chart.png", "image/png") { out ->
+                        check(agent.chartRenderer.render(chart, style).compress(Bitmap.CompressFormat.PNG, 100, out))
+                    }
+                },
+            ))
+            if (chart != null) key(reload) {
+                var error by remember { mutableStateOf<String?>(null) }
+                if (error != null) ReloadNotice(requireNotNull(error)) { reload++ }
+                else {
+                    val page = remember { ChartPage(context) { error = it } }
+                    AndroidView(factory = { page.view }, modifier = Modifier.fillMaxSize(), onRelease = { page.destroy() })
+                    LaunchedEffect(style) {
+                        delay(100)
+                        runCatching {
+                            page.interactive(withContext(Dispatchers.Default) { style.payload(chart) })
+                        }.onFailure {
+                            ensureActive()
+                            error = it.message ?: "Couldn’t load chart."
+                        }
+                    }
+                }
+            } else Text(resolved?.exceptionOrNull()?.message ?: "Loading…", Modifier.padding(16.dp))
+        }
+    }
+    if (data) {
+        val preview = remember(chart) { chart?.dataPreview().orEmpty() }
+        TextPreview("Chart data", preview, host.copy) { data = false }
+    }
+}

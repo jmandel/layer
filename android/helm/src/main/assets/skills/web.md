@@ -1,5 +1,12 @@
 Getting facts from the web, and doing things on websites.
 
+## Choose a route
+
+1. For public data, APIs and static pages start with http(url). Check the returned content before extracting facts.
+2. For retailer prices, inventory, carts or accounts, prefer the retailer’s Android app with phone access. Confirm location, variant and seller. For signed-in web flows use the owner-approved Android browser below.
+3. For public pages that need JavaScript, use linux('web "https://example.org"') when Linux is ready. Chromium starts signed out. Use --shot page.png for a screenshot and look("linux:page.png") to inspect it.
+4. On 403 or 503 stop that route. web prints the refusal page and throws with the status. Switch to the Android app, a supported public source or the owner-approved browser. If none works, report what you could verify. Avoid retries against a block.
+
 ## Public HTTP
 
 Use http(url, options) for response text and JSON.parse for JSON. For pages that require scripts, try web in Linux if capabilities().linux is "READY". Children have no phone browser or saveTo. Refer sign-ins to the coordinator.

@@ -20,6 +20,26 @@ ENV = {
     "PIP_BREAK_SYSTEM_PACKAGES": "1", "PIP_ROOT_USER_ACTION": "ignore", "NODE_PATH": "/usr/local/lib/node_modules",
 }
 
+TOOLS = " ".join("""
+bash-completion build-essential ca-certificates chromium curl ffmpeg file fonts-noto-color-emoji
+fonts-noto-core git imagemagick jq less nodejs npm openssh-client pandoc poppler-utils python-is-python3
+python3-bs4 python3-dev python3-docx python3-lxml python3-matplotlib python3-numpy python3-openpyxl
+python3-pandas python3-pil python3-pip python3-pypdf python3-reportlab python3-requests python3-venv
+ripgrep rsync sqlite3 tesseract-ocr unzip wget xz-utils zip
+""".split())
+TOOLS_HASH = hashlib.sha256(TOOLS.encode()).hexdigest()
+VERIFY = f"""
+python -c 'import bs4, lxml.etree, PIL.Image, docx, reportlab, openpyxl, pypdf, pandas, matplotlib, requests'
+for cmd in chromium web node pandoc pdftotext; do command -v "$cmd" >/dev/null || exit 1; done
+echo {TOOLS_HASH} > /etc/layer-tools.hash
+"""
+
+if __name__ == "__main__" and sys.argv[1:] in (["tools"], ["verify"]):
+    print(TOOLS if sys.argv[1] == "tools" else VERIFY)
+    sys.exit()
+
+upgrade_lock = threading.Lock()
+checked_pid = None
 lock = threading.RLock()
 inside_pid = None  # (Popen of the namespaces, pid of the process holding them)
 runs = {}  # run id -> its Popens
@@ -75,6 +95,31 @@ def enter(pid):
     return ["nsenter", "-t", str(pid), "-m", "-p", "-u", "-i", "-r", "-w", "--", "/bin/bash"]
 
 
+def upgrade(pid):
+    """Try once per mounted machine. Other requests (including stop/status) stay available."""
+    global checked_pid
+    with upgrade_lock:
+        if checked_pid == pid:
+            return
+        checked_pid = pid
+        script = f"""
+command -v python >/dev/null || ln -s /usr/bin/python3 /usr/local/bin/python || true
+[ "$(cat /etc/layer-tools.hash 2>/dev/null)" != "{TOOLS_HASH}" ] || exit 0
+apt-get -qq update
+apt-get -qq -y install --no-upgrade --no-install-recommends {TOOLS}
+{VERIFY}
+"""
+        try:
+            with subprocess.Popen(enter(pid) + ["-ec", script], env=ENV, start_new_session=True,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as p:
+                try:
+                    p.wait(timeout=90)
+                except subprocess.TimeoutExpired:
+                    kill(p)
+        except OSError as e:
+            print("tool upgrade skipped:", e, file=sys.stderr)
+
+
 def run(conn, req):
     with lock:
         pid = ensure()
@@ -82,6 +127,7 @@ def run(conn, req):
             op_reset()
             pid = ensure()
             conn.sendall(b"(Linux was too broken to run anything, so it has been started over. Files in /work are still there; installed software isn't.)\n")
+    upgrade(pid)
     folder = shlex.quote("/work/" + req["folder"].strip("/"))
     p = subprocess.Popen(
         enter(pid) + ["-c", f"mkdir -p {folder}; cd {folder}\n" + req["command"]],

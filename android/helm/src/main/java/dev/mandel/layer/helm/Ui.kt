@@ -264,13 +264,14 @@ internal fun HelmUi(
         val companion = rememberSplitPosition(Lanes.Companion)
         val aside = rememberSplitPosition(Lanes.Companion)
         val wall = rememberSplitPosition(Lanes.Home)
+        val overlay = pane is CompanionPane.SideChat || pane is CompanionPane.Artifact
         val position = when (lanes) {
             Lanes.Threads -> threads
-            Lanes.Companion -> if (pane is CompanionPane.SideChat) aside else companion
+            Lanes.Companion -> if (overlay) aside else companion
             Lanes.Home -> wall
         }
         val sideOpen = pane is CompanionPane.SideChat
-        val layout = workspaceLayout(posture, lanes, position, sideOpen)
+        val layout = workspaceLayout(posture, lanes, position, overlay)
         val sideManager = if (sideOpen && chat != null) agent.sideChats(chat.id) else null
         val sideScope = key(chatId) { rememberCoroutineScope() }
         var focusSide by rememberSaveable(chatId) { mutableIntStateOf(0) }
@@ -292,22 +293,22 @@ internal fun HelmUi(
         val split = layout.split
         val density = LocalDensity.current
         var primaryFocused by remember(chatId) { mutableStateOf(false) }
-        val raised = !sideOpen && layout.tabletop && layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, primaryFocused)
+        val raised = !overlay && layout.tabletop && layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, primaryFocused)
         val compact = if (split) null else current?.compactDestination(live)
         val boardVisible = if (split) !raised && pane == CompanionPane.Board else compact == Foreground.Board
         val stageVisible = split && !raised && pane is CompanionPane.Screen
         val screen = runs[chatId]?.screen
         val screenUse = remember(screen) { androidx.compose.runtime.mutableLongStateOf(0L) }
-        if ((stageVisible || sideOpen && screenUse.longValue != 0L) && screen != null && runs[chatId]?.transfer == null)
+        if ((stageVisible || overlay && screenUse.longValue != 0L) && screen != null && runs[chatId]?.transfer == null)
             PreviewLifetime(screen, screenUse)
         val gutter = if (split) 16.dp else screenGutter(layout.primary.width.dp)
         val (spineLeft, spineRight) = layout.primaryScreenEdges(maxWidth.value)
         val back = { navigate(current?.navigateBack(split, live)) }
         BackHandler(current != null, onBack = back)
         fun closeCompanion(collapse: Boolean = false) {
-            if (sideOpen) {
+            if (overlay) {
                 if (aside.target == 0f) aside.target = BALANCED
-                navigate(current?.closeSide())
+                navigate(current?.closeCompanion())
                 return
             }
             agent.handBack()
@@ -335,7 +336,7 @@ internal fun HelmUi(
 
         // Reserve the virtual display before launch, including while Board or Threads is visible.
         val nav = WindowInsets.navigationBars.getBottom(density) / density.density
-        val stage = if (lanes == Lanes.Threads || sideOpen) workspaceLayout(posture, Lanes.Companion, companion).secondary
+        val stage = if (lanes == Lanes.Threads || overlay) workspaceLayout(posture, Lanes.Companion, companion).secondary
             else layout.secondary
         val room = stage?.let {
             val bars = if (layout.tabletop) 0f else nav
@@ -345,7 +346,7 @@ internal fun HelmUi(
         }
         DisposableEffect(agent) { onDispose { agent.stage = null } }
         SideEffect {
-            if (!sideOpen) boardWasVisible = split && pane == CompanionPane.Board
+            if (!overlay) boardWasVisible = split && pane == CompanionPane.Board
             agent.stage = room
         }
 
@@ -445,12 +446,15 @@ internal fun HelmUi(
             }
             if (compact != Foreground.Board) {
                 val touch = onPaneTouch(protectSelection = stageVisible) {
-                    if (split && !sideOpen) agent.handBack()
-                    if (!sideOpen && current != null && current.foreground != Foreground.Conversation)
+                    if (split && !overlay) agent.handBack()
+                    if (!overlay && current != null && current.foreground != Foreground.Conversation)
                         navigate(current.copy(foreground = Foreground.Conversation))
                 }
                 val bounds = if (raised) requireNotNull(secondary) else layout.primary.modifier()
-                CompositionLocalProvider(LocalSideChat provides openSide) {
+                CompositionLocalProvider(LocalSideChat provides openSide, LocalOpenArtifact provides { target ->
+                    focus.clearFocus()
+                    navigate(latest?.openArtifact(target))
+                }) {
                     talk(bounds.then(touch).onFocusChanged { primaryFocused = it.hasFocus }.focusGroup())
                 }
             }
@@ -511,6 +515,11 @@ internal fun HelmUi(
                     onClose = { focusSide = 0; closeCompanion() },
                     onReveal = { reveal = it; closeCompanion() },
                     onScreen = if (live) ({ openScreen(chat.id) }) else null)
+            }
+            if (pane is CompanionPane.Artifact) {
+                ArtifactDestination(agent, host, pane.target,
+                    modifier = if (split && secondary != null) secondary else Modifier.fillMaxSize(),
+                    onClose = { closeCompanion() })
             }
             if (!raised) WorkspaceDivider(layout, lanes, position) {
                 if (lanes == Lanes.Companion) closeCompanion(collapse = true)
@@ -1304,6 +1313,9 @@ private fun ChatPane(
     var changing by remember { mutableIntStateOf(0) }
     var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
     val path = chat.path
+    val deliveries = remember(path) { deliveryRows(path) }
+    var preview by remember(chat.id) { mutableStateOf<Preview?>(null) }
+    preview?.let { FilePreview(host, it) { preview = null } }
     val compactions = remember(path) { CompactionSummary.Branch(path) }
     val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
     val trialPreviews by agent.trialPreviews.collectAsState()
@@ -1315,6 +1327,10 @@ private fun ChatPane(
     // Of steps asked for together, the one being done now. Only it moves.
     val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
     val context = LocalContext.current
+    val openArtifact = LocalOpenArtifact.current
+    fun openFile(file: Attached, gallery: Viewing? = null) {
+        openChatFile(context, agent, chat.id, file, onView, onOpenHtml = { id, html -> openArtifact(ArtifactTarget.Html(id, html.id)) }, onTextPreview = { preview = agent.preview(it) }, gallery = gallery)
+    }
     val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
     val focus = LocalFocusManager.current
     val pendingEntry = if (idle && link == null) chat.pendingQuestions() else null
@@ -1413,46 +1429,55 @@ private fun ChatPane(
                                             changing++
                                         }
                                     }
-                                    when (e.kind) {
-                                        Entry.Kind.MESSAGE -> Surface(
-                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                            shape = TileShape,
-                                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        ) {
-                                            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                Text("@${e.sender}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                                                SelectableChatContent(e) {
-                                                    Markdown(e.text, host.copy)
+                                    val openLink: (String) -> Unit = { id -> path.visibleFile(i, id)?.let { openFile(it) } }
+                                    CompositionLocalProvider(LocalChatFileOpener provides openLink) {
+                                        when (e.kind) {
+                                            Entry.Kind.MESSAGE -> Surface(
+                                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                                shape = TileShape,
+                                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                            ) {
+                                                Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                    Text("@${e.sender}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                                    SelectableChatContent(e) {
+                                                        Markdown(e.text, host.copy)
+                                                    }
                                                 }
                                             }
+                                            Entry.Kind.OWNER -> if (rewriting == e.id) {
+                                                Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
+                                            } else Asked(e, idle && link == null, ::openFile, onCopy = host.copy) { rewriting = e.id }
+                                            Entry.Kind.THINKING -> Thought(
+                                                e = e,
+                                                live = run != null && next == null,
+                                                phaseAt = run?.takeIf { next == null && e.turn == run.turnId }?.statusAt,
+                                            )
+                                            Entry.Kind.SAY -> CompositionLocalProvider(LocalChartHost provides
+                                                ChartHost(agent, chat, e, run != null && e.turn == run.turnId && next == null, openArtifact)) {
+                                                SelectableChatContent(e) {
+                                                    Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp))
+                                                }
+                                            }
+                                            Entry.Kind.COMPACTION -> CompactionRow(
+                                                e, compactions, i,
+                                                open = e.id in expandedCompactions,
+                                                fallbackWindowTokens = contextUsage?.tokenLimit,
+                                            ) {
+                                                expandedCompactions = if (e.id in expandedCompactions) expandedCompactions - e.id else expandedCompactions + e.id
+                                            }
+                                            Entry.Kind.TOOL -> when (e.tool?.name) {
+                                                Questions.NAME -> if (e.id != active?.id) SelectableChatContent(e) { QuestionRow(e) }
+                                                Compactor.NAME -> Unit
+                                                else -> ToolRow(agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView)
+                                            }
+                                            Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
+                                                // The step that was cut off already says so.
+                                                if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
+                                            }
+                                            else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                                         }
-                                        Entry.Kind.OWNER -> if (rewriting == e.id) {
-                                            Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
-                                        } else Asked(e, idle && link == null, onView, onCopy = host.copy) { rewriting = e.id }
-                                        Entry.Kind.THINKING -> Thought(
-                                            e = e,
-                                            live = run != null && next == null,
-                                            phaseAt = run?.takeIf { next == null && e.turn == run.turnId }?.statusAt,
-                                        )
-                                        Entry.Kind.SAY -> SelectableChatContent(e) { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
-                                        Entry.Kind.COMPACTION -> CompactionRow(
-                                            e, compactions, i,
-                                            open = e.id in expandedCompactions,
-                                            fallbackWindowTokens = contextUsage?.tokenLimit,
-                                        ) {
-                                            expandedCompactions = if (e.id in expandedCompactions) expandedCompactions - e.id else expandedCompactions + e.id
-                                        }
-                                        Entry.Kind.TOOL -> when (e.tool?.name) {
-                                            Questions.NAME -> if (e.id != active?.id) SelectableChatContent(e) { QuestionRow(e) }
-                                            Compactor.NAME -> Unit
-                                            else -> ToolRow(agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView)
-                                        }
-                                        Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
-                                            // The step that was cut off already says so.
-                                            if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
-                                        }
-                                        else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                                     }
+                                    deliveries[e.id]?.let { DeliverableCards(it) { file -> openFile(file) } }
                                     // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
                                     if (link == null && versions.size > 1 && e.kind == Entry.Kind.OWNER) Versions(versions, e, idle, Modifier.align(Alignment.End)) { agent.show(chat.id, it) }
                                     val ends = next == null || next.kind == Entry.Kind.OWNER
@@ -1659,10 +1684,10 @@ private fun ChatHeader(
 private data class Picking(val rerun: String?)
 
 @Composable
-private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy: (String) -> Unit, onEdit: () -> Unit) {
+private fun Asked(e: Entry, canEdit: Boolean, openFile: (Attached, Viewing?) -> Unit, onCopy: (String) -> Unit, onEdit: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
-        if (e.files.isNotEmpty()) FileRow(e.files, null, onView, Alignment.End)
+        if (e.files.isNotEmpty()) FileRow(e.files, null, openFile, Alignment.End)
         if (e.text.isNotBlank()) Surface(
             onClick = { menu = true }, shape = TileShape, color = MaterialTheme.colorScheme.secondaryContainer,
         ) {
@@ -2190,7 +2215,7 @@ fun Composer(
                     }, Modifier.heightIn(min = 48.dp)) { Text("Cancel") }
                 }
             }
-            if (draft.files.isNotEmpty()) FileRow(draft.files, { drafts.remove(chat, it) }, {}, Alignment.Start, Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
+            if (draft.files.isNotEmpty()) FileRow(draft.files, { drafts.remove(chat, it) }, null, Alignment.Start, Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
             Box(Modifier.fillMaxWidth()) {
                 TextField(
                     value = value,
@@ -2400,19 +2425,20 @@ private fun ToolRow(
 
 /** Files with a message: pictures as themselves, the rest by name. Once sent, there's nothing to remove and the pictures open. */
 @Composable
-private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, onView: (Viewing) -> Unit, align: Alignment.Horizontal, modifier: Modifier = Modifier) {
+private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, openFile: ((Attached, Viewing?) -> Unit)?, align: Alignment.Horizontal, modifier: Modifier = Modifier) {
     val agent = LocalContext.current.agent
     val shown = remember { mutableStateMapOf<String, ImageBitmap>() }
     val spots = remember { mutableMapOf<String, Rect>() }
-    fun view(a: Attached) {
-        val shots = files.filter { it.pictures > 0 && agent.chats.attachment(it.id).exists() }.flatMap { f ->
-            val at = { spots[f.id] ?: Rect.Zero }
-            val original = agent.chats.attachment(f.id)
-            if (f.pages == 0) listOf(f to Shot(f.name, original, preview = shown[f.id], at = at))
-            else List(f.pages) { p -> f to Shot("${f.name}, page ${p + 1}", original, p, shown[f.id].takeIf { p == 0 }, at) }
+    fun gallery(selected: Attached): Viewing? {
+        if (selected.pictures == 0) return null
+        val shots = files.filter { it.pictures > 0 && agent.chats.attachment(it.id).exists() }.flatMap { file ->
+            val at = { spots[file.id] ?: Rect.Zero }
+            val original = agent.chats.attachment(file.id)
+            if (file.pages == 0) listOf(file to Shot(file.displayTitle, original, preview = shown[file.id], at = at))
+            else List(file.pages) { p -> file to Shot("${file.displayTitle}, page ${p + 1}", original, p, shown[file.id].takeIf { p == 0 }, at) }
         }
-        val first = shots.indexOfFirst { it.first == a }
-        if (first >= 0) onView(Viewing(shots.map { it.second }, first))
+        val first = shots.indexOfFirst { it.first == selected }
+        return if (first >= 0) Viewing(shots.map { it.second }, first) else null
     }
     LazyRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, align)) {
         items(files, key = { it.id }) { a ->
@@ -2421,10 +2447,10 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, onVi
             }
             val picture = shown[a.id]
             Box {
-                Surface(Modifier.height(72.dp), shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                Surface(Modifier.height(72.dp).then(if (openFile == null) Modifier else Modifier.clickable { openFile(a, gallery(a)) }), shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
                     if (picture != null) Image(
                         picture, a.name,
-                        Modifier.size(72.dp).onGloballyPositioned { spots[a.id] = it.spot() }.then(if (onRemove == null) Modifier.clickable(onClickLabel = "Open preview") { view(a) } else Modifier),
+                        Modifier.size(72.dp).onGloballyPositioned { spots[a.id] = it.spot() },
                         contentScale = ContentScale.Crop,
                     )
                     else Row(Modifier.widthIn(max = 200.dp).padding(start = 12.dp, end = if (onRemove != null) 36.dp else 12.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
@@ -2436,6 +2462,37 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, onVi
                 if (onRemove != null) Box(Modifier.align(Alignment.TopEnd).size(48.dp).clickable { onRemove(a) }.padding(4.dp), Alignment.TopEnd) {
                     Surface(shape = CircleShape, color = MaterialTheme.colorScheme.inverseSurface) {
                         Icon(painterResource(LayerIcons.Close), "Remove ${a.name}", Modifier.padding(4.dp).size(14.dp), tint = MaterialTheme.colorScheme.inverseOnSurface)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeliverableCards(files: List<Attached>, open: (Attached) -> Unit) {
+    val context = LocalContext.current
+    val chats = context.agent.chats
+    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (file in files) key(file.id) {
+            var menu by remember { mutableStateOf(false) }
+            Surface(onClick = { open(file) }, shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainer) {
+                Row(Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.primaryContainer) {
+                        Text(fileBadge(file), Modifier.padding(horizontal = 10.dp, vertical = 12.dp), style = MaterialTheme.typography.labelMedium)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(file.displayTitle, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(Attached.sizeText(file.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Box {
+                        LayerIconButton(LayerIcons.More, "Actions for ${file.displayTitle}", onClick = { menu = true })
+                        DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem({ Text("Open with…") }, { menu = false; openExternalFile(context, chats, file) })
+                            DropdownMenuItem({ Text("Share") }, { menu = false; shareFile(context, chats, file) })
+                            DropdownMenuItem({ Text("Save to Downloads") }, { menu = false; saveToDownloads(context, chats, file) })
+                        }
                     }
                 }
             }

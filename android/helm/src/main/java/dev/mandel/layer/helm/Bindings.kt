@@ -30,7 +30,7 @@ internal class Bindings(private val root: File) {
                         Binding("skill", d.name, d.name, d.revision, digest(data), "text/markdown", data.size.toLong()) to data
                     } else {
                         val id = item.text("file")
-                        val a = chat.entries.flatMap { it.files }.first { it.id == id }
+                        val a = chat.path.flatMap { it.ownerFiles }.first { it.id == id }
                         val source = chats.attachment(id)
                         require(source.length() == a.size && a.size + total <= 16L shl 20)
                         val data = source.readBytes()

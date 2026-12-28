@@ -12,12 +12,12 @@ trap 'for m in proc sys dev; do umount -lR /layers/base/$m; done' EXIT
 echo "installing tools"
 export DEBIAN_FRONTEND=noninteractive
 chroot . apt-get -qq update
-chroot . apt-get -qq -y install --no-install-recommends bash-completion build-essential ca-certificates chromium curl file ffmpeg fonts-noto-core \
-  fonts-noto-color-emoji git imagemagick jq less nodejs npm openssh-client pandoc poppler-utils python3-dev python3-matplotlib python3-numpy \
-  python3-openpyxl python3-pandas python3-pip python3-pypdf python3-requests python3-venv ripgrep rsync sqlite3 tesseract-ocr unzip wget xz-utils zip >/dev/null
+TOOLS=$(python3 /opt/layer/agent.py tools)
+chroot . apt-get -qq -y install --no-upgrade --no-install-recommends $TOOLS >/dev/null
 echo "installing the browser driver"
 chroot . env PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --global --silent --no-fund --no-audit playwright-core
 install -m 755 /opt/layer/web.js usr/local/bin/web
+chroot . bash -ec "$(python3 /opt/layer/agent.py verify)"
 chroot . apt-get clean; rm -rf tmp/* var/lib/apt/lists/* root/.npm
 mkdir -p work; touch .ready; sync
 echo "ready"

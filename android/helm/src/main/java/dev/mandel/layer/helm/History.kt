@@ -124,7 +124,7 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
                 val at = "(" + SimpleDateFormat("EEE d MMM yyyy, HH:mm zzz", Locale.US).format(Date(e.at)) + ") "
                 val visibleSeen = modelSeen(e.seen, small, e.text)
                 return listOf(ChatMessage.User(
-                    at + e.text + about(e.files, sees) + if (visibleSeen.isEmpty()) "" else "\n\n(On the owner's own screen when they asked this:\n" + visibleSeen + ")",
+                    at + e.text + about(e.ownerFiles, sees) + if (visibleSeen.isEmpty()) "" else "\n\n(On the owner's own screen when they asked this:\n" + visibleSeen + ")",
                     given(e).map(pictures::indexOf).filter { it >= 0 },
                 ))
             }
@@ -156,7 +156,7 @@ class History(private val chats: Chats, private val sees: (ModelChoice) -> Boole
     }
 
     /** The pictures the owner gave with a message. */
-    private fun given(e: Entry) = e.files.flatMap { a -> List(a.pictures) { a.picture(it) } }
+    private fun given(e: Entry) = e.ownerFiles.flatMap { a -> List(a.pictures) { a.picture(it) } }
 
     private fun cleared(tools: List<Entry>, max: Int): Set<String> {
         var size = 0

@@ -261,6 +261,14 @@ class Agent(private val app: Context) {
     private val prefs = app.getSharedPreferences("helm", Context.MODE_PRIVATE)
 
     private val store = Store(chats.db)
+    internal val chartRenderer by lazy { ChartRenderer(app) }
+
+    private fun freezeCharts(chat: Chat, entry: Entry) =
+        freezeChartData(chat, entry, ::chatScratchKey) { ref, bytes ->
+            Attached.deliver(chats, "chart.json", purpose = FilePurpose.CHART_DATA, ref = ref,
+                maxBytes = CHART_DATA_LIMIT.toLong()) { it.write(bytes) }
+        }
+
     private val scratch = ScratchStore(File(app.noBackupFilesDir, "scratch.db")) { store.open.value[it] }
     /** Opaque, in-memory KV-cache scopes per chat id. Never persisted; discarded on purge/delete. */
     private val cacheScopes = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -270,6 +278,8 @@ class Agent(private val app: Context) {
         runCatching { scratch.f() }.onFailure { _trouble.value = "Couldn't update working data." }
     }
 
+    val scratchRevision get() = scratch.revision
+    fun chatScratchKey(chat: Chat, key: String): String? = chats.db.on { scratch.chatKey(chat, key) }
     fun chatScratch(chat: Chat) = chats.db.on { scratch.chatEntries(chat) }
     private fun checklist(chat: Chat): Checklist? = runCatching {
         chats.db.on { scratch.checklist(chat) }
@@ -433,7 +443,7 @@ class Agent(private val app: Context) {
             if (!notified) RunService.finished(app, chat(id))
             syncNow()
         }
-    }, active = activeRuns, appUpdateTime = appUpdateTime).apply { foreground = false }
+    }, active = activeRuns, appUpdateTime = appUpdateTime, freezeCharts = ::freezeCharts).apply { foreground = false }
 
     private fun authority(id: String) = when {
         guests.containsKey(id) -> TurnAuthority.Guest
@@ -1749,7 +1759,11 @@ class Agent(private val app: Context) {
     /** A guest is done. Its chat stays only if asked to. */
     suspend fun dismiss(id: String, answer: String, keep: Boolean) {
         val g = guests[id] ?: return
-        if (answer.isNotBlank()) store.edit(id) { it.with(Entry(parent = it.leaf, kind = Entry.Kind.SAY, text = answer, turn = newId(), model = it.model.label)) }
+        if (answer.isNotBlank()) store.chat(id)?.let { chat ->
+            val entry = Entry(parent = chat.leaf, kind = Entry.Kind.SAY, text = answer, turn = newId(), model = chat.model.label)
+            val files = freezeCharts(chat.with(entry), entry)
+            store.edit(id) { it.with(entry.copy(files = files)) }
+        }
         g.work.close()
         worker.join(id)
         guests.remove(id)
@@ -1761,7 +1775,7 @@ class Agent(private val app: Context) {
     /** Puts the chat's files where the shell can reach them. */
     private fun handOver(id: String, server: IHelmServer) {
         val pins = scheduled(id)?.bindings.orEmpty().filter { it.type == "file" }.associateBy { it.attachment() }
-        for (a in chatForRun(id)?.path.orEmpty().flatMap { it.files } + pins.keys) {
+        for (a in chatForRun(id)?.path.orEmpty().flatMap { it.ownerFiles } + pins.keys) {
             val f = pins[a]?.let { app.jobs.bindings.file(it) } ?: chats.attachment(a.id)
             if (a !in pins && a.id in handedOver || !f.exists()) continue
             if (a in pins) server.shell(null, "rm -f " + quoted(a.path), 10000)
@@ -1859,6 +1873,7 @@ class Agent(private val app: Context) {
             ?: triggerAgent(id)?.takeIf { it.spec.phased }
         val js = JsSession({
             AgentPolicy.prelude(authority(id), worker.child(id)?.kind) +
+                "const _trialProgram = ${trials[id]?.inTriageScript == false};\n" +
                 app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};" +
                 (worker.watchWake(id)?.binding() ?: "") +
                 (if (triggerAgent(id) != null) TRIGGER_BRIDGE else "") +
@@ -2157,6 +2172,7 @@ class Agent(private val app: Context) {
             return "error: only available in a scheduled script"
         }
         val desk = desks.getValue(id)
+        if (what == "show") return deliver(id, desk.entry, server, a)
         if (what == "report") {
             desk.report.mode(a.getString("mode"))
             return ""
@@ -2729,10 +2745,69 @@ class Agent(private val app: Context) {
 
     private val inLinux = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    /** Puts the chat's files where its Linux can reach them, the first time it's used. */
+    private suspend fun deliver(id: String, entry: String, server: IHelmServer?, a: JSONObject): String {
+        val trial = trials[id]
+        check(authority(id).coordinator || trial?.inTriageScript == false) { "Only coordinator programs can show files" }
+        val step = chatForRun(id)?.entry(entry)
+        check(step?.kind == Entry.Kind.TOOL && step.tool?.name == "js") { "No active program" }
+        require(step.files.count { it.purpose == FilePurpose.DELIVERABLE } < 8) { "At most 8 files per program" }
+        val path = a.opt("path") as? String
+        val name = a.optString("name").ifBlank { path?.removePrefix("linux:")?.substringAfterLast('/').orEmpty() }
+        require(name.isNotBlank()) { "Give the file a name" }
+        val title = a.optString("title").trim()
+        val mime = a.optString("mime").ifBlank { if (a.has("html")) "text/html" else "" }
+        val limit = if (path == null) 10L shl 20 else 64L shl 20
+        fun destination(key: String) = if (trial == null) chats.attachment(key) else File(app.cacheDir, "trial-att-$key")
+        fun save(write: (java.io.OutputStream) -> Unit) = if (trial == null)
+            Attached.deliver(chats, name, mime, title, maxBytes = limit, write = write)
+        else Attached.deliverTo(::destination, name, mime, title, FilePurpose.DELIVERABLE, "", limit, write)
+
+        val file = if (path == null) {
+            require(a.has("html") xor a.has("text")) { "Supply text or html" }
+            val text = (a.opt("html") ?: a.opt("text")) as? String ?: error("Expected a string")
+            require(text.length <= limit) { "Inline text exceeds 10 MiB" }
+            save { it.write(text.toByteArray()) }
+        } else {
+            require(path.removePrefix("linux:").isNotBlank() && '\u0000' !in path) { "Expected a file path" }
+            val group = Tools.previewGroup(path)
+            check(group !in disabled(id)) { "${group.label} is disabled" }
+            check(trial == null || trial.liveExternal) { "External files are unavailable in an isolated trial" }
+            var expected: Long? = null
+            val fd = if (group == Tools.Group.LINUX) {
+                linux.get(id, path.removePrefix("linux:"))
+            } else {
+                check(worker.restrictions(id)?.privateData != true) { "Phone files are unavailable with private data" }
+                require(path.startsWith('/')) { "Use an absolute phone path or linux:path" }
+                checkNotNull(server) { "Phone unavailable" }
+                val source = quoted(path)
+                expected = server.shell(id, "test -f $source && stat -Lc %s $source", 10_000).trim().toLongOrNull()
+                    ?: error("Cannot read $path")
+                require(expected <= limit) { "File exceeds 64 MiB" }
+                server.shellStream(id, "cat $source", 120_000)
+            }
+            ParcelFileDescriptor.AutoCloseInputStream(fd).use { input ->
+                save { out ->
+                    val bytes = input.copyTo(out)
+                    check(expected == null || expected == bytes) { "Incomplete file transfer" }
+                }
+            }
+        }
+        val original = destination(file.id)
+        fun attach(chat: Chat) = chat.update(entry) { it.copy(files = it.files + file) }
+        if (trial != null) {
+            trial.deliveries.add(original)
+            trial.chat = attach(trial.chat)
+        } else store.edit(id, f = ::attach)
+        val warnings = if (file.isHtml) original.bufferedReader().use { scanHtmlWarnings(it) } else emptyList()
+        return JSONObject().put("id", file.id).put("name", file.name).put("title", file.title)
+            .put("mime", file.mime).put("size", file.size).put("link", HELM_FILE_PREFIX + file.id)
+            .put("warnings", JSONArray(warnings)).toString()
+    }
+
+    /** Projects only owner inputs into the Linux workspace. */
     private suspend fun handOverToLinux(id: String) {
         val pins = scheduled(id)?.bindings.orEmpty().filter { it.type == "file" }.associateBy { it.attachment() }
-        for (a in chat(id)?.path.orEmpty().flatMap { it.files } + pins.keys) {
+        for (a in chatForRun(id)?.path.orEmpty().flatMap { it.ownerFiles } + pins.keys) {
             val f = pins[a]?.let { app.jobs.bindings.file(it) } ?: chats.attachment(a.id)
             if ("$id ${a.id}" in inLinux || !f.exists()) continue
             if (a in pins) linux.pin(id,f,a.inShell) else linux.put(id, f, a.inShell)

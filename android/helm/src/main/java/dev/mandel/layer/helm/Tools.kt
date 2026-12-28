@@ -195,7 +195,7 @@ http(url) returns the body as text; http(url, {method, headers, body}) for other
     private const val LINUX = """
 
 Linux:
-linux("bash script", seconds) runs as root in Debian: Python with pandas, ffmpeg, git, compilers, a scriptable browser, anything apt or pip can install. It starts in this chat's own folder. The machine is shared with your other chats, and what's installed stays. Nonzero exit throws with output and status. Use || true only for expected failures like grep finding no match. look("linux:route-small.png") or look("linux:report.pdf", 2) previews directly."""
+linux("bash script", seconds) runs as root in shared persistent Debian, starting in this chat's folder. Nonzero exit throws with output and status. python/python3 (bs4, lxml, PIL, docx, reportlab, pandas, numpy, matplotlib, openpyxl, pypdf, requests), pip, venv, Python headers, bash-completion, build-essential, ca-certificates, Chromium + playwright-core, curl, ffmpeg, file, Noto core/emoji fonts, git, ImageMagick, jq, less, node, npm, openssh-client, pandoc, poppler-utils, rg, rsync, sqlite3, tesseract, unzip, wget, xz-utils, zip. web <url> [--size 412x915] [--shot page.png] loads public pages. look("linux:page.png") or look("linux:report.pdf", 2) previews directly. See guide("linux")."""
 
     private const val COPY = """
 With phone access, copy("/sdcard/Download/a.pdf", "linux:a.pdf") copies either way. Copying back to /sdcard/Download scans MediaStore automatically."""
@@ -222,7 +222,13 @@ routine.dir is this routine's persistent Linux folder (/work/routine-<id>/; mana
             if (authority == TurnAuthority.Interactive || authority == TurnAuthority.Resumption)
                 append("""
 For multi-step work, keep scratch "plan" current: scratch.put("plan", [{text, done?}]) (1–12 short steps). The owner sees it live. Mark steps done as they finish and scratch.remove("plan") if abandoned. Skip it for quick tasks.""")
-            if (authority.coordinator) append(AGENTS + automation(authority))
+            if (authority.coordinator) {
+                append(AGENTS + automation(authority))
+                append("\nDeliver files with show({name, text}) or show({name, html})")
+                if (Group.LINUX !in off) append(""" or show("linux:report.xlsx", {title:"Budget"})""")
+                if (Group.PHONE !in off && !privateData) append(""" or show("/sdcard/Download/report.pdf")""")
+                append(""". Optional title, name and mime. Print the result and use the returned link in Markdown [Report](helm:file/<id>). For inline charts use closed vega-lite JSON fences. See guide("showing-results").""")
+            }
             if (canNotify(authority, off, privateData)) append(NOTICE)
             append(routineDoc)
             if (Group.PHONE !in off) {
@@ -232,7 +238,7 @@ For multi-step work, keep scratch "plan" current: scratch.put("plan", [{text, do
             if (Group.WEB !in off) append(WEB)
             if (Group.LINUX !in off) {
                 append(LINUX)
-                if (Group.PHONE !in off) append(COPY)
+                if (Group.PHONE !in off && !privateData) append(COPY)
             }
             if (authority.memoryWrites && Group.MEMORY !in off) append(MEMORY)
         }

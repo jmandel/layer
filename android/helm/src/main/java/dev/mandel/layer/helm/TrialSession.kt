@@ -52,7 +52,8 @@ internal class TrialSession(
     @Volatile var chat: Chat = initialChat
     @Volatile var inTriageScript: Boolean = false
 
-    /** Temporary picture files created during live trial steps, cleaned up on [close]. */
+    /** Temporary files created during live trial steps, cleaned up on [close]. */
+    val deliveries = mutableListOf<File>()
     val pictureFiles = java.util.concurrent.ConcurrentHashMap<String, File>()
 
     private var triageDone = false
@@ -302,6 +303,8 @@ internal class TrialSession(
                 runCatching { driver.cleanup(this@TrialSession) }
                 pictureFiles.values.forEach { runCatching { it.delete() } }
                 pictureFiles.clear()
+                deliveries.forEach { runCatching { it.delete() } }
+                deliveries.clear()
                 state.close()
             }
         }

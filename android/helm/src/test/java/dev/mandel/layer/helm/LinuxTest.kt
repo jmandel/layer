@@ -20,12 +20,14 @@ class LinuxTest {
         val app = RuntimeEnvironment.getApplication()
         val result = File(app.cacheDir, "linux-result").apply { writeText("\u001e0") }
         val commands = mutableListOf<String>()
+        val runs = mutableListOf<Pair<String, String>>()
         fun output() = ParcelFileDescriptor.open(result, ParcelFileDescriptor.MODE_READ_ONLY)
         val service = object : ILayerLinux.Stub() {
             override fun state() = ILayerLinux.READY
             override fun status() = "{}"
             override fun run(folder: String, run: String, script: String, seconds: Int): ParcelFileDescriptor {
                 commands.add(script)
+                runs.add(folder to run)
                 return output()
             }
             override fun stop(run: String) {}
@@ -47,7 +49,8 @@ class LinuxTest {
         linux.refresh()
         assertTrue(linux.ready)
         assertFalse(linux.used("first"))
-        linux.run("first", "true", 10).close()
+        linux.run("run-id", "true", 10, folder = "first").close()
+        assertEquals("first" to "run-id", runs.single())
         linux.get("read", "guide.txt").close()
         val cache = File(app.cacheDir, "previews").apply { mkdirs() }
         assertEquals("\u001e0", linux.preview("read", "route.png", cache) { it.readText() })

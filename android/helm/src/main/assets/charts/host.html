@@ -1,0 +1,133 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body { margin:0; font:14px system-ui }
+#plot { width:100%; overflow:auto }
+svg { display:block; margin:auto }
+</style>
+<div id="plot"></div>
+<script src="/_lib/vega.min.js"></script>
+<script src="/_lib/vega-lite.min.js"></script>
+<script src="/_lib/vega-interpreter.min.js"></script>
+<script src="/_lib/vega-tooltip.min.js"></script>
+<script>
+'use strict'
+const denyExternalLoader = {
+  async load() { throw Error('Only attached data is available offline.') },
+  async sanitize() { throw Error('External resources are disabled.') }
+}
+
+// d3-dsv's object converter uses new Function. Decode quoted fields directly under CSP.
+function delimited(text, separator) {
+  const rows = []
+  let header, fields = [], field = '', quoted = false
+  text = text.replace(/^\uFEFF/, '')
+  for (let i = 0; i <= text.length; i++) {
+    const c = text[i]
+    if (c === '"') {
+      if (quoted && text[i+1] === '"') { field += '"'; i++ }
+      else quoted = !quoted
+    } else if (quoted && c !== undefined) field += c
+    else if (c === separator) { fields.push(field); field = '' }
+    else if (c === '\n' || c === '\r' || c === undefined) {
+      if (fields.length || field) {
+        fields.push(field)
+        if (!header) header = fields
+        else rows.push(Object.fromEntries(header.map((k,j) => [k, fields[j] ?? ''])))
+        fields = []
+        field = ''
+      }
+    } else field += c
+  }
+  if (quoted) throw Error('Unclosed quote in dataset.')
+  return rows
+}
+
+function bind(node, datasets) {
+  if (!node || typeof node !== 'object') return
+  for (const [key, child] of Object.entries(node)) {
+    if (key === 'data' && child) {
+      if ('values' in child || !Object.hasOwn(datasets, child.name)) continue
+      const format = child.format || {}
+      const text = datasets[child.name]
+      let rows
+      if (format.type === 'json') {
+        rows = JSON.parse(text)
+        if (format.property) for (const part of format.property.split('.')) rows = rows[part]
+      } else rows = delimited(text, format.type === 'tsv' ? '\t' : ',')
+      child.values = rows
+      delete child.name
+      delete child.format
+      if (format.parse) child.format = {parse: format.parse}
+    } else if (key !== 'datasets') bind(child, datasets)
+  }
+}
+
+function makeView(payload, interactive) {
+  const {spec, datasets, theme:t, width, fontScale:s} = payload
+  bind(spec, datasets)
+  const w = Math.max(140, width - 8)
+  if (!spec.facet && !spec.repeat && !spec.concat && !spec.hconcat && !spec.vconcat) {
+    spec.width = w
+    spec.autosize = {type:'fit-x', contains:'padding', resize:true}
+    spec.height ??= 215
+  }
+  spec.background = 'transparent'
+  const config = {
+    background:'transparent', font:'sans-serif',
+    axis:{labelColor:t.muted, titleColor:t.fg, gridColor:t.grid, domainColor:t.grid,
+      tickColor:t.grid, labelFontSize:11*s, titleFontSize:12*s},
+    title:{color:t.fg, subtitleColor:t.muted, fontSize:14*s},
+    legend:{labelColor:t.fg, titleColor:t.fg, labelFontSize:11*s, orient:'bottom'},
+    header:{labelColor:t.fg, titleColor:t.fg}, view:{stroke:null},
+    mark:{color:t.accent, tooltip:true}, range:{category:t.palette}
+  }
+  const compiled = vegaLite.compile(spec, {config}).spec
+  const runtime = vega.parse(compiled, null, {ast:true})
+  const view = new vega.View(runtime, {
+    expr:vega.expressionInterpreter, loader:denyExternalLoader,
+    renderer:interactive ? 'svg' : 'none', hover:interactive
+  })
+  if (interactive) {
+    const tooltip = new vegaTooltip.Handler({theme:t.dark ? 'dark' : 'light'})
+    view.tooltip(tooltip.call).initialize('#plot')
+  }
+  return view
+}
+
+let port, current
+async function renderInteractive(payloadJson) {
+  current?.finalize()
+  current = makeView(JSON.parse(payloadJson), true)
+  await current.runAsync()
+}
+
+async function renderSnapshot(reqId, payloadJson) {
+  const payload = JSON.parse(payloadJson)
+  const view = makeView(payload, false)
+  try {
+    await view.runAsync()
+    const bounds = view.scenegraph().root.bounds
+    const dpr = Math.min(payload.dpr, 3600 / Math.max(1, bounds.width(), bounds.height()))
+    const canvas = await view.toCanvas(dpr)
+    port.postMessage(reqId + ':' + canvas.toDataURL('image/png'))
+  } finally { view.finalize() }
+}
+
+window.addEventListener('message', event => {
+  if (event.data !== 'helm' || !event.ports[0] || port) return
+  port = event.ports[0]
+  port.onmessage = async ({data}) => {
+    const split = data.indexOf(':')
+    const id = data.slice(0,split), payload = data.slice(split+1)
+    try {
+      if (id === 'live') await renderInteractive(payload)
+      else await renderSnapshot(id, payload)
+    } catch (error) {
+      port.postMessage(id + ':' + String(error.message).slice(0,240))
+    }
+  }
+  port.postMessage('ready')
+})
+</script>

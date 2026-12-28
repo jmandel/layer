@@ -68,7 +68,7 @@ sealed interface Block {
     data class Heading(val level: Int, val text: String) : Block
     data class Paragraph(val text: String) : Block
     data class Item(val marker: String, val depth: Int, val text: String) : Block
-    data class Code(val text: String, val language: String? = null) : Block
+    data class Code(val text: String, val language: String? = null, val closed: Boolean = true) : Block
     data class Table(val rows: List<List<String>>) : Block
     data object Rule : Block
 }
@@ -113,7 +113,7 @@ fun parseMarkdown(text: String): List<Block> {
                 }
                 // Omit only the delimiter line breaks. An open fence includes everything so far.
                 val code = if (first == i) "" else text.substring(starts[first], starts[i - 1] + lines[i - 1].length)
-                out += Block.Code(code, language.ifEmpty { null })
+                out += Block.Code(code, language.ifEmpty { null }, closed = i < lines.size)
             }
             l.isBlank() -> flush()
             heading != null -> { flush(); out += Block.Heading(heading.groupValues[1].length, heading.groupValues[2]) }
@@ -174,7 +174,9 @@ internal fun markdownColors(paper: Color, bubble: Boolean): MarkdownColors {
     else MarkdownColors(link, Color(0xFF334979), if (bubble) Color(0xFFF5F7FF) else Color(0xFFE4EBFA))
 }
 
-internal fun inline(text: String, code: Color, link: Color, inLink: Boolean = false): AnnotatedString = buildAnnotatedString {
+internal val LocalChatFileOpener = androidx.compose.runtime.compositionLocalOf<((String) -> Unit)?> { null }
+
+internal fun inline(text: String, code: Color, link: Color, inLink: Boolean = false, onFileLink: ((String) -> Unit)? = null): AnnotatedString = buildAnnotatedString {
     var at = 0
     val m = INLINE.matcher(text)
     fun part(name: String): String? = m.group(name)
@@ -182,7 +184,13 @@ internal fun inline(text: String, code: Color, link: Color, inLink: Boolean = fa
         append(text.substring(at, m.start()))
         fun linked(label: AnnotatedString, to: String) {
             val style = SpanStyle(color = link, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Medium)
-            withLink(LinkAnnotation.Url(to, TextLinkStyles(style))) { append(label) }
+            val id = parseHelmFileLink(to)
+            val annotation = when {
+                id != null && onFileLink != null -> LinkAnnotation.Clickable(to, TextLinkStyles(style)) { onFileLink(id) }
+                to.startsWith("https://") || to.startsWith("http://") -> LinkAnnotation.Url(to, TextLinkStyles(style))
+                else -> null
+            }
+            if (annotation == null) append(label) else withLink(annotation) { append(label) }
         }
         val to = part("to")
         val url = part("url")
@@ -194,17 +202,16 @@ internal fun inline(text: String, code: Color, link: Color, inLink: Boolean = fa
             ) { append(part("code")) }
             part("literal") != null -> append(part("literal"))
             to != null -> {
-                val clickable = !inLink && (to.startsWith("https://") || to.startsWith("http://"))
-                val label = inline(part("label")!!, code, link, inLink || clickable)
-                if (clickable && label.isNotEmpty()) linked(label, to) else append(label)
+                val label = inline(part("label")!!, code, link, inLink = true)
+                if (!inLink && label.isNotEmpty()) linked(label, to) else append(label)
             }
             url != null -> {
                 val target = url.trimEnd('.', ',', ';', ':', '!', '?')
                 if (inLink) append(target) else linked(AnnotatedString(target), target)
                 append(url.substring(target.length))
             }
-            bold != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(inline(bold, code, link, inLink)) }
-            italic != null -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(inline(italic, code, link, inLink)) }
+            bold != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(inline(bold, code, link, inLink, onFileLink)) }
+            italic != null -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(inline(italic, code, link, inLink, onFileLink)) }
         }
         at = m.end()
     }
@@ -222,7 +229,7 @@ fun plain(text: String): String {
             is Block.Heading -> bare(b.text)
             is Block.Paragraph -> bare(b.text)
             is Block.Item -> bare(b.text.replace(TICK, ""))
-            is Block.Code -> b.text
+            is Block.Code -> if (isVegaLiteLanguage(b.language)) extractVegaSummary(b.text) else b.text
             is Block.Table -> b.rows.joinToString("\n") { r -> r.filter { it.isNotEmpty() }.joinToString(", ") { bare(it) } }
             Block.Rule -> null
         }
@@ -254,8 +261,9 @@ private fun TextLayoutResult.chips(padding: Float, inset: Float) = buildList {
 
 @Composable
 private fun RichText(text: String, colors: MarkdownColors, style: TextStyle, modifier: Modifier = Modifier) {
-    val content = remember(text, colors) {
-        val styled = inline(text, colors.code, colors.link)
+    val open = LocalChatFileOpener.current
+    val content = remember(text, colors, open) {
+        val styled = inline(text, colors.code, colors.link, onFileLink = open)
         // Give the chip room by widening existing spaces. Never insert padding into copied text.
         if (styled.spanStyles.none { it.item.fontFamily == FontFamily.Monospace }) styled
         else buildAnnotatedString {
@@ -288,14 +296,18 @@ fun Markdown(text: String, onCopy: (String) -> Unit, modifier: Modifier = Modifi
     val type = MaterialTheme.typography
     val blocks = remember(text) { parseMarkdown(text) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        for (b in blocks) when (b) {
+        for ((blockIndex, b) in blocks.withIndex()) when (b) {
             is Block.Heading -> RichText(b.text, colors, if (b.level <= 2) type.titleMedium else type.titleSmall, Modifier.padding(top = 4.dp))
             is Block.Paragraph -> RichText(b.text, colors, type.bodyLarge)
             is Block.Item -> Row(Modifier.padding(start = (b.depth * 16).dp)) {
                 Text(b.marker, Modifier.widthIn(min = 20.dp), style = type.bodyLarge, color = scheme.onSurfaceVariant)
                 RichText(b.text, colors, type.bodyLarge)
             }
-            is Block.Code -> CodeBox(b.text, colors = colors) {
+            is Block.Code -> if (isVegaLiteLanguage(b.language) && LocalChartHost.current != null) {
+                androidx.compose.foundation.text.selection.DisableSelection {
+                    VegaChartCard(b.text, blockIndex, closed = b.closed, onCopy = onCopy)
+                }
+            } else CodeBox(b.text, colors = colors) {
                 CodeHeader(b.language, colors) { onCopy(b.text) }
             }
             is Block.Table -> Column(Modifier.horizontalScroll(rememberScrollState())) {

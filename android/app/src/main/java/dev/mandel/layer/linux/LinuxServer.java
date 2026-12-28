@@ -38,7 +38,7 @@ import org.json.JSONObject;
  * also run this class as a command: see {@link #command}.
  */
 public final class LinuxServer extends ILayerLinux.Stub {
-    static final int VERSION = 2;
+    static final int VERSION = 3;
     static final String AUTHORITY = "dev.mandel.layer.linux";
     private static final String SOCKET = "layer-linux";
     private static final File HOME = new File("/data/local/tmp/layer-linux");

@@ -68,6 +68,7 @@ class Worker(
     private val notice: (String, String, String) -> Boolean = { _, _, _ -> false },
     private val active: ActiveRuns? = null,
     private val appUpdateTime: Long = 0L,
+    private val freezeCharts: (Chat, Entry) -> List<Attached> = { _, _ -> emptyList() },
 ) {
     /** Held for anything that decides who reads a message: it's always in one place, and a run can't end unaware of one. */
     internal var checkingAdmission: (Execution) -> Unit = {}
@@ -1099,7 +1100,14 @@ class Worker(
                 )
             }
             override fun commitTurn(turnId: String, carry: String?): List<Entry> {
-                val made = store.chat(id)?.path.orEmpty().filter { it.turn == turnId }
+                val chat = store.chat(id) ?: throw CancellationException("deleted")
+                val made = chat.path.filter { it.turn == turnId }
+                for (entry in made) if (entry.kind == Entry.Kind.SAY) {
+                    val files = freezeCharts(chat, entry)
+                    if (files.isNotEmpty()) store.edit(id, save = false) { c ->
+                        c.update(entry.id) { it.copy(files = it.files + files) }
+                    }
+                }
                 carry?.let { j ->
                     made.firstOrNull()?.let { first ->
                         store.edit(id, save = false) { c -> c.update(first.id) { it.copy(carry = j) } }

@@ -30,6 +30,27 @@ class ChatFilesTest {
     private fun delete(c: Chat) = chats.delete(store.delete(c.id))
     private fun left() = dir.list()!!.toSet()
 
+    @Test fun aToolDeliverySurvivesSavingSweepingAndBranching() {
+        val call = step("s", null)
+        val chat = Chat("a", "", listOf(call), leaf = call.id)
+        keep(chat)
+        val result = Attached.deliver(chats, "result.html", title = "Result") { it.write("hello".toByteArray()) }
+        store.edit(chat.id) { it.update(call.id) { e -> e.copy(files = listOf(result)) } }
+        store.flush()
+        val saved = chats.db.read(chat.id)!!
+        assertEquals(listOf(result), saved.path.single().files)
+        val original = chats.attachment(result.id)
+        original.setLastModified(System.currentTimeMillis() - long)
+        chats.sweep(emptySet())
+        assertEquals("hello", original.readText())
+        val branch = saved.branch(call.id)
+        keep(branch)
+        delete(saved)
+        assertEquals(setOf(result.key), left())
+        delete(branch)
+        assertTrue(left().isEmpty())
+    }
+
     @Test fun aDeletedChatTakesItsPicturesAndLeavesABranchIts() {
         val c = Chat("a", "", listOf(step("s1", null, "s1.0"), step("s2", "s1", "s2.0")), leaf = "s2", pictureAt = "s2")
         val branch = c.branch("s1")

@@ -312,6 +312,12 @@ const models = !_interactive ? undefined : {
 const note = !_canWriteMemory ? undefined : text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });
 const copy = (from, to) => { _op('copy', { from, to }); };
+const show = _coordinator || (typeof _trialProgram !== 'undefined' && _trialProgram) ? (source, opts = {}) => {
+  const file = typeof source === 'string' ? {name:opts.name, title:opts.title, mime:opts.mime, path:source} : source;
+  const result = JSON.parse(_op('show', file));
+  for (const warning of result.warnings) print(warning);
+  return result;
+} : undefined;
 const look = (path, page = 1) => { _op('lookAt', { path, page }); };
 
 const routine = (() => {

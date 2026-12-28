@@ -6,6 +6,29 @@ import org.junit.Test
 import java.io.File
 
 class BridgeTest {
+    @Test fun showForwardsOnlyTheSelectedSourceAndPrintsWarnings() = runBlocking {
+        val seen = mutableListOf<org.json.JSONObject>()
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+            assertEquals("show", op)
+            seen += args
+            """{"link":"helm:file/test","warnings":["external resource"]}"""
+        }
+        try {
+            val result = js.run("""
+                print(show("linux:a.xlsx", {title:"Book"}).link)
+                show("/sdcard/Download/a.pdf", {name:"b.pdf", mime:"application/pdf"})
+                show({name:"a.html", html:"<p>café</p>"})
+            """, 5000) {}
+            assertEquals("external resource\nhelm:file/test\nexternal resource\nexternal resource", result)
+            assertEquals("linux:a.xlsx", seen[0].getString("path"))
+            assertEquals("Book", seen[0].getString("title"))
+            assertEquals("b.pdf", seen[1].getString("name"))
+            assertEquals("application/pdf", seen[1].getString("mime"))
+            assertEquals("<p>café</p>", seen[2].getString("html"))
+            assertFalse(seen[2].has("path"))
+        } finally { js.close() }
+    }
+
     @Test fun chatNoticeValidatesBothArgumentsAndCapsText() = runBlocking {
         val notices = mutableListOf<Pair<String, String>>()
         val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->

@@ -64,7 +64,7 @@ class Linux(ctx: Context) {
     private suspend fun <T> ask(f: (ILayerLinux) -> T): T = withContext(Dispatchers.IO) { f(connect()) }
 
     suspend fun run(id: String, script: String, seconds: Int, folder: String = id): ParcelFileDescriptor =
-        ask { mark(folder); it.run(id, folder, script, seconds) }
+        ask { mark(folder); it.run(folder, id, script, seconds) }
     internal suspend fun observationPipe(chat: String, script: String) =
         // Layer creates the working directory for commands. Start at /work so a
         // stat of a missing chat folder has no side effects.

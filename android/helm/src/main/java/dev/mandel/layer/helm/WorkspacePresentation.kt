@@ -1,7 +1,13 @@
 package dev.mandel.layer.helm
 
+internal sealed interface ArtifactTarget : java.io.Serializable {
+    data class Html(val chatId: String, val fileId: String) : ArtifactTarget
+    data class Chart(val chatId: String, val entryId: String, val blockIndex: Int) : ArtifactTarget
+}
+
 /** At most one companion can occupy the secondary lane. */
 internal sealed interface CompanionPane {
+    data class Artifact(val target: ArtifactTarget) : CompanionPane
     data class SideChat(val chatId: String) : CompanionPane
     data object Board : CompanionPane
     data class Screen(val chatId: String) : CompanionPane
@@ -21,13 +27,17 @@ internal data class Workspace(
     val returnChat: String? = null,
     val sideOpen: Boolean = false,
     val sideId: String? = null,
+    val artifact: ArtifactTarget? = null,
 ) : java.io.Serializable {
     // Preserve the underlying destination and its return target through folding and recreation.
-    fun openSide(id: String? = null) = copy(sideOpen = true, sideId = id)
+    fun openSide(id: String? = null) = copy(artifact = null, sideOpen = true, sideId = id)
+    fun openArtifact(target: ArtifactTarget) = closeSide().copy(artifact = target)
+    fun closeArtifact() = copy(artifact = null)
     fun closeSide() = copy(sideOpen = false, sideId = null)
 
     fun resolveCompanion(activeBoard: Boolean, live: Boolean, boardWasVisible: Boolean = false): CompanionPane? = when {
         sideOpen -> CompanionPane.SideChat(chatId)
+        artifact != null -> CompanionPane.Artifact(artifact)
         preference == CompanionPreference.Closed -> null
         preference == CompanionPreference.Board -> CompanionPane.Board
         // An already visible active Board wins over a newly launched screen.
@@ -43,10 +53,10 @@ internal data class Workspace(
             selectMember(rootId) else this
 
     fun compactDestination(live: Boolean) =
-        if (sideOpen || foreground == Foreground.Screen && !live) Foreground.Conversation else foreground
+        if (sideOpen || artifact != null || foreground == Foreground.Screen && !live) Foreground.Conversation else foreground
 
     fun openBoard(replacingScreen: Boolean = false) = closeSide().copy(
-        chatId = returnChat ?: chatId,
+        artifact = null, chatId = returnChat ?: chatId,
         preference = CompanionPreference.Board, foreground = Foreground.Board,
         returnTo = when {
             preference == CompanionPreference.Board -> returnTo
@@ -56,12 +66,12 @@ internal data class Workspace(
     )
 
     fun selectMember(id: String) = closeSide().copy(
-        chatId = id, preference = CompanionPreference.Board, foreground = Foreground.Conversation,
+        artifact = null, chatId = id, preference = CompanionPreference.Board, foreground = Foreground.Conversation,
         returnTo = returnTo?.takeIf { it == Foreground.Screen }, returnChat = null,
     )
 
     fun openStage(fromBoard: Boolean = false, id: String = chatId) = closeSide().copy(
-        chatId = id, preference = CompanionPreference.Screen, foreground = Foreground.Screen,
+        artifact = null, chatId = id, preference = CompanionPreference.Screen, foreground = Foreground.Screen,
         returnTo = if (fromBoard) Foreground.Board else null,
         returnChat = chatId.takeIf { fromBoard && it != id },
     )
@@ -69,9 +79,14 @@ internal data class Workspace(
     fun toggleBoard(split: Boolean, boardVisible: Boolean, replacingScreen: Boolean = false) =
         if (split && boardVisible) closeCompanion() else openBoard(replacingScreen = replacingScreen)
 
-    fun closeCompanion() = if (sideOpen) closeSide() else Workspace(rootId, chatId, CompanionPreference.Closed)
+    fun closeCompanion() = when {
+        sideOpen -> closeSide()
+        artifact != null -> closeArtifact()
+        else -> Workspace(rootId, chatId, CompanionPreference.Closed)
+    }
 
     fun screenEnded(): Workspace = when {
+        artifact != null -> closeArtifact().screenEnded().copy(artifact = artifact)
         sideOpen -> closeSide().screenEnded().let { if (it.chatId == chatId) it.openSide(sideId) else it }
         preference == CompanionPreference.Screen && returnTo == Foreground.Board -> Workspace(rootId).selectMember(returnChat ?: chatId)
         preference == CompanionPreference.Screen -> Workspace(rootId, chatId)
@@ -81,6 +96,7 @@ internal data class Workspace(
 
     fun navigateBack(split: Boolean, live: Boolean): Workspace? = when {
         sideOpen -> closeSide()
+        artifact != null -> closeArtifact()
         !split && compactDestination(live) == Foreground.Board -> Workspace(rootId)
         preference == CompanionPreference.Screen && returnTo == Foreground.Board -> screenEnded()
         !split && compactDestination(live) == Foreground.Screen -> Workspace(rootId, chatId)
