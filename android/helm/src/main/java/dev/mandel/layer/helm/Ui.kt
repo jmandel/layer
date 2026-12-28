@@ -65,7 +65,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -252,7 +253,7 @@ internal fun HelmUi(
         val summary = rootId?.let { boardState<GroupSummary?>(it, null, agent::observeSwarm).value }
         val group = summary ?: GroupSummary()
         val live = runs[chatId]?.screen != null
-        var boardWasVisible by remember(rootId) { mutableStateOf(false) }
+        var boardWasVisible by rememberSaveable(rootId) { mutableStateOf(false) }
         val pane = current?.resolveCompanion(group.active, live, boardWasVisible)
         val lanes = when {
             current == null -> Lanes.Home
@@ -261,24 +262,53 @@ internal fun HelmUi(
         }
         val threads = rememberSplitPosition(Lanes.Threads)
         val companion = rememberSplitPosition(Lanes.Companion)
+        val aside = rememberSplitPosition(Lanes.Companion)
         val wall = rememberSplitPosition(Lanes.Home)
         val position = when (lanes) {
             Lanes.Threads -> threads
-            Lanes.Companion -> companion
+            Lanes.Companion -> if (pane is CompanionPane.SideChat) aside else companion
             Lanes.Home -> wall
         }
-        val layout = workspaceLayout(posture, lanes, position)
+        val sideOpen = pane is CompanionPane.SideChat
+        val layout = workspaceLayout(posture, lanes, position, sideOpen)
+        val sideManager = if (sideOpen && chat != null) agent.sideChats(chat.id) else null
+        val sideScope = key(chatId) { rememberCoroutineScope() }
+        var focusSide by rememberSaveable(chatId) { mutableIntStateOf(0) }
+        var reveal by remember(chatId) { mutableStateOf<String?>(null) }
+        val latest by rememberUpdatedState(current)
+        val openSide: (SideAnchor?) -> Unit = { anchor ->
+            if (chat != null) sideScope.launch {
+                val manager = agent.sideChats(chat.id)
+                if (anchor == null) focusSide = 0
+                val id = anchor?.let {
+                    manager.threads.first { threads -> threads != null }
+                    focusSide++
+                    manager.quote(it)
+                }
+                focus.clearFocus()
+                navigate(latest?.openSide(id))
+            }
+        }
         val split = layout.split
         val density = LocalDensity.current
         var primaryFocused by remember(chatId) { mutableStateOf(false) }
-        val raised = layout.tabletop && layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, primaryFocused)
+        val raised = !sideOpen && layout.tabletop && layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, primaryFocused)
         val compact = if (split) null else current?.compactDestination(live)
         val boardVisible = if (split) !raised && pane == CompanionPane.Board else compact == Foreground.Board
         val stageVisible = split && !raised && pane is CompanionPane.Screen
+        val screen = runs[chatId]?.screen
+        val screenUse = remember(screen) { androidx.compose.runtime.mutableLongStateOf(0L) }
+        if ((stageVisible || sideOpen && screenUse.longValue != 0L) && screen != null && runs[chatId]?.transfer == null)
+            PreviewLifetime(screen, screenUse)
         val gutter = if (split) 16.dp else screenGutter(layout.primary.width.dp)
         val back = { navigate(current?.navigateBack(split, live)) }
         BackHandler(current != null, onBack = back)
         fun closeCompanion(collapse: Boolean = false) {
+            if (sideOpen) {
+                aside.target = BALANCED
+                navigate(current?.closeSide())
+                return
+            }
             agent.handBack()
             threads.target = if (collapse) 0f else SIDEBAR
             companion.target = BALANCED
@@ -295,7 +325,7 @@ internal fun HelmUi(
 
         // Reserve the virtual display before launch, including while Board or Threads is visible.
         val nav = WindowInsets.navigationBars.getBottom(density) / density.density
-        val stage = if (lanes == Lanes.Threads) workspaceLayout(posture, Lanes.Companion, companion).secondary
+        val stage = if (lanes == Lanes.Threads || sideOpen) workspaceLayout(posture, Lanes.Companion, companion).secondary
             else layout.secondary
         val room = stage?.let {
             val bars = if (layout.tabletop) 0f else nav
@@ -305,7 +335,7 @@ internal fun HelmUi(
         }
         DisposableEffect(agent) { onDispose { agent.stage = null } }
         SideEffect {
-            boardWasVisible = split && pane == CompanionPane.Board
+            if (!sideOpen) boardWasVisible = split && pane == CompanionPane.Board
             agent.stage = room
         }
 
@@ -339,7 +369,7 @@ internal fun HelmUi(
             when {
                 transient != null -> OwnershipRow(transient, m.padding(horizontal = gutter))
                 chat != null -> slots.SaveableStateProvider("chat/${chat.id}") {
-                    ChatPane(host, drafts, chat, runs[chat.id], group, boardVisible, gutter, m, !stageVisible,
+                    ChatPane(host, drafts, reveal, { reveal = null }, chat, runs[chat.id], group, boardVisible, gutter, m, !stageVisible,
                         scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
                         back, { openBoard() }, { onChat(it) }, { onChat(null); onScheduled(it) }, { viewing = it }) {
                         if (!split) grown = Grown(chat.id, it)
@@ -403,13 +433,15 @@ internal fun HelmUi(
                 it.modifier().requiredWidthIn(min = 168.dp).consumeWindowInsets(PaddingValues(bottom = bottom.dp))
             }
             if (compact != Foreground.Board) {
-                val touch = onPaneTouch {
-                    if (split) agent.handBack()
-                    if (current != null && current.foreground != Foreground.Conversation)
+                val touch = onPaneTouch(protectSelection = stageVisible) {
+                    if (split && !sideOpen) agent.handBack()
+                    if (!sideOpen && current != null && current.foreground != Foreground.Conversation)
                         navigate(current.copy(foreground = Foreground.Conversation))
                 }
                 val bounds = if (raised) requireNotNull(secondary) else layout.primary.modifier()
-                talk(bounds.then(touch).onFocusChanged { primaryFocused = it.hasFocus }.focusGroup())
+                CompositionLocalProvider(LocalSideChat provides openSide) {
+                    talk(bounds.then(touch).onFocusChanged { primaryFocused = it.hasFocus }.focusGroup())
+                }
             }
             if (boardVisible && current != null) {
                 val root = current.rootId
@@ -453,11 +485,21 @@ internal fun HelmUi(
                                 }
                             })
                             Box(Modifier.weight(1f).padding(horizontal = gutter, vertical = 8.dp)) {
-                                Wall(listOfNotNull(runs[pane.chatId]), list.orEmpty(), alone = true) { openScreen(it) }
+                                Wall(listOfNotNull(runs[pane.chatId]), list.orEmpty(), screenUse) { openScreen(it) }
                             }
                         }
                     }
                 }
+            }
+            if (sideOpen && current != null && sideManager != null && chat != null) {
+                SideChatDestination(host, drafts, slots, chat, runs[chat.id]?.routineModel, sideManager, current.sideId, secondary, focusSide,
+                    onSelect = { id, focusEditor ->
+                        if (focusEditor) focusSide++ else focusSide = 0
+                        navigate(current.openSide(id))
+                    },
+                    onClose = { focusSide = 0; closeCompanion() },
+                    onReveal = { reveal = it; closeCompanion() },
+                    onScreen = if (live) ({ openScreen(chat.id) }) else null)
             }
             if (!raised) WorkspaceDivider(layout, lanes, position) {
                 if (lanes == Lanes.Companion) closeCompanion(collapse = true)
@@ -486,7 +528,7 @@ private fun HomeStage(
     val agent = LocalContext.current.agent
     Box(modifier.navigationBarsPadding().imePadding().padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
         val live = runs.values.filter { it.screen != null }.sortedBy { it.startedAt }
-        if (live.isNotEmpty()) Wall(live, list.orEmpty(), alone = false, openScreen)
+        if (live.isNotEmpty()) Wall(live, list.orEmpty(), null, openScreen)
         else Ideas(Modifier.widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
     }
 }
@@ -496,11 +538,22 @@ private val CAPTION = 48.dp
 
 /** Observe a deliberate touch without consuming the child's scroll, selection or click. */
 @Composable
-private fun onPaneTouch(onTouch: () -> Unit): Modifier {
+private fun onPaneTouch(protectSelection: Boolean = false, onTouch: () -> Unit): Modifier {
     val latest by rememberUpdatedState(onTouch)
-    return Modifier.pointerInput(Unit) {
+    return Modifier.pointerInput(protectSelection) {
         awaitEachGesture {
-            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (protectSelection) {
+                // Header overflow and long-press selection can open an aside. Neither yields ownership.
+                if (down.position.y <= 56.dp.toPx()) return@awaitEachGesture
+                while (true) {
+                    val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id }
+                        ?: return@awaitEachGesture
+                    if (change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis)
+                        return@awaitEachGesture
+                    if (!change.pressed || (change.position - down.position).getDistance() > viewConfiguration.touchSlop) break
+                }
+            }
             latest()
         }
     }
@@ -513,14 +566,13 @@ private fun Caption(text: String) = Box(Modifier.heightIn(min = CAPTION), conten
 }
 
 @Composable
-private fun Wall(live: List<Run>, list: List<Head>, alone: Boolean, onChat: (String) -> Unit) = BoxWithConstraints(Modifier.fillMaxSize()) {
-    if (alone) {
+private fun Wall(live: List<Run>, list: List<Head>, use: androidx.compose.runtime.MutableLongState?, onChat: (String) -> Unit) = BoxWithConstraints(Modifier.fillMaxSize()) {
+    if (use != null) {
         val run = live.single()
         val screen = run.screen!!
         if (run.transfer != null) {
             OwnershipRow(run, Modifier.align(Alignment.Center))
         } else {
-            val use = remember(screen) { androidx.compose.runtime.mutableLongStateOf(0L) }
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (run.preview == PreviewAvailability.Visible) {
                     Caption(if (run.ownership == ScreenOwnership.OwnerPreview) run.ownerStatus else "Live. Touch it to take over.")
@@ -529,7 +581,7 @@ private fun Wall(live: List<Run>, list: List<Head>, alone: Boolean, onChat: (Str
                     val fit = if (run.preview == PreviewAvailability.Visible)
                         Modifier.aspectRatio(run.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > run.shape.ratio)
                     else Modifier.fillMaxSize()
-                    DrivenScreen(screen, run.shape, fit.clip(TileShape), use, run.preview)
+                    DrivenScreen(screen, run.shape, fit.clip(TileShape), use, run.preview, manageLifetime = false)
                 }
                 OpenOnPhone(run)
                 if (run.preview == PreviewAvailability.Visible) FieldBox(screen, use)
@@ -1228,7 +1280,7 @@ private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> 
 
 @Composable
 private fun ChatPane(
-    host: Host, drafts: BoardDrafts, chat: Chat, run: Run?, summary: GroupSummary, boardSelected: Boolean,
+    host: Host, drafts: BoardDrafts, reveal: String?, revealed: () -> Unit, chat: Chat, run: Run?, summary: GroupSummary, boardSelected: Boolean,
     gutter: Dp, modifier: Modifier, showLive: Boolean, triggerId: String?,
     onBack: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit, onOpenJob: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
@@ -1264,6 +1316,16 @@ private fun ChatPane(
     LaunchedEffect(state) {
         snapshotFlow { state.isScrollInProgress to state.canScrollForward }.collect { (moving, more) ->
             if (!more && state.layoutInfo.totalItemsCount > 0) follow = true else if (moving) follow = false
+        }
+    }
+    LaunchedEffect(reveal) {
+        if (reveal != null) {
+            val index = path.indexOfFirst { it.id == reveal }
+            if (index >= 0) {
+                follow = false
+                state.scrollToItem(index)
+            }
+            revealed()
         }
     }
     val jobs by LocalContext.current.jobs.list.collectAsState()
@@ -1314,7 +1376,8 @@ private fun ChatPane(
                         header = {
                             if (link == null) ChatHeader(host, chat, gutter, onBack, summary, onOpenBoard, jobs.plans, onView, onOpenJob)
                             else LayerTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
-                                leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
+                                leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
+                                trailing = { WorkerSideMenu(chat.id) })
                         },
                     ) { top ->
                         LazyColumn(
@@ -1339,7 +1402,7 @@ private fun ChatPane(
                                         ) {
                                             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                 Text("@${e.sender}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                                                SelectionContainer {
+                                                SelectableChatContent(e) {
                                                     Markdown(e.text, host.copy)
                                                 }
                                             }
@@ -1348,12 +1411,11 @@ private fun ChatPane(
                                             Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
                                         } else Asked(e, idle && link == null, onView, onCopy = host.copy) { rewriting = e.id }
                                         Entry.Kind.THINKING -> Thought(
-                                            id = e.id,
-                                            text = e.text,
+                                            e = e,
                                             live = run != null && next == null,
                                             phaseAt = run?.takeIf { next == null && e.turn == run.turnId }?.statusAt,
                                         )
-                                        Entry.Kind.SAY -> SelectionContainer { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
+                                        Entry.Kind.SAY -> SelectableChatContent(e) { Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp)) }
                                         Entry.Kind.COMPACTION -> CompactionRow(
                                             e, compactions, i,
                                             open = e.id in expandedCompactions,
@@ -1362,7 +1424,7 @@ private fun ChatPane(
                                             expandedCompactions = if (e.id in expandedCompactions) expandedCompactions - e.id else expandedCompactions + e.id
                                         }
                                         Entry.Kind.TOOL -> when (e.tool?.name) {
-                                            Questions.NAME -> if (e.id != active?.id) QuestionRow(e)
+                                            Questions.NAME -> if (e.id != active?.id) SelectableChatContent(e) { QuestionRow(e) }
                                             Compactor.NAME -> Unit
                                             else -> ToolRow(agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView)
                                         }
@@ -1583,7 +1645,7 @@ private fun Asked(e: Entry, canEdit: Boolean, onView: (Viewing) -> Unit, onCopy:
         if (e.text.isNotBlank()) Surface(
             onClick = { menu = true }, shape = TileShape, color = MaterialTheme.colorScheme.secondaryContainer,
         ) {
-            SelectionContainer {
+            SelectableChatContent(e) {
                 Markdown(e.text, onCopy, Modifier.padding(horizontal = 16.dp, vertical = 12.dp), bubble = true)
             }
         }
@@ -1671,7 +1733,9 @@ internal fun liveThoughtPreview(text: String, maxChars: Int = 120): String {
 
 /** The model's thinking: a fixed-height calm 2-line preview while streaming, folded cleanly when done. */
 @Composable
-private fun Thought(id: String, text: String, live: Boolean, phaseAt: Long? = null) {
+private fun Thought(e: Entry, live: Boolean, phaseAt: Long? = null) {
+    val id = e.id
+    val text = e.text
     if (text.isBlank()) return
     var open by rememberSaveable(id) { mutableStateOf(false) }
     val latest by rememberUpdatedState(text)
@@ -1710,7 +1774,7 @@ private fun Thought(id: String, text: String, live: Boolean, phaseAt: Long? = nu
             )
         }
         if (open) {
-            SelectionContainer {
+            SelectableChatContent(e) {
                 Text(
                     text = text.replace("**", ""),
                     modifier = Modifier.padding(start = 30.dp, bottom = 8.dp),
@@ -1748,7 +1812,7 @@ private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, on
         )
         val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
         if (open) {
-            SelectionContainer {
+            SelectableChatContent(e) {
                 Column(pad, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (body.isNotEmpty()) CodeBox(body)
                     if (t.output.isNotEmpty()) CodeBox(t.output.take(6_000))

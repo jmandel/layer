@@ -1,6 +1,9 @@
 package dev.mandel.layer.helm
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -359,5 +362,35 @@ internal fun CodeBox(
             style = MaterialTheme.typography.bodyMedium, color = colors.code,
             fontFamily = FontFamily.Monospace, maxLines = maxLines, softWrap = false,
         )
+    }
+}
+
+/** Keep selected text literal, including indentation and any Markdown inside the quote. */
+@Composable
+internal fun SideQuestion(text: String, copy: (String) -> Unit, reveal: (() -> Unit)?) {
+    val blocks = remember(text) {
+        val lines = text.lines()
+        buildList<Pair<Boolean, String>> {
+            var i = 0
+            while (i < lines.size) {
+                val quoted = lines[i].startsWith("> ")
+                val from = i
+                while (i < lines.size && lines[i].startsWith("> ") == quoted) i++
+                add(quoted to lines.subList(from, i).joinToString("\n") { if (quoted) it.drop(2) else it })
+            }
+        }
+    }
+    val accent = MaterialTheme.colorScheme.primary
+    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for ((index, block) in blocks.withIndex()) {
+            val (quote, body) = block
+            if (quote) {
+                val jump = if (index == 0 && reveal != null) Modifier.clickable(onClickLabel = "Show in main", onClick = reveal) else Modifier
+                Text(body, jump.fillMaxWidth().background(accent.copy(alpha = .06f)).drawBehind {
+                    drawLine(accent, Offset.Zero, Offset(0f, size.height), 5.dp.toPx())
+                }.padding(horizontal = 10.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (body.isNotBlank()) Markdown(body, copy, bubble = true)
+        }
     }
 }

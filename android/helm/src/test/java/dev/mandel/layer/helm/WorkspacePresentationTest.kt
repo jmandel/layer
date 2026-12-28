@@ -165,4 +165,25 @@ class WorkspacePresentationTest {
         assertEquals(worker, worker.reconcile(GroupSummary(members = listOf(member))))
         assertEquals(root.selectMember("root"), worker.reconcile(GroupSummary()))
     }
+
+    @Test fun sideChatOverlaysExactlyOneCompanionAndReturnsThroughEitherPosture() {
+        for (under in listOf(root, root.openBoard(), root.openStage(), root.selectMember("child"),
+            root.openBoard().openStage(true, "child"), root.closeCompanion())) {
+            val side = under.openSide("private")
+            assertEquals(CompanionPane.SideChat(under.chatId), side.resolveCompanion(true, true))
+            assertEquals(Foreground.Conversation, side.compactDestination(true))
+            assertEquals(under, side.navigateBack(split = true, live = true))
+            assertEquals(under, side.navigateBack(split = false, live = false))
+            assertEquals(under, side.openSide().closeCompanion())
+            assertFalse(side.selectMember("other").sideOpen)
+        }
+    }
+
+    @Test fun incomingAndEndingScreensLeaveSideChatInPlace() {
+        val side = root.openSide("one")
+        assertEquals(CompanionPane.SideChat("root"), side.resolveCompanion(false, true))
+        assertEquals(side, root.openStage().openSide("one").screenEnded())
+        assertEquals(CompanionPane.Screen("root"), side.openStage().resolveCompanion(false, true))
+        assertEquals(BALANCED, snapFraction(.48f), .001f)
+    }
 }

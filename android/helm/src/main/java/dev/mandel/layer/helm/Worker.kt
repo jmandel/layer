@@ -633,7 +633,7 @@ class Worker(
         if (wake != null) store.swarm.restrict(id, requireNotNull(limits))
         val b = Busy(child, authority, limits, owner != null || spec?.background == true, spec, resumable = child == null && spec == null && resumable, wake = wake)
         busy[id] = b
-        val run = Run(id, startedAt, "Starting", statusAt = clock(), queued = queued)
+        val run = Run(id, startedAt, "Starting", statusAt = clock(), queued = queued, routineModel = spec?.spec?.model)
         store.begin(if (spec == null && child == null) attachScreen(run) else run)
         if (wake != null && ready(wake)) delivered(wake)
         if (b.resumable) active?.mark(id, startedAt, appUpdateTime, resumeCount)

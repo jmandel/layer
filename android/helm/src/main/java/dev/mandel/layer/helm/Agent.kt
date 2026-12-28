@@ -129,6 +129,7 @@ data class Run(
     val screenErrors: Int = 0,
     val sessionId: String? = null,
     val runToken: String = newId(),
+    val routineModel: ModelChoice? = null,
 )
 
 internal val Run.transfer get() = ownership as? ScreenOwnership.Transfer
@@ -273,6 +274,27 @@ class Agent(private val app: Context) {
     private val _trouble = MutableStateFlow<String?>(null)
     val trouble: Flow<String?> = _trouble.combine(store.problem) { a, b -> b ?: a }
     val runs: StateFlow<Map<String, Run>> = store.runs.asStateFlow()
+
+    private val asides = java.util.concurrent.ConcurrentHashMap<String, SideChatManager>()
+    internal fun sideChats(id: String) = asides.computeIfAbsent(id) {
+        SideChatManager(id, chats.db, scope, snapshot = {
+            open.value[id]?.let { chat ->
+                val model = runs.value[id]?.routineModel
+                if (model == null || chat.model.onPhone) chat else chat.copy(model = model)
+            }
+        }, turn = { runs.value[id]?.turnId }, limit = { limits[it.accountId to it.modelId] },
+            part = ::textPart, generate = { inference.generate(it) }, trouble = { _trouble.value = it },
+        ).also { manager ->
+            // Release cached transcript projections on eviction, after any background answer
+            // has queued its final checkpoint. Reopening loads behind it on the same writer.
+            scope.launch {
+                open.combine(manager.threads) { chats, threads ->
+                    id !in chats && threads != null && threads.none { it.busy != null }
+                }.first { it }
+                asides.remove(id, manager)
+            }
+        }
+    }
 
     private val _models = MutableStateFlow<List<ModelChoice>>(emptyList())
     val models: StateFlow<List<ModelChoice>> = _models.asStateFlow()
@@ -921,6 +943,7 @@ class Agent(private val app: Context) {
             workingData { if (purge) this.purge(child) else this.delete(child) }
             if (linux.used(child)) scope.launch { linux.drop(child) }
         }
+        for (chat in children + id) asides.remove(chat)?.dispose()
         store.delete(id)
     }
 

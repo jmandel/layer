@@ -137,8 +137,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..8) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 8 }
+            check(d.version in 0..9) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 9 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -185,6 +185,10 @@ class ChatDb(val file: File, private val old: File) {
                     execSQL("create index routine_chats on chats(origin_routine_id,updated_at desc)")
                 }
                 version = 8
+            }
+            if (d.version < 9) d.transact {
+                if (tables !== TABLES) SIDE_SCHEMA.forEach(::execSQL)
+                version = 9
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -335,7 +339,7 @@ class ChatDb(val file: File, private val old: File) {
         db {
             transact {
                 for (chat in childIds(id) + id) {
-                    for (t in listOf("turn_traces", "entries", "uses")) delete(t, "chat_id = ?", arrayOf(chat))
+                    for (t in listOf("side_messages", "side_threads", "turn_traces", "entries", "uses")) delete(t, "chat_id = ?", arrayOf(chat))
                     delete("chats", "id = ?", arrayOf(chat))
                 }
                 for (t in listOf("agent_limits", "agent_deliveries", "agent_messages", "agent_members", "agent_groups"))
@@ -546,7 +550,7 @@ class ChatDb(val file: File, private val old: File) {
             "create table uses(chat_id text not null, file text not null, primary key(chat_id, file)) without rowid",
             "create index uses_file on uses(file)",
             "create table imports(file text primary key not null, size integer not null, modified integer not null, days integer not null, at integer not null)",
-        ) + TRACE_SCHEMA + COORDINATION
+        ) + TRACE_SCHEMA + COORDINATION + SIDE_SCHEMA
     }
 }
 
@@ -562,7 +566,7 @@ internal fun <T> SQLiteDatabase.all(sql: String, vararg args: String, f: Cursor.
 internal fun SQLiteDatabase.count(sql: String, vararg args: String) = rawQuery(sql, args).use { it.moveToFirst(); it.getLong(0) }
 
 /** Rows go through a window that has to hold a whole one. It's made larger for a chat that needs it. */
-private fun <T> SQLiteDatabase.large(sql: String, id: String, f: Cursor.() -> T): List<T> {
+internal fun <T> SQLiteDatabase.large(sql: String, id: String, f: Cursor.() -> T): List<T> {
     var size = 4L shl 20
     while (true) {
         try {

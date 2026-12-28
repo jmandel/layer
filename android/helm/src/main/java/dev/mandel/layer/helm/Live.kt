@@ -175,6 +175,7 @@ fun DrivenScreen(
     modifier: Modifier,
     use: MutableLongState,
     preview: PreviewAvailability,
+    manageLifetime: Boolean = true,
 ) {
     val agent = LocalContext.current.agent
     var touchedAt by use
@@ -190,13 +191,26 @@ fun DrivenScreen(
         PreviewAvailability.Unknown -> Placeholder(modifier, preview)
         PreviewAvailability.Unavailable -> SemanticControls(screen, modifier, ::interact)
     }
-    LaunchedEffect(touchedAt) {
+    if (manageLifetime) PreviewLifetime(screen, use)
+}
+
+/** The workspace keeps this timer alive when Side Chat temporarily covers the screen. */
+@Composable
+internal fun PreviewLifetime(screen: Int, use: MutableLongState) {
+    val agent = LocalContext.current.agent
+    val touchedAt by use
+    LaunchedEffect(screen, touchedAt) {
         if (touchedAt == 0L) return@LaunchedEffect
         agent.preview(screen, true)
         delay(HAND_BACK_MS)
         agent.preview(screen, false)
     }
-    DisposableEffect(screen) { onDispose { agent.preview(screen, false) } }
+    DisposableEffect(screen) {
+        onDispose {
+            use.longValue = 0L
+            agent.preview(screen, false)
+        }
+    }
 }
 
 @Composable

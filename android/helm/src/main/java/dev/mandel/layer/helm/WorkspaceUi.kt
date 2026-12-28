@@ -46,7 +46,7 @@ internal fun rememberSplitPosition(lanes: Lanes): SplitPosition = rememberSaveab
 
 @Composable
 internal fun BoxWithConstraintsScope.workspaceLayout(
-    posture: Posture?, lanes: Lanes, position: SplitPosition,
+    posture: Posture?, lanes: Lanes, position: SplitPosition, sideChat: Boolean = false,
 ): PaneLayout {
     val density = LocalDensity.current
     val inset = WindowInsets.statusBars.getTop(density) / density.density
@@ -59,7 +59,9 @@ internal fun BoxWithConstraintsScope.workspaceLayout(
     val animated by key(position) {
         animateFloatAsState(position.drag ?: target, tween(if (position.drag == null) 160 else 0), label = "Divider")
     }
-    return layout(position.drag ?: animated)
+    val fraction = position.drag ?: animated
+    // Keep enough room for the question field even at the narrow snap point.
+    return layout(if (sideChat && fraction > 0) maxOf(fraction, 300f / maxWidth.value) else fraction)
 }
 
 @Composable

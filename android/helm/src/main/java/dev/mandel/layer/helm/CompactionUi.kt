@@ -111,7 +111,7 @@ internal fun CompactionRow(
             }
             DisclosureIcon(open)
         }
-        if (open) CompactionCard(summary, e.carry, fallbackWindowTokens)
+        if (open) CompactionCard(summary, e, fallbackWindowTokens)
     }
 }
 
@@ -133,7 +133,8 @@ private fun Disclosure(label: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-internal fun CompactionCard(summary: CompactionSummary?, carry: String?, fallbackWindowTokens: Int? = null) {
+private fun CompactionCard(summary: CompactionSummary?, entry: Entry, fallbackWindowTokens: Int?) {
+    val carry = entry.carry
     val scheme = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val accent = if (summary?.kind == Kind.AutoTrimmed || summary?.kind == Kind.Nudge) scheme.tertiary else scheme.primary
@@ -162,7 +163,7 @@ internal fun CompactionCard(summary: CompactionSummary?, carry: String?, fallbac
         val tool = summary?.tool
         if (tool != null || (summary?.nudge == null && carry != null)) {
             Disclosure("Raw details") {
-                SelectionContainer {
+                SelectableChatContent(entry) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (tool != null) {
                             CodeBox("${tool.name} ${tool.args}")

@@ -47,6 +47,7 @@ internal fun ChatMenu(
         LayerIconButton(LayerIcons.More, "More options for ${head.title}", onClick = { menu = true })
         DropdownMenu(menu, { menu = false }) {
             if (onWorkspace != null) {
+                SideMenuItem(head.id) { menu = false }
                 DropdownMenuItem({ Text("Files & workspace") }, { menu = false; onWorkspace() })
                 if (onBoard != null) DropdownMenuItem({ Text("Subagents & board") }, { menu = false; onBoard() })
                 DropdownMenuItem({ Text("Chat details & export") }, { menu = false; onDetails?.invoke() })
@@ -306,5 +307,24 @@ private fun ChatDetailsSheet(host: Host, agent: Agent, chat: Chat, dismiss: () -
             TextButton({ copy(true) }) { Text("Copy answers only") }
             TextButton({ copy(false) }) { Text("Copy full transcript (with steps)") }
         }
+    }
+}
+
+@Composable
+private fun SideMenuItem(chatId: String, dismiss: () -> Unit) {
+    val open = LocalSideChat.current ?: return
+    val threads by LocalContext.current.agent.sideChats(chatId).threads.collectAsState()
+    val active = threads.orEmpty().filter { it.archivedAt == null }
+    val count = if (active.isEmpty()) "" else " (${active.size})"
+    val unread = if (active.any { it.unread }) " •" else ""
+    DropdownMenuItem({ Text("Side chats$count$unread") }, { dismiss(); open(null) })
+}
+
+@Composable
+internal fun WorkerSideMenu(chatId: String) {
+    var menu by remember(chatId) { mutableStateOf(false) }
+    Box {
+        LayerIconButton(LayerIcons.More, "More options", { menu = true })
+        DropdownMenu(menu, { menu = false }) { SideMenuItem(chatId) { menu = false } }
     }
 }

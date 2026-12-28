@@ -124,6 +124,10 @@ class Lookup(private val app: Context) {
         private fun wrong(why: String) = JSONObject().put("error", why).toString()
 
         private fun SQLiteDatabase.ask(sql: String, params: JSONArray): String {
+            // Memory-enabled lookups use the full database. Side conversations are owner-only.
+            require(!Regex("side_threads|side_messages", RegexOption.IGNORE_CASE).containsMatchIn(sql)) {
+                "Side chats are private"
+            }
             val no = refused().firstOrNull { Regex("(?<![\\w$])${Regex.escape(it)}(?![\\w$])", RegexOption.IGNORE_CASE).containsMatchIn(sql) } ?: Regex("pragma_\\w*", RegexOption.IGNORE_CASE).find(sql)?.value
             require(no == null) { "$no can't be used here; to look for the word, pass it as a parameter" }
             rawQuery("pragma query_only = 1", null).use { it.moveToFirst() }
