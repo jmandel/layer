@@ -77,6 +77,26 @@ class WatchComposerTest {
         }
     }
 
+    @Test fun finishedDirectFooterOpensAndTogglesAtBothWidths() {
+        val member = AgentMember("root", "child", "root", "agent", AgentKind.DIRECT, "read", MemberState.Stopped, 1, null, false)
+        val width = mutableStateOf(360.dp)
+        val selected = mutableStateOf(false)
+        compose.setContent {
+            Column(Modifier.width(width.value)) {
+                ChatActivityStripe(emptyList(), GroupSummary(members = listOf(member)), 16.dp, {},
+                    { selected.value = !selected.value }, boardSelected = selected.value, idle = true)
+            }
+        }
+        for (size in listOf(360, 220)) {
+            compose.runOnIdle { width.value = size.dp }
+            val footer = compose.onNodeWithContentDescription("1 agent", substring = true)
+            footer.assertIsDisplayed().assertHeightIsEqualTo(36.dp).assertIsNotSelected()
+            footer.performTouchInput { click() }
+            footer.assertIsSelected().performTouchInput { click() }
+            footer.assertIsNotSelected()
+        }
+    }
+
     @Test fun checklistStaysOpenOnCompletionAndClearRequiresIdle() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val plan = mutableStateOf<Checklist?>(Checklist(listOf(Checklist.Step("Find flights"))))

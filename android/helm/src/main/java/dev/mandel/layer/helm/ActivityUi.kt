@@ -81,7 +81,11 @@ private fun ActivityButton(
     item: ActivitySegment, modifier: Modifier, enabled: Boolean, onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val tint = if (item.historical) scheme.onSurfaceVariant else scheme.primary
+    val tint = when {
+        item.selected -> scheme.onSecondaryContainer
+        item.historical -> scheme.onSurfaceVariant
+        else -> scheme.primary
+    }
     val style = MaterialTheme.typography.labelMedium.tabular
     val measurer = rememberTextMeasurer()
     val icon = when (item.kind) {
@@ -91,8 +95,8 @@ private fun ActivityButton(
     }
     val pill = RoundedCornerShape(10.dp)
     BoxWithConstraints(
-        modifier.height(32.dp)
-            .padding(horizontal = 4.dp, vertical = 2.dp)
+        modifier.height(36.dp)
+            .padding(horizontal = 4.dp)
             .clip(pill)
             .then(if (item.selected) Modifier.background(scheme.secondaryContainer, pill) else Modifier)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
@@ -106,7 +110,8 @@ private fun ActivityButton(
         val label = with(LocalDensity.current) {
             val gap = 6.dp.roundToPx()
             val dot = if (item.ready) 4.dp.roundToPx() + 6.dp.roundToPx() else 0
-            val available = constraints.maxWidth - 16.dp.roundToPx() - dot - 16.dp.roundToPx()
+            val breathingRoom = if (item.kind == ActivityKind.Board) 0.dp else 16.dp
+            val available = constraints.maxWidth - 16.dp.roundToPx() - dot - breathingRoom.roundToPx()
             item.label { text ->
                 val size = measurer.measure(text, style, softWrap = false).size
                 val width = if (text.isEmpty()) 0 else gap + size.width

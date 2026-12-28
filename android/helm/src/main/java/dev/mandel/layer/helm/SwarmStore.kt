@@ -22,6 +22,10 @@ internal data class GroupSummary(
     val title: String? = null,
 )
 
+internal val GroupSummary.liveSwarm get() = members.filter {
+    it.generation == generation && it.kind == AgentKind.SWARM && it.state != MemberState.Killed
+}
+
 internal data class AgentMessage(
     val rootId: String, val seq: Int, val senderId: String, val sender: String,
     val channel: String, val body: String, val createdAt: Long, val recipientId: String? = null,
@@ -255,13 +259,9 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         }
     }
 
-    private fun GroupSummary.live() = members.filter {
-        it.generation == generation && it.kind == AgentKind.SWARM && it.state != MemberState.Killed
-    }
-
     fun postBoard(rootId: String, senderId: String, body: String, to: List<String> = emptyList()) = change(rootId) {
         val group = summary(rootId)
-        val live = group.live().associateBy { it.name }
+        val live = group.liveSwarm.associateBy { it.name }
         check(senderId == rootId || live.values.any { it.chatId == senderId }) { "Board requires a live swarm member" }
         val addressed = linkedSetOf<String>()
         for (name in to) when (name) {
@@ -285,7 +285,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     fun postBoardAsOwner(rootId: String, body: String) = change(rootId) {
         val group = summary(rootId)
         val names = boardMention.findAll(body.lowercase()).map { it.groupValues[1] }.toSet()
-        val addressed = group.live().filter { "all" in names || it.name in names }.mapTo(linkedSetOf()) { it.chatId }
+        val addressed = group.liveSwarm.filter { "all" in names || it.name in names }.mapTo(linkedSetOf()) { it.chatId }
         if (addressed.isEmpty() || "all" in names || "parent" in names || "coordinator" in names) addressed += rootId
         board(rootId, "owner", body, group, addressed)
     }
@@ -299,7 +299,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         val recipients = linkedSetOf<String>()
         val names = mutableListOf<String>()
         var slots = AgentPolicy.MAX_RUNNING - group.members.count { it.state == MemberState.Working }
-        for (m in group.live()) {
+        for (m in group.liveSwarm) {
             if (m.chatId == sender) continue
             if (m.chatId in addressed) names += m.name
             else if (m.state != MemberState.Waiting || m.mentionsOnly) continue
@@ -331,13 +331,13 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
     fun admitQueued(root: String, queued: Set<String>): List<String> = change(root) {
         val group = summary(root)
         val slots = AgentPolicy.MAX_RUNNING - group.members.count { it.state == MemberState.Working }
-        val eligible = group.live().filter { it.state != MemberState.Working }.map { it.chatId }
+        val eligible = group.liveSwarm.filter { it.state != MemberState.Working }.map { it.chatId }
         queued.filter { it in eligible }.take(slots.coerceAtLeast(0)).onEach { state(it, MemberState.Working) }
     }
 
     fun parkWait(rootId: String, chatId: String, since: Int, mentionsOnly: Boolean): ParkResult = change(rootId) {
         val coordinator = rootId == chatId
-        if (!coordinator) check(summary(rootId).live().any { it.chatId == chatId })
+        if (!coordinator) check(summary(rootId).liveSwarm.any { it.chatId == chatId })
         val matches = if (mentionsOnly) {
             count("""select exists(select 1 from agent_deliveries d join agent_messages m using(root_id,seq)
                 where d.root_id=? and d.recipient_id=? and d.addressed=1 and d.seq>? and m.channel='board'

@@ -334,6 +334,7 @@ internal fun HelmUi(
             navigate(current?.closeCompanion())
         }
         fun openBoard() {
+            focus.clearFocus()
             agent.handBack()
             review = null
             navigate(current?.openBoard(replacingScreen = stageVisible))
@@ -485,8 +486,7 @@ internal fun HelmUi(
                     runs[root]?.screen != null -> root
                     else -> null
                 }
-                val mode = if (split) BoardMode.Companion(current.chatId, { closeCompanion() },
-                    screenId?.let { id -> { openScreen(id) } }, screenId == root && current.chatId != root)
+                val mode = if (split) BoardMode.Companion(current.chatId, { closeCompanion() })
                 else BoardMode.Standalone(back)
                 val touch = onPaneTouch {
                     agent.handBack()
@@ -494,7 +494,10 @@ internal fun HelmUi(
                 }
                 Box((secondary ?: layout.primary.modifier()).then(touch)) {
                     slots.SaveableStateProvider("board/$root") {
-                        BoardPane(host, agent, drafts, root, group, mode, gutter) { id ->
+                        BoardPane(host, agent, drafts, root, group, mode, gutter,
+                            screen = screenId?.let { id -> { openScreen(id) } },
+                            coordinatorScreen = screenId == root && current.chatId != root,
+                        ) { id ->
                             navigate(current.selectMember(id))
                         }
                     }
@@ -515,7 +518,7 @@ internal fun HelmUi(
                         Column(secondary.then(touch).navigationBarsPadding().imePadding()) {
                             CutoutTopBar("Live screen", gutter, height = 56.dp, trailing = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (group.members.isNotEmpty()) TextButton({ openBoard() }) { Text("Board") }
+                                    if (group.members.isNotEmpty()) TextButton({ openBoard() }) { Text("Agents") }
                                     LayerIconButton(LayerIcons.Close, "Close screen", { closeCompanion() })
                                 }
                             })
@@ -1073,7 +1076,7 @@ private fun Home(
 
 /** A row of segments in one rounded track; the selected one fills with secondaryContainer (VISUAL_LANGUAGE.md §3). */
 @Composable
-private fun <T> SegPill(
+internal fun <T> SegPill(
     options: List<T>, selected: T, onSelect: (T) -> Unit, label: (T) -> String,
     modifier: Modifier = Modifier, fill: Boolean = false,
     content: @Composable (T, Boolean) -> Unit,

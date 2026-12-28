@@ -40,13 +40,14 @@ class ActivityPresentationTest {
                 checklist = plan.takeIf { ActivityKind.Plan in expected })
             assertEquals(expected, items.map { it.kind })
             for (width in listOf(220, 360)) {
-                // 16dp gutters, 8dp button padding, 16dp icon, 16dp breathing room and 6dp gap.
+                // 16dp gutters, 8dp button padding, 16dp icon, optional 16dp breathing room and 6dp gap.
                 val available = (width - 32) / items.size - 8 - 16 - 16 - 6
                 for (item in items) {
-                    val label = item.label { it.length * 7 <= available }
+                    val room = if (item.kind == ActivityKind.Board) available + 16 else available
+                    val label = item.label { it.length * 7 <= room }
                     val expectedLabel = when {
                         width == 360 && items.size == 1 -> item.full
-                        item.kind == ActivityKind.Board -> if (width == 220 && items.size > 1) "1" else "1 working"
+                        item.kind == ActivityKind.Board -> if (width == 220 && items.size == 3) "1" else "1 working"
                         width == 220 && items.size == 3 -> null
                         item.kind == ActivityKind.Plan -> "0/1"
                         else -> "○ ~15m"
@@ -76,9 +77,22 @@ class ActivityPresentationTest {
         assertEquals("1 waiting", segments(board = group(MemberState.Waiting, MemberState.Stopped)).single().compact)
         val history = segments(board = group(MemberState.Killed, MemberState.Stopped)).single()
         assertTrue(history.historical)
-        assertEquals("Board · 2 agents", history.full)
-        assertEquals("Board", history.compact)
+        assertEquals("2 agents · Board", history.full)
+        assertEquals("2 agents", history.compact)
         assertTrue(history.description.contains("1 killed"))
+    }
+
+    @Test fun finishedDirectAgentsKeepTheirCountEvenWithAnIdleThreadAndMessageHistory() {
+        for (state in listOf(MemberState.Killed, MemberState.Stopped)) {
+            val direct = group(state).members.single().copy(kind = AgentKind.DIRECT)
+            val group = GroupSummary(members = listOf(direct), lastSeq = 2)
+            val segment = activitySegments(emptyList(), group, idle = true).single()
+            assertEquals(ActivityKind.Board, segment.kind)
+            assertTrue(segment.historical)
+            assertEquals("1 agent", segment.full)
+            assertEquals("1 agent", segment.compact)
+            assertEquals("1", segment.label { it.length == 1 })
+        }
     }
 
     @Test fun boardSelectionIsIndependentOfActivityAndLeavesWatchUntouched() {

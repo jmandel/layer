@@ -57,7 +57,7 @@ internal fun ChatMenu(
             if (onWorkspace != null) {
                 SideMenuItem(head.id) { menu = false }
                 DropdownMenuItem({ Text("Files & workspace") }, { menu = false; onWorkspace() })
-                if (onBoard != null) DropdownMenuItem({ Text("Subagents & board") }, { menu = false; onBoard() })
+                if (onBoard != null) DropdownMenuItem({ Text("Agents & board") }, { menu = false; onBoard() })
                 DropdownMenuItem({ Text("Chat details & export") }, { menu = false; onDetails?.invoke() })
                 HorizontalDivider()
             }

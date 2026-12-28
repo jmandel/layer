@@ -28,7 +28,19 @@ internal fun AgentMessage.preview(): String = "$byline · ${body.trim().replace(
 
 internal val AgentMessage.conversationId get() = if (senderId == "owner") rootId else senderId
 
-internal fun GroupSummary.boardTitle(rootTitle: String?, companion: Boolean): String {
-    val custom = title?.takeIf { it.isNotBlank() && it != rootTitle }
-    return custom ?: if (companion) "Swarm Board" else rootTitle ?: "Board"
+internal enum class BoardTab { Agents, Messages }
+
+internal val GroupSummary.agentCount get() = "${members.size} ${if (members.size == 1) "agent" else "agents"}"
+internal val GroupSummary.hasSwarm get() = members.any { it.kind == AgentKind.SWARM }
+
+// The owner feed is loaded separately. lastSeq includes direct messages too.
+internal val GroupSummary.defaultTab get() =
+    if (hasSwarm && lastSeq > 0) BoardTab.Messages else BoardTab.Agents
+
+internal fun GroupSummary.roster(activeOnly: Boolean) =
+    if (activeOnly) members.filter { it.state.active } else members
+
+internal fun GroupSummary.boardTitle(rootTitle: String?): String {
+    if (!hasSwarm) return "Agents"
+    return title?.takeIf { it.isNotBlank() && it != rootTitle } ?: "Agents & board"
 }

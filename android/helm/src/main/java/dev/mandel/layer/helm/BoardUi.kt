@@ -3,17 +3,18 @@ package dev.mandel.layer.helm
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -67,16 +68,16 @@ internal sealed interface BoardMode {
     data class Standalone(val back: () -> Unit) : BoardMode
     data class Companion(
         val selected: String, val close: () -> Unit,
-        val screen: (() -> Unit)?, val coordinatorScreen: Boolean,
     ) : BoardMode
 }
 
 @Composable
 internal fun BoardPane(
     host: Host, agent: Agent, drafts: BoardDrafts, rootId: String, summary: GroupSummary,
-    mode: BoardMode, gutter: Dp, onSelect: (String) -> Unit,
+    mode: BoardMode, gutter: Dp, screen: (() -> Unit)?, coordinatorScreen: Boolean,
+    onSelect: (String) -> Unit,
 ) {
-    val messages by boardState(rootId, emptyList<AgentMessage>(), agent::observeBoard)
+    val messages by boardState<List<AgentMessage>?>(rootId, null, agent::observeBoard)
     val open by agent.open.collectAsState()
     val heads by agent.list.collectAsState()
     val usage by remember(rootId, summary.members.size) { agent.boardUsageFlow(rootId) }.collectAsState(BoardUsage())
@@ -87,66 +88,98 @@ internal fun BoardPane(
     val members = summary.members
     val companion = mode as? BoardMode.Companion
     val standalone = mode as? BoardMode.Standalone
-    val title = summary.boardTitle(open[rootId]?.title ?: heads?.find { it.id == rootId }?.title, companion != null)
+    val title = summary.boardTitle(open[rootId]?.title ?: heads?.find { it.id == rootId }?.title)
     val act = boardAction()
-    val stop = { act { agent.stopAllAgents(rootId) } }
-    val roster = rememberLazyListState()
-    var disclosure by rememberSaveable { mutableStateOf<Boolean?>(null) }
-    BoxWithConstraints(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-        val expanded = disclosure ?: (maxHeight >= 420.dp)
-        val narrow = maxWidth < 300.dp
-        Column(Modifier.fillMaxSize()) {
-            CutoutTopBar(title, gutter, subtitle = "${members.size} ${if (members.size == 1) "agent" else "agents"} · ${usage.cost}",
-                leadingIcon = standalone?.let { LayerIcons.Back }, leadingDescription = "Back", onLeadingClick = standalone?.back,
-                trailing = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (companion?.screen != null) {
-                            if (narrow || companion.coordinatorScreen) LayerIconButton(LayerIcons.Devices,
-                                if (companion.coordinatorScreen) "Coordinator screen" else "Screen", companion.screen)
-                            else TextButton(companion.screen) { Text("Screen") }
-                        }
-                        if (summary.active) {
-                            if (companion?.screen == null && !narrow) TextButton(stop) {
-                                Text("Stop all", color = MaterialTheme.colorScheme.error, maxLines = 1)
-                            } else Box {
-                                var menu by remember { mutableStateOf(false) }
-                                LayerIconButton(LayerIcons.More, "Board actions", { menu = true })
-                                DropdownMenu(menu, { menu = false }) {
-                                    DropdownMenuItem(
-                                        text = { Text("Stop all", color = MaterialTheme.colorScheme.error) },
-                                        onClick = { menu = false; stop() },
-                                    )
-                                }
-                            }
-                        }
-                        if (companion != null) LayerIconButton(LayerIcons.Close, "Close board", companion.close)
-                    }
-                })
-            Row(Modifier.fillMaxWidth().clickable { disclosure = !expanded }.heightIn(min = TouchMin).padding(horizontal = gutter),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(if (expanded) "Roster ▴" else "Roster ▾", style = MaterialTheme.typography.labelLarge)
-                Text(summary.counts(), Modifier.padding(start = 12.dp), style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            BoxWithConstraints(Modifier.weight(1f)) {
-                val bound = minOf(200.dp, maxHeight * 0.38f)
-                Column(Modifier.fillMaxSize()) {
-                    if (expanded) LazyColumn(Modifier.heightIn(max = bound), state = roster) {
-                        item(rootId) {
-                            RosterRow(null, "", gutter, companion?.selected?.let { it == rootId }) { onSelect(rootId) }
-                        }
-                        items(members, key = { it.chatId }) { m ->
-                            RosterRow(m, open[m.chatId]?.model?.label ?: models[m.chatId].orEmpty(), gutter,
-                                companion?.selected?.let { it == m.chatId }) { onSelect(m.chatId) }
+    var selection by rememberSaveable(rootId) { mutableStateOf<BoardTab?>(null) }
+    val tab = selection ?: summary.defaultTab
+    // Ignore the empty loading projection, then keep the tab stable as agents join or post.
+    if (selection == null && members.isNotEmpty()) SideEffect { selection = tab }
+    val tabs = rememberSaveableStateHolder()
+    val label: (BoardTab) -> String = { if (it == BoardTab.Agents) "Agents · ${members.size}" else "Messages" }
+
+    Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+        CutoutTopBar(title, gutter, subtitle = "${summary.agentCount} · ${usage.cost}",
+            leadingIcon = standalone?.let { LayerIcons.Back }, leadingDescription = "Back", onLeadingClick = standalone?.back,
+            trailing = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (screen != null) LayerIconButton(LayerIcons.Devices,
+                        if (coordinatorScreen) "Coordinator screen" else "Screen", screen)
+                    if (summary.active) Box {
+                        var menu by remember { mutableStateOf(false) }
+                        LayerIconButton(LayerIcons.More, "Board actions", { menu = true })
+                        DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Stop all", color = MaterialTheme.colorScheme.error) },
+                                onClick = { menu = false; act { agent.stopAllAgents(rootId) } },
+                            )
                         }
                     }
-                    HorizontalDivider()
-                    Box(Modifier.weight(1f)) {
-                        if (messages.isNotEmpty()) BoardTimeline(host, messages, members, gutter, onSelect)
+                    if (companion != null) LayerIconButton(LayerIcons.Close, "Close board", companion.close)
+                }
+            })
+        HorizontalDivider()
+        SegPill(BoardTab.entries, tab, { selection = it }, label,
+            Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 4.dp), fill = true) { option, selected ->
+            Text(label(option), style = MaterialTheme.typography.labelLarge,
+                color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        tabs.SaveableStateProvider(tab.name) {
+            when (tab) {
+                BoardTab.Agents -> AgentRoster(rootId, summary, companion, gutter, onSelect) { id ->
+                    open[id]?.model?.label ?: models[id].orEmpty()
+                }
+                BoardTab.Messages -> {
+                    val feed = messages
+                    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                        when {
+                            feed == null -> Unit
+                            feed.isEmpty() -> Text("No messages yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            else -> BoardTimeline(host, feed, members, gutter, onSelect)
+                        }
                     }
+                    val workers = summary.liveSwarm
+                    if (workers.isNotEmpty()) BoardComposer(agent, drafts, rootId, workers, gutter)
                 }
             }
-            BoardComposer(agent, drafts, rootId, members, gutter)
+        }
+    }
+}
+
+@Composable
+private fun AgentRoster(
+    root: String, summary: GroupSummary, companion: BoardMode.Companion?, gutter: Dp,
+    onSelect: (String) -> Unit, model: (String) -> String,
+) {
+    var activeOnly by rememberSaveable { mutableStateOf(false) }
+    val members = summary.members
+    val visible = summary.roster(activeOnly)
+    Column(Modifier.fillMaxSize()) {
+        if (members.isNotEmpty()) {
+            val active = members.count { it.state.active }
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = gutter),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(!activeOnly, { activeOnly = false }, { Text("All (${members.size})") })
+                FilterChip(activeOnly, { activeOnly = true }, { Text("Active ($active)") })
+            }
+        }
+        LazyColumn(Modifier.fillMaxSize()) {
+            if (companion != null && members.isNotEmpty()) {
+                item(root) {
+                    RosterRow(null, "", gutter, companion.selected == root) { onSelect(root) }
+                }
+            }
+            if (activeOnly && visible.isEmpty()) item {
+                Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("No active agents", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton({ activeOnly = false }) { Text("Show all") }
+                }
+            }
+            items(visible, key = { it.chatId }) { member ->
+                RosterRow(member, model(member.chatId), gutter, companion?.selected?.let { it == member.chatId }) {
+                    onSelect(member.chatId)
+                }
+            }
         }
     }
 }
@@ -156,27 +189,28 @@ private fun RosterRow(member: AgentMember?, model: String, gutter: Dp, selected:
     val colors = MaterialTheme.colorScheme
     val action = if (selected == null) Modifier.clickable(onClick = onClick) else Modifier.selectable(selected, onClick = onClick)
     val highlight = if (selected == true) Modifier.background(colors.secondaryContainer) else Modifier
-    Row(Modifier.fillMaxWidth().then(highlight).then(action).heightIn(min = TouchMin).padding(horizontal = gutter),
+    Row(Modifier.fillMaxWidth().then(highlight).then(action).heightIn(min = TouchMin).padding(horizontal = gutter, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         val ink = if (selected == true) colors.onSecondaryContainer else colors.onSurface
         if (member == null) {
             Text("Coordinator", Modifier.weight(1f), color = ink, style = MaterialTheme.typography.titleSmall)
         } else {
-            val (dot, tint) = when (member.state) {
-                MemberState.Working -> "●" to colors.primary
-                MemberState.Waiting -> "◌" to colors.tertiary
-                MemberState.Stopped -> "○" to colors.onSurfaceVariant
-                MemberState.Killed -> "×" to colors.error
+            val tint = when (member.state) {
+                MemberState.Working -> colors.primary
+                MemberState.Waiting -> colors.tertiary
+                MemberState.Stopped -> colors.onSurfaceVariant
+                MemberState.Killed -> colors.error
             }
-            Text(dot, Modifier.width(22.dp), color = tint)
+            Box(Modifier.size(8.dp).background(tint, CircleShape))
+            Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f).padding(end = 6.dp)) {
                 Text("@${member.name}", color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                if (model.isNotBlank()) Text(model, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                val kind = if (member.kind == AgentKind.DIRECT) "Direct" else "Swarm"
+                Text(if (model.isBlank()) kind else "$kind · $model", maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
             Text(member.state.label, maxLines = 1, style = MaterialTheme.typography.labelMedium, color = tint)
         }
-        if (selected == null) Text(" ›", style = MaterialTheme.typography.titleLarge)
     }
 }
 
@@ -256,7 +290,7 @@ private fun BoardMessageRow(host: Host, message: AgentMessage, members: List<Age
 
 @Composable
 private fun BoardComposer(agent: Agent, drafts: BoardDrafts, rootId: String, members: List<AgentMember>, gutter: Dp) {
-    val names = listOf("all", "parent") + members.filter { it.kind == AgentKind.SWARM && it.state != MemberState.Killed }.map { it.name }
+    val names = listOf("all", "parent") + members.map { it.name }
     MessageInput(drafts, "board/$rootId", "Post to board…", gutter, names) { agent.postBoardMessage(rootId, it) }
 }
 

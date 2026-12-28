@@ -21,12 +21,33 @@ class BoardPresentationTest {
         assertFalse(group().active)
     }
 
-    @Test fun companionAvoidsRepeatingTheChatTitleAndPreservesCustomSwarmNames() {
-        val summary = GroupSummary(title = "Project")
-        assertEquals("Project", summary.boardTitle("Project", companion = false))
-        assertEquals("Swarm Board", summary.boardTitle("Project", companion = true))
-        assertEquals("Reviewers", summary.copy(title = "Reviewers").boardTitle("Project", companion = true))
-        assertEquals("Swarm Board", GroupSummary().boardTitle(null, companion = true))
+    private val direct = AgentMember("root", "one", "root", "reader", AgentKind.DIRECT, "read",
+        MemberState.Stopped, 1, null, false)
+    private val worker = direct.copy(chatId = "two", name = "writer", kind = AgentKind.SWARM)
+
+    @Test fun defaultTabAndTitleDistinguishDirectHistoryFromSwarmPosts() {
+        val agents = GroupSummary(title = "Project", members = listOf(direct), lastSeq = 2)
+        assertEquals("Agents", agents.boardTitle("Project"))
+        assertEquals(BoardTab.Agents, agents.defaultTab)
+        assertTrue(agents.liveSwarm.isEmpty())
+        val mixed = agents.copy(members = listOf(direct, worker))
+        assertEquals("Agents & board", mixed.boardTitle("Project"))
+        assertEquals("Reviewers", mixed.copy(title = "Reviewers").boardTitle("Project"))
+        assertEquals(BoardTab.Messages, mixed.defaultTab)
+        assertEquals(BoardTab.Agents, mixed.copy(lastSeq = 0).defaultTab)
+        assertEquals(listOf(worker), mixed.liveSwarm)
+        assertTrue(mixed.copy(generation = 2).liveSwarm.isEmpty())
+        assertTrue(mixed.copy(members = listOf(worker.copy(state = MemberState.Killed))).liveSwarm.isEmpty())
+    }
+
+    @Test fun activeFilterPreservesOrderAndIncludesWaitingWorkers() {
+        val working = direct.copy(state = MemberState.Working)
+        val waiting = worker.copy(state = MemberState.Waiting)
+        val finished = listOf(direct.copy(chatId = "old"), worker.copy(chatId = "gone", state = MemberState.Killed))
+        val group = GroupSummary(members = listOf(waiting) + finished + working)
+        assertEquals(group.members, group.roster(false))
+        assertEquals(listOf(waiting, working), group.roster(true))
+        assertTrue(group.copy(members = finished).roster(true).isEmpty())
     }
 
     @Test fun usageAddsMicrosBeforeRounding() {
@@ -63,6 +84,29 @@ class BoardProjectionTest {
     @After fun close() {
         db.close()
         dir.deleteRecursively()
+    }
+
+    @Test fun finishedDirectRosterSurvivesReopeningTheThreadAndDatabase() {
+        db.write(null, root)
+        val observed = swarm.groupSummary(root.id)
+        for (state in listOf(MemberState.Stopped, MemberState.Killed)) {
+            val name = state.name.lowercase()
+            val link = AgentLink(root.id, root.id, name, AgentKind.DIRECT, "read")
+            swarm.register(child.copy(id = name, agent = link), root.title, "read")
+            swarm.setMemberState(root.id, name, state)
+        }
+        val history = observed.value
+        assertTrue(swarm.activeGroups.value.isEmpty())
+        assertEquals(setOf(MemberState.Stopped, MemberState.Killed), history.members.map { it.state }.toSet())
+        assertEquals(history, swarm.groupSummary(root.id).value)
+        val reopened = ChatDb(File(dir, "helm.db"), dir)
+        try {
+            val restored = SwarmStore(reopened).groupSummary(root.id).value
+            assertEquals(history, restored)
+            assertEquals("2 agents", activitySegments(emptyList(), restored, idle = true).single().full)
+        } finally {
+            reopened.close()
+        }
     }
 
     @Test fun ownerFeedIsLiveOrderedAndPrivateMessagesStayOffWorkerBoard() {

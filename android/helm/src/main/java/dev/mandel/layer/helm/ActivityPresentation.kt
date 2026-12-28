@@ -53,15 +53,19 @@ internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24
 private fun GroupSummary.boardSegment(selected: Boolean): ActivitySegment {
     val active = members.count { it.state.active }
     val allWaiting = members.none { it.state == MemberState.Working }
-    val total = "${members.size} ${if (members.size == 1) "agent" else "agents"}"
+    val total = agentCount
     val compact = when {
-        active == 0 -> "Board"
+        active == 0 -> total
         allWaiting -> "$active waiting"
         else -> "$active active"
     }
     return ActivitySegment(
         ActivityKind.Board, "Subagent board, $total, ${counts()}",
-        if (active == 0) "Board · $total" else counts(activeOnly = true),
+        when {
+            active > 0 -> counts(activeOnly = true)
+            hasSwarm -> "$total · Board"
+            else -> total
+        },
         compact, (if (active == 0) members.size else active).toString(), historical = active == 0, selected = selected,
     )
 }
