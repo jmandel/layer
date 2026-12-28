@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -81,8 +80,7 @@ internal fun resolveCutoutLayout(
 }
 
 @Composable
-internal fun rememberBarCutout(): Pair<Modifier, CutoutLayout> {
-    val fullScreen = LocalFullScreen.current
+internal fun rememberBarCutout(fullScreen: Boolean = LocalFullScreen.current): Pair<Modifier, CutoutLayout> {
     val view = LocalView.current
     val density = LocalDensity.current.density
     var barLeft by remember { mutableIntStateOf(0) }
@@ -173,7 +171,7 @@ internal fun CutoutTopBar(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (leadingIcon != null && onLeadingClick != null) {
-                            IconButton(onClick = onLeadingClick, modifier = Modifier.size(44.dp)) {
+                            IconButton(onClick = onLeadingClick, modifier = Modifier.size(48.dp)) {
                                 Icon(
                                     painterResource(leadingIcon),
                                     contentDescription = leadingDescription,
@@ -213,15 +211,4 @@ internal fun CutoutTopBar(
             }
         }
     }
-}
-
-/** Spacer clearing a top cutout for full-width elements like Home's search pill when status bar is hidden. */
-@Composable
-internal fun TopCutoutSpacer() {
-    val fullScreen = LocalFullScreen.current
-    if (!fullScreen) return
-    val view = LocalView.current
-    val density = LocalDensity.current.density
-    val topDp = (view.rootWindowInsets?.displayCutout?.safeInsetTop ?: 0) / density
-    if (topDp > 0f) Spacer(Modifier.height(topDp.dp))
 }

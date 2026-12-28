@@ -1,14 +1,12 @@
 package dev.mandel.layer.helm
 
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.os.ParcelFileDescriptor
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
-import android.view.WindowInsetsController
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -371,24 +369,14 @@ private fun fieldAt(screen: Int): android.graphics.Rect? = runCatching {
     e.getJSONArray("at").let { android.graphics.Rect(it.getInt(0), it.getInt(1), it.getInt(2), it.getInt(3)) }
 }.getOrNull()
 
-/**
- * Hides the clock and the rest of the status bar while something fills the
- * window: it would sit on an app's own top bar and take its touches. Call the result to bring it back early.
- */
+/** Keep the status bar hidden for the lifetime of each edge-to-edge overlay. */
 @Composable
-fun rememberClock(): (Boolean) -> Unit {
-    val window = (LocalContext.current as? Activity)?.window
-    val clock = remember(window) {
-        { on: Boolean ->
-            window?.insetsController?.run {
-                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (on) show(android.view.WindowInsets.Type.statusBars()) else hide(android.view.WindowInsets.Type.statusBars())
-            }
-            Unit
-        }
+internal fun Immersive() {
+    val activity = LocalContext.current as? MainActivity
+    DisposableEffect(activity) {
+        val release = activity?.enterImmersive()
+        onDispose { release?.invoke() }
     }
-    DisposableEffect(window) { clock(false); onDispose { clock(true) } }
-    return clock
 }
 
 /** How far a pull down shrinks the screen all the way. */
@@ -422,7 +410,7 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
         }
         return
     }
-    val clock = rememberClock()
+    Immersive()
     val open = remember(screen) { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val use = remember(screen) { mutableLongStateOf(0L) }
@@ -430,7 +418,6 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
     var typing by remember(screen) { mutableStateOf(false) }
     fun close() {
         agent.handBack()
-        clock(true)
         scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() }
     }
     LaunchedEffect(screen) { open.animateTo(1f, tween(260, easing = FastOutSlowInEasing)) }
@@ -523,7 +510,6 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
                 LayerIconButton(
                     R.drawable.ic_helm_open_phone, "Open on phone",
                     onClick = {
-                        clock(true)
                         agent.handoffToOwner(run.chatId)
                         onClosed()
                     },

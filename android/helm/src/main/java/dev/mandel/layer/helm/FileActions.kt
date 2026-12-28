@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.provider.MediaStore
 import android.widget.Toast
-import androidx.compose.ui.geometry.Rect
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +33,11 @@ internal fun inferMime(name: String, explicit: String? = null): String {
     return when (name.substringAfterLast('.', "").lowercase()) {
         "html", "htm" -> "text/html"
         "txt", "log" -> "text/plain"
+        "js", "mjs", "cjs" -> "text/javascript"
+        "py" -> "text/x-python"
+        "sh", "bash" -> "application/x-sh"
+        "yaml", "yml" -> "application/yaml"
+        "kt", "kts", "java", "ts", "tsx", "jsx", "go", "rs", "rb", "sql", "c", "cpp", "h", "css" -> "text/plain"
         "md" -> "text/markdown"
         "csv" -> "text/csv"
         "tsv" -> "text/tab-separated-values"
@@ -270,9 +274,8 @@ internal fun pdfPageCount(file: File): Int = runCatching {
     }
 }.getOrDefault(0)
 
-internal fun saveToDownloads(ctx: Context, chats: Chats, attached: Attached) {
+internal fun saveToDownloads(ctx: Context, chats: Chats, attached: Attached, mime: String) {
     val source = chats.attachment(attached.id)
-    val mime = resolvedMime(attached, source)
     val name = ensureExtension(attached.name, mime)
     saveToDownloads(ctx, name, mime) { out ->
         source.inputStream().use { it.copyTo(out) }
@@ -312,30 +315,12 @@ internal fun saveToDownloads(ctx: Context, name: String, mime: String, write: su
 }
 
 internal fun openChatFile(
-    ctx: Context, agent: Agent, chatId: String, file: Attached, onView: (Viewing) -> Unit,
-    onOpenHtml: ((String, Attached) -> Unit)? = null, onTextPreview: ((Attached) -> Unit)? = null,
+    chatId: String, file: Attached, onView: (Viewing) -> Unit, onOpenArtifact: (ArtifactTarget) -> Unit,
     gallery: Viewing? = null,
 ) {
-    val original = agent.chats.attachment(file.id)
     if (file.purpose == FilePurpose.CHART_DATA) return
-    if (!original.isFile) {
-        Toast.makeText(ctx, "File unavailable", Toast.LENGTH_SHORT).show()
-        return
-    }
-    val mime = resolvedMime(file, original)
-    val html = mime == "text/html" || file.isHtml
-    val pages = if (file.pages > 0) file.pages else if (mime == "application/pdf") pdfPageCount(original) else 0
-    when {
-        html && onOpenHtml != null -> onOpenHtml(chatId, file)
-        gallery != null -> onView(gallery)
-        pages > 0 -> onView(Viewing(List(pages) { i ->
-            Shot("${file.displayTitle}, page ${i + 1}", original, i) { Rect.Zero }
-        }, 0))
-        isRasterImageMime(mime) ->
-            onView(Viewing(listOf(Shot(file.displayTitle, original) { Rect.Zero }), 0))
-        (isTextMime(mime) || file.isText) && !html && onTextPreview != null -> onTextPreview(file)
-        else -> openExternalFile(ctx, agent.chats, file)
-    }
+    if (gallery != null) onView(gallery)
+    else onOpenArtifact(ArtifactTarget.File(chatId, ArtifactFileSource.Stored(file.id)))
 }
 
 internal fun List<Entry>.visibleFile(index: Int, id: String): Attached? =

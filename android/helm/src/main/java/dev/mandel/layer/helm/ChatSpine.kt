@@ -49,6 +49,8 @@ internal class ChatSpine(path: List<Entry>, worker: Boolean, val zone: ZoneId = 
         magnets = turns.indices.filter { turns[it].eraStart || turns[it].errors > 0 }
     }
 
+    fun entryAt(turn: Int): Int = if (turn == 0) 0 else turns[turn].start
+
     fun turnAt(entry: Int): Int {
         val i = turns.binarySearchBy(entry) { it.start }
         return if (i >= 0) i else (-i - 2).coerceAtLeast(0)
@@ -133,7 +135,7 @@ internal enum class SpineGear(val badge: String) {
 
 /** One relative grab. All distances are in dp, including the rail's usable span. */
 internal class SpineDrag(
-    private val index: ChatSpine, val origin: Int, height: Float, y: Float,
+    private val index: ChatSpine, val origin: Int, height: Float, y: Float, private val top: Float = 0f,
 ) {
     var turn = origin
         private set
@@ -146,12 +148,24 @@ internal class SpineDrag(
     private var lockY = 0f
     private var anchorY = y
     private var anchorTurn = origin
-    private val full = height.coerceAtLeast(1f) / index.turns.lastIndex.coerceAtLeast(1)
+    private val last = index.turns.lastIndex
+    private val bottom = top + height.coerceAtLeast(1f)
+    private val full = height.coerceAtLeast(1f) / last.coerceAtLeast(1)
+    // Advancing reanchors the drag, but a held edge still counts as a deliberate push.
+    private var grabY = y
+
+    private fun step(delta: Float): Float = when {
+        gear != SpineGear.FULL -> gear.travel(full)
+        delta < 0 && anchorTurn > 0 -> minOf(full, maxOf(anchorY - top, 48f) / anchorTurn)
+        delta > 0 && anchorTurn < last -> minOf(full, maxOf(bottom - anchorY, 48f) / (last - anchorTurn))
+        else -> full
+    }
 
     fun move(y: Float, pull: Float, speed: Float) {
         val next = gear.shift(pull)
         if (gear != next) {
             gear = next
+            grabY = y
             anchorY = y
             anchorTurn = turn
             locked = false
@@ -160,8 +174,18 @@ internal class SpineDrag(
             return
         }
         val delta = y - anchorY
-        val raw = anchorTurn + delta / gear.travel(full)
-        val candidate = raw.roundToInt().coerceIn(0, index.turns.lastIndex)
+        val step = step(delta)
+        val raw = anchorTurn + delta / step
+        val candidate = raw.roundToInt().coerceIn(0, last)
+        if (delta == 0f || candidate == 0 || candidate == last) {
+            locked = false
+            escaped = null
+            turn = candidate
+            returning = abs(turn - origin) > 1
+            return
+        }
+        // A dense rail can put a detent within 6 dp on the opposite side of the grab.
+        if (locked && (turn < anchorTurn) != (delta < 0f)) locked = false
         if (locked) {
             if (speed <= 800f && abs(y - lockY) < 10f) return
             // A lock can begin 6dp before its landmark. After 10dp the same
@@ -169,7 +193,7 @@ internal class SpineDrag(
             escaped = turn
             locked = false
         }
-        escaped?.let { if (abs(it - raw) * full > 6f) escaped = null }
+        escaped?.let { if (abs(it - raw) * step > 6f) escaped = null }
         turn = candidate
         if (gear != SpineGear.FULL) return
         // Catch the notch on return without trapping a grab one stop from an endpoint.
@@ -179,9 +203,10 @@ internal class SpineDrag(
             turn = origin
             return
         }
-        if (speed > 800f || delta == 0f || candidate == origin) return
+        if (speed > 800f || candidate == origin) return
         val nearest = index.magnets.minByOrNull { abs(it - raw) } ?: return
-        if (nearest != escaped && abs(nearest - raw) * full <= 6f) {
+        if (nearest == anchorTurn || (nearest < anchorTurn) != (delta < 0f)) return
+        if (nearest != escaped && abs(nearest - raw) * step <= 6f) {
             turn = nearest
             locked = true
             lockY = y
@@ -189,14 +214,22 @@ internal class SpineDrag(
     }
 
     fun edge(y: Float, viewport: Float): Int = when {
-        gear == SpineGear.FULL -> 0
+        gear == SpineGear.FULL -> when {
+            grabY - top < 48f && y <= top && y < grabY && (grabY - y >= 3f || y <= 0f) && turn > 0 -> -1
+            bottom - grabY < 48f && y >= bottom && y > grabY && (y - grabY >= 3f || y >= viewport) && turn < last -> 1
+            else -> 0
+        }
         y < minOf(40f, viewport / 2) -> -1
         y > maxOf(viewport - 40f, viewport / 2) -> 1
         else -> 0
     }
 
     fun advance(direction: Int, y: Float) {
-        turn = (turn + direction).coerceIn(0, index.turns.lastIndex)
+        val count = if (gear == SpineGear.FULL) (last + 15) / 16 else 1
+        turn = (turn + direction * count).coerceIn(0, last)
+        locked = false
+        escaped = null
+        returning = abs(turn - origin) > 1
         anchorTurn = turn
         anchorY = y
     }

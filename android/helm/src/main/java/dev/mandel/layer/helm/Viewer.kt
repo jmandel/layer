@@ -28,12 +28,12 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -86,7 +86,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.sqrt
 
 /**
  * A picture to look at full screen: [file], or its page [page] when that's a
@@ -120,13 +119,12 @@ private const val NEAR = 2.5f
 /** A picture as read, and how large it is when read whole. */
 private class Read(val image: ImageBitmap, val full: Size)
 
-/** What fits in 64 MB, and no side longer than graphics chips take. */
-private const val PIXELS = 16_000_000f
-private const val SIDE = 8_192f
+/** Limit even a square sharp page to about 39 MiB at four bytes per pixel. */
+private const val SIDE = 3_200f
 
 /** Reads a picture just large enough to fill [window], or with none as sharp as there's room for. */
 private fun Shot.read(window: Size?): Read? = runCatching {
-    fun room(w: Int, h: Int) = minOf(sqrt(PIXELS / w / h), SIDE / maxOf(w, h))
+    fun room(w: Int, h: Int) = SIDE / maxOf(w, h)
     fun size(full: Size): Pair<Int, Int> {
         val k = if (window == null) 1f else minOf(1f, window.width / full.width, window.height / full.height)
         return (full.width * k).toInt().coerceAtLeast(1) to (full.height * k).toInt().coerceAtLeast(1)
@@ -151,15 +149,16 @@ private fun Shot.read(window: Size?): Read? = runCatching {
 /** Pictures grown from where they were tapped to fill the window. Close it, or go back, to shrink them. */
 @Composable
 fun Viewer(viewing: Viewing, onClosed: () -> Unit) {
-    val clock = rememberClock()
+    Immersive()
     val keyboard = LocalSoftwareKeyboardController.current
+    val ime = WindowInsets.ime
+    val density = LocalDensity.current
     val initialAt = remember(viewing) { viewing.shots.getOrNull(viewing.first)?.at?.invoke() ?: Rect.Zero }
     val animated = initialAt != Rect.Zero
     val open = remember { Animatable(if (animated) 0f else 1f) }
     val scope = rememberCoroutineScope()
     val pages = rememberPagerState(viewing.first) { viewing.shots.size }
     fun close() {
-        clock(true)
         val targetAt = viewing.shots.getOrNull(pages.currentPage)?.at?.invoke() ?: Rect.Zero
         if (targetAt == Rect.Zero) {
             onClosed()
@@ -168,7 +167,7 @@ fun Viewer(viewing: Viewing, onClosed: () -> Unit) {
         }
     }
     LaunchedEffect(Unit) {
-        keyboard?.hide()
+        if (ime.getBottom(density) > 0) keyboard?.hide()
         if (animated) open.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
     }
     BackHandler { close() }
@@ -184,14 +183,19 @@ fun Viewer(viewing: Viewing, onClosed: () -> Unit) {
                 ),
             )
         }
+        val (measure, cutout) = rememberBarCutout(fullScreen = true)
+        val left = (cutout as? CutoutLayout.Leading)?.insetDp ?: 0f
+        val right = (cutout as? CutoutLayout.Trailing)?.insetDp ?: 0f
+        val counter = if (cutout is CutoutLayout.Center) Modifier.widthIn(max = (cutout.leftWidthDp - 8f).dp) else Modifier
         Row(
-            Modifier.fillMaxWidth().graphicsLayer { alpha = open.value }.windowInsetsPadding(WindowInsets.displayCutout).padding(4.dp),
+            measure.fillMaxWidth().graphicsLayer { alpha = open.value }
+                .padding(start = (left + 4f).dp, end = (right + 4f).dp, top = 4.dp),
             Arrangement.SpaceBetween, Alignment.CenterVertically,
         ) {
             if (viewing.shots.size > 1) Text(
                 "${pages.currentPage + 1} of ${viewing.shots.size}",
-                Modifier.padding(start = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }.clip(CircleShape).background(PILL).padding(horizontal = 12.dp, vertical = 4.dp),
-                style = MaterialTheme.typography.labelLarge.tabular, color = Color.White,
+                counter.padding(start = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }.clip(CircleShape).background(PILL).padding(horizontal = 12.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.labelLarge.tabular, color = Color.White, maxLines = 1,
             ) else Spacer(Modifier)
             Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = ::close).padding(6.dp).background(PILL, CircleShape), Alignment.Center) {
                 Icon(painterResource(LayerIcons.Close), "Close", Modifier.size(20.dp), tint = Color.White)
@@ -210,7 +214,10 @@ private fun Page(shot: Shot, window: Size, here: Boolean, open: () -> Float, tur
     var sharp by remember { mutableStateOf<Read?>(null) }
     val zoomed = zoom.scale > 1f
     LaunchedEffect(window) { withContext(Dispatchers.IO) { shot.read(window) }?.let { fitted = it } }
-    LaunchedEffect(zoomed) { if (zoomed && sharp == null) sharp = withContext(Dispatchers.IO) { shot.read(null) } }
+    LaunchedEffect(here, zoomed, shot) {
+        if (!here) sharp = null
+        else if (zoomed && sharp == null) sharp = withContext(Dispatchers.IO) { shot.read(null) }
+    }
     LaunchedEffect(here) { if (!here) { motion?.cancel(); zoom = Zoom() } }
 
     // A tiny picture fills the window only as far as it stays worth looking at.

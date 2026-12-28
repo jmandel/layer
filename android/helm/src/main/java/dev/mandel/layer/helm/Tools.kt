@@ -221,7 +221,7 @@ routine.dir is this routine's persistent Linux folder (/work/routine-<id>/; mana
             append(if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT)
             if (authority == TurnAuthority.Interactive || authority == TurnAuthority.Resumption)
                 append("""
-For multi-step work, keep scratch "plan" current: scratch.put("plan", [{text, done?}]) (1–12 short steps). The owner sees it live. Mark steps done as they finish and scratch.remove("plan") if abandoned. Skip it for quick tasks.""")
+If it helps during multi-step work, scratch.put("plan", [{text, done?}]) shows live progress in the chat bar (1–12 short steps). It's optional. Skip it for quick tasks. You can clear it with scratch.remove("plan").""")
             if (authority.coordinator) {
                 append(AGENTS + automation(authority))
                 append("\nDeliver files with show({name, text}) or show({name, html})")
@@ -270,7 +270,7 @@ For multi-step work, keep scratch "plan" current: scratch.put("plan", [{text, do
             if (phone) append(" ui.wait(x, seconds) waits for controls. UI actions return the settled screen. Skip sleep() or trailing print(ui.see()).")
             append("\nFunctions: print(v), sleep(s), capabilities(), guide(name), guideInfo(name), apps(\"name\"), db(sql, ...), scratch.{get,put,keys,remove}.")
             if (authority == TurnAuthority.Interactive || authority == TurnAuthority.Resumption)
-                append("\nFor multi-step work, scratch.put(\"plan\",[{text,done?}]) shows live progress.")
+                append("\nOptional live chat-bar progress for multi-step work via scratch.put(\"plan\",[{text,done?}]). Skip it for quick tasks.")
             if (routineWorkspace) {
                 if (phased) append(" Triage can return Resolved(data,{phase:\"next\"}).")
                 append("\nRoutine workspace: routine.playbook, routine.scratch.{keys,get,put,remove,clear}, routine.{list,read,write,remove,require,run}, routine.triage")

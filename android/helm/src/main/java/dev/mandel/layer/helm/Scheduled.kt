@@ -27,8 +27,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
@@ -55,9 +53,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.notifications.LayerNotifications.Scope
-import dev.mandel.layer.design.LayerIconButton
-import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.ScrollAwayScaffold
 import java.time.ZoneId
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -557,10 +552,11 @@ internal fun Scheduled(
         produceState(emptyList<Record>(), selected, list) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.history(selected) }
         }
-    val workspace by
-        produceState(WorkspaceSnapshot(selected), selected, wsRevision, list) {
+    val snapshot by
+        produceState<WorkspaceSnapshot?>(null, selected, wsRevision, list) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.workspace(selected) }
         }
+    val workspace = snapshot ?: WorkspaceSnapshot(selected)
     val scratchEntries by
         produceState(emptyList<Pair<String, String>>(), selected, wsRevision, list) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -569,39 +565,43 @@ internal fun Scheduled(
         }
     val p = list.plans.find { it.id == selected }
     val triggers = remember(list.triggers, p?.id) { if (p == null) emptyList() else list.triggers.filter { it.job == p.id } }
-    var runLogOpen by rememberSaveable(p?.id) { mutableStateOf(false) }
-    var runLogAutoOpened by rememberSaveable(p?.id) { mutableStateOf(false) }
-    var workspaceOpen by rememberSaveable(p?.id) { mutableStateOf(false) }
-    var scratchOpen by rememberSaveable(p?.id) { mutableStateOf(false) }
-    var editingPlaybook by rememberSaveable(p?.id) { mutableStateOf(false) }
-    var editingFilePath by rememberSaveable(p?.id) { mutableStateOf<String?>(null) }
-    var creatingFile by rememberSaveable(p?.id) { mutableStateOf(false) }
-    var pickingTriage by remember(p?.id) { mutableStateOf(false) }
-    var clearingScratch by remember(p?.id) { mutableStateOf(false) }
-    var resettingWorkspace by remember(p?.id) { mutableStateOf(false) }
+    var runLogOpen by rememberSaveable(selected) { mutableStateOf(false) }
+    var runLogAutoOpened by rememberSaveable(selected) { mutableStateOf(false) }
+    var workspaceOpen by rememberSaveable(selected) { mutableStateOf(false) }
+    var scratchOpen by rememberSaveable(selected) { mutableStateOf(false) }
+    var editingPlaybook by rememberSaveable(selected) { mutableStateOf(false) }
+    var editingFilePath by rememberSaveable(selected) { mutableStateOf<String?>(null) }
+    var creatingFile by rememberSaveable(selected) { mutableStateOf(false) }
+    var pickingTriage by remember(selected) { mutableStateOf(false) }
+    var clearingScratch by remember(selected) { mutableStateOf(false) }
+    var resettingWorkspace by remember(selected) { mutableStateOf(false) }
     LaunchedEffect(p?.id, triggers.isEmpty(), records) {
         if (!runLogAutoOpened && triggers.isEmpty() && records.any { it.result.kind == ResultKind.Failed }) {
             runLogOpen = true
             runLogAutoOpened = true
         }
     }
-    if (p != null && editingPlaybook) {
-        RoutinePlaybookEditor(p.id, workspace, gutter, modifier) { editingPlaybook = false }
+    if (p != null && (editingPlaybook || creatingFile || editingFilePath != null)) {
+        val path = editingFilePath
+        val close = {
+            editingPlaybook = false
+            creatingFile = false
+            editingFilePath = null
+        }
+        var loaded by remember(path) { mutableStateOf(false) }
+        val file by produceState<RoutineFile?>(null, path, wsRevision) {
+            value = path?.let { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.workspaceFile(p.id, it) } }
+            loaded = true
+        }
+        when {
+            snapshot == null || (path != null && !loaded) -> {
+                BackHandler(onBack = close)
+                Column(modifier) { DetailBar(path ?: if (editingPlaybook) "Playbook" else "New file", gutter, "Loading…", close) }
+            }
+            editingPlaybook -> RoutinePlaybookEditor(p.id, workspace, gutter, modifier, close)
+            else -> RoutineFileEditor(p.id, path, file, workspace.triage, gutter, modifier, close)
+        }
         return
-    }
-    if (p != null && (creatingFile || editingFilePath != null)) {
-        val loadedFile by produceState<RoutineFile?>(null, p.id, editingFilePath, wsRevision) {
-            value = editingFilePath?.let { path ->
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.workspaceFile(p.id, path) }
-            }
-        }
-        if (creatingFile || loadedFile != null) {
-            RoutineFileEditor(p.id, loadedFile, workspace.triage, gutter, modifier) {
-                creatingFile = false
-                editingFilePath = null
-            }
-            return
-        }
     }
     if (p != null && pickingTriage) {
         RoutineTriagePickerDialog(workspace, onDismiss = { pickingTriage = false }) { chosen ->
@@ -640,131 +640,121 @@ internal fun Scheduled(
             dismissButton = { TextButton({ resettingWorkspace = false }) { Text("Cancel") } },
         )
     }
-    val home = rememberLazyListState()
-    val state = if (p == null) home else key(p.id) { rememberLazyListState() }
+    val state = rememberLazyListState()
     val back = { navigate(if (p != null) "" else null) }
     BackHandler(onBack = back)
-    ScrollAwayScaffold(
-        state,
-        modifier.navigationBarsPadding(),
-        header = {
-            CutoutTopBar(
-                p?.spec?.name ?: "Routines",
-                gutter,
-                height = 56.dp,
-                leadingIcon = LayerIcons.Back,
-                leadingDescription = "Back",
-                onLeadingClick = back,
-                trailing = {
-                    if (p != null) {
-                        RoutineMenu(p, back)
-                    }
-                })
-        }) { top ->
-            LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
-                if (p == null) {
-                    if (list.loaded) item { Detail("Routine no longer available") }
-                } else {
-                    val destination = p.chatDestination(knownChats)
-                    val is24Hour = DateFormat.is24HourFormat(ctx)
-                    item("definition:${p.id}") {
-                        HelmCard {
-                            Definition(
-                                p.spec,
-                                p.next.takeIf { p.active && it > 0 },
-                                state = p.state,
-                                destination = destination,
-                                openChat = openChat,
-                            )
-                            if (p.spec.phased) {
-                                Text(p.phaseStatus(System.currentTimeMillis(), is24Hour), style = MaterialTheme.typography.titleMedium)
-                                val recent = list.transitions.filter { it.job == p.id }.take(5)
-                                if (recent.isNotEmpty()) Detail("Recent transitions")
-                                recent.forEach {
-                                    Detail(formatHumanTime(it.at, is24Hour = is24Hour) + " · " + it.description())
-                                }
+    var deleting by remember(selected) { mutableStateOf(false) }
+    if (deleting && p != null) ConfirmDeleteRoutine(p, { deleting = false }, back)
+    Column(modifier.navigationBarsPadding()) {
+        DetailBar(p?.spec?.name ?: "Routine", gutter, p?.let { formatCadence(it.spec) }, back,
+            destructive = buildList {
+                if (p != null) {
+                    if (p.spec.recurring && scratchEntries.isNotEmpty()) add("Clear working data" to { clearingScratch = true })
+                    if (p.spec.recurring && (!workspace.isEmpty || scratchEntries.isNotEmpty())) add("Reset workspace" to { resettingWorkspace = true })
+                    add("Delete routine" to { deleting = true })
+                }
+            })
+        LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, 8.dp, gutter, 24.dp)) {
+            if (p == null) {
+                if (list.loaded) item { Detail("Routine no longer available") }
+            } else {
+                val destination = p.chatDestination(knownChats)
+                val is24Hour = DateFormat.is24HourFormat(ctx)
+                item("definition:${p.id}") {
+                    HelmCard {
+                        Definition(
+                            p.spec,
+                            p.next.takeIf { p.active && it > 0 },
+                            state = p.state,
+                            destination = destination,
+                            openChat = openChat,
+                        )
+                        if (p.spec.phased) {
+                            Text(p.phaseStatus(System.currentTimeMillis(), is24Hour), style = MaterialTheme.typography.titleMedium)
+                            val recent = list.transitions.filter { it.job == p.id }.take(5)
+                            if (recent.isNotEmpty()) Detail("Recent transitions")
+                            recent.forEach {
+                                Detail(formatHumanTime(it.at, is24Hour = is24Hour) + " · " + it.description())
                             }
-                            if (triggers.isEmpty() && records.isEmpty()) {
-                                Detail("No runs yet")
-                            }
-                            if (p.spec.code == null && workspace.triage != null) {
-                                Detail("Automatic check · ${workspace.triage}")
-                            }
-                            p.reason?.let { Detail(friendlyRoutineReason(it)) }
-                            if (p.notification != null) Detail("${pluralize(p.matches, "match", "matches")} · ${p.suppressed} suppressed")
-                            if (p.failures >= 3 && p.reason == null) Detail("Paused after ${p.failures} failed runs.")
                         }
-                        Actions(p, records.any { it.result.kind == ResultKind.Running }, access, p.spec.chatId != null && destination == null)
-                    }
-                    routineWorkspaceItems(
-                        plan = p,
-                        workspace = workspace,
-                        scratchEntries = scratchEntries,
-                        workspaceOpen = workspaceOpen,
-                        onToggleWorkspace = { workspaceOpen = !workspaceOpen },
-                        scratchOpen = scratchOpen,
-                        onToggleScratch = { scratchOpen = !scratchOpen },
-                        onEditPlaybook = { editingPlaybook = true },
-                        onOpenFile = { path ->
-                            if (path == null) {
-                                creatingFile = true
-                                editingFilePath = null
-                            } else {
-                                creatingFile = false
-                                editingFilePath = path
-                            }
-                        },
-                        onSelectTriage = { pickingTriage = true },
-                        onPromoteSkill = {
-                            jobs.scope.launch {
-                                val files = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.workspaceFiles(p.id) }
-                                val body = buildPromotedSkillBody(p.spec.name, workspace.playbook, files)
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                    onPromoteSkill(p.spec.name, body)
-                                }
-                            }
-                        },
-                        onClearScratch = { clearingScratch = true },
-                        onResetWorkspace = { resettingWorkspace = true },
-                    )
-                    if (triggers.isNotEmpty()) {
-                        item("triggers-header") { SectionHeader("Results", triggers.size.toString(), topPad = 24.dp) }
-                        items(triggers, key = { "trigger:${it.id}" }) { t ->
-                            TriggerRow(t, showName = false) { navigate("$it/${p.id}") }
+                        if (triggers.isEmpty() && records.isEmpty()) {
+                            Detail("No runs yet")
                         }
-                    }
-                    if (records.isNotEmpty()) {
-                        item("runlog-toggle") {
-                            DisclosureRow(
-                                title = "Run log",
-                                expanded = runLogOpen,
-                                onToggle = { runLogOpen = !runLogOpen },
-                                modifier = Modifier.padding(top = 16.dp),
-                                summary = runLogSummary(records),
-                            )
+                        if (p.spec.code == null && workspace.triage != null) {
+                            Detail("Automatic check · ${workspace.triage}")
                         }
-                        if (runLogOpen) {
-                            items(records, key = { it.id }) { r ->
-                                val scheme = MaterialTheme.colorScheme
-                                val kindColor = when (r.result.kind) {
-                                    ResultKind.Failed -> scheme.error
-                                    ResultKind.Running -> scheme.primary
-                                    else -> scheme.onSurface
+                        p.reason?.let { Detail(friendlyRoutineReason(it)) }
+                        if (p.notification != null) Detail("${pluralize(p.matches, "match", "matches")} · ${p.suppressed} suppressed")
+                        if (p.failures >= 3 && p.reason == null) Detail("Paused after ${p.failures} failed runs.")
+                    }
+                    Actions(p, records.any { it.result.kind == ResultKind.Running }, access, p.spec.chatId != null && destination == null)
+                }
+                routineWorkspaceItems(
+                    plan = p,
+                    workspace = workspace,
+                    scratchEntries = scratchEntries,
+                    workspaceOpen = workspaceOpen,
+                    onToggleWorkspace = { workspaceOpen = !workspaceOpen },
+                    scratchOpen = scratchOpen,
+                    onToggleScratch = { scratchOpen = !scratchOpen },
+                    onEditPlaybook = { editingPlaybook = true },
+                    onOpenFile = { path ->
+                        if (path == null) {
+                            creatingFile = true
+                            editingFilePath = null
+                        } else {
+                            creatingFile = false
+                            editingFilePath = path
+                        }
+                    },
+                    onSelectTriage = { pickingTriage = true },
+                    onPromoteSkill = {
+                        jobs.scope.launch {
+                            val files = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.workspaceFiles(p.id) }
+                            val body = buildPromotedSkillBody(p.spec.name, workspace.playbook, files)
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                onPromoteSkill(p.spec.name, body)
+                            }
+                        }
+                    },
+                )
+                if (triggers.isNotEmpty()) {
+                    item("triggers-header") { SectionHeader("Results", triggers.size.toString(), topPad = 24.dp) }
+                    items(triggers, key = { "trigger:${it.id}" }) { t ->
+                        TriggerRow(t, showName = false) { navigate("$it/${p.id}") }
+                    }
+                }
+                if (records.isNotEmpty()) {
+                    item("runlog-toggle") {
+                        DisclosureRow(
+                            title = "Run log",
+                            expanded = runLogOpen,
+                            onToggle = { runLogOpen = !runLogOpen },
+                            modifier = Modifier.padding(top = 16.dp),
+                            summary = runLogSummary(records),
+                        )
+                    }
+                    if (runLogOpen) {
+                        items(records, key = { it.id }) { r ->
+                            val scheme = MaterialTheme.colorScheme
+                            val kindColor = when (r.result.kind) {
+                                ResultKind.Failed -> scheme.error
+                                ResultKind.Running -> scheme.primary
+                                else -> scheme.onSurface
+                            }
+                            Column(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Text(r.result.kind.name, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.titleSmall, color = kindColor)
+                                    Text(
+                                        formatDiagnosticTime(r.at, is24Hour = is24Hour),
+                                        Modifier.alignByBaseline(),
+                                        style = MaterialTheme.typography.labelSmall.tabular,
+                                        color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    )
                                 }
-                                Column(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        Text(r.result.kind.name, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.titleSmall, color = kindColor)
-                                        Text(
-                                            formatDiagnosticTime(r.at, is24Hour = is24Hour),
-                                            Modifier.alignByBaseline(),
-                                            style = MaterialTheme.typography.labelSmall.tabular,
-                                            color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
-                                        )
-                                    }
-                                    if (r.result.text.isNotBlank()) SelectionContainer { Text(r.result.text, style = MaterialTheme.typography.bodyMedium) }
-                                    distinctRecordChat(r.result.chat, destination)?.takeIf { knownChats == null || it in knownChats }?.let { id ->
-                                        InlineAction("Open chat") { openChat(id) }
-                                    }
+                                if (r.result.text.isNotBlank()) SelectionContainer { Text(r.result.text, style = MaterialTheme.typography.bodyMedium) }
+                                distinctRecordChat(r.result.chat, destination)?.takeIf { knownChats == null || it in knownChats }?.let { id ->
+                                    InlineAction("Open chat") { openChat(id) }
                                 }
                             }
                         }
@@ -772,38 +762,27 @@ internal fun Scheduled(
                 }
             }
         }
+    }
 }
 
 @Composable
-private fun RoutineMenu(plan: Plan, back: () -> Unit) {
+private fun ConfirmDeleteRoutine(plan: Plan, dismiss: () -> Unit, back: () -> Unit) {
     val jobs = LocalContext.current.jobs
-    var menu by remember(plan.id) { mutableStateOf(false) }
-    var deleting by remember(plan.id) { mutableStateOf(false) }
-    Box {
-        LayerIconButton(LayerIcons.More, "More routine options", onClick = { menu = true })
-        DropdownMenu(menu, { menu = false }) {
-            DropdownMenuItem(
-                text = { Text("Delete routine", color = MaterialTheme.colorScheme.error) },
-                onClick = { menu = false; deleting = true },
-            )
-        }
-    }
-    if (deleting)
-        AlertDialog(
-            onDismissRequest = { deleting = false },
-            title = { Text("Delete routine?") },
-            text = { Text("Stops this routine and removes its schedule. Chats and run history stay.") },
-            confirmButton = {
-                TextButton({
-                    deleting = false
-                    jobs.change { jobs.approve(Proposal("", "remove", plan)) }
-                    back()
-                }) {
-                    Text("Delete routine", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = { TextButton({ deleting = false }) { Text("Cancel") } },
-        )
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("Delete routine?") },
+        text = { Text("Stops this routine and removes its schedule. Chats and run history stay.") },
+        confirmButton = {
+            TextButton({
+                dismiss()
+                jobs.change { jobs.approve(Proposal("", "remove", plan)) }
+                back()
+            }) {
+                Text("Delete routine", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(dismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable
@@ -976,131 +955,120 @@ private fun TriggerDetail(
         }
     }
     BackHandler(onBack = back)
-    ScrollAwayScaffold(
-        state,
-        modifier.navigationBarsPadding(),
-        header = {
-            CutoutTopBar(
-                t?.name ?: "Result",
-                gutter,
-                height = 56.dp,
-                leadingIcon = LayerIcons.Back,
-                leadingDescription = "Back",
-                onLeadingClick = back)
-        }) { top ->
-            LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
-                if (t == null) {
-                    if (list.loaded) item { Detail("Result no longer available") }
-                    return@LazyColumn
-                }
-                val hasPlan = list.plans.any { it.id == t.job }
-                val extraRecordText = runRecord?.result?.text?.trim()
-                    ?.takeIf { it.isNotBlank() && it != fullSummary && it != t.summary }
-                item("summary") {
-                    HelmCard {
-                        StatusBadge(triggerStateLabel(t.state))
-                        t.phase?.let { Detail("Phase · $it") }
-                        if (fullSummary.isNotBlank()) {
-                            SelectionContainer { Text(fullSummary, style = MaterialTheme.typography.bodyLarge) }
-                        }
-                        if (extraRecordText != null) {
-                            SelectionContainer { Detail(extraRecordText) }
-                        }
-                        Detail(formatHumanTime(t.updated, is24Hour = is24Hour))
+    Column(modifier.navigationBarsPadding()) {
+        DetailBar(t?.name ?: "Result", gutter, t?.let { triggerStateLabel(it.state) }, back)
+        LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, 8.dp, gutter, 24.dp)) {
+            if (t == null) {
+                if (list.loaded) item { Detail("Result no longer available") }
+                return@LazyColumn
+            }
+            val hasPlan = list.plans.any { it.id == t.job }
+            val extraRecordText = runRecord?.result?.text?.trim()
+                ?.takeIf { it.isNotBlank() && it != fullSummary && it != t.summary }
+            item("summary") {
+                HelmCard {
+                    t.phase?.let { Detail("Phase · $it") }
+                    if (fullSummary.isNotBlank()) {
+                        SelectionContainer { Text(fullSummary, style = MaterialTheme.typography.bodyLarge) }
                     }
+                    if (extraRecordText != null) {
+                        SelectionContainer { Detail(extraRecordText) }
+                    }
+                    Detail(formatHumanTime(t.updated, is24Hour = is24Hour))
+                }
+                FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val pending = closing
+                    if (pending != null) {
+                        Column(Modifier.heightIn(min = 48.dp), verticalArrangement = Arrangement.Center) { Detail(pendingLabel) }
+                        if (t.state.attention)
+                            TextButton({
+                                pending.cancel()
+                                closing = null
+                            }) {
+                                Text("Undo")
+                            }
+                    } else {
+                        val canReply = list.plans.any { it.canContinue(t) }
+                        if (canReply && !composing) FilledTonalButton({ t.chat?.let(openChat) ?: run { composing = true } }) { Text("Reply in chat") }
+                        else if (!canReply) t.chat?.let { OutlinedButton({ openChat(it) }) { Text("Open chat") } }
+                        if (openRoutine != null && hasPlan) {
+                            OutlinedButton({ openRoutine(t.job) }) { Text("Open routine") }
+                        }
+                        if (!t.state.closed) {
+                            OutlinedButton({ close(t, TriggerState.Resolved) }) { Text("Resolve") }
+                            TextButton({ close(t, TriggerState.Dismissed) }) { Text("Dismiss") }
+                        }
+                    }
+                }
+                if (composing && closing == null && t.chat == null && t.state.attention) {
+                    OutlinedTextField(reply, { reply = it }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text("Your reply") })
                     FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val pending = closing
-                        if (pending != null) {
-                            Column(Modifier.heightIn(min = 48.dp), verticalArrangement = Arrangement.Center) { Detail(pendingLabel) }
-                            if (t.state.attention)
-                                TextButton({
-                                    pending.cancel()
-                                    closing = null
-                                }) {
-                                    Text("Undo")
-                                }
-                        } else {
-                            val canReply = list.plans.any { it.canContinue(t) }
-                            if (canReply && !composing) FilledTonalButton({ t.chat?.let(openChat) ?: run { composing = true } }) { Text("Reply in chat") }
-                            else if (!canReply) t.chat?.let { OutlinedButton({ openChat(it) }) { Text("Open chat") } }
-                            if (openRoutine != null && hasPlan) {
-                                OutlinedButton({ openRoutine(t.job) }) { Text("Open routine") }
-                            }
-                            if (!t.state.closed) {
-                                OutlinedButton({ close(t, TriggerState.Resolved) }) { Text("Resolve") }
-                                TextButton({ close(t, TriggerState.Dismissed) }) { Text("Dismiss") }
-                            }
+                        FilledTonalButton(
+                            { jobs.change { jobs.continueTrigger(t, Ask(newId(), reply, emptyList(), How.NEXT)) } },
+                            enabled = reply.isNotBlank(),
+                        ) {
+                            Text("Send")
                         }
-                    }
-                    if (composing && closing == null && t.chat == null && t.state.attention) {
-                        OutlinedTextField(reply, { reply = it }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text("Your reply") })
-                        FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(
-                                { jobs.change { jobs.continueTrigger(t, Ask(newId(), reply, emptyList(), How.NEXT)) } },
-                                enabled = reply.isNotBlank(),
-                            ) {
-                                Text("Send")
-                            }
-                            TextButton({ composing = false; reply = "" }) { Text("Cancel") }
-                        }
+                        TextButton({ composing = false; reply = "" }) { Text("Cancel") }
                     }
                 }
-                val showFindings = findings.size > 1 || findings.any { it.fields.isNotEmpty() }
-                if (showFindings) {
-                    item("findings-header") { SectionHeader("Findings", findings.size.toString(), topPad = 20.dp) }
-                    items(findings, key = { "finding:${it.seq}" }) { f ->
-                        Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Text(
-                                    f.headline.ifBlank { triggerEventLabel(f.kind) },
-                                    Modifier.weight(1f).alignByBaseline(),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                                Text(
-                                    formatHumanTime(f.at, is24Hour = is24Hour),
-                                    Modifier.alignByBaseline(),
-                                    style = MaterialTheme.typography.labelSmall.tabular,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                                )
-                            }
-                            f.fields.forEach { (label, value) ->
-                                SelectionContainer { Detail("$label · $value") }
-                            }
-                        }
-                    }
-                }
-                if (siblingResults.isNotEmpty()) {
-                    item("other-results-header") { SectionHeader("Recent results", siblingResults.size.toString(), topPad = 20.dp) }
-                    items(siblingResults, key = { "sibling:${it.id}" }) { other ->
-                        TriggerRow(other, showName = false) { openTrigger(other.id) }
-                    }
-                }
-                if (events.isNotEmpty()) {
-                    item("technical-toggle") {
-                        DisclosureRow(
-                            title = "Technical details",
-                            expanded = technicalOpen,
-                            onToggle = { technicalOpen = !technicalOpen },
-                            modifier = Modifier.padding(top = 16.dp),
-                            summary = pluralize(events.size, "event"),
-                        )
-                    }
-                }
-                if (technicalOpen) {
-                    items(events, key = { "event:${it.seq}" }) { e ->
-                        Column(Modifier.padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            }
+            val showFindings = findings.size > 1 || findings.any { it.fields.isNotEmpty() }
+            if (showFindings) {
+                item("findings-header") { SectionHeader("Findings", findings.size.toString(), topPad = 20.dp) }
+                items(findings, key = { "finding:${it.seq}" }) { f ->
+                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
-                                formatDiagnosticTime(e.at, is24Hour = is24Hour) + " · " + e.actor + " · " + triggerEventLabel(e.kind),
-                                style = MaterialTheme.typography.bodyMedium.tabular,
+                                f.headline.ifBlank { triggerEventLabel(f.kind) },
+                                Modifier.weight(1f).alignByBaseline(),
+                                style = MaterialTheme.typography.bodyMedium,
                             )
-                            e.data?.let { raw ->
-                                SelectionContainer {
-                                    Text(raw, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
+                            Text(
+                                formatHumanTime(f.at, is24Hour = is24Hour),
+                                Modifier.alignByBaseline(),
+                                style = MaterialTheme.typography.labelSmall.tabular,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            )
+                        }
+                        f.fields.forEach { (label, value) ->
+                            SelectionContainer { Detail("$label · $value") }
+                        }
+                    }
+                }
+            }
+            if (siblingResults.isNotEmpty()) {
+                item("other-results-header") { SectionHeader("Recent results", siblingResults.size.toString(), topPad = 20.dp) }
+                items(siblingResults, key = { "sibling:${it.id}" }) { other ->
+                    TriggerRow(other, showName = false) { openTrigger(other.id) }
+                }
+            }
+            if (events.isNotEmpty()) {
+                item("technical-toggle") {
+                    DisclosureRow(
+                        title = "Technical details",
+                        expanded = technicalOpen,
+                        onToggle = { technicalOpen = !technicalOpen },
+                        modifier = Modifier.padding(top = 16.dp),
+                        summary = pluralize(events.size, "event"),
+                    )
+                }
+            }
+            if (technicalOpen) {
+                items(events, key = { "event:${it.seq}" }) { e ->
+                    Column(Modifier.padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            formatDiagnosticTime(e.at, is24Hour = is24Hour) + " · " + e.actor + " · " + triggerEventLabel(e.kind),
+                            style = MaterialTheme.typography.bodyMedium.tabular,
+                        )
+                        e.data?.let { raw ->
+                            SelectionContainer {
+                                Text(raw, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
                 }
             }
         }
+    }
 }

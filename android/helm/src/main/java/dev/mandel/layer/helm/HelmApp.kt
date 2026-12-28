@@ -15,6 +15,13 @@ class HelmApp : Application() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // UI_HIDDEN and all background levels are above RUNNING_LOW.
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) DisplayPictures.clear()
+    }
+
     internal val jobs by lazy { JobAlarms(this) }
     val agent by lazy { Agent(this) }
 }

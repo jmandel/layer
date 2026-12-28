@@ -201,7 +201,22 @@ class MainActivity : HelmActivity() {
         }
     }
 
-    private fun applySystemBars(fullScreen: Boolean) {
+    private var lastAppliedFullScreen: Boolean? = null
+    private var immersiveOverlays = 0
+
+    internal fun enterImmersive(): () -> Unit {
+        immersiveOverlays++
+        applySystemBars(agent.fullScreen.value)
+        return {
+            immersiveOverlays--
+            applySystemBars(agent.fullScreen.value)
+        }
+    }
+
+    private fun applySystemBars(preference: Boolean) {
+        val fullScreen = preference || immersiveOverlays > 0
+        if (lastAppliedFullScreen == fullScreen) return
+        lastAppliedFullScreen = fullScreen
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (fullScreen) {
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

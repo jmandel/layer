@@ -5,7 +5,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,9 +12,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -30,7 +27,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,7 +34,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -47,15 +42,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.PillSearch
-import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.SectionTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal data class SkillLibrary(
-    val notes: List<String>, val skills: List<Skills.Skill>, val conflicts: List<SkillConflict>, val detail: SkillDetail? = null,
+    val notes: List<String>, val skills: List<Skills.Skill>, val conflicts: List<SkillConflict>,
 )
 
 private fun skillTitle(name: String) = name.replace('-', ' ').replaceFirstChar { it.uppercase() }
@@ -115,24 +108,36 @@ internal fun SkillDetailScreen(
     modifier: Modifier,
     prefillName: String = "",
     prefillBody: String = "",
+    copy: (String) -> Unit,
+    onSaved: (String) -> Unit,
     onBack: () -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val revision by agent.skills.revision.collectAsState()
     val scope = rememberCoroutineScope()
-    var selected by rememberSaveable(initial) { mutableStateOf(initial.ifEmpty { null }) }
-    var editing by rememberSaveable(initial) { mutableStateOf(initial.isEmpty()) }
-    var library by remember { mutableStateOf<SkillLibrary?>(null) }
+    val name = initial.takeIf { it.isNotEmpty() }
+    var editing by rememberSaveable { mutableStateOf(name == null) }
+    var detail by remember { mutableStateOf<SkillDetail?>(null) }
+    var names by remember { mutableStateOf<List<String>?>(null) }
+    var loaded by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
     var reload by remember { mutableStateOf(0) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    val name = selected
-    LaunchedEffect(name, revision, reload) {
+    LaunchedEffect(name, revision, reload, editing) {
+        loadFailed = false
         runCatching {
             withContext(Dispatchers.IO) {
-                SkillLibrary(emptyList(), agent.skills.all(), emptyList(), name?.let(agent.skills::detail))
+                name?.let(agent.skills::detail) to if (editing) agent.skills.all().map { it.name } else null
             }
-        }.onSuccess { library = it }.onFailure { error = it.message }
+        }.onSuccess {
+            detail = it.first
+            names = it.second
+            loaded = true
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            loadFailed = true
+        }
     }
     fun change(block: () -> String?) {
         if (busy) return
@@ -141,7 +146,11 @@ internal fun SkillDetailScreen(
             try {
                 runCatching { withContext(Dispatchers.IO) { block() } }
                     .onSuccess { next ->
-                        if (next == null) onBack() else { selected = next; editing = false; reload++ }
+                        when (next) {
+                            null -> onBack()
+                            name -> { editing = false; reload++ }
+                            else -> onSaved(next)
+                        }
                     }
                     .onFailure { error = it.message ?: "Couldn't save changes" }
             } finally { busy = false }
@@ -152,12 +161,24 @@ internal fun SkillDetailScreen(
             text = { Text(message) }, confirmButton = { TextButton({ error = null }) { Text("OK") } })
     }
     val pane = modifier.navigationBarsPadding().imePadding()
-    val data = library ?: return
-    val detail = data.detail?.takeIf { it.name == name }
+    val item = detail
+    BackHandler(onBack = onBack)
+    val loading = !loaded || (editing && names == null)
+    if (loading || (!editing && item == null) || (loadFailed && !editing)) {
+        Column(pane) {
+            DetailBar(name?.let(::skillTitle) ?: "New skill", gutter, when {
+                loadFailed -> "Couldn’t load skill"
+                loading -> "Loading…"
+                else -> "Skill unavailable"
+            }, onBack)
+            if (loadFailed) TextButton({ reload++ }) { Text("Retry") }
+        }
+        return
+    }
     if (editing) {
         SkillEditor(
-            detail,
-            data.skills.map { it.name },
+            name, item,
+            names.orEmpty(),
             gutter,
             pane,
             busy,
@@ -169,30 +190,27 @@ internal fun SkillDetailScreen(
         }
         return
     }
-    BackHandler { onBack() }
-    key(name) {
-        SkillReader(detail, gutter, pane, onBack, { editing = true }) { item ->
-            change {
-                if (item.source == SkillSource.CUSTOMIZED) {
-                    agent.resetSkill(item.name, item.revision)
-                    item.name
-                } else {
-                    agent.forgetSkill(item.name, item.revision)
-                    null
-                }
+    SkillReader(requireNotNull(item), gutter, pane, onBack, copy, { editing = true }) {
+        change {
+            if (item.source == SkillSource.CUSTOMIZED) {
+                agent.resetSkill(item.name, item.revision)
+                item.name
+            } else {
+                agent.forgetSkill(item.name, item.revision)
+                null
             }
         }
     }
 }
 
-@Composable
-private fun Badge(source: SkillSource) {
-    StatusBadge(when (source) {
-        SkillSource.BUILT_IN -> "Built in"
-        SkillSource.CUSTOMIZED -> "Customized"
-        SkillSource.LEARNED -> "Learned"
-    })
+private fun provenance(source: SkillSource) = when (source) {
+    SkillSource.BUILT_IN -> "Built in"
+    SkillSource.CUSTOMIZED -> "Customized"
+    SkillSource.LEARNED -> "Learned"
 }
+
+@Composable
+private fun Badge(source: SkillSource) = StatusBadge(provenance(source))
 
 @Composable
 private fun ConflictRow(conflict: SkillConflict, resolve: (Boolean) -> Unit) {
@@ -214,62 +232,50 @@ private fun ConflictRow(conflict: SkillConflict, resolve: (Boolean) -> Unit) {
 
 @Composable
 private fun SkillReader(
-    skill: SkillDetail?, gutter: Dp, modifier: Modifier, back: () -> Unit, edit: () -> Unit, remove: (SkillDetail) -> Unit,
+    skill: SkillDetail, gutter: Dp, modifier: Modifier, back: () -> Unit, copy: (String) -> Unit,
+    edit: () -> Unit, remove: () -> Unit,
 ) {
-    val state = rememberLazyListState()
-    var original by rememberSaveable { mutableStateOf(false) }
+    val custom = skill.source == SkillSource.CUSTOMIZED
+    var showOriginal by rememberSaveable(skill.revision) { mutableStateOf(false) }
+    val original = custom && showOriginal
+    val text = if (original) skill.original.orEmpty() else skill.text
+    val action = if (custom) "Reset to original" else "Delete skill"
     var confirm by rememberSaveable { mutableStateOf<String?>(null) }
-    ScrollAwayScaffold(state, modifier, header = {
-        CutoutTopBar(skill?.name?.let(::skillTitle) ?: "Skill", gutter, height = 56.dp, leadingIcon = LayerIcons.Back,
-            leadingDescription = "Back", onLeadingClick = back, trailing = {
-                if (skill != null && !original) TextButton(edit) { Text("Edit") }
-            })
-    }) { top ->
-        LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(gutter, top + 8.dp, gutter, 24.dp)) {
-            if (skill == null) {
-                item { Text("Skill unavailable") }
-                return@LazyColumn
-            }
-            val custom = skill.source == SkillSource.CUSTOMIZED
-            val action = if (custom) "Reset to original" else "Delete"
-            item {
-                Badge(if (original) SkillSource.BUILT_IN else skill.source)
-                if (skill.agentEditable) {
-                    Text(
-                        "Helm and routines can update this skill",
-                        Modifier.padding(top = 8.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (custom) InlineAction(if (original) "Show customized" else "Show original") { original = !original }
-                SelectionContainer {
-                    Text(if (original) skill.original.orEmpty() else skill.text, Modifier.padding(vertical = 16.dp),
-                        style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
-                }
-                if (skill.source != SkillSource.BUILT_IN) InlineAction(action, destructive = true) {
-                    confirm = skill.revision
-                }
-                if (confirm == skill.revision) AlertDialog(
-                    onDismissRequest = { confirm = null }, title = { Text("$action?") },
-                    text = { Text(if (custom) "Removes your changes on synced devices and restores the original skill."
-                        else "Removes ${skillTitle(skill.name)} from your synced devices.") },
-                    confirmButton = { TextButton({ confirm = null; remove(skill) }) { Text(action, color = MaterialTheme.colorScheme.error) } },
-                    dismissButton = { TextButton({ confirm = null }) { Text("Cancel") } },
-                )
-            }
+    val subtitle = provenance(if (original) SkillSource.BUILT_IN else skill.source) +
+        if (skill.agentEditable) " · Editable by Helm" else ""
+    Column(modifier) {
+        DetailBar(skillTitle(skill.name), gutter, subtitle, back,
+            actions = buildList {
+                add("Copy" to { copy(text) })
+                if (custom) add((if (original) "Show customized" else "Show original") to { showOriginal = !original })
+            },
+            destructive = if (skill.source == SkillSource.BUILT_IN) emptyList()
+                else listOf(action to { confirm = skill.revision }),
+        ) {
+            if (!original) TextButton(edit) { Text("Edit") }
+        }
+        SelectionContainer {
+            Text(text, Modifier.verticalScroll(rememberScrollState()).padding(gutter, 16.dp),
+                style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
         }
     }
+    if (confirm == skill.revision) AlertDialog(
+        onDismissRequest = { confirm = null }, title = { Text("$action?") },
+        text = { Text(if (custom) "Removes your changes on synced devices and restores the original skill."
+            else "Removes ${skillTitle(skill.name)} from your synced devices.") },
+        confirmButton = { TextButton({ confirm = null; remove() }) { Text(action, color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton({ confirm = null }) { Text("Cancel") } },
+    )
 }
 
 @Composable
 private fun SkillEditor(
-    item: SkillDetail?, names: List<String>, gutter: Dp, modifier: Modifier, busy: Boolean,
+    slug: String?, item: SkillDetail?, names: List<String>, gutter: Dp, modifier: Modifier, busy: Boolean,
     prefillName: String = "", prefillBody: String = "",
     back: () -> Unit, save: (String?, String, String, String?, Boolean) -> Unit,
 ) {
     // Freeze the base independently of sync updates, including across Activity recreation.
-    val base by rememberSaveable { mutableStateOf(item?.name) }
+    val base by rememberSaveable { mutableStateOf(slug) }
     val revision by rememberSaveable { mutableStateOf(item?.revision) }
     val original by rememberSaveable { mutableStateOf(item?.text?.removeSuffix("\n").orEmpty()) }
     val locked by rememberSaveable { mutableStateOf(item?.original != null) }
@@ -281,7 +287,7 @@ private fun SkillEditor(
     var allowAgent by rememberSaveable { mutableStateOf(initialEditable) }
     var discard by rememberSaveable { mutableStateOf(false) }
     val from = base.takeUnless { fork }
-    val stale = from != null && revision != item?.revision
+    val stale = from != null && (item == null || revision != item.revision)
     val canAgentUpdate = fork || toggleAllowed
     val dirty = body.text != original || name != base.orEmpty() || (canAgentUpdate && allowAgent != initialEditable)
     val problem = Skills.problem(name, body.text, from, names)
@@ -291,11 +297,12 @@ private fun SkillEditor(
         confirmButton = { TextButton(back) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton({ discard = false }) { Text("Keep editing") } })
     Column(modifier) {
-        CutoutTopBar(if (from == null) "New skill" else "Edit skill", gutter, height = 56.dp,
-            leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = ::leave, trailing = {
-                FilledTonalButton({ save(from, name, body.text, revision.takeUnless { fork }, canAgentUpdate && allowAgent) },
-                    enabled = dirty && problem == null && !busy && !stale) { Text("Save") }
-            })
+        DetailBar(if (from == null) "New skill" else "Edit skill", gutter, from?.let(::skillTitle), ::leave,
+            actions = if (from == null || busy) emptyList() else listOf("Save as new" to { fork = true; name = "" }),
+        ) {
+            FilledTonalButton({ save(from, name, body.text, revision.takeUnless { fork }, canAgentUpdate && allowAgent) },
+                enabled = dirty && problem == null && !busy && !stale) { Text("Save") }
+        }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = gutter, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (stale) Text("This skill changed. Go back to reload or save as new.", color = MaterialTheme.colorScheme.error)
@@ -311,7 +318,6 @@ private fun SkillEditor(
                     }
                     if (hint.isNotEmpty()) Text(hint)
                 })
-            if (from != null) InlineAction("Save as new") { fork = true; name = "" }
             if (problem != null && (dirty || from != null)) Text(problem, color = MaterialTheme.colorScheme.error)
             if (canAgentUpdate) {
                 Row(

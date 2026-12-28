@@ -3,10 +3,43 @@ package dev.mandel.layer.helm
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.util.LruCache
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+
+/** Only display copies belong here. Model inputs and exports keep their original pixels. */
+internal object DisplayPictures {
+    private val cache = object : LruCache<String, ImageBitmap>(32 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap) = value.asAndroidBitmap().allocationByteCount
+    }
+
+    fun clear() = cache.evictAll()
+
+    fun read(file: File, maxSide: Int): ImageBitmap? {
+        if (!file.isFile) return null
+        val key = "${file.path}:${file.lastModified()}:${file.length()}:$maxSide"
+        cache.get(key)?.let { return it }
+        val image = runCatching {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                val w = info.size.width
+                val h = info.size.height
+                val longest = maxOf(w, h)
+                if (longest > maxSide) {
+                    fun scaled(side: Int) = (side.toLong() * maxSide / longest).toInt().coerceAtLeast(1)
+                    decoder.setTargetSize(scaled(w), scaled(h))
+                }
+            }.asImageBitmap()
+        }.getOrNull() ?: return null
+        cache.put(key, image)
+        return image
+    }
+}
 
 enum class AgentKind { DIRECT, SWARM }
 
@@ -251,6 +284,7 @@ class Chats(ctx: Context) {
     fun sharpest(id: String) = wholeFile(id).takeIf { it.exists() } ?: pictureFile(id)
 
     fun pictureFile(id: String) = File(dir, "$id.webp")
+    internal fun picture(id: String, maxSide: Int) = DisplayPictures.read(pictureFile(id), maxSide)
     fun picture(id: String): Bitmap? = BitmapFactory.decodeFile(pictureFile(id).path)
 
     @Synchronized

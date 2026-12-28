@@ -1,9 +1,14 @@
 package dev.mandel.layer.helm
 
+internal sealed interface ArtifactFileSource : java.io.Serializable {
+    data class Stored(val fileId: String) : ArtifactFileSource
+    data class Linux(val relativePath: String) : ArtifactFileSource
+}
+
 internal sealed interface ArtifactTarget : java.io.Serializable {
-    data class Html(val chatId: String, val fileId: String) : ArtifactTarget
-    data class LinuxHtml(val chatId: String, val relativePath: String) : ArtifactTarget
-    data class Chart(val chatId: String, val entryId: String, val blockIndex: Int) : ArtifactTarget
+    val chatId: String
+    data class File(override val chatId: String, val source: ArtifactFileSource) : ArtifactTarget
+    data class Chart(override val chatId: String, val entryId: String, val blockIndex: Int) : ArtifactTarget
 }
 
 /** At most one companion can occupy the secondary lane. */

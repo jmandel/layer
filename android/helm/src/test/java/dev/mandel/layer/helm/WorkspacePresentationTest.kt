@@ -209,7 +209,7 @@ class WorkspacePresentationTest {
     }
 
     @Test fun artifactsUnwindAboveBoardScreenAndSideChat() {
-        val target = ArtifactTarget.Html("root", "id")
+        val target = ArtifactTarget.File("root", ArtifactFileSource.Stored("id"))
         for (base in listOf(root.openBoard(), root.openStage(), root.openSide("private"), root.closeCompanion())) {
             val shown = base.openArtifact(target)
             assertEquals(CompanionPane.Artifact(target), shown.resolveCompanion(true, true, true))
@@ -227,5 +227,19 @@ class WorkspacePresentationTest {
         assertEquals(CompanionPane.Artifact(chart), fromSide.resolveCompanion(true, true))
         assertEquals(root.openSide("s1"), fromSide.navigateBack(split = false, live = false))
         assertEquals(root.openSide("s1"), fromSide.closeCompanion())
+    }
+
+    @Test fun artifactRoutesSurviveSavedState() {
+        for (target in listOf(
+            ArtifactTarget.File("root", ArtifactFileSource.Linux("folder/a b.txt")),
+            ArtifactTarget.File("root", ArtifactFileSource.Stored("id")),
+            ArtifactTarget.Chart("root", "entry", 1),
+        )) {
+            val shown = root.openArtifact(target)
+            val bytes = java.io.ByteArrayOutputStream()
+            java.io.ObjectOutputStream(bytes).use { it.writeObject(shown) }
+            val restored = java.io.ObjectInputStream(bytes.toByteArray().inputStream()).use { it.readObject() }
+            assertEquals(shown, restored)
+        }
     }
 }

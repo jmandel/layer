@@ -449,6 +449,24 @@ thumb.
 
 ---
 
+## 14. Fixed action homes & consistent detail-screen chrome
+
+- [ ] Pin a cutout-aware top bar and divider on details, readers and editors.
+      Show Back, the title and a quiet subtitle from the first frame. Keep
+      Back available during loading, on errors and when an item is missing.
+      Section 13 applies to browsing lists and feeds.
+- [ ] Give the bar at most one primary action, such as Edit or Save. Put
+      secondary actions in the overflow menu. Group destructive actions
+      last, below a divider, in the error color, and confirm before removal.
+      Use vector icons and disclosure rows with at least 48 dp touch targets.
+- [ ] Key saved state by destination and entity. Clear it on close or delete.
+      Keep the editor’s starting revision and draft through background updates,
+      and warn about stale content before saving.
+- [ ] Open files and charts in a pane. Switch source, data and rendered
+      views in place. One Back returns to the same spot in the underlying
+      conversation or folder. Count unique results and attachments in the
+      header and read Linux directories only when the owner opens them.
+
 ## Red flags reviewers can grep for
 
 | Pattern | Usually means |
@@ -481,3 +499,7 @@ thumb.
 | Gating `BiometricPrompt` launch on `LayerProvider` IPC or `vault.load()` | multi-second blank unlock screen whenever Layer is busy or cold (§12) |
 | Indeterminate `LinearProgressIndicator()` / spinner or ignored `onDownloadProgress` callback on a file/model download | a fake forever-spinning bar that hides real byte progress or a stalled download (§8) |
 | Permanently pinned top header + search box + filter row (or an 80 dp bottom nav bar for 2 tabs) over a scrolling feed/list | mail-slot viewport instead of content-first scroll-away chrome (§13) |
+| Constant detail keys in `SaveableStateProvider` or revision-keyed editor drafts | state leaks across entities or edits disappear on refresh (§14) |
+| `ScrollAwayScaffold` on a reader or destructive `InlineAction` below a document | Back or removal actions move with the content (§14) |
+| File contents in `AlertDialog` or a separate Back step for source and data | the reader loses its place or needs extra navigation (§14) |
+| Directory scans or scratch reads in a chat header | opening a chat does unrelated work and can inflate the file badge (§14) |

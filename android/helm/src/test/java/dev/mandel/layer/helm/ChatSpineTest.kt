@@ -27,6 +27,7 @@ class ChatSpineTest {
         assertTrue(empty.buckets(400f).isEmpty())
         val one = index(entry(Kind.MESSAGE), entry(Kind.OWNER))
         assertEquals(1, one.turns.single().start)
+        assertEquals(0, one.entryAt(0))
         assertEquals(0, one.turnAt(0))
         assertEquals(0f, one.buckets(0f).single().y, 0f)
     }
@@ -155,10 +156,10 @@ class ChatSpineTest {
     @Test fun fullReturnsToNotchWhileFineCanSelectAdjacentTurn() {
         val drag = SpineDrag(history(401), 100, 400f, 200f)
         drag.move(225f, 0f, 100f)
-        drag.move(201f, 0f, 100f)
+        drag.move(200.7f, 0f, 100f)
         assertEquals(100, drag.turn)
-        drag.move(201f, 130f, 0f)
-        drag.move(183f, 130f, 0f)
+        drag.move(200.7f, 130f, 0f)
+        drag.move(182.7f, 130f, 0f)
         assertEquals(99, drag.turn)
     }
 
@@ -210,5 +211,102 @@ class ChatSpineTest {
         assertEquals(400, drag.turn)
         drag.move(374f, 60f, 0f)
         assertEquals(399, drag.turn)
+    }
+
+    @Test fun fullSpansBothDirectionsFromAnywhereWithRoom() {
+        val map = history(401)
+        for (origin in listOf(0, 1, 127, 399, 400)) {
+            for (grab in listOf(64, 216, 368)) {
+                val drag = SpineDrag(map, origin, 400f, grab.toFloat(), top = 16f)
+                for (y in 16..416) {
+                    val previous = drag.turn
+                    drag.move(y.toFloat(), 0f, 100f)
+                    if (y == 16) assertEquals(0, drag.turn) else assertTrue(drag.turn >= previous)
+                    if (y == grab) assertEquals(origin, drag.turn)
+                }
+                assertEquals(400, drag.turn)
+                for (y in 416 downTo 16) {
+                    val previous = drag.turn
+                    drag.move(y.toFloat(), 0f, 100f)
+                    assertTrue(drag.turn <= previous)
+                }
+                assertEquals(0, drag.turn)
+            }
+        }
+    }
+
+    @Test fun edgeNeedsAPushThenAdvancesInSixteenthsUntilTheEnd() {
+        val map = history(402)
+        for (direction in listOf(-1, 1)) {
+            val origin = if (direction < 0) 401 else 0
+            val grab = if (direction < 0) 12f else 420f
+            val drag = SpineDrag(map, origin, 400f, grab, top = 16f)
+            assertEquals(0, drag.edge(grab, 432f))
+            assertEquals(0, drag.edge(grab + direction, 432f))
+            assertEquals(0, drag.edge(grab - 6 * direction, 432f))
+            val y = grab + 6 * direction
+            drag.move(y, 0f, 100f)
+            assertEquals(direction, drag.edge(y, 432f))
+            val before = drag.turn
+            drag.advance(direction, y)
+            drag.move(y, 0f, 0f)
+            assertEquals(before + direction * 26, drag.turn)
+            repeat(16) { drag.advance(drag.edge(y, 432f), y) }
+            assertEquals(401 - origin, drag.turn)
+            assertEquals(0, drag.edge(y, 432f))
+        }
+    }
+
+    @Test fun compressedDetentsUseDpAndCannotBlockEndpoints() {
+        for (origin in listOf(0, 400)) {
+            val direction = if (origin == 0) 1 else -1
+            val magnet = origin + direction * 398
+            val drag = SpineDrag(history(401, magnet), origin, 400f, 216f, top = 16f)
+            drag.move(216f + direction * 193f, 0f, 100f)
+            assertTrue(drag.locked)
+            assertEquals(magnet, drag.turn)
+            drag.move(216f + direction * 200f, 0f, 100f)
+            assertEquals(400 - origin, drag.turn)
+            assertFalse(drag.locked)
+        }
+    }
+
+    @Test fun returningFromPrecisionRecomputesRoomWithoutJumping() {
+        val drag = SpineDrag(history(401), 400, 400f, 216f, top = 16f)
+        drag.move(216f, 130f, 0f)
+        drag.move(198f, 130f, 0f)
+        drag.move(116f, 0f, 0f)
+        drag.move(116f, 0f, 0f)
+        assertEquals(399, drag.turn)
+        drag.move(16f, 0f, 0f)
+        assertEquals(0, drag.turn)
+        drag.move(416f, 0f, 0f)
+        assertEquals(400, drag.turn)
+    }
+
+    @Test fun magnetsCannotPullAcrossGrabOrHoldAtAnchor() {
+        val drag = SpineDrag(history(401, 198), 200, 400f, 216f, top = 16f)
+        drag.move(217f, 0f, 100f)
+        assertEquals(201, drag.turn)
+        drag.move(214f, 0f, 100f)
+        assertTrue(drag.locked)
+        drag.move(216f, 0f, 100f)
+        assertFalse(drag.locked)
+        assertEquals(200, drag.turn)
+    }
+
+    @Test fun edgePushInsideRailFloorSurvivesMotionAndResetsOnShift() {
+        val drag = SpineDrag(history(401), 400, 400f, 40f, top = 16f)
+        drag.move(16f, 0f, 0f)
+        assertEquals(200, drag.turn)
+        assertEquals(-1, drag.edge(16f, 432f))
+        drag.advance(-1, 16f)
+        drag.move(16f, 0f, 0f)
+        assertEquals(175, drag.turn)
+        assertEquals(-1, drag.edge(16f, 432f))
+        drag.move(16f, 60f, 0f)
+        drag.move(16f, 0f, 0f)
+        assertEquals(175, drag.turn)
+        assertEquals(0, drag.edge(16f, 432f))
     }
 }

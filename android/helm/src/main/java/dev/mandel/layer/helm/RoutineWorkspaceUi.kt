@@ -41,7 +41,6 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.mandel.layer.design.LayerIcons
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,8 +58,6 @@ internal fun LazyListScope.routineWorkspaceItems(
     onOpenFile: (String?) -> Unit,
     onSelectTriage: () -> Unit,
     onPromoteSkill: () -> Unit,
-    onClearScratch: () -> Unit,
-    onResetWorkspace: () -> Unit,
 ) {
     if (!plan.spec.recurring) return
     item("workspace-toggle:${plan.id}") {
@@ -206,14 +203,6 @@ internal fun LazyListScope.routineWorkspaceItems(
                     }
                 }
             }
-            item("workspace-scratch-clear:${plan.id}") {
-                InlineAction("Clear working data", destructive = true, onClick = onClearScratch)
-            }
-        }
-    }
-    if (!workspace.isEmpty || scratchEntries.isNotEmpty()) {
-        item("workspace-reset:${plan.id}") {
-            InlineAction("Reset workspace", destructive = true, onClick = onResetWorkspace)
         }
     }
 }
@@ -271,16 +260,17 @@ internal fun RoutinePlaybookEditor(
 ) {
     val jobs = LocalContext.current.jobs
     val scope = rememberCoroutineScope()
-    val original by rememberSaveable(jobId, initial.revision) { mutableStateOf(initial.playbook) }
-    val baseRevision by rememberSaveable(jobId, initial.revision) { mutableStateOf(initial.revision) }
-    var body by rememberSaveable(jobId, initial.revision, stateSaver = TextFieldValue.Saver) {
+    val original by rememberSaveable(jobId) { mutableStateOf(initial.playbook) }
+    val baseRevision by rememberSaveable(jobId) { mutableStateOf(initial.revision) }
+    var body by rememberSaveable(jobId, stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(initial.playbook))
     }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var discard by remember { mutableStateOf(false) }
-    val bytes = body.text.trimEnd().toByteArray(Charsets.UTF_8).size
+    val bytes = remember(body.text) { utf8ByteLength(body.text, trimEnd = true) }
     val dirty = body.text != original
+    val stale = baseRevision != initial.revision
     val valid = bytes <= RoutineWorkspace.MAX_PLAYBOOK_BYTES && '\u0000' !in body.text
     fun leave() { if (!busy) { if (dirty) discard = true else onBack() } }
     BackHandler { leave() }
@@ -301,35 +291,29 @@ internal fun RoutinePlaybookEditor(
         )
     }
     Column(modifier.navigationBarsPadding().imePadding()) {
-        CutoutTopBar(
-            "Playbook",
-            gutter,
-            height = 56.dp,
-            leadingIcon = LayerIcons.Back,
-            leadingDescription = "Back",
-            onLeadingClick = ::leave,
-            trailing = {
-                FilledTonalButton(
-                    onClick = {
-                        busy = true
-                        scope.launch {
-                            runCatching {
-                                withContext(Dispatchers.IO) {
-                                    jobs.setWorkspacePlaybook(jobId, body.text, "Owner", expectedRevision = baseRevision)
-                                }
-                            }.onSuccess { onBack() }
-                                .onFailure { error = it.message ?: "Could not save playbook" }
-                            busy = false
-                        }
-                    },
-                    enabled = dirty && valid && !busy,
-                ) { Text("Save") }
-            },
-        )
+        DetailBar("Playbook", gutter, "Routine workspace", ::leave) {
+            FilledTonalButton(
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                jobs.setWorkspacePlaybook(jobId, body.text, "Owner", expectedRevision = baseRevision)
+                            }
+                        }.onSuccess { onBack() }
+                            .onFailure { error = it.message ?: "Could not save playbook" }
+                        busy = false
+                    }
+                },
+                enabled = dirty && valid && !busy && !stale,
+            ) { Text("Save") }
+        }
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = gutter, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (stale) Text("This workspace changed. Copy your edits before going back to reload.",
+                color = MaterialTheme.colorScheme.error)
             OutlinedTextField(
                 value = body,
                 onValueChange = { body = it },
@@ -358,6 +342,7 @@ internal fun RoutinePlaybookEditor(
 @Composable
 internal fun RoutineFileEditor(
     jobId: String,
+    filePath: String?,
     existing: RoutineFile?,
     activeTriage: String?,
     gutter: Dp,
@@ -366,18 +351,20 @@ internal fun RoutineFileEditor(
 ) {
     val jobs = LocalContext.current.jobs
     val scope = rememberCoroutineScope()
-    val creating = existing == null
-    var path by rememberSaveable(jobId, existing?.path) { mutableStateOf(existing?.path.orEmpty()) }
-    val original by rememberSaveable(jobId, existing?.path, existing?.revision) { mutableStateOf(existing?.body.orEmpty()) }
-    var body by rememberSaveable(jobId, existing?.path, existing?.revision, stateSaver = TextFieldValue.Saver) {
-        mutableStateOf(TextFieldValue(existing?.body.orEmpty()))
+    val creating = filePath == null
+    val baseRevision by rememberSaveable(jobId, filePath) { mutableStateOf(existing?.revision ?: 0) }
+    val stale = !creating && (existing == null || baseRevision != existing.revision)
+    var path by rememberSaveable(jobId, filePath) { mutableStateOf(filePath.orEmpty()) }
+    val original by rememberSaveable(jobId, filePath) { mutableStateOf(existing?.body.orEmpty()) }
+    var body by rememberSaveable(jobId, filePath, stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(original))
     }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var discard by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     val pathProblem = remember(path) { runCatching { RoutineWorkspace.normalizePath(path); null }.getOrElse { it.message } }
-    val bytes = body.text.toByteArray(Charsets.UTF_8).size
+    val bytes = remember(body.text) { utf8ByteLength(body.text) }
     val dirty = body.text != original || (creating && path.isNotBlank())
     val canSave = pathProblem == null && bytes <= RoutineWorkspace.MAX_FILE_BYTES && '\u0000' !in body.text && (creating || body.text != original)
     fun leave() { if (!busy) { if (dirty) discard = true else onBack() } }
@@ -390,7 +377,7 @@ internal fun RoutineFileEditor(
             dismissButton = { TextButton({ discard = false }) { Text("Keep editing") } },
         )
     }
-    if (deleting && existing != null) {
+    if (deleting && existing != null && !stale) {
         val disablesTriage = activeTriage == existing.path
         AlertDialog(
             onDismissRequest = { deleting = false },
@@ -425,41 +412,37 @@ internal fun RoutineFileEditor(
         )
     }
     Column(modifier.navigationBarsPadding().imePadding()) {
-        CutoutTopBar(
-            if (creating) "New file" else existing!!.path,
-            gutter,
-            height = 56.dp,
-            leadingIcon = LayerIcons.Back,
-            leadingDescription = "Back",
-            onLeadingClick = ::leave,
-            trailing = {
-                FilledTonalButton(
-                    onClick = {
-                        busy = true
-                        scope.launch {
-                            runCatching {
-                                withContext(Dispatchers.IO) {
-                                    jobs.writeWorkspaceFile(
-                                        jobId,
-                                        path,
-                                        body.text,
-                                        "Owner",
-                                        expectedRevision = existing?.revision,
-                                    )
-                                }
-                            }.onSuccess { onBack() }
-                                .onFailure { error = it.message ?: "Could not save file" }
-                            busy = false
-                        }
-                    },
-                    enabled = canSave && !busy,
-                ) { Text("Save") }
-            },
-        )
+        DetailBar(filePath ?: "New file", gutter, "Routine workspace", ::leave,
+            destructive = if (creating || busy || stale) emptyList() else listOf("Delete file" to { deleting = true }),
+        ) {
+            FilledTonalButton(
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                jobs.writeWorkspaceFile(
+                                    jobId,
+                                    path,
+                                    body.text,
+                                    "Owner",
+                                    expectedRevision = baseRevision,
+                                )
+                            }
+                        }.onSuccess { onBack() }
+                            .onFailure { error = it.message ?: "Could not save file" }
+                        busy = false
+                    }
+                },
+                enabled = canSave && !busy && !stale,
+            ) { Text("Save") }
+        }
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = gutter, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (stale) Text("This workspace changed. Copy your edits before going back to reload.",
+                color = MaterialTheme.colorScheme.error)
             if (creating) {
                 OutlinedTextField(
                     value = path,
@@ -492,9 +475,6 @@ internal fun RoutineFileEditor(
                     )
                 },
             )
-            if (!creating) {
-                InlineAction("Delete file", destructive = true) { deleting = true }
-            }
         }
     }
 }
@@ -515,3 +495,25 @@ internal fun buildPromotedSkillBody(routineName: String, playbook: String, files
             if (length + block.length <= Skills.MAX) append(block)
         }
     }.ifBlank { "Guide promoted from $routineName." }.take(Skills.MAX)
+
+/** Match the UTF-8 encoder's single '?' replacement for an unpaired surrogate. */
+internal fun utf8ByteLength(text: CharSequence, trimEnd: Boolean = false): Int {
+    var end = text.length
+    if (trimEnd) while (end > 0 && text[end - 1].isWhitespace()) end--
+    var bytes = 0
+    var i = 0
+    while (i < end) {
+        val c = text[i++]
+        bytes += when {
+            c.code < 0x80 -> 1
+            c.code < 0x800 -> 2
+            c.isHighSurrogate() && i < end && text[i].isLowSurrogate() -> {
+                i++
+                4
+            }
+            c.isSurrogate() -> 1
+            else -> 3
+        }
+    }
+    return bytes
+}

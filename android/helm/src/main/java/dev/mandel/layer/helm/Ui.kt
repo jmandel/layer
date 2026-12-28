@@ -111,7 +111,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -121,7 +120,6 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -248,6 +246,12 @@ internal fun HelmUi(
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val slots = rememberSaveableStateHolder()
+        fun selectSkill(next: String?) {
+            skillScreen?.let { slots.removeState("skill/${it.ifEmpty { "new" }}") }
+            skillScreen = next
+            skillPrefillName = ""
+            skillPrefillBody = ""
+        }
         val chat = chatId?.let { open[it] }
         // A notification can enter a worker directly, before its agent link is loaded.
         val rootId = chat?.agent?.rootId ?: workspace?.rootId
@@ -256,24 +260,26 @@ internal fun HelmUi(
         val group = summary ?: GroupSummary()
         val live = runs[chatId]?.screen != null
         var boardWasVisible by rememberSaveable(rootId) { mutableStateOf(false) }
+        // A review temporarily occupies the companion lane, preserving the underlying destination.
+        val reviewing = review != null && chat != null
         val pane = current?.resolveCompanion(group.active, live, boardWasVisible)
+            ?.takeIf { !reviewing || it is CompanionPane.Artifact }
         val lanes = when {
             current == null -> Lanes.Home
-            pane == null -> Lanes.Threads
+            pane == null && !reviewing -> Lanes.Threads
             else -> Lanes.Companion
         }
         val threads = rememberSplitPosition(Lanes.Threads)
         val companion = rememberSplitPosition(Lanes.Companion)
         val aside = rememberSplitPosition(Lanes.Companion)
         val wall = rememberSplitPosition(Lanes.Home)
-        val overlay = pane is CompanionPane.SideChat || pane is CompanionPane.Artifact
+        val overlay = reviewing || pane is CompanionPane.SideChat || pane is CompanionPane.Artifact
         val position = when (lanes) {
             Lanes.Threads -> threads
             Lanes.Companion -> if (overlay) aside else companion
             Lanes.Home -> wall
         }
-        val sideOpen = pane is CompanionPane.SideChat
-        val sideMounted = current?.sideOpen == true
+        val sideMounted = !reviewing && current?.sideOpen == true
         val layout = workspaceLayout(posture, lanes, position, overlay)
         val sideManager = if (sideMounted && chat != null) agent.sideChats(chat.id) else null
         val sideScope = key(chatId) { rememberCoroutineScope() }
@@ -298,7 +304,7 @@ internal fun HelmUi(
         val density = LocalDensity.current
         var primaryFocused by remember(chatId) { mutableStateOf(false) }
         val raised = !overlay && layout.tabletop && layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, primaryFocused)
-        val compact = if (split) null else current?.compactDestination(live)
+        val compact = if (split || reviewing) null else current?.compactDestination(live)
         val boardVisible = if (split) !raised && pane == CompanionPane.Board else compact == Foreground.Board
         val stageVisible = split && !raised && pane is CompanionPane.Screen
         val screen = runs[chatId]?.screen
@@ -312,7 +318,8 @@ internal fun HelmUi(
         fun closeCompanion(collapse: Boolean = false) {
             if (overlay) {
                 if (aside.target == 0f) aside.target = BALANCED
-                navigate(current?.closeCompanion())
+                if (reviewing && pane !is CompanionPane.Artifact) review = null
+                else navigate(current?.closeCompanion())
                 return
             }
             agent.handBack()
@@ -371,7 +378,7 @@ internal fun HelmUi(
         LaunchedEffect(opened, runs) {
             val run = runs.values.firstOrNull { it.screen != null && it.screen == opened } ?: return@LaunchedEffect
             Phone.openedByOwner.value = null
-            skillScreen = null
+            selectSkill(null)
             settingsOpen = false
             openScreen(run.chatId)
         }
@@ -390,38 +397,42 @@ internal fun HelmUi(
                         spineLeft, spineRight,
                         scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
                         back, { review = null; navigate(null) }, { toggleBoard() }, { onChat(it) },
-                        { review = it },
+                        { next ->
+                            focus.clearFocus()
+                            review = if (review == next) null else next
+                        },
                         { viewing = it }) {
                         if (!split) grown = Grown(chat.id, it)
                         openScreen(chat.id)
                     }
                 }
                 chatId != null -> Unread(chatId in lost, gutter, m, back)
-                skillScreen != null -> slots.SaveableStateProvider("skill-detail") {
-                    SkillDetailScreen(
-                        skillScreen!!,
-                        gutter,
-                        m,
-                        prefillName = skillPrefillName,
-                        prefillBody = skillPrefillBody,
-                    ) {
-                        skillScreen = null
-                        skillPrefillName = ""
-                        skillPrefillBody = ""
+                skillScreen != null -> {
+                    val slug = requireNotNull(skillScreen)
+                    slots.SaveableStateProvider("skill/${slug.ifEmpty { "new" }}") {
+                        // The valid slug "new" can share the creation route's saveable key.
+                        key(slug) {
+                            SkillDetailScreen(slug, gutter, m, skillPrefillName, skillPrefillBody,
+                                copy = host.copy, onSaved = ::selectSkill, onBack = { selectSkill(null) })
+                        }
                     }
                 }
-                !scheduled.isNullOrEmpty() -> slots.SaveableStateProvider("scheduled-detail") {
+                !scheduled.isNullOrEmpty() -> slots.SaveableStateProvider("scheduled/$scheduled") {
                     Scheduled(
                         scheduled, gutter, m,
                         navigate = { next ->
                             if (next.isNullOrEmpty()) {
+                                slots.removeState("scheduled/$scheduled")
                                 val backTo = returnToChat
                                 returnToChat = null
                                 onScheduled(null)
                                 if (backTo != null) navigate(backTo) else tab = HomeTab.ROUTINES
-                            } else onScheduled(next)
+                            } else {
+                                if (!next.startsWith("trigger/") || !next.endsWith("/$scheduled")) slots.removeState("scheduled/$scheduled")
+                                onScheduled(next)
+                            }
                         },
-                        openChat = { id -> returnToChat = null; onChat(id) },
+                        openChat = { id -> slots.removeState("scheduled/$scheduled"); returnToChat = null; onChat(id) },
                         onPromoteSkill = { name, body ->
                             skillPrefillName = name
                             skillPrefillBody = body
@@ -497,7 +508,7 @@ internal fun HelmUi(
                         }
                     }
                     Lanes.Home -> HomeStage(list, runs, { openScreen(it) }, { onChat(it) }, secondary)
-                    Lanes.Companion -> if (pane is CompanionPane.Screen && current != null) {
+                    Lanes.Companion -> if (pane is CompanionPane.Screen) {
                         val touch = onPaneTouch {
                             if (current.foreground != Foreground.Screen) navigate(current.copy(foreground = Foreground.Screen))
                         }
@@ -516,16 +527,22 @@ internal fun HelmUi(
                 }
             }
             val artifactCovered = viewing != null || pane is CompanionPane.Artifact
+            val reviewCompanion = split && pane !is CompanionPane.Artifact
+            val reviewBounds = when {
+                !split -> Modifier.fillMaxSize()
+                reviewCompanion -> requireNotNull(secondary)
+                else -> layout.primary.modifier()
+            }
             if (review == ChatReview.Workspace && chat != null) {
                 val jobList by jobs.list.collectAsState()
                 ChatWorkspaceOverlay(
-                    host = host,
                     agent = agent,
                     chat = chat,
                     plans = jobList.plans,
                     gutter = gutter,
                     covered = artifactCovered,
-                    modifier = if (split && pane is CompanionPane.Artifact) layout.primary.modifier() else Modifier.fillMaxSize(),
+                    asCompanion = reviewCompanion,
+                    modifier = reviewBounds,
                     onView = { viewing = it },
                     onOpenArtifact = { target -> focus.clearFocus(); navigate(latest?.openArtifact(target)) },
                     onOpenJob = { jobId -> returnToChat = current; navigate(null); onScheduled(jobId) },
@@ -533,9 +550,9 @@ internal fun HelmUi(
                 )
             }
             if (review == ChatReview.Details && chat != null) {
-                ChatDetailsSheet(host, agent, chat) { review = null }
+                ChatDetails(host, agent, chat, gutter, reviewBounds, reviewCompanion, artifactCovered) { review = null }
             }
-            if (sideMounted && current != null && sideManager != null && chat != null) {
+            if (sideMounted && sideManager != null && chat != null) {
                 SideChatDestination(host, drafts, slots, chat, runs[chat.id]?.routineModel, sideManager, current.sideId, secondary, focusSide,
                     covered = artifactCovered,
                     onSelect = { id, focusEditor ->
@@ -548,7 +565,8 @@ internal fun HelmUi(
             }
             if (pane is CompanionPane.Artifact) {
                 val asCompanion = split && secondary != null
-                ArtifactDestination(agent, host, pane.target, gutter, companion = asCompanion,
+                ArtifactDestination(agent, host, chat, pane.target, gutter,
+                    onView = { closeCompanion(); viewing = it },
                     modifier = if (asCompanion) requireNotNull(secondary) else Modifier.fillMaxSize(),
                     onClose = { closeCompanion() })
             }
@@ -577,7 +595,12 @@ private fun HomeStage(
     list: List<Head>?, runs: Map<String, Run>, openScreen: (String) -> Unit, onChat: (String) -> Unit, modifier: Modifier,
 ) {
     val agent = LocalContext.current.agent
-    Box(modifier.navigationBarsPadding().imePadding().padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+    val (measure, cutout) = rememberBarCutout()
+    val start = ((cutout as? CutoutLayout.Leading)?.insetDp ?: 0f).dp
+    val end = ((cutout as? CutoutLayout.Trailing)?.insetDp ?: 0f).dp
+    Box(modifier.then(measure).navigationBarsPadding().imePadding()
+        .padding(start = maxOf(16.dp, start + 4.dp), end = maxOf(16.dp, end + 4.dp), top = 8.dp, bottom = 8.dp),
+        contentAlignment = Alignment.Center) {
         val live = runs.values.filter { it.screen != null }.sortedBy { it.startedAt }
         if (live.isNotEmpty()) Wall(live, list.orEmpty(), null, openScreen)
         else Ideas(Modifier.widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
@@ -715,7 +738,7 @@ private fun Ideas(modifier: Modifier = Modifier, onPick: (String) -> Unit) = Col
 private fun rememberPicture(chat: Chat): ImageBitmap? {
     val agent = LocalContext.current.agent
     return produceState<ImageBitmap?>(null, chat.pictureAt) {
-        value = withContext(Dispatchers.IO) { agent.chats.picture("left-${chat.pictureAt}")?.asImageBitmap() }
+        value = withContext(Dispatchers.IO) { agent.chats.picture("left-${chat.pictureAt}", 960) }
     }.value
 }
 
@@ -850,13 +873,41 @@ private fun Home(
     Column(modifier.navigationBarsPadding().imePadding()) {
         ScrollAwayScaffold(state, Modifier.weight(1f), pinned = focused || query.isNotEmpty(), header = {
             Column(Modifier.fillMaxWidth()) {
-                TopCutoutSpacer()
+                val (measure, cutout) = rememberBarCutout()
+                val center = cutout as? CutoutLayout.Center
+                val cursor = remember { FocusRequester() }
+                var requesting by remember { mutableStateOf(false) }
                 Row(
-                    Modifier.fillMaxWidth().padding(start = gutter, end = gutter - 12.dp, top = 8.dp, bottom = 8.dp),
+                    measure.fillMaxWidth().heightIn(min = when (cutout) {
+                        is CutoutLayout.Center -> maxOf(56.dp, cutout.heightDp.dp)
+                        is CutoutLayout.Leading -> cutout.heightDp.dp
+                        is CutoutLayout.Trailing -> cutout.heightDp.dp
+                        CutoutLayout.None -> 0.dp
+                    }).padding(
+                        start = gutter + ((cutout as? CutoutLayout.Leading)?.insetDp ?: 0f).dp,
+                        end = gutter - 12.dp + ((cutout as? CutoutLayout.Trailing)?.insetDp ?: 0f).dp,
+                    ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    PillSearch(query, { query = it }, placeholder = tab.searchHint,
-                        modifier = Modifier.weight(1f).onFocusChanged { focused = it.hasFocus })
+                    if (center == null) {
+                        PillSearch(query, { query = it }, placeholder = tab.searchHint,
+                            modifier = Modifier.weight(1f)
+                                .padding(top = if (cutout == CutoutLayout.None) 8.dp else 0.dp, bottom = 8.dp)
+                                .onFocusChanged { focused = it.hasFocus })
+                    } else {
+                        Surface(
+                            onClick = { requesting = true },
+                            modifier = Modifier.width((center.leftWidthDp.dp - gutter - 4.dp).coerceAtLeast(0.dp)).heightIn(min = 48.dp),
+                            shape = PillShape, color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(painterResource(LayerIcons.Search), "Search", Modifier.size(20.dp))
+                                Text(query.ifEmpty { tab.searchHint }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                    }
                     if(tab==HomeTab.ROUTINES)Box{
                         var menu by remember{mutableStateOf(false)}
                         LayerIconButton(LayerIcons.More,"More routines options",onClick={menu=true})
@@ -871,6 +922,17 @@ private fun Home(
                         LayerIconButton(LayerIcons.Add, "New skill", onClick = { onOpenSkill("") })
                     }
                     LayerIconButton(LayerIcons.Settings, "Settings", onClick = onOpenSettings)
+                }
+                if (center != null && (requesting || focused || query.isNotEmpty())) {
+                    PillSearch(query, { query = it }, placeholder = tab.searchHint,
+                        modifier = Modifier.padding(horizontal = gutter, vertical = 4.dp)
+                            .focusRequester(cursor).onFocusChanged { focused = it.hasFocus })
+                    LaunchedEffect(requesting) {
+                        if (requesting) {
+                            cursor.requestFocus()
+                            requesting = false
+                        }
+                    }
                 }
                 SegPill(
                     options = HomeTab.entries,
@@ -1092,12 +1154,11 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
     val phoneUnavailable = connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY
     val state = rememberLazyListState()
     val fullScreen by agent.fullScreen.collectAsState()
-    ScrollAwayScaffold(state, modifier.navigationBarsPadding(), header = {
-        CutoutTopBar("Settings", gutter, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
-    }) { top ->
+    Column(modifier.navigationBarsPadding()) {
+        DetailBar("Settings", gutter, "Helm", onBack)
         LazyColumn(
             Modifier.fillMaxSize(), state,
-            contentPadding = PaddingValues(top = top, bottom = 24.dp),
+            contentPadding = PaddingValues(bottom = 24.dp),
         ) {
             item("sec-defaults") {
                 SectionTitle("Defaults for new chats", Modifier.padding(start = gutter, end = gutter, top = 12.dp, bottom = 4.dp))
@@ -1366,8 +1427,6 @@ private fun ChatPane(
     var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
     val path = chat.path
     val deliveries = remember(path) { deliveryRows(path) }
-    var preview by remember(chat.id) { mutableStateOf<Preview?>(null) }
-    preview?.let { FilePreview(host, it) { preview = null } }
     val compactions = remember(path) { CompactionSummary.Branch(path) }
     val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
     val trialPreviews by agent.trialPreviews.collectAsState()
@@ -1381,7 +1440,7 @@ private fun ChatPane(
     val context = LocalContext.current
     val openArtifact = LocalOpenArtifact.current
     fun openFile(file: Attached, gallery: Viewing? = null) {
-        openChatFile(context, agent, chat.id, file, onView, onOpenHtml = { id, html -> openArtifact(ArtifactTarget.Html(id, html.id)) }, onTextPreview = { preview = agent.preview(it) }, gallery = gallery)
+        openChatFile(chat.id, file, onView, openArtifact, gallery)
     }
     val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
     val focus = LocalFocusManager.current
@@ -1455,7 +1514,7 @@ private fun ChatPane(
             val room = waitingRoom(maxHeight)
             Column(Modifier.fillMaxSize()) {
                 SpineHeader(spine, spineIndex, is24Hour, gutter) {
-                    if (link == null) ChatHeader(chat, gutter, onBack, onLeaveChat, summary, onOpenBoard, jobs.plans, onOpenReview)
+                    if (link == null) ChatHeader(chat, gutter, onBack, onLeaveChat, summary, onOpenBoard, onOpenReview)
                     else CutoutTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
                         leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
                         trailing = { WorkerSideMenu(chat.id) })
@@ -1715,12 +1774,12 @@ private fun ChatPane(
 @Composable
 private fun ChatHeader(
     chat: Chat, gutter: Dp, onBack: () -> Unit, onLeaveChat: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit,
-    plans: List<Plan>, onOpenReview: (ChatReview) -> Unit,
+    onOpenReview: (ChatReview) -> Unit,
 ) {
     CutoutTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
         trailing = {
-            ChatReviewActions(chat, plans, onOpenReview, onLeaveChat, onOpenBoard.takeIf { summary.members.isNotEmpty() })
+            ChatReviewActions(chat, onOpenReview, onLeaveChat, onOpenBoard.takeIf { summary.members.isNotEmpty() })
         },
     )
 }
@@ -1918,7 +1977,9 @@ private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, on
             val spots = remember { mutableMapOf<String, Rect>() }
             fun about(i: Int) = "What Helm saw" + if (t.pictures.size > 1) ", ${i + 1} of ${t.pictures.size}" else ""
             t.pictures.forEachIndexed { i, id ->
-                LaunchedEffect(id) { withContext(Dispatchers.IO) { agent.chats.picture(id)?.asImageBitmap() }?.let { shown[id] = it } }
+                LaunchedEffect(id, open) {
+                    withContext(Dispatchers.IO) { agent.chats.picture(id, if (open) 960 else 320) }?.let { shown[id] = it }
+                }
                 shown[id]?.let { b ->
                     Image(
                         b, about(i),
@@ -2243,8 +2304,7 @@ fun Composer(
     }
     LaunchedEffect(Unit) { if (listenAtOnce) listen() }
     val cursor = remember { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(focus) { if (focus > 0) { cursor.requestFocus(); keyboard?.show() } }
+    LaunchedEffect(focus) { if (focus > 0) cursor.requestFocus() }
     // What's put in from elsewhere leaves the cursor after it.
     var typed by rememberSaveable(chat, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(draft.text, TextRange(draft.text.length))) }
     val value = if (typed.text == draft.text) typed else TextFieldValue(draft.text, TextRange(draft.text.length)).also { typed = it }
@@ -2476,7 +2536,7 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, open
     val spots = remember { mutableMapOf<String, Rect>() }
     fun gallery(selected: Attached): Viewing? {
         if (selected.pictures == 0) return null
-        val shots = files.filter { it.pictures > 0 && agent.chats.attachment(it.id).exists() }.flatMap { file ->
+        val shots = files.filter { it.pictures > 0 }.flatMap { file ->
             val at = { spots[file.id] ?: Rect.Zero }
             val original = agent.chats.attachment(file.id)
             if (file.pages == 0) listOf(file to Shot(file.displayTitle, original, preview = shown[file.id], at = at))
@@ -2488,7 +2548,7 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, open
     LazyRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, align)) {
         items(files, key = { it.id }) { a ->
             LaunchedEffect(a.id) {
-                if (a.pictures > 0) withContext(Dispatchers.IO) { agent.chats.picture(a.picture(0))?.asImageBitmap() }?.let { shown[a.id] = it }
+                if (a.pictures > 0) withContext(Dispatchers.IO) { agent.chats.picture(a.picture(0), 256) }?.let { shown[a.id] = it }
             }
             val picture = shown[a.id]
             Box {
@@ -2514,19 +2574,6 @@ private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, open
     }
 }
 
-private fun decodeInlinePreview(file: java.io.File, maxSide: Int = 1280): ImageBitmap? = runCatching {
-    if (!file.isFile) return null
-    android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(file)) { decoder, info, _ ->
-        val w = info.size.width
-        val h = info.size.height
-        val longest = maxOf(w, h)
-        if (longest > maxSide && longest > 0) {
-            val scale = maxSide.toFloat() / longest
-            decoder.setTargetSize((w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1))
-        }
-    }.asImageBitmap()
-}.getOrNull()
-
 @Composable
 private fun DeliverableCards(files: List<Attached>, open: (Attached, Viewing?) -> Unit) {
     val context = LocalContext.current
@@ -2538,7 +2585,7 @@ private fun DeliverableCards(files: List<Attached>, open: (Attached, Viewing?) -
     fun mimeOf(file: Attached): String = mimes[file.id] ?: file.mime
 
     fun imageGallery(selected: Attached): Viewing? {
-        val images = files.filter { isRasterImageMime(mimeOf(it)) && chats.attachment(it.id).isFile }
+        val images = files.filter { isRasterImageMime(mimeOf(it)) }
         val index = images.indexOfFirst { it.id == selected.id }
         if (index < 0) return null
         val shots = images.map { f ->
@@ -2554,7 +2601,7 @@ private fun DeliverableCards(files: List<Attached>, open: (Attached, Viewing?) -
                 val resolved = withContext(Dispatchers.IO) { resolvedMime(file, disk) }
                 mimes[file.id] = resolved
                 if (isRasterImageMime(resolved) && file.id !in previews) {
-                    withContext(Dispatchers.IO) { decodeInlinePreview(disk) }?.let { previews[file.id] = it }
+                    withContext(Dispatchers.IO) { DisplayPictures.read(disk, 960) }?.let { previews[file.id] = it }
                 }
             }
             val mime = mimeOf(file)
@@ -2610,7 +2657,7 @@ private fun DeliverableCards(files: List<Attached>, open: (Attached, Viewing?) -
                             DropdownMenu(menu, { menu = false }) {
                                 DropdownMenuItem({ Text("Open with…") }, { menu = false; openExternalFile(context, chats, file) })
                                 DropdownMenuItem({ Text("Share") }, { menu = false; shareFile(context, chats, file) })
-                                DropdownMenuItem({ Text("Save to Downloads") }, { menu = false; saveToDownloads(context, chats, file) })
+                                DropdownMenuItem({ Text("Save to Downloads") }, { menu = false; saveToDownloads(context, chats, file, mime) })
                             }
                         }
                     }

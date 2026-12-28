@@ -308,50 +308,22 @@ class Agent(private val app: Context) {
     }
 
     fun deleteScratchKey(chatId: String, key: String) = workingData { deleteChatKey(chatId, key) }
-    suspend fun chatLinuxFiles(chatId: String): List<ChatLinuxFile> = linux.chatFiles(chatId)
-    suspend fun readChatLinuxFile(chatId: String, path: String): String {
-        check(linux.ready && linux.used(chatId))
-        return linux.observe(chatId, path, stat = false, tail = null, preview = true) as String
-    }
 
     /** Copies a Linux workspace file into cacheDir/handoff so Viewer, ArtifactViewer, or FileProvider can open it safely. */
-    suspend fun materializeLinuxFile(chatId: String, relativePath: String, expectedSize: Long = -1L, expectedMtimeMs: Long = -1L): File =
+    suspend fun materializeLinuxFile(chatId: String, relativePath: String): File =
         withContext(Dispatchers.IO) {
             check(linux.ready && linux.used(chatId)) { "Linux isn't ready" }
-            val clean = relativePath.trim().removePrefix("/")
-            require(clean.isNotEmpty() && !clean.split('/').any { it == ".." }) { "Invalid Linux path" }
             val key = java.security.MessageDigest.getInstance("SHA-256")
-                .digest("$chatId\u0000$clean".toByteArray()).take(10).joinToString("") { "%02x".format(it) }
+                .digest("$chatId\u0000$relativePath".toByteArray()).take(10).joinToString("") { "%02x".format(it) }
             val root = File(app.cacheDir, "handoff")
             val now = System.currentTimeMillis()
             root.listFiles()?.filter { it.lastModified() < now - 86_400_000L }?.forEach { it.deleteRecursively() }
             val dir = File(root, "lx-$key").apply { mkdirs() }
-            val target = File(dir, safeFileName(clean))
-            val stamp = File(dir, ".meta")
-            val wantMeta = "$expectedSize:$expectedMtimeMs"
-            if (expectedSize >= 0 && expectedMtimeMs >= 0 && target.isFile && target.length() == expectedSize &&
-                stamp.isFile && runCatching { stamp.readText() == wantMeta }.getOrDefault(false)) {
-                dir.setLastModified(now)
-                return@withContext target
-            }
+            val target = File(dir, safeFileName(relativePath))
             val tmp = File.createTempFile("lxf", ".tmp", dir)
             try {
-                ParcelFileDescriptor.AutoCloseInputStream(linux.get(chatId, clean)).use { input ->
-                    tmp.outputStream().use { out ->
-                        val buf = ByteArray(64 * 1024)
-                        var total = 0L
-                        val max = 64L * 1024 * 1024
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            total += n
-                            require(total <= max) { "File exceeds 64 MB" }
-                            out.write(buf, 0, n)
-                        }
-                    }
-                }
+                linux.copyBrowserFile(chatId, relativePath, tmp)
                 check(tmp.renameTo(target)) { "Could not stage file" }
-                if (expectedSize >= 0 && expectedMtimeMs >= 0) runCatching { stamp.writeText(wantMeta) }
                 dir.setLastModified(now)
                 target
             } finally {
@@ -2811,8 +2783,8 @@ class Agent(private val app: Context) {
         val limit = if (path == null) 10L shl 20 else 64L shl 20
         fun destination(key: String) = if (trial == null) chats.attachment(key) else File(app.cacheDir, "trial-att-$key")
         fun save(write: (java.io.OutputStream) -> Unit) = if (trial == null)
-            Attached.deliver(chats, name, mime, title, maxBytes = limit, sourceName = sourceName, write = write)
-        else Attached.deliverTo(::destination, name, mime, title, FilePurpose.DELIVERABLE, "", limit, sourceName, write)
+            Attached.deliver(chats, name, mime, title, ref = path.orEmpty(), maxBytes = limit, sourceName = sourceName, write = write)
+        else Attached.deliverTo(::destination, name, mime, title, FilePurpose.DELIVERABLE, path.orEmpty(), limit, sourceName, write)
 
         val file = if (path == null) {
             require(a.has("html") xor a.has("text")) { "Supply text or html" }

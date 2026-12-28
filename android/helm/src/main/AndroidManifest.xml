@@ -25,6 +25,7 @@
 
     <uses-permission android:name="dev.mandel.layer.ACCESS" />
     <application
+        android:enableOnBackInvokedCallback="true"
         android:name=".HelmApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

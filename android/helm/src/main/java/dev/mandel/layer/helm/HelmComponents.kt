@@ -1,5 +1,12 @@
 package dev.mandel.layer.helm
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import dev.mandel.layer.design.LayerIconButton
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -108,5 +115,45 @@ internal fun DisclosureRow(
             modifier = Modifier.size(18.dp).rotate(if (expanded) 90f else -90f),
             tint = scheme.onSurfaceVariant,
         )
+    }
+}
+
+internal typealias MenuAction = Pair<String, () -> Unit>
+
+@Composable
+internal fun DetailBar(
+    title: String, gutter: Dp, subtitle: String?, back: () -> Unit,
+    actions: List<MenuAction> = emptyList(),
+    destructive: List<MenuAction> = emptyList(),
+    asCompanion: Boolean = false,
+    primary: (@Composable () -> Unit)? = null,
+) {
+    CutoutTopBar(title, gutter, subtitle, leadingIcon = if (asCompanion) null else LayerIcons.Back,
+        leadingDescription = "Back", onLeadingClick = if (asCompanion) null else back, trailing = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                primary?.invoke()
+                ActionMenu(actions, destructive)
+                if (asCompanion) LayerIconButton(LayerIcons.Close, "Close", back)
+            }
+        })
+    HorizontalDivider()
+}
+
+@Composable
+internal fun ActionMenu(actions: List<MenuAction>, destructive: List<MenuAction> = emptyList()) {
+    if (actions.isEmpty() && destructive.isEmpty()) return
+    val menu = remember { mutableStateOf(false) }
+    Box {
+        LayerIconButton(LayerIcons.More, "More options", { menu.value = true })
+        DropdownMenu(menu.value, { menu.value = false }) {
+            actions.forEach { (label, action) ->
+                DropdownMenuItem({ Text(label) }, { menu.value = false; action() })
+            }
+            if (destructive.isNotEmpty()) HorizontalDivider()
+            destructive.forEach { (label, action) ->
+                DropdownMenuItem({ Text(label, color = MaterialTheme.colorScheme.error) },
+                    { menu.value = false; action() })
+            }
+        }
     }
 }

@@ -290,11 +290,15 @@ private fun RichText(text: String, colors: MarkdownColors, style: TextStyle, mod
 
 @Composable
 fun Markdown(text: String, onCopy: (String) -> Unit, modifier: Modifier = Modifier, bubble: Boolean = false) {
+    Markdown(remember(text) { parseMarkdown(text) }, onCopy, modifier, bubble)
+}
+
+@Composable
+internal fun Markdown(blocks: List<Block>, onCopy: (String) -> Unit, modifier: Modifier = Modifier, bubble: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
     val paper = if (bubble) scheme.secondaryContainer else scheme.surface
     val colors = remember(paper, bubble) { markdownColors(paper, bubble) }
     val type = MaterialTheme.typography
-    val blocks = remember(text) { parseMarkdown(text) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         for ((blockIndex, b) in blocks.withIndex()) when (b) {
             is Block.Heading -> RichText(b.text, colors, if (b.level <= 2) type.titleMedium else type.titleSmall, Modifier.padding(top = 4.dp))
@@ -305,7 +309,7 @@ fun Markdown(text: String, onCopy: (String) -> Unit, modifier: Modifier = Modifi
             }
             is Block.Code -> if (isVegaLiteLanguage(b.language) && LocalChartHost.current != null) {
                 androidx.compose.foundation.text.selection.DisableSelection {
-                    VegaChartCard(b.text, blockIndex, closed = b.closed, onCopy = onCopy)
+                    VegaChartCard(b.text, blockIndex, closed = b.closed)
                 }
             } else CodeBox(b.text, colors = colors) {
                 CodeHeader(b.language, colors) { onCopy(b.text) }

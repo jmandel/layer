@@ -6,6 +6,11 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -21,12 +26,9 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import dev.mandel.layer.design.LayerIconButton
-import dev.mandel.layer.design.LayerIcons
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
@@ -58,105 +60,199 @@ private fun chartStyle(width: Float): ChartStyle {
 }
 
 @Composable
-private fun TextPreview(title: String, text: String, copy: (String) -> Unit, dismiss: () -> Unit) {
-    AlertDialog(onDismissRequest = dismiss, title = { Text(title) }, text = {
-        SelectionContainer {
-            Text(text, Modifier.verticalScroll(rememberScrollState()), fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.bodySmall)
-        }
-    }, confirmButton = { TextButton({ copy(text) }) { Text("Copy") } },
-        dismissButton = { TextButton(dismiss) { Text("Close") } })
-}
-
-@Composable
-private fun ArtifactBar(
-    title: String,
-    subtitle: String,
-    gutter: Dp,
-    companion: Boolean,
-    close: () -> Unit,
-    actions: List<Pair<String, () -> Unit>> = emptyList(),
-) {
-    var menu by remember { mutableStateOf(false) }
-    CutoutTopBar(
-        title = title,
-        gutter = gutter,
-        subtitle = subtitle,
-        leadingIcon = if (companion) null else LayerIcons.Back,
-        leadingDescription = "Back",
-        onLeadingClick = if (companion) null else close,
-        trailing = if (!companion && actions.isEmpty()) null else {
-            {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (actions.isNotEmpty()) Box {
-                        LayerIconButton(LayerIcons.More, "More options", { menu = true })
-                        DropdownMenu(menu, { menu = false }) {
-                            actions.forEach { (label, action) ->
-                                DropdownMenuItem({ Text(label) }, { menu = false; action() })
+internal fun ArtifactDestination(
+    agent: Agent, host: Host, chat: Chat?, target: ArtifactTarget, gutter: Dp,
+    modifier: Modifier, onView: (Viewing) -> Unit, onClose: () -> Unit,
+) = key(target) {
+    BackHandler(onBack = onClose)
+    Surface(modifier) {
+        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+            val branch = chat?.takeIf { it.id == target.chatId }
+            when (target) {
+                is ArtifactTarget.File -> FileDestination(agent, host, branch, target, gutter, onView, onClose)
+                is ArtifactTarget.Chart -> {
+                    val entry = branch?.path?.find { it.id == target.entryId && it.kind == Entry.Kind.SAY }
+                    val block by produceState<Result<Block.Code>?>(null, entry) {
+                        value = withContext(Dispatchers.Default) {
+                            runCatching {
+                                val code = parseMarkdown(requireNotNull(entry).text)[target.blockIndex] as Block.Code
+                                require(code.closed && isVegaLiteLanguage(code.language))
+                                code
                             }
                         }
                     }
-                    if (companion) LayerIconButton(LayerIcons.Close, "Close", close)
+                    val code = block?.getOrNull()
+                    if (branch != null && entry != null && code != null)
+                        ExpandedChart(agent, host, branch, entry, code.text, gutter, onClose)
+                    else DetailBar("Chart", gutter, if (branch == null || block == null) "Loading…" else "Chart unavailable", onClose)
                 }
             }
-        },
-    )
-    HorizontalDivider()
+        }
+    }
 }
 
 @Composable
-internal fun ArtifactDestination(
-    agent: Agent, host: Host, target: ArtifactTarget, gutter: Dp, companion: Boolean,
-    modifier: Modifier, onClose: () -> Unit,
-) = key(target) {
-    BackHandler(onBack = onClose)
-    var loading by remember { mutableStateOf(true) }
-    val chat by produceState<Chat?>(null, target) {
-        value = withContext(Dispatchers.IO) {
-            agent.chat(when (target) {
-                is ArtifactTarget.Html -> target.chatId
-                is ArtifactTarget.LinuxHtml -> target.chatId
-                is ArtifactTarget.Chart -> target.chatId
-            })
-        }
-        loading = false
+private fun FileDestination(
+    agent: Agent, host: Host, chat: Chat?, target: ArtifactTarget.File, gutter: Dp,
+    onView: (Viewing) -> Unit, close: () -> Unit,
+) {
+    val source = target.source
+    val stored = remember(chat?.path, source) {
+        if (source is ArtifactFileSource.Stored) chat?.path?.let { it.visibleFile(it.lastIndex, source.fileId) } else null
     }
-    Surface(modifier) {
-        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else when (target) {
-                is ArtifactTarget.Html -> {
-                    val file = chat?.path?.flatMap { it.files }?.find {
-                        it.id == target.fileId && it.purpose != FilePurpose.CHART_DATA &&
-                            runCatching { artifactOrigin(it.id) }.isSuccess &&
-                            (it.isHtml || resolvedMime(it, agent.chats.attachment(it.id)) == "text/html")
+    val name = when (source) {
+        is ArtifactFileSource.Stored -> stored?.name ?: source.fileId
+        is ArtifactFileSource.Linux -> source.relativePath.substringAfterLast('/')
+    }
+    val result by produceState<Result<ArtifactContent>?>(null, chat?.id, stored) {
+        if (chat == null) return@produceState
+        value = runCatching {
+            withContext(Dispatchers.IO) {
+                when (source) {
+                    is ArtifactFileSource.Stored -> {
+                        val file = requireNotNull(stored)
+                        artifactOrigin(file.id)
+                        readArtifact(agent.chats.attachment(file.id), file)
                     }
-                    if (file != null) key(file.id) { HtmlArtifactWebView(agent, host, file, gutter, companion, onClose) }
-                    else ArtifactBar("HTML", "File unavailable", gutter, companion, onClose)
+                    is ArtifactFileSource.Linux -> {
+                        val disk = agent.materializeLinuxFile(chat.id, source.relativePath)
+                        val id = requireNotNull(disk.parentFile).name
+                        readArtifact(disk, Attached(id, name, inferMime(name), disk.length()))
+                    }
                 }
-                is ArtifactTarget.LinuxHtml -> {
-                    val staged by produceState<Result<java.io.File>?>(null, target) {
-                        value = runCatching { agent.materializeLinuxFile(target.chatId, target.relativePath) }
-                    }
-                    val disk = staged?.getOrNull()
-                    val name = target.relativePath.substringAfterLast('/')
-                    when {
-                        staged == null -> {
-                            ArtifactBar(name, "Loading from Linux…", gutter, companion, onClose)
-                            LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        }
+    }
+    val content = result?.getOrNull()
+    val file = content?.file
+    if (file == null || (source is ArtifactFileSource.Stored && stored == null)) {
+        DetailBar(name, gutter, if (result == null) "Loading…" else "File unavailable", close)
+        return
+    }
+    if (content.pages > 0 || isRasterImageMime(file.mime)) {
+        DetailBar(name, gutter, "Opening…", close)
+        LaunchedEffect(content) {
+            val shots = if (content.pages == 0) listOf(Shot(name, content.disk) { Rect.Zero })
+                else List(content.pages) { i -> Shot("$name, page ${i + 1}", content.disk, i) { Rect.Zero } }
+            onView(Viewing(shots, 0))
+        }
+        return
+    }
+    FileReader(agent, host, target, content, gutter, close)
+}
+
+private fun copyText(context: android.content.Context, host: Host, text: String) {
+    runCatching { host.copy(text) }.onFailure {
+        Toast.makeText(context, "Couldn’t copy text. Try selecting a smaller section.", Toast.LENGTH_SHORT).show()
+    }
+}
+
+@Composable
+private fun FileReader(
+    agent: Agent, host: Host, target: ArtifactTarget.File, content: ArtifactContent, gutter: Dp, close: () -> Unit,
+) {
+    val context = LocalContext.current
+    val file = content.file
+    val format = content.format
+    val plain = format == FileFormat.Plain
+    var raw by rememberSaveable { mutableStateOf(false) }
+    var wrap by rememberSaveable { mutableStateOf(plain) }
+    var reload by remember { mutableIntStateOf(0) }
+    val source = target.source
+    fun handoff(action: String) {
+        if (source is ArtifactFileSource.Stored) {
+            if (action == Intent.ACTION_SEND) shareFile(context, agent.chats, file)
+            else openExternalFile(context, agent.chats, file)
+        } else if (!openStagedFile(context, content.disk, file.name, file.mime, action)) {
+            Toast.makeText(context, "Couldn’t open file", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val open = { handoff(Intent.ACTION_VIEW) }
+    val share = { handoff(Intent.ACTION_SEND) }
+    val save = {
+        saveToDownloads(context, ensureExtension(file.name, file.mime), file.mime) { out ->
+            content.disk.inputStream().use { it.copyTo(out) }
+        }
+    }
+    val formatted = when (format) {
+        FileFormat.Html -> "View rendered"
+        FileFormat.Markdown -> "View formatted"
+        FileFormat.Table -> "View table"
+        else -> null
+    }
+    val largeTable = format == FileFormat.Table && content.table.isEmpty() && !content.text.isNullOrEmpty()
+    val lines = raw || plain || largeTable || format == FileFormat.Code
+    val subtitle = when {
+        raw -> if (format == FileFormat.Table) "Raw text" else "Source"
+        format == FileFormat.Html -> "Interactive HTML · Offline"
+        else -> "${fileBadge(file)} · ${Attached.sizeText(file.size)}"
+    }
+    DetailBar(file.name, gutter, subtitle, close, actions = buildList {
+        if (formatted != null && !largeTable) {
+            val label = if (raw) formatted else if (format == FileFormat.Table) "View raw text" else "View source"
+            add(label to { raw = !raw })
+        }
+        if (format == FileFormat.Html && !raw) add("Reload" to { reload++ })
+        if (lines) add((if (wrap) "Don’t wrap lines" else "Wrap lines") to { wrap = !wrap })
+        content.text?.let { text -> add("Copy" to { copyText(context, host, text) }) }
+        when (source) {
+            is ArtifactFileSource.Stored -> add("Copy link" to { host.copy(HELM_FILE_PREFIX + file.id) })
+            is ArtifactFileSource.Linux -> add("Copy path" to { host.copy("/work/${target.chatId}/${source.relativePath}") })
+        }
+        add("Share" to share)
+        add("Save to Downloads" to save)
+        add("Open in another app" to open)
+    })
+    if (content.text != null && file.size > TEXT_LIMIT && (format != FileFormat.Html || raw)) {
+        Column(Modifier.padding(horizontal = gutter)) {
+            Text("Showing only the first 2 MiB.", style = MaterialTheme.typography.bodySmall)
+            TextButton(open) { Text("Open in another app") }
+        }
+    }
+    if (largeTable) Text("This table is too large to format. Showing raw text.", Modifier.padding(gutter))
+    when {
+        lines -> TextLines(content.lines, wrap, plain, gutter)
+        format == FileFormat.Html -> SandboxedHtmlBody(requireNotNull(content.origin), content.disk, reload) { reload++ }
+        format == FileFormat.Markdown -> SelectionContainer {
+            LazyColumn(contentPadding = PaddingValues(gutter, 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(content.blocks.size) { Markdown(listOf(content.blocks[it]), host.copy) }
+            }
+        }
+        format == FileFormat.Table -> SelectionContainer {
+            LazyColumn(Modifier.horizontalScroll(rememberScrollState()), contentPadding = PaddingValues(gutter, 12.dp)) {
+                itemsIndexed(content.table) { index, row ->
+                    Surface(color = if (index == 0) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface) {
+                        Row {
+                            row.forEach { cell ->
+                                Text(cell, Modifier.width(160.dp).padding(8.dp),
+                                    style = if (index == 0) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium)
+                            }
                         }
-                        disk != null -> key(disk.path) {
-                            LinuxHtmlWebView(host, name, disk, gutter, companion, onClose)
-                        }
-                        else -> ArtifactBar(name, staged?.exceptionOrNull()?.message ?: "File unavailable", gutter, companion, onClose)
                     }
                 }
-                is ArtifactTarget.Chart -> {
-                    val entry = chat?.path?.find { it.id == target.entryId && it.kind == Entry.Kind.SAY }
-                    val block = remember(entry) { entry?.let { parseMarkdown(it.text).getOrNull(target.blockIndex) as? Block.Code } }
-                    if (entry != null && block != null && block.closed && isVegaLiteLanguage(block.language))
-                        ExpandedChart(agent, host, requireNotNull(chat), entry, block.text, gutter, companion, onClose)
-                    else ArtifactBar("Chart", "Chart unavailable", gutter, companion, onClose)
-                }
+            }
+        }
+        else -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(gutter, 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            StatusBadge(fileBadge(file))
+            Text(file.name, style = MaterialTheme.typography.titleMedium)
+            Text("${file.mime} · ${Attached.sizeText(file.size)}")
+            FilledTonalButton(open) { Text("Open with…") }
+            OutlinedButton(share) { Text("Share") }
+            OutlinedButton(save) { Text("Save to Downloads") }
+        }
+    }
+}
+
+@Composable
+private fun TextLines(lines: List<String>, wrap: Boolean, plain: Boolean, gutter: Dp) {
+    SelectionContainer {
+        val scroll = rememberScrollState()
+        LazyColumn(Modifier.fillMaxSize().then(if (wrap) Modifier else Modifier.horizontalScroll(scroll)),
+            contentPadding = PaddingValues(gutter, 12.dp)) {
+            items(lines.size) { index ->
+                Text(lines[index], softWrap = wrap, fontFamily = if (plain) null else FontFamily.Monospace,
+                    style = if (plain) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall)
             }
         }
     }
@@ -169,55 +265,6 @@ private fun ReloadNotice(message: String, reload: () -> Unit) {
         Text(message)
         TextButton(reload) { Text("Reload") }
     }
-}
-
-@Composable
-private fun HtmlArtifactWebView(agent: Agent, host: Host, file: Attached, gutter: Dp, companion: Boolean, close: () -> Unit) {
-    val context = LocalContext.current
-    var reload by remember { mutableIntStateOf(0) }
-    var source by remember { mutableStateOf(false) }
-    ArtifactBar(file.displayTitle, "Interactive HTML · Offline", gutter, companion, close, listOf(
-        "Reload" to { reload++ },
-        "View source" to { source = true },
-        "Save to Downloads" to { saveToDownloads(context, agent.chats, file) },
-        "Share" to { shareFile(context, agent.chats, file) },
-        "Open in another app" to { openExternalFile(context, agent.chats, file) },
-    ))
-    if (source) {
-        val body by produceState("Loading…") {
-            value = withContext(Dispatchers.IO) {
-                runCatching { agent.preview(file).read() }.getOrDefault("File unavailable")
-            }
-        }
-        TextPreview("HTML source · first 64 KiB", body, host.copy) { source = false }
-    }
-    SandboxedHtmlBody(artifactOrigin(file.id), agent.chats.attachment(file.id), reload) { reload++ }
-}
-
-@Composable
-private fun LinuxHtmlWebView(host: Host, name: String, disk: java.io.File, gutter: Dp, companion: Boolean, close: () -> Unit) {
-    val context = LocalContext.current
-    var reload by remember { mutableIntStateOf(0) }
-    var source by remember { mutableStateOf(false) }
-    val originId = remember(disk.path) {
-        "lx" + java.security.MessageDigest.getInstance("SHA-256").digest(disk.path.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
-    }
-    ArtifactBar(name, "Interactive HTML · Offline", gutter, companion, close, listOf(
-        "Reload" to { reload++ },
-        "View source" to { source = true },
-        "Save to Downloads" to { saveToDownloads(context, name, "text/html") { out -> disk.inputStream().use { it.copyTo(out) } } },
-        "Share" to { openStagedFile(context, disk, name, "text/html", Intent.ACTION_SEND) },
-        "Open in another app" to { openStagedFile(context, disk, name, "text/html", Intent.ACTION_VIEW) },
-    ))
-    if (source) {
-        val body by produceState("Loading…") {
-            value = withContext(Dispatchers.IO) {
-                runCatching { disk.inputStream().use { it.readNBytes(65536).decodeToString() } }.getOrDefault("File unavailable")
-            }
-        }
-        TextPreview("HTML source · first 64 KiB", body, host.copy) { source = false }
-    }
-    SandboxedHtmlBody(artifactOrigin(originId), disk, reload) { reload++ }
 }
 
 @Composable
@@ -246,10 +293,9 @@ private fun SandboxedHtmlBody(origin: String, disk: java.io.File, reload: Int, o
 }
 
 @Composable
-internal fun VegaChartCard(raw: String, blockIndex: Int, closed: Boolean, onCopy: (String) -> Unit) {
+internal fun VegaChartCard(raw: String, blockIndex: Int, closed: Boolean) {
     val host = LocalChartHost.current ?: return
     val summary = remember(raw, closed) { if (closed) extractVegaSummary(raw) else "Chart" }
-    var spec by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val style = chartStyle(maxWidth.value - 24)
         var result by remember(raw, style) { mutableStateOf<Result<Bitmap>?>(null) }
@@ -305,37 +351,53 @@ internal fun VegaChartCard(raw: String, blockIndex: Int, closed: Boolean, onCopy
                             style = MaterialTheme.typography.bodyMedium,
                             color = scheme.error,
                         )
-                        TextButton({ spec = true }) { Text("View spec") }
+                        TextButton({ host.open(ArtifactTarget.Chart(host.chat.id, host.entry.id, blockIndex)) }) { Text("Open chart") }
                     }
                 }
             }
         }
     }
-    if (spec) TextPreview("Vega-Lite spec", raw, onCopy) { spec = false }
 }
 
+private enum class ChartMode { Interactive, Data, Spec }
+
 @Composable
-private fun ExpandedChart(agent: Agent, host: Host, chat: Chat, entry: Entry, raw: String, gutter: Dp, companion: Boolean, close: () -> Unit) {
+private fun ExpandedChart(agent: Agent, host: Host, chat: Chat, entry: Entry, raw: String, gutter: Dp, close: () -> Unit) {
     val context = LocalContext.current
     val resolved by produceState<Result<ResolvedChartSpec>?>(null) {
         value = withContext(Dispatchers.IO) { agent.resolveChart(chat, entry, raw) }
     }
     val chart = resolved?.getOrNull()
-    var data by remember { mutableStateOf(false) }
+    var mode by rememberSaveable { mutableStateOf(ChartMode.Interactive) }
+    val data by produceState<String?>(null, chart, mode) {
+        if (mode == ChartMode.Data) value = withContext(Dispatchers.Default) { chart?.dataPreview() }
+    }
     var reload by remember { mutableIntStateOf(0) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val style = chartStyle(maxWidth.value)
         Column {
-            ArtifactBar(extractVegaSummary(raw), "Vega-Lite · Interactive", gutter, companion, close, if (chart == null) emptyList() else listOf(
-                "View data" to { data = true },
-                "Copy spec" to { host.copy(raw) },
-                "Save PNG to Downloads" to {
-                    saveToDownloads(context, "chart.png", "image/png") { out ->
-                        check(agent.chartRenderer.render(chart, style).compress(Bitmap.CompressFormat.PNG, 100, out))
-                    }
-                },
-            ))
-            if (chart != null) key(reload) {
+            val active = if (resolved?.isFailure == true) ChartMode.Spec else mode
+            DetailBar(extractVegaSummary(raw), gutter, "Vega-Lite · ${active.name}", close, actions = buildList {
+                if (chart != null) {
+                    if (active != ChartMode.Interactive) add("View interactive" to { mode = ChartMode.Interactive })
+                    if (active != ChartMode.Data) add("View data" to { mode = ChartMode.Data })
+                    add("Save PNG to Downloads" to {
+                        saveToDownloads(context, "chart.png", "image/png") { out ->
+                            check(agent.chartRenderer.render(chart, style).compress(Bitmap.CompressFormat.PNG, 100, out))
+                        }
+                    })
+                }
+                if (active != ChartMode.Spec) add("View spec" to { mode = ChartMode.Spec })
+                add("Copy spec" to { copyText(context, host, raw) })
+                if (active == ChartMode.Data) data?.let { add("Copy data" to { copyText(context, host, it) }) }
+            })
+            if (active != ChartMode.Interactive) {
+                val text = if (active == ChartMode.Spec) raw else data
+                val lines by produceState(emptyList<String>(), text) {
+                    value = withContext(Dispatchers.Default) { artifactLines(text.orEmpty()) }
+                }
+                key(active) { TextLines(lines, false, false, gutter) }
+            } else if (chart != null) key(reload) {
                 var error by remember { mutableStateOf<String?>(null) }
                 if (error != null) ReloadNotice(requireNotNull(error)) { reload++ }
                 else {
@@ -353,9 +415,5 @@ private fun ExpandedChart(agent: Agent, host: Host, chat: Chat, entry: Entry, ra
                 }
             } else Text(resolved?.exceptionOrNull()?.message ?: "Loading…", Modifier.padding(16.dp))
         }
-    }
-    if (data) {
-        val preview = remember(chart) { chart?.dataPreview().orEmpty() }
-        TextPreview("Chart data", preview, host.copy) { data = false }
     }
 }

@@ -43,32 +43,25 @@ internal fun SideChatDestination(
     val active = threads?.find { it.sideId == selected }
     var openedFromList by rememberSaveable(chat.id) { mutableStateOf(false) }
     LaunchedEffect(active == null) { if (active == null) openedFromList = false }
-    val companion = pane != null
     val body: @Composable () -> Unit = {
         BackHandler(enabled = !covered) {
             if (active != null && openedFromList) onSelect(null, false) else onClose()
         }
         Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-            CutoutTopBar(
-                title = if (active == null) "Side chats" else "Side chat",
-                gutter = 16.dp,
-                leadingIcon = if (companion) null else if (active != null && openedFromList) LayerIcons.Back else LayerIcons.Back,
-                leadingDescription = if (active != null && openedFromList) "All side chats" else "Back",
-                onLeadingClick = if (companion) null else ({
-                    if (active != null && openedFromList) onSelect(null, false) else onClose()
-                }),
-                trailing = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (active != null) {
-                            if (companion) LayerIconButton(LayerIcons.Back, "All side chats", { onSelect(null, false) })
-                            TextButton({ onSelect(manager.freshFrom(active.sideId), true) }) { Text("New") }
-                            SideMenu(active, manager, { onSelect(null, false) }, (routineModel?.takeUnless { chat.model.onPhone } ?: chat.model).label, onScreen)
-                        } else if (onScreen != null) TextButton(onScreen) { Text("Screen") }
-                        if (companion) LayerIconButton(LayerIcons.Close, "Close side chats", onClose)
-                    }
-                },
-            )
-            HorizontalDivider()
+            DetailBar(if (active == null) "Side chats" else "Side chat", 16.dp, active?.title,
+                back = { if (active != null && openedFromList) onSelect(null, false) else onClose() },
+            ) {
+                if (active != null) {
+                    TextButton({ onSelect(manager.freshFrom(active.sideId), true) }) { Text("New") }
+                    SideMenu(active, manager, { onSelect(null, false) }, (routineModel?.takeUnless { chat.model.onPhone } ?: chat.model).label, onScreen)
+                } else {
+                    LayerIconButton(LayerIcons.Add, "New side chat", {
+                        openedFromList = true
+                        onSelect(manager.create(), true)
+                    })
+                    if (onScreen != null) ActionMenu(listOf("Live screen" to onScreen))
+                }
+            }
             Box(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 when {
                     threads == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -93,10 +86,9 @@ private fun SideList(threads: List<SideThread>, manager: SideChatManager, select
     var expanded by rememberSaveable { mutableStateOf(false) }
     val (active, archived) = threads.partition { it.archivedAt == null }
     LazyColumn(Modifier.fillMaxSize()) {
-        item { InlineAction("＋ New side chat") { select(manager.create(), true) } }
         items(active, key = { it.sideId }) { SideRow(it, manager) { select(it.sideId, false) } }
         if (archived.isNotEmpty()) {
-            item { InlineAction("Archived (${archived.size}) " + if (expanded) "▴" else "▾") { expanded = !expanded } }
+            item { DisclosureRow("Archived (${archived.size})", expanded, { expanded = !expanded }) }
             if (expanded) items(archived, key = { it.sideId }) { SideRow(it, manager) { select(it.sideId, false) } }
         }
     }
@@ -149,12 +141,13 @@ private fun SideMenu(
                 manager.archive(id)
                 if (!archived) list?.invoke()
             })
+            HorizontalDivider()
             DropdownMenuItem({ Text("Delete", color = MaterialTheme.colorScheme.error) }, { open = false; deleting = true })
         }
     }
     if (deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text("Delete side chat?") },
         text = { Text("This permanently deletes its messages and drafts from this device.") },
-        confirmButton = { TextButton({ deleting = false; manager.delete(id); list?.invoke() }) { Text("Delete") } },
+        confirmButton = { TextButton({ deleting = false; manager.delete(id); list?.invoke() }) { Text("Delete", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton({ deleting = false }) { Text("Cancel") } })
     if (usage) {
         val u = thread.usage

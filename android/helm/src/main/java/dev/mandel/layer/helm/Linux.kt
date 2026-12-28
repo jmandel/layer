@@ -65,10 +65,10 @@ class Linux(ctx: Context) {
 
     suspend fun run(id: String, script: String, seconds: Int, folder: String = id): ParcelFileDescriptor =
         ask { mark(folder); it.run(folder, id, script, seconds) }
-    internal suspend fun observationPipe(chat: String, script: String) =
+    internal suspend fun observationPipe(chat: String, script: String, seconds: Int = 5) =
         // Layer creates the working directory for commands. Start at /work so a
         // stat of a missing chat folder has no side effects.
-        ask { it.run("", "live-$chat", script, 5) }
+        ask { it.run("", "live-$chat", script, seconds) }
 
     suspend fun stop(chat: String) { runCatching { if (service != null) ask { it.stop(chat) } } }
 
@@ -202,21 +202,114 @@ internal fun linuxResult(all: String, seconds: Int): String {
     }
 }
 
-data class ChatLinuxFile(val path: String, val size: Long, val mtimeMs: Long)
+internal data class LinuxDirEntry(val path: String, val directory: Boolean, val size: Long, val mtimeMs: Long) {
+    val name get() = path.substringAfterLast('/')
+}
 
-internal suspend fun Linux.chatFiles(chatId: String): List<ChatLinuxFile> = withContext(Dispatchers.IO) {
-    if (!ready || !used(chatId)) return@withContext emptyList()
-    require('/' !in watchPath(chatId))
-    // No symlink traversal. NUL framing preserves spaces and tabs in filenames.
-    val script = "LC_ALL=C find -P ${quoted("/work/$chatId")} -type f -printf '%s\\0%T@\\0%P\\0' 2>/dev/null | head -c 131072"
-    val output = ParcelFileDescriptor.AutoCloseInputStream(observationPipe(chatId, script)).use {
-        it.readNBytes(131104).decodeToString()
+internal data class LinuxDirListing(
+    val entries: List<LinuxDirEntry> = emptyList(),
+    val hiddenCount: Int = 0,
+    val truncated: Boolean = false,
+    val unavailableReason: String? = null,
+)
+
+private val generatedDirs = setOf("__pycache__", "node_modules", "venv", "env")
+private val generatedSuffixes = listOf(".egg-info", ".pyc", ".pyo", ".tmp", ".swp", "~")
+
+private fun LinuxDirEntry.hidden() = name.startsWith('.') || name in generatedDirs ||
+    generatedSuffixes.any { name.endsWith(it) } || (directory && path == "in")
+
+internal fun parseLinuxDirectory(output: String, relativeDir: String, includeHidden: Boolean, truncated: Boolean = false): LinuxDirListing {
+    val fields = output.split('\u0000').dropLast(1)
+    val entries = mutableListOf<LinuxDirEntry>()
+    var hidden = 0
+    for (i in 0 until fields.size - 3 step 4) {
+        val kind = fields[i]
+        if (kind != "d" && kind != "f") continue
+        val size = fields[i + 1].toLongOrNull()?.takeIf { it >= 0 } ?: continue
+        val time = fields[i + 2].toDoubleOrNull()?.takeIf { it.isFinite() } ?: continue
+        val name = fields[i + 3]
+        if (name.isEmpty() || name == "." || name == ".." || '/' in name) continue
+        val path = if (relativeDir.isEmpty()) name else "$relativeDir/$name"
+        val entry = LinuxDirEntry(path, kind == "d", size, (time * 1000).toLong())
+        if (entry.hidden()) {
+            hidden++
+            if (!includeHidden) continue
+        }
+        entries.add(entry)
     }
-    val fields = output.substringBeforeLast('\u001e').split('\u0000').dropLast(1)
-    fields.chunked(3).mapNotNull { row ->
-        if (row.size != 3) return@mapNotNull null
-        val size = row[0].toLongOrNull() ?: return@mapNotNull null
-        val seconds = row[1].toDoubleOrNull() ?: return@mapNotNull null
-        ChatLinuxFile(row[2], size, (seconds * 1000).toLong())
-    }.sortedBy { it.path }
+    return LinuxDirListing(entries.sortedWith(compareBy({ !it.directory }, { it.name })), hidden,
+        truncated || fields.size % 4 != 0 || output.isNotEmpty() && !output.endsWith('\u0000'))
+}
+
+// Resolve every component relative to an open descriptor, including when a row has been
+// replaced since listing. find -P alone would still follow links in ancestor components.
+private const val BROWSER = """
+import os, sys, stat, struct, shutil
+folder, path, mode = sys.argv[1:]
+parts = path.split('/') if path else []
+flags = os.O_RDONLY | os.O_NOFOLLOW
+fd = os.open('/work', flags | os.O_DIRECTORY)
+for part in [folder] + (parts if mode == 'list' else parts[:-1]):
+    child = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+    os.close(fd)
+    fd = child
+if mode == 'list':
+    os.fchdir(fd)
+    os.environ['LC_ALL'] = 'C'
+    os.execl('/usr/bin/find', 'find', '-P', '.', '-mindepth', '1', '-maxdepth', '1',
+             '(', '-type', 'd', '-o', '-type', 'f', ')', '-printf', r'%y\0%s\0%T@\0%f\0')
+f = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd)
+info = os.fstat(f)
+if not stat.S_ISREG(info.st_mode): sys.exit(1)
+sys.stdout.buffer.write(struct.pack('>q', info.st_size))
+if info.st_size <= 64 * 1024 * 1024:
+    with os.fdopen(f, 'rb') as src:
+        shutil.copyfileobj(src, sys.stdout.buffer)
+"""
+
+private fun browserScript(chatId: String, path: String, mode: String): String {
+    require('/' !in watchPath(chatId))
+    require(path.isEmpty() || path.split('/').none { it.isEmpty() || it == "." || it == ".." || '\u0000' in it })
+    return "/usr/bin/python3 -I -S -c " + listOf(BROWSER, chatId, path, mode).joinToString(" ", transform = ::quoted)
+}
+
+internal suspend fun Linux.listDirectory(
+    chatId: String, relativeDir: String = "", includeHidden: Boolean = false,
+): LinuxDirListing = withContext(Dispatchers.IO) {
+    if (!ready) return@withContext LinuxDirListing(unavailableReason = "Linux isn’t ready")
+    if (!used(chatId)) return@withContext LinuxDirListing(unavailableReason = "No Linux folder for this chat yet")
+    try {
+        val script = browserScript(chatId, relativeDir, "list")
+        val limit = 256 * 1024
+        val data = ParcelFileDescriptor.AutoCloseInputStream(observationPipe(chatId, script)).use { it.readNBytes(limit + 1) }
+        val truncated = data.size > limit
+        val output = data.decodeToString()
+        check(truncated || output.endsWith("\u001e0"))
+        parseLinuxDirectory(output.removeSuffix("\u001e0"), relativeDir, includeHidden, truncated)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        LinuxDirListing(unavailableReason = "Couldn’t read this folder")
+    }
+}
+
+internal suspend fun Linux.copyBrowserFile(chatId: String, path: String, target: File) {
+    require(path.isNotEmpty())
+    val pipe = observationPipe(chatId, browserScript(chatId, path, "read"), 120)
+    java.io.DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(pipe).buffered()).use { input ->
+        val size = input.readLong()
+        require(size in 0..(64L shl 20)) { "File unavailable or larger than 64 MiB" }
+        target.outputStream().use { out ->
+            val buffer = ByteArray(65536)
+            var remaining = size
+            while (remaining > 0) {
+                val count = minOf(remaining, buffer.size.toLong()).toInt()
+                input.readFully(buffer, 0, count)
+                out.write(buffer, 0, count)
+                remaining -= count
+            }
+        }
+        check(input.readNBytes(3).decodeToString() == "\u001e0") { "Incomplete file transfer" }
+    }
 }

@@ -235,7 +235,7 @@ internal fun SpineOverlay(
                 val viewport = size.height / scale
                 val origin = if (spine.visible) spine.turn.coerceAtMost(map.turns.lastIndex)
                     else map.turnAt(list.firstVisibleItemIndex)
-                val drag = SpineDrag(map, origin, viewport - 32f, pos.y / scale)
+                val drag = SpineDrag(map, origin, height = (viewport - 32f).coerceAtLeast(1f), y = pos.y / scale, top = 16f)
                 arm()
                 spine.targets.tryEmit(-1) // Stop any fling without aligning the grabbed row.
                 spine.origin = origin
@@ -260,6 +260,7 @@ internal fun SpineOverlay(
                         val wasLocked = drag.locked
                         if (event == null) {
                             drag.advance(edge, pos.y / scale)
+                            edge = drag.edge(pos.y / scale, viewport)
                             advanceAt = now + 250L
                         } else {
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
@@ -289,7 +290,7 @@ internal fun SpineOverlay(
                         spine.gear = drag.gear
                         if (old != drag.turn) {
                             spine.turn = drag.turn
-                            spine.targets.tryEmit(to.start)
+                            spine.targets.tryEmit(map.entryAt(drag.turn))
                         }
                     }
                 } finally {
