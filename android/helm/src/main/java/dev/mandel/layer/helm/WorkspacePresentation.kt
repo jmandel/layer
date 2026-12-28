@@ -31,13 +31,13 @@ internal data class Workspace(
 ) : java.io.Serializable {
     // Preserve the underlying destination and its return target through folding and recreation.
     fun openSide(id: String? = null) = copy(artifact = null, sideOpen = true, sideId = id)
-    fun openArtifact(target: ArtifactTarget) = closeSide().copy(artifact = target)
+    fun openArtifact(target: ArtifactTarget) = copy(artifact = target)
     fun closeArtifact() = copy(artifact = null)
     fun closeSide() = copy(sideOpen = false, sideId = null)
 
     fun resolveCompanion(activeBoard: Boolean, live: Boolean, boardWasVisible: Boolean = false): CompanionPane? = when {
-        sideOpen -> CompanionPane.SideChat(chatId)
         artifact != null -> CompanionPane.Artifact(artifact)
+        sideOpen -> CompanionPane.SideChat(chatId)
         preference == CompanionPreference.Closed -> null
         preference == CompanionPreference.Board -> CompanionPane.Board
         // An already visible active Board wins over a newly launched screen.
@@ -80,8 +80,8 @@ internal data class Workspace(
         if (split && boardVisible) closeCompanion() else openBoard(replacingScreen = replacingScreen)
 
     fun closeCompanion() = when {
-        sideOpen -> closeSide()
         artifact != null -> closeArtifact()
+        sideOpen -> closeSide()
         else -> Workspace(rootId, chatId, CompanionPreference.Closed)
     }
 
@@ -95,8 +95,8 @@ internal data class Workspace(
     }
 
     fun navigateBack(split: Boolean, live: Boolean): Workspace? = when {
-        sideOpen -> closeSide()
         artifact != null -> closeArtifact()
+        sideOpen -> closeSide()
         !split && compactDestination(live) == Foreground.Board -> Workspace(rootId)
         preference == CompanionPreference.Screen && returnTo == Foreground.Board -> screenEnded()
         !split && compactDestination(live) == Foreground.Screen -> Workspace(rootId, chatId)

@@ -3,6 +3,7 @@
 package dev.mandel.layer.helm
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -40,7 +41,10 @@ internal fun SideChatDestination(
 ) {
     val threads by manager.threads.collectAsState()
     val active = threads?.find { it.sideId == selected }
+    var openedFromList by rememberSaveable(chat.id) { mutableStateOf(false) }
+    LaunchedEffect(active == null) { if (active == null) openedFromList = false }
     val body: @Composable () -> Unit = {
+        BackHandler(active != null && openedFromList) { onSelect(null, false) }
         Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding().padding(horizontal = 12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 LayerIconButton(LayerIcons.Close, "Close side chats", onClose)
@@ -56,7 +60,10 @@ internal fun SideChatDestination(
             when {
                 threads == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
                 active == null -> slots.SaveableStateProvider("sides/${chat.id}") {
-                    SideList(threads.orEmpty(), manager, onSelect)
+                    SideList(threads.orEmpty(), manager) { id, focusEditor ->
+                        openedFromList = true
+                        onSelect(id, focusEditor)
+                    }
                 }
                 else -> slots.SaveableStateProvider("side/${chat.id}/${active.sideId}") {
                     SideDialogue(host, drafts, chat, manager, active, focus, onClose, onReveal)

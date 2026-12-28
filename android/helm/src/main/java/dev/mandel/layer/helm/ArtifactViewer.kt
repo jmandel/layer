@@ -198,34 +198,63 @@ private fun HtmlArtifactWebView(agent: Agent, host: Host, file: Attached, gutter
 @Composable
 internal fun VegaChartCard(raw: String, blockIndex: Int, closed: Boolean, onCopy: (String) -> Unit) {
     val host = LocalChartHost.current ?: return
-    val ready = closed && !host.streaming
-    val summary = remember(raw, ready) { if (ready) extractVegaSummary(raw) else "Chart" }
+    val summary = remember(raw, closed) { if (closed) extractVegaSummary(raw) else "Chart" }
     var spec by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val style = chartStyle(maxWidth.value - 24)
-        val result by produceState<Result<Bitmap>?>(null, raw, ready, host.entry.files, style) {
-            if (!ready) { value = null; return@produceState }
-            delay(100)
+        var result by remember(raw, style) { mutableStateOf<Result<Bitmap>?>(null) }
+        LaunchedEffect(raw, closed, host.entry.files, style) {
+            if (!closed) return@LaunchedEffect
+            val startedAt = android.os.SystemClock.elapsedRealtime()
             val rendered = runCatching {
                 val chart = withContext(Dispatchers.IO) { host.agent.resolveChart(host.chat, host.entry, raw).getOrThrow() }
                 host.agent.chartRenderer.render(chart, style)
             }
             ensureActive()
-            value = rendered
+            val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+            android.util.Log.d("HelmChart", "chart[$blockIndex] ${if (rendered.isSuccess) "ok" else "err"} in ${elapsed}ms (streaming=${host.streaming})")
+            result = rendered
         }
         val bitmap = result?.getOrNull()
-        Card(onClick = { host.open(ArtifactTarget.Chart(host.chat.id, host.entry.id, blockIndex)) },
-            enabled = bitmap != null, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+        val scheme = MaterialTheme.colorScheme
+        Card(
+            onClick = { host.open(ArtifactTarget.Chart(host.chat.id, host.entry.id, blockIndex)) },
+            enabled = bitmap != null,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(summary, style = MaterialTheme.typography.labelLarge)
                 when {
                     bitmap != null -> {
                         Image(bitmap.asImageBitmap(), summary, Modifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat() / bitmap.height))
-                        Text("Vega-Lite · Tap to interact", style = MaterialTheme.typography.labelSmall)
+                        Text("Vega-Lite · Tap to interact", style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
                     }
-                    result == null -> Spacer(Modifier.height(220.dp))
+                    !closed -> {
+                        Row(
+                            Modifier.fillMaxWidth().height(120.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Writing chart spec…", style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                        }
+                    }
+                    result == null -> {
+                        Row(
+                            Modifier.fillMaxWidth().height(160.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Rendering chart…", style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                        }
+                    }
                     else -> {
-                        Text(result?.exceptionOrNull()?.message?.take(180) ?: "Couldn’t draw chart.", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            result?.exceptionOrNull()?.message?.take(180) ?: "Couldn’t draw chart.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.error,
+                        )
                         TextButton({ spec = true }) { Text("View spec") }
                     }
                 }

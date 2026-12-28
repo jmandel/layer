@@ -12,6 +12,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
@@ -114,11 +115,22 @@ private enum class Review { Workspace, Details }
 @Composable
 internal fun ChatReviewActions(
     host: Host, chat: Chat, plans: List<Plan>, onView: (Viewing) -> Unit, onOpenJob: (String) -> Unit,
-    onBack: () -> Unit, onBoard: (() -> Unit)?,
+    onLeaveChat: () -> Unit, onBoard: (() -> Unit)?, suspendReview: Boolean = false, companionKey: Any? = null,
 ) {
     val agent = LocalContext.current.agent
-    var review by remember(chat.id) { mutableStateOf<Review?>(null) }
+    var review by rememberSaveable(chat.id) { mutableStateOf<Review?>(null) }
     var revision by remember(chat.id) { mutableIntStateOf(0) }
+    var lastCompanion by remember(chat.id) { mutableStateOf(companionKey) }
+    LaunchedEffect(companionKey) {
+        if (companionKey != lastCompanion) {
+            if (companionKey != null && review == Review.Workspace && !suspendReview) {
+                // Keep review if the companion change was caused by suspending into an artifact.
+            } else if (companionKey != null && companionKey !is CompanionPane.Artifact) {
+                review = null
+            }
+            lastCompanion = companionKey
+        }
+    }
     val linked = remember(plans, chat.id) { plans.filter { it.source == chat.id } }
     val files = chat.path.flatMap { it.files }.filter { it.purpose != FilePurpose.CHART_DATA }.distinctBy { it.id }
     val pictures = chat.path.flatMap { it.tool?.pictures.orEmpty() }.distinct()
@@ -142,12 +154,12 @@ internal fun ChatReviewActions(
             scratch.isNotEmpty() || linux.isNotEmpty()) {
             LayerIconButton(LayerIcons.Archive, "Files & workspace", onClick = workspace)
         }
-        ChatMenu(agent, chat.head, onBack, workspace, onBoard, { review = Review.Details }, clear)
+        ChatMenu(agent, chat.head, onLeaveChat, workspace, onBoard, { review = Review.Details }, clear)
     }
     val dismiss = { review = null }
-    when (review) {
+    if (!suspendReview) when (review) {
         Review.Workspace -> ChatWorkspaceSheet(host, agent, chat.id, files, pictures, captures, linux, scratch, linked,
-            { dismiss(); onView(it) }, { dismiss(); onOpenJob(it) }, clear,
+            onView, onOpenJob, clear,
             { agent.deleteScratchKey(chat.id, it); revision++ }, dismiss)
         Review.Details -> ChatDetailsSheet(host, agent, chat, dismiss)
         null -> Unit
@@ -199,7 +211,6 @@ private fun ChatWorkspaceSheet(
                 val kind = if (file.purpose == FilePurpose.DELIVERABLE) "Result" else "Attachment"
                 ReviewRow(file.displayTitle, "$kind · ${fileBadge(file)} · ${bytes(file.size)}") {
                     openChatFile(context, agent, chatId, file, onView, onOpenHtml = { id, html ->
-                        dismiss()
                         openArtifact(ArtifactTarget.Html(id, html.id))
                     }, onTextPreview = { preview = agent.preview(it) })
                 }

@@ -228,6 +228,7 @@ internal fun HelmUi(
     var skillScreen by rememberSaveable { mutableStateOf<String?>(null) }
     var skillPrefillName by rememberSaveable { mutableStateOf("") }
     var skillPrefillBody by rememberSaveable { mutableStateOf("") }
+    var returnToChat by rememberSaveable { mutableStateOf<Workspace?>(null) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var viewing by remember(chatId) { mutableStateOf<Viewing?>(null) }
     val opened by Phone.openedByOwner.collectAsState()
@@ -383,30 +384,16 @@ internal fun HelmUi(
                     ChatPane(host, drafts, reveal, { reveal = null }, chat, runs[chat.id], group, boardVisible, gutter, m, !stageVisible,
                         spineLeft, spineRight,
                         scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
-                        back, { toggleBoard() }, { onChat(it) }, { onChat(null); onScheduled(it) }, { viewing = it }) {
+                        back, { navigate(null) }, { toggleBoard() }, { onChat(it) },
+                        { jobId -> returnToChat = current; navigate(null); onScheduled(jobId) },
+                        { viewing = it },
+                        suspendReview = viewing != null || pane is CompanionPane.Artifact,
+                        companionKey = pane) {
                         if (!split) grown = Grown(chat.id, it)
                         openScreen(chat.id)
                     }
                 }
                 chatId != null -> Unread(chatId in lost, gutter, m, back)
-                !scheduled.isNullOrEmpty() -> slots.SaveableStateProvider("scheduled-detail") {
-                    Scheduled(
-                        scheduled, gutter, m,
-                        navigate = { next ->
-                            if (next.isNullOrEmpty()) {
-                                tab = HomeTab.ROUTINES
-                                onScheduled(null)
-                            } else onScheduled(next)
-                        },
-                        openChat = onChat,
-                        onPromoteSkill = { name, body ->
-                            skillPrefillName = name
-                            skillPrefillBody = body
-                            onScheduled(null)
-                            skillScreen = ""
-                        },
-                    )
-                }
                 skillScreen != null -> slots.SaveableStateProvider("skill-detail") {
                     SkillDetailScreen(
                         skillScreen!!,
@@ -419,6 +406,25 @@ internal fun HelmUi(
                         skillPrefillName = ""
                         skillPrefillBody = ""
                     }
+                }
+                !scheduled.isNullOrEmpty() -> slots.SaveableStateProvider("scheduled-detail") {
+                    Scheduled(
+                        scheduled, gutter, m,
+                        navigate = { next ->
+                            if (next.isNullOrEmpty()) {
+                                val backTo = returnToChat
+                                returnToChat = null
+                                onScheduled(null)
+                                if (backTo != null) navigate(backTo) else tab = HomeTab.ROUTINES
+                            } else onScheduled(next)
+                        },
+                        openChat = { id -> returnToChat = null; onChat(id) },
+                        onPromoteSkill = { name, body ->
+                            skillPrefillName = name
+                            skillPrefillBody = body
+                            skillScreen = ""
+                        },
+                    )
                 }
                 settingsOpen -> slots.SaveableStateProvider("settings") {
                     BackHandler { settingsOpen = false }
@@ -506,7 +512,7 @@ internal fun HelmUi(
                     }
                 }
             }
-            if (sideOpen && current != null && sideManager != null && chat != null) {
+            if (sideOpen && viewing == null && current != null && sideManager != null && chat != null) {
                 SideChatDestination(host, drafts, slots, chat, runs[chat.id]?.routineModel, sideManager, current.sideId, secondary, focusSide,
                     onSelect = { id, focusEditor ->
                         if (focusEditor) focusSide++ else focusSide = 0
@@ -1303,7 +1309,8 @@ private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> 
 private fun ChatPane(
     host: Host, drafts: BoardDrafts, reveal: String?, revealed: () -> Unit, chat: Chat, run: Run?, summary: GroupSummary, boardSelected: Boolean,
     gutter: Dp, modifier: Modifier, showLive: Boolean, spineLeft: Boolean, spineRight: Boolean, triggerId: String?,
-    onBack: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit, onOpenJob: (String) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
+    onBack: () -> Unit, onLeaveChat: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit, onOpenJob: (String) -> Unit, onView: (Viewing) -> Unit,
+    suspendReview: Boolean = false, companionKey: Any? = null, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val link = chat.agent
@@ -1409,7 +1416,7 @@ private fun ChatPane(
                         state, Modifier.fillMaxSize(), pinned = spine.visible || (follow && run != null),
                         header = {
                             SpineHeader(spine, spineIndex, is24Hour, gutter) {
-                                if (link == null) ChatHeader(host, chat, gutter, onBack, summary, onOpenBoard, jobs.plans, onView, onOpenJob)
+                                if (link == null) ChatHeader(host, chat, gutter, onBack, onLeaveChat, summary, onOpenBoard, jobs.plans, onView, onOpenJob, suspendReview, companionKey)
                                 else LayerTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
                                     leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
                                     trailing = { WorkerSideMenu(chat.id) })
@@ -1670,13 +1677,13 @@ private fun ChatPane(
 
 @Composable
 private fun ChatHeader(
-    host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit,
-    plans: List<Plan>, onView: (Viewing) -> Unit, onOpenJob: (String) -> Unit,
+    host: Host, chat: Chat, gutter: Dp, onBack: () -> Unit, onLeaveChat: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit,
+    plans: List<Plan>, onView: (Viewing) -> Unit, onOpenJob: (String) -> Unit, suspendReview: Boolean, companionKey: Any?,
 ) {
     LayerTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
         trailing = {
-            ChatReviewActions(host, chat, plans, onView, onOpenJob, onBack, onOpenBoard.takeIf { summary.members.isNotEmpty() })
+            ChatReviewActions(host, chat, plans, onView, onOpenJob, onLeaveChat, onOpenBoard.takeIf { summary.members.isNotEmpty() }, suspendReview, companionKey)
         },
     )
 }

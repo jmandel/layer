@@ -90,6 +90,7 @@ internal class ChartRenderer(private val app: Context) {
 
     suspend fun render(chart: ResolvedChartSpec, style: ChartStyle): Bitmap = withContext(Dispatchers.IO) {
         val key = chartCacheKey(chart.contentHash, "${style.theme}|${style.dpr}", style.width, style.scale)
+        cache.get(key)?.let { return@withContext it }
         mutex.withLock {
             cache.get(key)?.let { return@withLock it }
             val dir = File(app.cacheDir, "chart-cache")

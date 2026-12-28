@@ -208,15 +208,14 @@ class WorkspacePresentationTest {
         assertEquals(false to false, layout(0f).primaryScreenEdges(0f))
     }
 
-    @Test fun artifactsUnwindAboveBoardAndScreen() {
+    @Test fun artifactsUnwindAboveBoardScreenAndSideChat() {
         val target = ArtifactTarget.Html("root", "id")
-        for (base in listOf(root.openBoard(), root.openStage(), root.closeCompanion())) {
+        for (base in listOf(root.openBoard(), root.openStage(), root.openSide("private"), root.closeCompanion())) {
             val shown = base.openArtifact(target)
             assertEquals(CompanionPane.Artifact(target), shown.resolveCompanion(true, true, true))
             assertEquals(Foreground.Conversation, shown.compactDestination(true))
             assertEquals(base, shown.closeCompanion())
             for (split in listOf(true, false)) assertEquals(base, shown.navigateBack(split, true))
-            assertEquals(CompanionPane.SideChat("root"), shown.copy(sideOpen = true).resolveCompanion(true, true))
             assertNull(shown.openSide().artifact)
             assertNull(shown.openBoard().artifact)
             assertNull(shown.openStage().artifact)
@@ -224,6 +223,9 @@ class WorkspacePresentationTest {
         }
         val chart = ArtifactTarget.Chart("root", "entry", 1)
         assertEquals(root.openArtifact(chart), root.openStage().openArtifact(chart).screenEnded())
-        assertEquals(root.openArtifact(chart), root.openSide().openArtifact(chart))
+        val fromSide = root.openSide("s1").openArtifact(chart)
+        assertEquals(CompanionPane.Artifact(chart), fromSide.resolveCompanion(true, true))
+        assertEquals(root.openSide("s1"), fromSide.navigateBack(split = false, live = false))
+        assertEquals(root.openSide("s1"), fromSide.closeCompanion())
     }
 }
