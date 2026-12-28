@@ -1,5 +1,6 @@
 package dev.mandel.layer.helm
 
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -31,6 +32,108 @@ class SkillsTest {
             assertTrue(name in guides.index() && name in guides.names())
             assertTrue("live.watch" in guides.guide(name, false, false))
         }
+    }
+
+    @Test fun childGuidesAreStockOnlyAndFilterBeforeSectionOrMetadataLookup() {
+        val stock = assets + mapOf("scheduled-jobs" to "Coordinator", "future" to "New built-in")
+        skills = Skills(dir, { stock })
+        val access = AgentPolicy.ChildAccess(AgentKind.DIRECT, emptySet(), emptySet(), Linux.State.NONE)
+        val original = skills.childGuide(access, "web", true)
+        edit("web", "Private customization\n## Secret\nPrivate body")
+        skills.learn("private-guide", "Private instructions")
+        val only = access.guideNames
+        assertEquals("web", skills.names(privateMemory = true, only = only))
+        assertEquals("- web: Original", skills.index(privateMemory = true, only = only))
+        assertEquals("", skills.names(without = setOf("web"), privateMemory = true, only = only))
+        assertEquals(stock["web"], skills.childGuide(access, " WEB! ", false))
+        assertEquals(original, skills.childGuide(access, "Web", true))
+        assertFalse(JSONObject(original).getBoolean("agentEditable"))
+        assertEquals("error: no such section in web", skills.childGuide(access, "web", false, "Secret"))
+        for (name in listOf("Scheduled Jobs", "SCHEDULED--jobs!", "private-guide", "Private Guide", "future", "Linux", "absent")) {
+            for (info in listOf(true, false)) {
+                assertEquals("error: there's no guide called $name", skills.childGuide(access, name, info, "Secret"))
+            }
+        }
+        assertTrue("Private customization" in skills.index())
+        assertTrue("private-guide" in skills.names())
+        assertTrue("Private body" in skills.guide("web", false, false))
+        assertNotEquals(original, skills.guide("web", false, true))
+    }
+
+    @Test fun childBriefingMatchesOperationsCapabilitiesAndShippedGuides() {
+        val stock = File("src/main/assets/skills").listFiles()!!.filter { it.extension == "md" }
+            .associate { it.nameWithoutExtension to it.readText() }
+        skills = Skills(dir, { stock })
+        edit("models", "Private model preferences")
+        skills.learn("private-guide", "Private instructions")
+        val flags = listOf(false, true)
+        for (kind in AgentKind.entries) for (web in flags) for (linux in flags)
+            for (state in Linux.State.entries) for (local in flags) {
+                val case = "$kind web=$web linux=$linux state=$state local=$local"
+                val off = AgentPolicy.disabled(Chat("root", "Parent"), ChildTools(web, linux))
+                val access = AgentPolicy.ChildAccess(kind, off, emptySet(), state)
+                val ready = linux && state == Linux.State.READY
+                val direct = kind == AgentKind.DIRECT
+                val expected = buildMap {
+                    for (name in listOf("print", "timeLeft", "capabilities", "scratch", "db", "guide", "guideInfo"))
+                        put(name, name)
+                    put("llmAsk", "llm.ask")
+                    put("llmAskAll", "llm.askAll")
+                    if (web) put("http", "http")
+                    if (ready) put("linux", "linux")
+                    if (direct) put("agentSend", "agents.send") else {
+                        put("boardPost", "board.post")
+                        put("boardRead", "board.read")
+                        put("boardWait", "board.wait")
+                    }
+                }
+                val operations = expected.keys + listOf("http", "linux", "agentSend", "boardPost", "boardRead",
+                    "boardWait", "agentSpawn", "swarmSpawn", "learn", "note", "sh", "sleep", "unknown")
+                assertTrue(access.permits("js"))
+                for (op in operations) assertEquals("$case $op", op in expected, runCatching { access.checkChild(op) }.isSuccess)
+                val caps = Tools.capabilities(off, true, state, child = access)
+                assertEquals(case, if (linux) state.name else "DISABLED", caps.getString("linux"))
+                val functions = caps.getJSONArray("tools")
+                assertEquals(case, expected.values.toSet(), List(functions.length()) { functions.getString(it) }.toSet())
+                val tools = if (local) Tools.localOffered(off, child = access) else Tools.offered(off, child = access)
+                assertEquals("js", tools.single().name)
+                val doc = tools.single().description
+                for (js in expected.values) assertTrue("$case $js", (if (js == "scratch") "scratch." else "$js(") in doc)
+                for (js in listOf("http", "linux", "agents.send", "board.post", "board.read", "board.wait",
+                    "ui.open", "agents.spawn", "learn", "sleep")) assertEquals("$case $js", js in expected.values, "$js(" in doc)
+                for (rule in listOf("QuickJS", "Bare expressions", "14,000", "keep", "Never evaluate", ".text"))
+                    assertTrue("$case $rule", rule in doc)
+
+                val guides = buildSet {
+                    addAll(listOf("chat-history", "models", "subagents"))
+                    if (web) add("web")
+                    if (ready) add("linux")
+                }
+                val system = Tools.childSystem("reader", access, local)
+                assertEquals(system, Tools.childSystem("reader", access, local))
+                assertTrue("at most ${AgentPolicy.MAX_TURNS} turns" in system.lowercase())
+                assertFalse("Private model" in system || "private-guide" in system)
+                val index = system.substringAfter("\nGuides:").trim()
+                val names = if (local) index.split(", ") else index.lines().map {
+                    assertTrue(case, it.startsWith("- ") && it.substringAfter(": ", "").isNotBlank())
+                    it.removePrefix("- ").substringBefore(": ")
+                }
+                assertEquals(case, guides, names.toSet())
+                for (name in stock.keys + guides + "private-guide") {
+                    val body = skills.childGuide(access, name, false)
+                    val info = skills.childGuide(access, name, true)
+                    if (name in guides) {
+                        assertEquals("$case $name", stock.getValue(name), body)
+                        assertEquals("BUILT_IN", JSONObject(info).getString("source"))
+                        assertFalse("Private model" in info)
+                    } else {
+                        assertEquals("error: there's no guide called $name", body)
+                        assertEquals(body, info)
+                    }
+                }
+                val role = if (direct) "Private child" else "Swarm worker"
+                assertTrue(skills.childGuide(access, "subagents", false, role).startsWith("## $role"))
+            }
     }
 
     @Test fun guideInfoAndSectionsRespectPrivateMemory() {

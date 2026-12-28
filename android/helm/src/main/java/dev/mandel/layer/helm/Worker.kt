@@ -44,6 +44,7 @@ interface World {
     /** The work is over: its screen goes, and [leaf] is where the chat ended. */
     suspend fun leave(id: String, leaf: String?)
     fun online(): Boolean
+    fun linuxState(): Linux.State = Linux.State.NONE
 }
 
 /** The owner said something that goes before a program's next step. It ends the program, not only the call. */
@@ -79,7 +80,7 @@ class Worker(
     internal var retireWatch: (String) -> Unit = {}
     internal var ready: (LiveWake) -> Boolean = { false }
     internal var delivered: (LiveWake) -> Unit = {}
-    internal val agents = AgentRuntime(store, this)
+    internal val agents = AgentRuntime(store, this, world::linuxState)
     private val watches = mutableMapOf<String, Wake.Watch>()
     private val messages = mutableMapOf<String, Wake.Messages>()
 

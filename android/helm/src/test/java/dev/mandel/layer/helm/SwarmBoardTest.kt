@@ -85,11 +85,14 @@ class SwarmBoardTest : World {
 
     @Test fun privateChildrenCannotAccessBoard() {
         register("private", AgentKind.DIRECT)
+        fun access(kind: AgentKind) = AgentPolicy.ChildAccess(kind, emptySet(), emptySet(), Linux.State.NONE)
         for (op in listOf("boardPost", "boardRead", "boardWait")) {
-            assertFalse(AgentPolicy.permits(op, emptySet(), AgentKind.DIRECT))
-            assertTrue(AgentPolicy.permits(op, emptySet(), AgentKind.SWARM))
+            assertFalse(access(AgentKind.DIRECT).permits(op))
+            assertTrue(access(AgentKind.SWARM).permits(op))
         }
-        assertFalse(AgentPolicy.permits("agentSend", emptySet(), AgentKind.SWARM))
+        assertFalse(access(AgentKind.SWARM).permits("agentSend"))
+        register("peer")
+        assertTrue(runCatching { agents.sendDirect("peer", "parent", "hi") }.isFailure)
         assertTrue(runCatching { agents.postBoard("private", "hi") }.isFailure)
         assertTrue(runCatching { agents.readBoard("private") }.isFailure)
         assertTrue(runCatching { agents.waitBoard("private") }.isFailure)
@@ -146,7 +149,7 @@ class SwarmBoardTest : World {
     @Test fun finishPreservesWaitAndOwnerRevivesWithoutDuplicateReply() = runBlocking {
         val parked = CompletableDeferred<JSONObject>()
         onAsk = { id -> parked.complete(agents.waitBoard(id, group.value.lastSeq)) }
-        val id = agents.swarmSpawn(root, SwarmSpec("reader", "read")).single().chatId
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "read", tools = ChildTools(web = false))).single().chatId
         worker.join(id)
         assertTrue(withTimeout(5000) { parked.await() }.getBoolean("parked"))
         assertEquals(MemberState.Waiting, member(id).state)
@@ -161,6 +164,7 @@ class SwarmBoardTest : World {
         assertEquals(MemberState.Stopped, member(id).state)
         assertEquals(listOf("coordinator", "owner", "reader"), swarm.readBoard(root).map { it.sender })
         assertEquals(listOf("coordinator", "owner", "reader"), feed.value.map { it.sender })
+        assertFalse(agents.describe(member(id)).getJSONObject("tools").getBoolean("web"))
         assertEquals("owner", store.chat(id)!!.path.last { it.kind == Entry.Kind.MESSAGE }.sender)
         onAsk = {}
         assertEquals(setOf(root), agents.postBoardAsOwner(root, "update?").recipients)
@@ -175,7 +179,8 @@ class SwarmBoardTest : World {
         onAsk = { gate.await() }
         agents.swarmTitle(root, "Review")
         assertTrue(runCatching { agents.swarmSpawn(root, SwarmSpec("x", "go", tasks = listOf("a"), n = 1)) }.isFailure)
-        val pair = agents.swarmSpawn(root, SwarmSpec("read", "check", fork = true, tasks = listOf("one", "two")))
+        val pair = agents.swarmSpawn(root, SwarmSpec("read", "check", fork = true,
+            tools = ChildTools(web = false, linux = true), tasks = listOf("one", "two")))
         val trio = agents.swarmSpawn(root, SwarmSpec("write", "draft", n = 3))
         assertEquals(listOf("read-1", "read-2"), pair.map { it.name })
         assertEquals("start", store.chat(pair.first().chatId)!!.path.first().text)
@@ -190,7 +195,10 @@ class SwarmBoardTest : World {
         (pair + trio).forEach { worker.join(it.chatId) }
         assertEquals(5, swarm.readBoard(root).count { it.body == "answer" })
         agents.swarmModel(root, "read", model)
-        pair.forEach { assertEquals(model, store.chat(it.chatId)!!.model) }
+        pair.forEach {
+            assertEquals(model, store.chat(it.chatId)!!.model)
+            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.WEB), chats.db.read(it.chatId)!!.off)
+        }
         agents.swarmKill(root, "read-1")
         assertTrue(runCatching { agents.swarmModel(root, "read-1", model) }.isFailure)
         assertEquals(4, agents.swarmModel(root, "all", ModelChoice()).size)
@@ -223,11 +231,12 @@ class SwarmBoardTest : World {
             JSONObject().put("op", op).toString()
         }
         try {
-            val output = js.run("""print(swarm.title("test").op, swarm.spawn({name:"a",brief:"go",n:2}).op,
+            val output = js.run("""print(swarm.title("test").op, swarm.spawn({name:"a",brief:"go",n:2,tools:{linux:true}}).op,
                 swarm.status().op, swarm.inspect("a-1").op, swarm.model("a","auto").op,
                 board.post("hi").op, board.read({seqs:[3]}).op, board.wait({since:4,mentionsOnly:false}).op,
                 swarm.kill("a-1").op, swarm.stopAll().op)""", 20000) {}
             assertEquals("swarmTitle swarmSpawn swarmStatus swarmInspect swarmModel boardPost boardRead boardWait swarmKill swarmStopAll", output)
+            assertTrue(ops[1].second.swarmSpec(null).tools.linux)
             assertEquals(3, ops[6].second.getJSONArray("seqs").getInt(0))
             assertFalse(ops[7].second.getBoolean("mentionsOnly"))
         } finally { js.close() }

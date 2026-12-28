@@ -59,6 +59,8 @@ class AgentRuntimeTest : World {
     override suspend fun cut(id: String) = ""
     override suspend fun leave(id: String, leaf: String?) {}
     override fun online() = true
+    private var linux = Linux.State.SETTING_UP
+    override fun linuxState() = linux
 
     @After fun close() {
         runBlocking { scope.coroutineContext.job.cancelAndJoin() }
@@ -154,22 +156,82 @@ class AgentRuntimeTest : World {
 
     @Test fun childPolicyIsAllowlisted() {
         val parent = Chat(root, "Coordinator")
-        val off = AgentPolicy.disabled(parent, emptySet())
+        val off = AgentPolicy.disabled(parent, ChildTools())
+        val access = AgentPolicy.ChildAccess(AgentKind.DIRECT, off, emptySet(), Linux.State.READY)
+        assertTrue(access.permits("guide") && access.permits("guideInfo"))
         for (op in listOf("sh", "shs", "read", "write", "copy", "lookAt", "recent", "liveWatch", "schedule",
             "notify", "ask", "trial", "testTriage", "modelSearch", "modelAdd", "modelRemove", "learn",
-            "note", "ask_user", "agentSpawn", "agentStopAll", "linux") + Tools.SCREEN_CALLS)
-            assertFalse(op, AgentPolicy.permits(op, off))
-        assertTrue(AgentPolicy.permits("linux", AgentPolicy.disabled(parent, setOf("linux"))))
-        val restricted = AgentPolicy.disabled(parent.copy(off = setOf(Tools.Group.LINUX, Tools.Group.WEB)), setOf("linux"))
-        assertFalse(AgentPolicy.permits("linux", restricted))
-        assertFalse(AgentPolicy.permits("http", restricted))
+            "note", "ask_user", "agentSpawn", "agentStopAll", "swarmSpawn", "sleep", "unknown", "linux") + Tools.SCREEN_CALLS)
+            assertFalse(op, access.permits(op))
+        val restricted = AgentPolicy.disabled(parent.copy(off = setOf(Tools.Group.LINUX, Tools.Group.WEB)), ChildTools(linux = true))
+        assertEquals(Tools.Group.entries.toSet(), restricted)
         for (name in listOf("owner", "parent", "all", "coordinator", "Bad!", "x".repeat(25)))
             assertTrue(runCatching { AgentPolicy.validateName(name) }.isFailure)
         assertTrue(runCatching { AgentPolicy.validateBody("é".repeat(4097)) }.isFailure)
-        val caps = Tools.capabilities(off, true, Linux.State.READY, child = true).getJSONArray("tools")
+        val caps = Tools.capabilities(off, true, Linux.State.READY, child = access).getJSONArray("tools")
         val tools = List(caps.length()) { caps.getString(it) }
         assertEquals(listOf("agents.send"), tools.filter { it.startsWith("agents.") })
         assertTrue("db" in tools && "http" in tools && "ui" !in tools)
+    }
+
+    @Test fun spawnOptionsAreStrictAndSharedBeforeRegistration() {
+        fun args(value: String) = JSONObject("""{"name":"a","task":"go","brief":"go","n":2$value}""")
+        val defaults = ChildTools()
+        val withLinux = ChildTools(linux = true)
+        for ((value, expected) in listOf(
+            "" to defaults, "null" to defaults, "{}" to defaults, "[]" to defaults,
+            """["linux"]""" to withLinux, """{"linux":true}""" to withLinux,
+            """{"web":false}""" to ChildTools(web = false),
+            """{"web":true,"linux":false}""" to defaults,
+            """{"web":false,"linux":true}""" to ChildTools(web = false, linux = true),
+        )) {
+            val spec = args(if (value.isEmpty()) "" else ""","tools":$value""")
+            assertEquals(expected, spec.directSpec(null).tools)
+            assertEquals(expected, spec.swarmSpec(null).tools)
+        }
+        for (value in listOf("true", "1", "\"linux\"", """{"phone":false}""", """{"llm":true}""",
+            """{"web":"false"}""", """{"linux":1}""", """{"web":null}""", """["linux","memory"]""",
+            """["web"]""", """["spawn"]""", """["schedule"]""", """["unknown"]""", "[null]", "[1]")) {
+            val spec = args(""","tools":$value""")
+            val direct = runCatching { agents.spawnDirect(root, spec.directSpec(null)) }
+            val swarm = runCatching { agents.swarmSpawn(root, spec.swarmSpec(null)) }
+            for (result in listOf(direct, swarm))
+                assertTrue(value, result.exceptionOrNull()?.message?.contains("tools") == true)
+        }
+        assertTrue(agents.list(root).isEmpty())
+        assertTrue(store.swarm.readBoard(root).isEmpty())
+    }
+
+    @Test fun liveRestrictionsAndReadinessDoNotRewriteStoredGrants() = runBlocking {
+        val member = agents.spawnDirect(root, DirectSpec("reader", "go", tools = ChildTools(linux = true)))
+        val limited = agents.spawnDirect(root, DirectSpec("review", "go", tools = ChildTools(web = false)))
+        fun tools() = agents.describe(member).getJSONObject("tools")
+        assertTrue(tools().getBoolean("web"))
+        assertFalse(tools().getBoolean("linux"))
+        linux = Linux.State.READY
+        assertTrue(tools().getBoolean("linux"))
+        store.edit(root) { it.copy(off = setOf(Tools.Group.WEB, Tools.Group.LINUX)) }
+        assertFalse(tools().getBoolean("web"))
+        assertFalse(tools().getBoolean("linux"))
+        val child = store.chat(member.chatId)!!
+        val blocked = agents.access(child, child.agent!!)
+        assertFalse(blocked.permits("linux") || blocked.permits("http"))
+        assertTrue("web" !in blocked.guideNames && "linux" !in blocked.guideNames)
+        val inherited = agents.spawnDirect(root, DirectSpec("third", "go", tools = ChildTools(linux = true)))
+        store.edit(root) { it.copy(off = emptySet()) }
+        assertTrue(tools().getBoolean("web") && tools().getBoolean("linux"))
+        assertFalse(agents.describe(inherited).getJSONObject("tools").getBoolean("web"))
+        agents.stopAll(root)
+        for (agent in listOf(member, limited, inherited)) worker.join(agent.chatId)
+        store.flush()
+        val reopened = Chats(object : ContextWrapper(null) { override fun getFilesDir() = dir }).db
+        try {
+            val parent = reopened.read(root)!!
+            assertTrue(parent.off.isEmpty())
+            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY), reopened.read(member.chatId)!!.off)
+            for (agent in listOf(limited, inherited))
+                assertEquals(Tools.Group.entries.toSet(), reopened.read(agent.chatId)!!.off)
+        } finally { reopened.close() }
     }
 
     @Test fun failedDirectChildWakesCoordinatorWithActionableError() = runBlocking {
@@ -198,11 +260,15 @@ class AgentRuntimeTest : World {
             JSONObject().put("op", op).toString()
         }
         try {
-            val out = js.run("""print(agents.spawn({name:"a",task:"go",fork:true}).op,
+            val out = js.run("""print(agents.spawn({name:"a",task:"go",fork:true,tools:{web:false}}).op,
                 agents.send("a","hi").op,agents.list().op,agents.inspect("a",{limit:2}).op,
                 agents.stop("a").op,agents.stopAll().op)""", 20000) {}
             assertEquals("agentSpawn agentSend agentList agentInspect agentStop agentStopAll", out)
             assertTrue(ops.first().second.getBoolean("fork"))
+            assertFalse(ops.first().second.directSpec(null).tools.web)
+            val guides = js.run("""print(guide("web",{section:"Public HTTP"}),guideInfo("web").op)""", 20000) {}
+            assertEquals("""{"op":"guide"} guideInfo""", guides)
+            assertEquals("Public HTTP", ops[6].second.getString("section"))
             assertEquals("hi", ops[1].second.getString("text"))
             assertEquals(2, ops[3].second.getInt("limit"))
         } finally { js.close() }

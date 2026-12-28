@@ -1,14 +1,16 @@
-Choosing a model for a chat, difficult task, or scheduled routine, and managing offered cloud models.
+Select a configured model and ask it for an independent text response.
+
+Children can list selectors and call models. Scheduling, agent management, catalog changes and guide edits are coordinator-only.
 
 ## Check what is available
 
 Start with `print(capabilities().models)`. These are the choices currently offered on this device, each with `selector`, `accountId`, `modelId`, `label`, `onPhone`, `vision`, `contextTokens`, and (when configured) `upstreamModelId`, `options`, and `effectiveOptions`.
 
-When the same model ID exists on more than one account, pass the account-qualified `selector` (for example `chatgpt/gpt-5.4`, `openrouter/anthropic/claude-sonnet-5.6`, or `openrouter/preset:deepseek-modal-fast`) to `schedule.add({ model })` or other model parameters.
+When the same model ID exists on more than one account, pass the account-qualified `selector` (for example `chatgpt/gpt-5.4`, `openrouter/anthropic/claude-sonnet-5.6`, or `openrouter/preset:deepseek-modal-fast`) as the model argument.
 
 ## Asking models directly
 
-Use `llm.ask(model, prompt, options)` for a single text response without chat history or tools. It throws on failure. `llm.askAll(requests, options)` runs up to eight requests in parallel and returns results in input order. A failed call gives `{ok:false, model, error}`. Cloud calls can incur charges.
+Use `llm.ask(model, prompt, options)` for a response object without chat history or tools. Read its `.text`. It throws on failure. `llm.askAll(requests, options)` runs up to eight requests in parallel and returns results in input order. A failed call gives `{ok:false, model, error}`. Cloud calls can incur charges.
 
 ```js
 const prompt = "Suggest a title for a guide to urban birding.";
@@ -28,7 +30,7 @@ Options are `system`, `maxTokens` and `timeoutMs` (90s default, up to 300s withi
 - **Private on-device work:** pick an installed local model (`onPhone: true`). Keep prompts, tool outputs, and context tight.
 - **Screenshots or long threads:** verify `vision: true` before sending images, and check `contextTokens` before long investigations (models with 32k+ context support in-place compaction and `ask_user`).
 
-## Finding & managing cloud models (OpenRouter, ChatGPT, OpenAI API)
+## Coordinator only — Finding & managing cloud models (OpenRouter, ChatGPT, OpenAI API)
 
 In interactive owner chats with cloud access, `models.search`, `models.add`, and `models.remove` appear in `capabilities().tools`:
 
@@ -43,7 +45,7 @@ models.remove("openrouter", "deepseek/deepseek-v4.1-flash-1214");
 - `models.add` and `models.remove` update Layer's offered picker list across chats and apps; change them only when the owner wants that.
 - Adding a model makes it immediately available in pickers and `resolveModel`, without switching the current chat or changing Layer's default active model.
 
-## Per-model routing options & named presets
+## Coordinator only — Per-model routing options & named presets
 
 `models.add(accountId, modelId, { presetId?, label?, options? })` can either attach routing/reasoning options directly to an ordinary model entry, or create a separate named preset (`offerId = "preset:<slug>"`) alongside the default model:
 
@@ -81,7 +83,7 @@ Allowed `options` fields (strictly validated; unknown keys fail closed):
 - **Replacement semantics:** omitting `options` preserves existing options on update; passing `options: {}` or `options: null` clears options; passing `label: null` resets to the catalog label.
 - **Account privacy floor:** if the OpenRouter account has `zdr_only` enabled in Layer, presets can tighten routing further but cannot relax ZDR (`effectiveOptions` shows what Layer actually sends).
 
-## Updating this guide
+## Coordinator only — Updating this guide
 
 This guide is editable by both the owner (in Helm → Skills) and Helm (unless the owner locks it). Before updating it, read its current revision and pass `expectedRevision` so you never clobber a newer edit:
 
@@ -91,6 +93,6 @@ const current = guide("models");
 learn("models", updatedText, { expectedRevision: info.revision });
 ```
 
-## Owner preferences & notes
+## Coordinator only — Owner preferences & notes
 
 Keep dated observations here when a model works especially well or poorly for a task. Distinguish firsthand experience from published benchmarks, record source and date for any benchmark or price, and always preserve the owner's preferences when updating this guide.

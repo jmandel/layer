@@ -5,17 +5,19 @@ import org.json.JSONObject
 
 internal data class DirectSpec(
     val name: String, val task: String, val model: ModelChoice? = null,
-    val fork: Boolean = false, val tools: Set<String> = emptySet(),
+    val fork: Boolean = false, val tools: ChildTools = ChildTools(),
 )
 
 internal data class SwarmSpec(
     val name: String, val brief: String, val model: ModelChoice? = null,
-    val fork: Boolean = false, val tools: Set<String> = emptySet(),
+    val fork: Boolean = false, val tools: ChildTools = ChildTools(),
     val tasks: List<String>? = null, val n: Int? = null,
 )
 
 /** Roster transitions and wake admission share Worker.lock. Never wait for a run to finish here. */
-internal class AgentRuntime(private val store: Store, private val worker: Worker) {
+internal class AgentRuntime(
+    private val store: Store, private val worker: Worker, private val linuxState: () -> Linux.State,
+) {
     private val swarm = store.swarm
     // Worker.lock protects admission order. The deliveries themselves survive process death.
     private val queued = mutableMapOf<String, MutableSet<String>>()
@@ -179,6 +181,7 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
         val link = sender.agent
         val rootId = link?.rootId ?: senderChatId
         val recipient = if (link == null) member(rootId, target).chatId else {
+            access(sender, link).checkChild("agentSend")
             require(target == "parent") { "Send only to parent" }
             link.parentId
         }
@@ -230,9 +233,18 @@ internal class AgentRuntime(private val store: Store, private val worker: Worker
 
     fun list(rootId: String): List<AgentMember> = swarm.groupSummary(root(rootId).id).value.members
 
+    fun access(child: Chat?, link: AgentLink): AgentPolicy.ChildAccess {
+        val parent = store.chat(link.parentId)
+        return AgentPolicy.ChildAccess(link.kind, child?.off ?: Tools.Group.entries.toSet(),
+            parent?.off ?: Tools.Group.entries.toSet(), linuxState())
+    }
+
     fun describe(member: AgentMember): JSONObject {
         val chat = checkNotNull(store.chat(member.chatId))
-        return JSONObject().put("name", member.name).put("state", member.state.name.lowercase())
+        val access = access(chat, checkNotNull(chat.agent))
+        return JSONObject().put("name", member.name)
+            .put("tools", JSONObject().put("web", access.web).put("linux", access.linux))
+            .put("state", member.state.name.lowercase())
             .put("kind", member.kind.name.lowercase()).put("role", member.role).put("task", member.role)
             .put("model", chat.model.selector()).put("spent", chat.spent)
             .put("tokensIn", chat.tokensIn).put("tokensOut", chat.tokensOut)

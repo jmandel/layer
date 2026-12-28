@@ -171,11 +171,18 @@ class Skills internal constructor(
     fun builtin(name: String) = built[clean(name)]
     fun read(name: String) = detail(name)?.text
 
-    internal fun guide(name: String, privateMemory: Boolean, info: Boolean, section: String? = null): String {
-        val d = if (!privateMemory) detail(name) else builtin(name)?.let {
-            SkillDetail(name, it, it, SkillSource.BUILT_IN, "null:${Sync.hash(it)}:BUILT_IN")
-        }
-        if (d == null) return "error: there's no guide called $name"
+    private fun allowed(name: String, only: Set<String>?) = only == null || clean(name) in only
+
+    internal fun guide(
+        name: String, privateMemory: Boolean, info: Boolean, section: String? = null, only: Set<String>? = null,
+    ): String {
+        val d = when {
+            !allowed(name, only) -> null
+            !privateMemory -> detail(name)
+            else -> builtin(name)?.let {
+                SkillDetail(name, it, it, SkillSource.BUILT_IN, "null:${Sync.hash(it)}:BUILT_IN")
+            }
+        } ?: return "error: there's no guide called $name"
         if (info) return JSONObject()
             .put("revision", d.revision)
             .put("source", d.source.name)
@@ -196,16 +203,17 @@ class Skills internal constructor(
         return lines.subList(start, end).joinToString("\n").trimEnd()
     }
 
-    fun index(without: Set<String> = emptySet(), privateMemory: Boolean = false): String {
+    private fun visible(without: Set<String>, privateMemory: Boolean, only: Set<String>?): List<Skill> {
         val rows = if (privateMemory) built.toSortedMap().map { (n, text) -> Skill(n, first(text), SkillSource.BUILT_IN) } else all()
-        return rows.filter { it.name !in without }.joinToString("\n") { "- ${it.name}: ${it.about}" }
+        return rows.filter { it.name !in without && allowed(it.name, only) }
     }
 
+    fun index(without: Set<String> = emptySet(), privateMemory: Boolean = false, only: Set<String>? = null) =
+        visible(without, privateMemory, only).joinToString("\n") { "- ${it.name}: ${it.about}" }
+
     /** Compact names-only guide list for on-device models with tighter prompt budgets. */
-    fun names(without: Set<String> = emptySet(), privateMemory: Boolean = false): String {
-        val rows = if (privateMemory) built.toSortedMap().map { (n, text) -> Skill(n, first(text), SkillSource.BUILT_IN) } else all()
-        return rows.filter { it.name !in without }.joinToString(", ") { it.name }
-    }
+    fun names(without: Set<String> = emptySet(), privateMemory: Boolean = false, only: Set<String>? = null) =
+        visible(without, privateMemory, only).joinToString(", ") { it.name }
 
     private fun edit(name: String, text: String?, owner: Boolean, agentEdited: Boolean = false, policy: SkillPolicy? = null, policyPending: Boolean? = null): LocalSkill {
         val prior = local[name]

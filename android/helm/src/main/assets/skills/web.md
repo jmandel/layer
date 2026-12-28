@@ -1,12 +1,18 @@
 Getting facts from the web, and doing things on websites.
 
-- For a fact or an API, http("https://...") returns the text. It's much faster than a browser. A page that needs scripts comes back nearly empty: web in Linux when capabilities().linux is "READY", or your browser. One that needs a sign-in: your browser.
+## Public HTTP
+
+Use http(url, options) for response text and JSON.parse for JSON. For pages that require scripts, try web in Linux if capabilities().linux is "READY". Children have no phone browser or saveTo. Refer sign-ins to the coordinator.
+
 - JSON sources that need no key: api.open-meteo.com (weather by coordinates), en.wikipedia.org/api/rest_v1/page/summary/<title>, nominatim.openstreetmap.org/search?format=json&q= (places).
+- Strip a page to text: http(url).replace(/<(script|style)[\s\S]*?<\/\1>/g,'').replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')
+- Check anything that matters (prices, opening hours, times) on the page of whoever runs it, and give the date if it may have changed.
+
+## Browser and downloads (coordinator with phone access)
+
 - Your browser is Chrome Canary, and web links open there: ui.open("<url>"). The owner has signed it in only to the sites they want you to use.
 - A site there asks for a sign-in: say which one, and stop. The owner can sign in on the live screen if they want you to have it. Don't go to their own Chrome instead, unless they asked for Chrome by name. If Chrome Canary isn't installed, use another browser for public pages only.
 - Search: ui.open("https://www.google.com/search?q=..."). Open the source itself; don't rely on the summary at the top.
-- Strip a page to text: http(url).replace(/<(script|style)[\s\S]*?<\/\1>/g,'').replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')
 - Work in verified steps. Omit seconds ordinarily. For a form use ui.type("<label>", "<value>") for each field, ui.set("<label>", true) for boxes and radio buttons, then read them back before you submit.
 - Close tabs you opened when you're done.
-- Check anything that matters (prices, opening hours, times) on the page of whoever runs it, and give the date if it may have changed.
 - Read visible URLs directly. Avoid Copy link and clipboard workarounds. For a blocked request or sign-in response use the supported browser route. http(url) returns text. With Commands and phone control use http(url, {saveTo:"report.pdf", expectedType:"application/pdf"}) for a public HTTPS GET. Check status, contentType, bytes and path. Redirects stop after five and cross-origin requests drop supplied headers. A sign-in page is a failed download.

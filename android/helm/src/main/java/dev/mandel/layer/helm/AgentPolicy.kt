@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+internal data class ChildTools(val web: Boolean = true, val linux: Boolean = false)
+
 internal object AgentPolicy {
     const val MAX_CHILDREN = 8
     const val MAX_RUNNING = 4
@@ -7,7 +9,52 @@ internal object AgentPolicy {
     const val MAX_TURNS = 20
     private val rosterName = Regex("^[a-z0-9][a-z0-9_-]{0,23}$")
     private val reserved = setOf("owner", "parent", "all", "coordinator")
-    private val allowed = setOf("js", "print", "timeLeft", "capabilities", "scratch", "db", "llmAsk", "llmAskAll")
+    private val mandatory = setOf(Tools.Group.PHONE, Tools.Group.MEMORY)
+
+    private enum class Capability(
+        val functions: Map<String, String>,
+        val guide: String? = null,
+        val summary: String = "",
+    ) {
+        CORE(listOf("print", "timeLeft", "capabilities", "scratch", "guide", "guideInfo").associateWith { it }),
+        HISTORY(mapOf("db" to "db"), "chat-history", "Query this chat and recover long outputs."),
+        MODELS(mapOf("llmAsk" to "llm.ask", "llmAskAll" to "llm.askAll"), "models", "Ask models for independent text responses."),
+        WEB(mapOf("http" to "http"), "web", "Fetch public pages and APIs."),
+        LINUX(mapOf("linux" to "linux"), "linux", "Run commands in shared Debian."),
+        DIRECT(mapOf("agentSend" to "agents.send"), "subagents", "Send progress to your parent."),
+        SWARM(mapOf("boardPost" to "board.post", "boardRead" to "board.read", "boardWait" to "board.wait"),
+            "subagents", "Read, post and wait on the shared board."),
+    }
+
+    /** A snapshot for one request or operation. Only spawn restrictions are persisted. */
+    class ChildAccess(
+        val kind: AgentKind, stored: Set<Tools.Group>, parent: Set<Tools.Group>, state: Linux.State,
+    ) {
+        val off = stored + parent + mandatory
+        val linuxState = if (Tools.Group.LINUX in off) "DISABLED" else state.name
+        val web = Tools.Group.WEB !in off
+        val linux = Tools.Group.LINUX !in off && state == Linux.State.READY
+        private val enabled = buildList {
+            add(Capability.CORE)
+            add(Capability.HISTORY)
+            add(Capability.MODELS)
+            if (web) add(Capability.WEB)
+            if (linux) add(Capability.LINUX)
+            add(when (kind) {
+                AgentKind.DIRECT -> Capability.DIRECT
+                AgentKind.SWARM -> Capability.SWARM
+            })
+        }
+        val jsNames get() = enabled.flatMap { it.functions.values }
+        val guides get() = enabled.mapNotNull { cap -> cap.guide?.let { it to cap.summary } }.toMap()
+        val guideNames get() = guides.keys
+
+        fun permits(operation: String) = operation == "js" || enabled.any { operation in it.functions }
+
+        fun checkChild(operation: String) {
+            check(permits(operation)) { "$operation is unavailable to a child agent" }
+        }
+    }
 
     fun validateName(name: String) {
         require(name.matches(rosterName) && name !in reserved) { "Invalid or reserved agent name" }
@@ -17,19 +64,11 @@ internal object AgentPolicy {
         require(body.isNotBlank() && body.toByteArray().size <= MAX_BYTES) { "Expected a nonblank message up to 8 KiB" }
     }
 
-    fun disabled(parent: Chat, tools: Set<String>): Set<Tools.Group> =
-        parent.off + Tools.Group.PHONE + Tools.Group.MEMORY +
-            if ("linux" in tools) emptySet() else setOf(Tools.Group.LINUX)
-
-    fun permits(operation: String, off: Set<Tools.Group>, kind: AgentKind = AgentKind.DIRECT) = when (operation) {
-        "agentSend" -> kind == AgentKind.DIRECT
-        "boardPost", "boardRead", "boardWait" -> kind == AgentKind.SWARM
-        "http" -> Tools.Group.WEB !in off
-        "linux" -> Tools.Group.LINUX !in off
-        else -> operation in allowed
-    }
-
-    fun checkChild(operation: String, off: Set<Tools.Group>, kind: AgentKind = AgentKind.DIRECT) {
-        check(permits(operation, off, kind)) { "$operation is unavailable to a child agent" }
+    /** Store the parent restrictions at spawn, independent of transient Linux availability. */
+    fun disabled(parent: Chat, tools: ChildTools): Set<Tools.Group> = buildSet {
+        addAll(parent.off)
+        addAll(mandatory)
+        if (!tools.web) add(Tools.Group.WEB)
+        if (!tools.linux) add(Tools.Group.LINUX)
     }
 }
