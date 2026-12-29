@@ -64,6 +64,10 @@ class Linux(ctx: Context) {
     @Volatile private var service: ILayerLinux? = null
     @Volatile private var bound: ServiceConnection? = null
 
+    enum class VmState { Unknown, Off, On }
+    private val guestState = MutableStateFlow(VmState.Unknown)
+    val vm = guestState.asStateFlow()
+
     enum class State { NONE, NOT_ALLOWED, SETTING_UP, READY }
 
     private val status = MutableStateFlow(State.NONE)
@@ -96,6 +100,7 @@ class Linux(ctx: Context) {
     private fun updateState(next: State) {
         synchronized(previews) {
             status.value = next
+            if (next != State.READY) guestState.value = VmState.Unknown
             if (next == State.NOT_ALLOWED) previews.closeAll()
         }
     }
@@ -130,8 +135,17 @@ class Linux(ctx: Context) {
             else -> State.NONE
         })
         if (!ready) return@withLock null
-        val guest = runCatching { JSONObject(ask { it.status() }) }.getOrNull() ?: return@withLock null
-        val bootId = when (guest.opt("running")) {
+        val guest = runCatching { JSONObject(ask { it.status() }) }.getOrNull()
+        val running = guest?.opt("running")
+        synchronized(previews) {
+            if (!ready) return@withLock null
+            guestState.value = when (running) {
+                true -> VmState.On
+                false -> VmState.Off
+                else -> VmState.Unknown
+            }
+        }
+        val bootId = when (running) {
             true -> guest.optString("bootId").takeIf { it.isNotBlank() && it != "null" } ?: return@withLock null
             false -> null
             else -> return@withLock null
@@ -144,6 +158,8 @@ class Linux(ctx: Context) {
             null
         }
     }
+
+    suspend fun probe() { checkGuest() }
 
     suspend fun refresh() {
         checkGuest()

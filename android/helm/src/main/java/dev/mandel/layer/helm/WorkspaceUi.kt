@@ -18,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
@@ -127,15 +128,31 @@ internal fun WorkspaceDivider(layout: PaneLayout, lanes: Lanes, position: SplitP
 
 @Composable
 internal fun ThreadList(heads: List<Head>, selected: String, onChat: (String?) -> Unit) {
-    val sections = remember(heads) { chatSections(heads, searching = false) }
+    val ctx = LocalContext.current
+    val runs by ctx.agent.runs.collectAsState()
+    val jobList by ctx.jobs.list.collectAsState()
+    val liveStates = rememberChatLiveStates(ctx.agent, jobList, heads, runs)
+    val counts = remember(heads, liveStates) { chatFilterCounts(heads, liveStates) }
+    var filter by rememberSaveable { mutableStateOf(ChatFilter.All) }
+    val shown = remember(heads, filter, liveStates) {
+        val visible = chatSections(heads, searching = false).let { it.pinned + it.recent }
+        if (filter == ChatFilter.All) visible else visible.filter { liveStates[it.id]?.matches(filter) == true }
+    }
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
         Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Threads", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             LayerIconButton(LayerIcons.Add, "New chat", { onChat(null) })
         }
+        ChatFilterBar(filter, counts, { filter = it }, Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
         LazyColumn {
-            items(sections.pinned + sections.recent, key = { it.id }) { head ->
+            if (shown.isEmpty() && filter != ChatFilter.All) item("empty") {
+                Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(filter.emptyLabel, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    TextButton({ filter = ChatFilter.All }) { Text("Show all") }
+                }
+            }
+            items(shown, key = { it.id }) { head ->
                 val active = head.id == selected
                 Column(Modifier.fillMaxWidth().background(if (active) colors.secondaryContainer else colors.surface)
                     .selectable(active) { if (!active) onChat(head.id) }
@@ -144,6 +161,7 @@ internal fun ThreadList(heads: List<Head>, selected: String, onChat: (String?) -
                         color = if (active) colors.onSecondaryContainer else colors.onSurface)
                     if (head.summary.isNotBlank()) Text(head.summary, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    ChatIndicatorsRow(liveStates[head.id]?.indicators.orEmpty(), Modifier.padding(top = 4.dp))
                 }
             }
         }

@@ -223,6 +223,7 @@ internal fun HelmUi(
     }
     var tab by rememberSaveable(stateSaver=androidx.compose.runtime.saveable.Saver<HomeTab,Any>(
         save={it.name},restore={saved->restoredTab(saved.toString())})){mutableStateOf(HomeTab.CHATS)}
+    var homeQuery by rememberSaveable { mutableStateOf("") }
     var skillScreen by rememberSaveable { mutableStateOf<String?>(null) }
     var skillPrefillName by rememberSaveable { mutableStateOf("") }
     var skillPrefillBody by rememberSaveable { mutableStateOf("") }
@@ -389,6 +390,15 @@ internal fun HelmUi(
             if (split) grown = null
         }
 
+        val deckVisible = lanes == Lanes.Home && split && !raised && (layout.secondary?.width ?: 0f) > 0f
+        fun leaveHomeDetail() {
+            focus.clearFocus()
+            selectSkill(null)
+            settingsOpen = false
+            returnToChat = null
+            onScheduled(null)
+        }
+
         val talk: @Composable (Modifier) -> Unit = { m ->
             val transient = runs[chatId]?.takeIf { chat == null && it.screen != null && it.transfer != null && list?.none { c -> c.id == chatId } == true }
             when {
@@ -447,7 +457,8 @@ internal fun HelmUi(
                 }
                 else -> slots.SaveableStateProvider("home") {
                     Home(
-                        host, list, runs, tab, { tab = it }, gutter, m, live = !split,
+                        host, list, runs, tab, { tab = it }, gutter, m, live = !deckVisible,
+                        query = homeQuery, onQuery = { homeQuery = it },
                         onChat = onChat,
                         onGrow = { id, r -> grown = Grown(id, r) },
                         onOpenJob = { onScheduled(it) },
@@ -510,7 +521,13 @@ internal fun HelmUi(
                             ThreadList(list.orEmpty(), requireNotNull(chatId), onChat)
                         }
                     }
-                    Lanes.Home -> HomeStage(list, runs, { openScreen(it) }, { onChat(it) }, secondary)
+                    Lanes.Home -> if (deckVisible) HelmDeck(
+                        host, jobs, secondary, onChat = { onChat(it) }, openScreen = ::openScreen,
+                        onOpenBoard = { navigate(Workspace(it).openBoard()) },
+                        onOpenJob = { leaveHomeDetail(); onScheduled(it) },
+                        onOpenTab = { leaveHomeDetail(); homeQuery = ""; tab = it },
+                        onOpenSettings = { leaveHomeDetail(); settingsOpen = true },
+                    )
                     Lanes.Companion -> if (pane is CompanionPane.Screen) {
                         val touch = onPaneTouch {
                             if (current.foreground != Foreground.Screen) navigate(current.copy(foreground = Foreground.Screen))
@@ -523,7 +540,7 @@ internal fun HelmUi(
                                 }
                             })
                             Box(Modifier.weight(1f).padding(horizontal = gutter, vertical = 8.dp)) {
-                                Wall(listOfNotNull(runs[pane.chatId]), list.orEmpty(), screenUse) { openScreen(it) }
+                                runs[pane.chatId]?.let { StageScreen(it, screenUse) }
                             }
                         }
                     }
@@ -593,23 +610,6 @@ internal fun HelmUi(
 
 // ---- the other half of an open Fold ----
 
-@Composable
-private fun HomeStage(
-    list: List<Head>?, runs: Map<String, Run>, openScreen: (String) -> Unit, onChat: (String) -> Unit, modifier: Modifier,
-) {
-    val agent = LocalContext.current.agent
-    val (measure, cutout) = rememberBarCutout()
-    val start = ((cutout as? CutoutLayout.Leading)?.insetDp ?: 0f).dp
-    val end = ((cutout as? CutoutLayout.Trailing)?.insetDp ?: 0f).dp
-    Box(modifier.then(measure).navigationBarsPadding().imePadding()
-        .padding(start = maxOf(16.dp, start + 4.dp), end = maxOf(16.dp, end + 4.dp), top = 8.dp, bottom = 8.dp),
-        contentAlignment = Alignment.Center) {
-        val live = runs.values.filter { it.screen != null }.sortedBy { it.startedAt }
-        if (live.isNotEmpty()) Wall(live, list.orEmpty(), null, openScreen)
-        else Ideas(Modifier.widthIn(max = 420.dp)) { onChat(agent.send(null, it)) }
-    }
-}
-
 /** Room for the line above a live screen. */
 private val CAPTION = 48.dp
 
@@ -643,77 +643,60 @@ private fun Caption(text: String) = Box(Modifier.heightIn(min = CAPTION), conten
 }
 
 @Composable
-private fun Wall(live: List<Run>, list: List<Head>, use: androidx.compose.runtime.MutableLongState?, onChat: (String) -> Unit) = BoxWithConstraints(Modifier.fillMaxSize()) {
-    if (use != null) {
-        val run = live.single()
-        val screen = run.screen!!
-        if (run.transfer != null) {
-            OwnershipRow(run, Modifier.align(Alignment.Center))
-        } else {
-            Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (run.preview == PreviewAvailability.Visible) {
-                    Caption(if (run.ownership == ScreenOwnership.OwnerPreview) run.ownerStatus else "Live. Touch it to take over.")
-                }
-                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    val fit = if (run.preview == PreviewAvailability.Visible)
-                        Modifier.aspectRatio(run.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > run.shape.ratio)
-                    else Modifier.fillMaxSize()
-                    DrivenScreen(screen, run.shape, fit.clip(TileShape), use, run.preview, manageLifetime = false)
-                }
-                OpenOnPhone(run)
-                if (run.preview == PreviewAvailability.Visible) FieldBox(screen, use)
-            }
-        }
+private fun StageScreen(run: Run, use: androidx.compose.runtime.MutableLongState) = Box(Modifier.fillMaxSize()) {
+    val screen = run.screen ?: return@Box
+    if (run.transfer != null) {
+        OwnershipRow(run, Modifier.align(Alignment.Center))
     } else {
-        val columns = (maxWidth / 152.dp).toInt().coerceIn(1, live.size)
-        val rows = (live.size + columns - 1) / columns
-        val tileHeight = ((maxHeight - 12.dp * (rows - 1)) / rows).coerceAtLeast(192.dp)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(live.chunked(columns)) { row ->
-                Row(Modifier.fillMaxWidth().height(tileHeight), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    for (run in row) key(run.screen) {
-                        Column(Modifier.weight(1f).fillMaxHeight().clickable { onChat(run.chatId) },
-                            horizontalAlignment = Alignment.CenterHorizontally) {
-                            Caption(list.firstOrNull { it.id == run.chatId }?.title ?: run.status)
-                            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                                if (run.transfer != null) Text(run.ownerStatus, style = MaterialTheme.typography.bodyMedium)
-                                else Miniature(run.screen!!, run.shape,
-                                    Modifier.width(minOf(maxWidth, maxHeight * run.shape.ratio)), run.preview) { onChat(run.chatId) }
-                            }
-                        }
-                    }
-                }
+        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+            if (run.preview == PreviewAvailability.Visible) {
+                Caption(if (run.ownership == ScreenOwnership.OwnerPreview) run.ownerStatus else "Live. Touch it to take over.")
             }
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val fit = if (run.preview == PreviewAvailability.Visible)
+                    Modifier.aspectRatio(run.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > run.shape.ratio)
+                else Modifier.fillMaxSize()
+                DrivenScreen(screen, run.shape, fit.clip(TileShape), use, run.preview, manageLifetime = false)
+            }
+            OpenOnPhone(run)
+            if (run.preview == PreviewAvailability.Visible) FieldBox(screen, use)
         }
     }
 }
 
 @Composable
-internal fun OpenOnPhone(run: Run) {
+internal fun OpenOnPhone(run: Run) = OpenOnPhone(run.chatId, HandoffHint.shouldSuggest(run.preview, run.screenErrors))
+
+@Composable
+internal fun OpenOnPhone(chatId: String, suggest: Boolean) {
     val agent = LocalContext.current.agent
-    val click = { agent.handoffToOwner(run.chatId) }
+    val click = { agent.handoffToOwner(chatId) }
     val target = Modifier.heightIn(min = 48.dp)
-    if (HandoffHint.shouldSuggest(run.preview, run.screenErrors)) {
+    if (suggest) {
         FilledTonalButton(click, target) { Text("Open on phone") }
     } else TextButton(click, target) { Text("Open on phone") }
 }
 
 @Composable
-private fun OwnershipRow(run: Run, modifier: Modifier = Modifier) {
+private fun OwnershipRow(run: Run, modifier: Modifier = Modifier) =
+    OwnershipRow(run.chatId, run.ownerStatus, run.ownership, modifier)
+
+@Composable
+internal fun OwnershipRow(chatId: String, status: String, ownership: ScreenOwnership, modifier: Modifier = Modifier) {
     val agent = LocalContext.current.agent
     val target = Modifier.heightIn(min = 48.dp)
     Column(modifier.fillMaxWidth()) {
-        Text(run.ownerStatus, style = MaterialTheme.typography.bodyMedium)
+        Text(status, style = MaterialTheme.typography.bodyMedium)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            when (val state = run.ownership) {
-                is ScreenOwnership.OnPhone -> FilledTonalButton({ agent.reclaimFromOwner(run.chatId, state.token) }, target) {
+            when (val state = ownership) {
+                is ScreenOwnership.OnPhone -> FilledTonalButton({ agent.reclaimFromOwner(chatId, state.token) }, target) {
                     Text("Return to Helm")
                 }
                 is ScreenOwnership.RecoveryRequired -> {
-                    FilledTonalButton({ agent.recover(run.chatId, state) }, target) {
+                    FilledTonalButton({ agent.recover(chatId, state) }, target) {
                         Text(if (state.reason == ScreenOwnership.Reason.Closed) "Reopen app" else "Retry")
                     }
-                    TextButton({ agent.stop(run.chatId) }, target) { Text("Stop") }
+                    TextButton({ agent.stop(chatId) }, target) { Text("Stop") }
                 }
                 else -> Unit
             }
@@ -770,7 +753,7 @@ internal fun chatBucket(updatedAt: Long, today: LocalDate = LocalDate.now(), zon
 @Composable
 private fun Home(
     host: Host, inventory: List<Head>?, runs: Map<String, Run>, tab: HomeTab, onTab: (HomeTab) -> Unit,
-    gutter: Dp, modifier: Modifier, live: Boolean,
+    gutter: Dp, modifier: Modifier, live: Boolean, query: String, onQuery: (String) -> Unit,
     onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onOpenJob: (String) -> Unit,
     onOpenSkill: (String) -> Unit, onOpenSettings: () -> Unit,
 ) {
@@ -813,13 +796,15 @@ private fun Home(
         )
     }
 
-    var query by rememberSaveable { mutableStateOf("") }
     var focused by remember { mutableStateOf(false) }
+    var chatFilter by rememberSaveable { mutableStateOf(ChatFilter.All) }
     val focus = LocalFocusManager.current
-    BackHandler(focused || query.isNotEmpty() || tab != HomeTab.CHATS) {
+    BackHandler(focused || query.isNotEmpty() || chatFilter != ChatFilter.All || tab != HomeTab.CHATS) {
         if (focused || query.isNotEmpty()) {
             focus.clearFocus()
-            query = ""
+            onQuery("")
+        } else if (chatFilter != ChatFilter.All) {
+            chatFilter = ChatFilter.All
         } else {
             onTab(HomeTab.CHATS)
         }
@@ -832,14 +817,24 @@ private fun Home(
     val (shownTerm, results) = if (tab != HomeTab.CHATS || term.isEmpty() || list == null) "" to list else {
         produceState("" to list, list, term) { value = term to agent.chats.db.search(list, term) }.value
     }
+    val liveStates = if (tab == HomeTab.CHATS) rememberChatLiveStates(agent, jobList, results.orEmpty(), runs) else emptyMap()
+    val filterCounts = remember(results, liveStates) { chatFilterCounts(results.orEmpty(), liveStates) }
+    val filteredResults = remember(results, chatFilter, liveStates) {
+        if (chatFilter == ChatFilter.All) results
+        else results?.filter { liveStates[it.id]?.matches(chatFilter) == true }
+    }
     val state = when (tab) {
-        HomeTab.CHATS -> if (shownTerm.isEmpty()) chatsState else key(shownTerm) { rememberLazyListState() }
+        HomeTab.CHATS -> if (shownTerm.isEmpty() && chatFilter == ChatFilter.All) chatsState else key(shownTerm, chatFilter) { rememberLazyListState() }
         HomeTab.ROUTINES -> scheduledState
         HomeTab.SKILLS -> skillsState
     }
     var archivedExpanded by rememberSaveable { mutableStateOf(false) }
-    val sections = remember(results, shownTerm) { chatSections(results.orEmpty(), shownTerm.isNotEmpty()) }
-    val (working, done) = remember(sections, runs.keys) { sections.recent.partition { it.id in runs } }
+    val sections = remember(filteredResults, shownTerm, chatFilter) {
+        chatSections(filteredResults.orEmpty(), shownTerm.isNotEmpty() || chatFilter != ChatFilter.All)
+    }
+    val (working, done) = remember(sections, runs.keys, liveStates) {
+        sections.recent.partition { it.id in runs || liveStates[it.id]?.running == true }
+    }
     val now by produceState(System.currentTimeMillis(), tab) {
         while (true) {
             value = System.currentTimeMillis()
@@ -893,7 +888,7 @@ private fun Home(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (center == null) {
-                        PillSearch(query, { query = it }, placeholder = tab.searchHint,
+                        PillSearch(query, onQuery, placeholder = tab.searchHint,
                             modifier = Modifier.weight(1f)
                                 .padding(top = if (cutout == CutoutLayout.None) 8.dp else 0.dp, bottom = 8.dp)
                                 .onFocusChanged { focused = it.hasFocus })
@@ -927,7 +922,7 @@ private fun Home(
                     LayerIconButton(LayerIcons.Settings, "Settings", onClick = onOpenSettings)
                 }
                 if (center != null && (requesting || focused || query.isNotEmpty())) {
-                    PillSearch(query, { query = it }, placeholder = tab.searchHint,
+                    PillSearch(query, onQuery, placeholder = tab.searchHint,
                         modifier = Modifier.padding(horizontal = gutter, vertical = 4.dp)
                             .focusRequester(cursor).onFocusChanged { focused = it.hasFocus })
                     LaunchedEffect(requesting) {
@@ -942,7 +937,8 @@ private fun Home(
                     selected = tab,
                     onSelect = { next ->
                         if (next != tab) {
-                            query = ""
+                            onQuery("")
+                            chatFilter = ChatFilter.All
                             focus.clearFocus()
                             onTab(next)
                         }
@@ -970,23 +966,33 @@ private fun Home(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (tab == HomeTab.CHATS) {
+                    ChatFilterBar(
+                        selected = chatFilter,
+                        counts = filterCounts,
+                        onSelect = { chatFilter = it },
+                        modifier = Modifier.padding(start = gutter, end = gutter, bottom = 8.dp),
+                    )
+                }
             }
         }) { top ->
             LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = gutter, top = top, end = gutter, bottom = 24.dp)) {
                 when (tab) {
                     HomeTab.CHATS -> {
-                        if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null) {} }
-                        else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Open Layer", host.allowModels) }
-                        if (connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY && !(needsUpdate && shell == LayerShell.State.OLD_LAYER)) item("control") {
-                            Notice(
-                                when (shell) {
-                                    LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stops when the phone restarts. Start it again in Layer."
-                                    LayerShell.State.OLD_LAYER -> "Update Layer so Helm can connect to the phone."
-                                    else -> "Helm can answer, but Layer hasn't allowed phone access yet."
-                                },
-                                if (shell == LayerShell.State.OLD_LAYER) null else "Open Layer",
-                                host.startControl,
-                            )
+                        if (live) {
+                            if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null) {} }
+                            else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Open Layer", host.allowModels) }
+                            if (connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY && !(needsUpdate && shell == LayerShell.State.OLD_LAYER)) item("control") {
+                                Notice(
+                                    when (shell) {
+                                        LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stops when the phone restarts. Start it again in Layer."
+                                        LayerShell.State.OLD_LAYER -> "Update Layer so Helm can connect to the phone."
+                                        else -> "Helm can answer, but Layer hasn't allowed phone access yet."
+                                    },
+                                    if (shell == LayerShell.State.OLD_LAYER) null else "Open Layer",
+                                    host.startControl,
+                                )
+                            }
                         }
                         trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
                         fun rows(heads: List<Head>, bucket: String? = null) {
@@ -994,9 +1000,10 @@ private fun Home(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Box(Modifier.weight(1f)) {
                                         val run = runs[c.id]
-                                        if (run != null) WorkingRow(c, run, now, live, { onChat(c.id) }) { onGrow(c.id, it) }
+                                        val indicators = liveStates[c.id]?.indicators.orEmpty()
+                                        if (run != null) WorkingRow(c, run, now, live, indicators, { onChat(c.id) }) { onGrow(c.id, it) }
                                         else DoneRow(c, compactTimestamp(c.updatedAt, bucket, now, zone, is24Hour),
-                                            chatMetaSegments(c, cues[c.id], now)) { onChat(c.id) }
+                                            chatMetaSegments(c, cues[c.id], now), indicators) { onChat(c.id) }
                                     }
                                     ChatMenu(agent, c)
                                 }
@@ -1010,15 +1017,20 @@ private fun Home(
                             item("working") { SectionHeader("Working", working.size.toString(), topPad = 8.dp) }
                             rows(working)
                         }
-                        if (term.isNotEmpty() && shownTerm == term && results?.isEmpty() == true) item("no matches") {
+                        if (chatFilter != ChatFilter.All && filteredResults?.isEmpty() == true) item("no-filter-matches") {
+                            Column(Modifier.fillMaxWidth().padding(vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(chatFilter.emptyLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                TextButton({ chatFilter = ChatFilter.All }) { Text("Show all") }
+                            }
+                        } else if (term.isNotEmpty() && shownTerm == term && results?.isEmpty() == true) item("no matches") {
                             Text("No chats found", Modifier.fillMaxWidth().padding(vertical = 24.dp),
                                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center)
                         }
-                        if (live && term.isEmpty() && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
+                        if (live && term.isEmpty() && chatFilter == ChatFilter.All && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
                         if (done.isNotEmpty()) {
-                            if (term.isNotEmpty()) {
-                                item("matches") { SectionHeader("Matches", sectionSummary(done), topPad = 12.dp) }
+                            if (term.isNotEmpty() || chatFilter != ChatFilter.All) {
+                                item("matches") { SectionHeader(if (term.isNotEmpty()) "Matches" else chatFilter.label, sectionSummary(done), topPad = 12.dp) }
                                 rows(done)
                             } else {
                                 val today = LocalDate.now(zone)
@@ -1321,7 +1333,7 @@ private fun Notice(text: String, action: String?, onClick: () -> Unit) = Row(
 }
 
 @Composable
-private fun WorkingRow(c: Head, run: Run, now: Long, live: Boolean, onClick: () -> Unit, onGrow: (Rect) -> Unit) = Row(
+private fun WorkingRow(c: Head, run: Run, now: Long, live: Boolean, indicators: List<ChatIndicator>, onClick: () -> Unit, onGrow: (Rect) -> Unit) = Row(
     Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
 ) {
@@ -1329,7 +1341,7 @@ private fun WorkingRow(c: Head, run: Run, now: Long, live: Boolean, onClick: () 
         Miniature(run.screen, run.shape, Modifier.width(if (run.preview == PreviewAvailability.Visible) 72.dp else 112.dp), preview = run.preview, onOpen = onGrow)
     }
     Column(Modifier.weight(1f)) {
-        val elapsed = if (run.transfer == null) compactElapsed(run.startedAt, now) else null
+        val elapsed = if (live && run.transfer == null) compactElapsed(run.startedAt, now) else null
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(c.title, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (elapsed != null) {
@@ -1343,12 +1355,13 @@ private fun WorkingRow(c: Head, run: Run, now: Long, live: Boolean, onClick: () 
             }
         }
         val status = if (c.archivedAt != null) "Archived · ${run.ownerStatus}" else run.ownerStatus
-        Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (live) Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        ChatIndicatorsRow(indicators, Modifier.padding(top = 4.dp))
     }
 }
 
 @Composable
-private fun DoneRow(c: Head, timestamp: String, segments: List<MetaSegment>, onClick: () -> Unit) = Column(
+private fun DoneRow(c: Head, timestamp: String, segments: List<MetaSegment>, indicators: List<ChatIndicator>, onClick: () -> Unit) = Column(
     Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClick = onClick).padding(vertical = 9.dp),
     verticalArrangement = Arrangement.Center,
 ) {
@@ -1373,6 +1386,7 @@ private fun DoneRow(c: Head, timestamp: String, segments: List<MetaSegment>, onC
     } else {
         Text(c.summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
+    ChatIndicatorsRow(indicators, Modifier.padding(top = 4.dp))
     if (segments.isNotEmpty()) {
         val measurer = rememberTextMeasurer()
         val primary = MaterialTheme.colorScheme.primary

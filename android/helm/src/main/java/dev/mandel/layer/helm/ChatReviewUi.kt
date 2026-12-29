@@ -191,6 +191,16 @@ private fun prettyValue(json: String): String = runCatching {
     }
 }.getOrDefault(json).take(2048)
 
+internal fun android.content.Context.openLivePreview(id: String) {
+    val preview = agent.linuxPreviews.active.value.find { it.id == id } ?: return
+    try {
+        startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+            android.net.Uri.parse(preview.url)).addCategory(android.content.Intent.CATEGORY_BROWSABLE))
+    } catch (_: android.content.ActivityNotFoundException) {
+        android.widget.Toast.makeText(this, "No browser available", android.widget.Toast.LENGTH_SHORT).show()
+    }
+}
+
 /**
  * Full-pane Files & workspace screen mounted underneath ArtifactViewer and Viewer so returning
  * from any opened file is instant with zero slide-up animation and preserved scroll position.
@@ -255,14 +265,7 @@ internal fun ChatWorkspaceOverlay(
                             Text(":${preview.guestPort} · Expires $time", style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        FilledTonalButton({
-                            try {
-                                context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
-                                    android.net.Uri.parse(preview.url)).addCategory(android.content.Intent.CATEGORY_BROWSABLE))
-                            } catch (_: android.content.ActivityNotFoundException) {
-                                android.widget.Toast.makeText(context, "No browser available", android.widget.Toast.LENGTH_SHORT).show()
-                            }
-                        }) { Text("Open") }
+                        FilledTonalButton({ context.openLivePreview(preview.id) }) { Text("Open") }
                         TextButton({ agent.linuxPreviews.close(preview.id) }) {
                             Text("Stop", color = MaterialTheme.colorScheme.error)
                         }

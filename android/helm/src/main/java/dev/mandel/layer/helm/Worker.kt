@@ -699,7 +699,8 @@ class Worker(
         notified: Boolean = false,
         doing: suspend () -> Unit,
     ): Busy {
-        val child = store.chat(id)?.agent
+        val chat = store.chat(id)
+        val child = chat?.agent
         val authority = when {
             child != null -> TurnAuthority.Child
             spec != null -> TurnAuthority.Routine
@@ -719,7 +720,8 @@ class Worker(
             budget = budget ?: child?.let { busy[it.rootId]?.budget })
         b.notified = notified
         busy[id] = b
-        val run = Run(id, startedAt, "Starting", statusAt = clock(), queued = queued, routineModel = spec?.spec?.model)
+        val run = Run(id, startedAt, "Starting", statusAt = clock(), queued = queued, routineModel = spec?.spec?.model,
+            rootId = child?.rootId ?: id, claimId = spec?.claimId, chatModel = chat?.model?.label)
         store.begin(if (spec == null && child == null) attachScreen(run) else run)
         if (wake != null && ready(wake)) delivered(wake)
         if (b.resumable) active?.mark(id, startedAt, appUpdateTime, resumeCount)

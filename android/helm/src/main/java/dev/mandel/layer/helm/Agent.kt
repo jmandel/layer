@@ -147,6 +147,11 @@ data class Run(
     val runToken: String = newId(),
     val attempt: Int? = null,
     val routineModel: ModelChoice? = null,
+    val rootId: String = chatId,
+    /** A script has a transient run ID instead of a chat destination. */
+    val scriptJobId: String? = null,
+    val claimId: String? = null,
+    val chatModel: String? = null,
 )
 
 internal val Run.transfer get() = ownership as? ScreenOwnership.Transfer
@@ -980,6 +985,36 @@ class Agent(private val app: Context) {
         syncNow()
     }
 
+    /** Stop this snapshot of executions. In particular, don't retire the coordinator's watches. */
+    fun stopAllRunning(rootIds: Collection<String>) {
+        val roots = rootIds.toSet()
+        val snapshot = runs.value.values.filter { it.rootId in roots }.groupBy { it.rootId }
+        val groups = activeGroups.value.filterKeys { it in roots }
+        scope.launch(Dispatchers.IO) {
+            for (root in roots) synchronized(worker.lock) {
+                val group = groups[root]
+                val stoppedGroup = group != null && activeGroups.value[root]?.generation == group.generation &&
+                    runCatching { worker.agents.stopAll(root, includeCoordinator = false) }
+                        .onFailure(app.jobs::failed).isSuccess
+                for (run in snapshot[root].orEmpty()) {
+                    if (stoppedGroup && run.chatId != root) continue
+                    if (runs.value[run.chatId]?.runToken != run.runToken) continue
+                    runCatching {
+                        run.claimId?.let(app.jobs::stopClaim)
+                        stop(run.chatId)
+                    }.onFailure(app.jobs::failed)
+                }
+            }
+        }
+    }
+
+    fun shutDownAllActive(rootIds: Collection<String>) {
+        val roots = rootIds.toSet()
+        scope.launch(Dispatchers.IO) {
+            for (root in roots) runCatching { shutDownThread(root) }.onFailure(app.jobs::failed)
+        }
+    }
+
     /** Stops the coordinator, all subagents, watches, live previews, and Linux workspace servers for this thread. */
     fun shutDownThread(id: String) {
         val rootId = worker.child(id)?.rootId ?: id
@@ -1198,7 +1233,7 @@ class Agent(private val app: Context) {
         val world = OnPhone()
         scripts[id] = run to effects
         scriptJobs[id] = currentCoroutineContext()[kotlinx.coroutines.Job]!!
-        store.begin(Run(id, System.currentTimeMillis(), spec.name))
+        store.begin(Run(id, System.currentTimeMillis(), spec.name, scriptJobId = run.jobId, claimId = run.claimId))
         val kill = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { withContext(NonCancellable + Dispatchers.IO) { world.kill(id) } }
         }
