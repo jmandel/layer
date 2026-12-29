@@ -249,6 +249,11 @@ class LiveVoiceBridgeTest {
             assertEquals(LiveVoiceEvent.ToolCancelled(listOf("x")), peer.event())
             ws.receive("""{"sessionResumptionUpdate":{"newHandle":"resume"}}""")
             assertEquals(LiveVoiceEvent.ResumptionToken("resume"), peer.event())
+            ws.receive("""{"toolCall":{"functionCalls":[{"name":"ask_helm","id":"pending"}]}}""")
+            assertTrue(peer.event() is LiveVoiceEvent.DelegationRequested)
+            peer.command(LiveVoiceWire.encodeNote("before reconnect", "SILENT"))
+            peer.audio(remote)
+            assertTrue(ws.sent.receive().getJSONObject("realtimeInput").has("audio"))
             ws.receive("""{"goAway":{}}""")
             assertEquals(LiveVoiceEvent.Reconnecting("goAway"), peer.event())
             val resumed = peer.sockets.receive()
@@ -259,10 +264,46 @@ class LiveVoiceBridgeTest {
             ws.listener.onClosed(ws, 1000, "")
             resumed.receive("""{"setupComplete":{}}""")
             assertTrue(peer.event() is LiveVoiceEvent.Ready)
+            assertEquals("[Supervisor note] before reconnect",
+                resumed.sent.receive().getJSONObject("realtimeInput").getString("text"))
             val replay = resumed.sent.receive().getJSONObject("realtimeInput").getJSONObject("audio")
             assertArrayEquals(remote, Base64.getDecoder().decode(replay.getString("data")))
             job.cancelAndJoin()
             assertTrue(resumed.cancelled)
+        }
+    }
+
+    @Test
+    fun geminiDefersTextUntilAllToolsResolveOrCancel() = runBlocking {
+        withTimeout(5000) {
+            val peer = Peer()
+            val bridge = GeminiLiveBridge(LiveVoiceWire.WireRequest("gemini_live"), "test", factory = peer)
+            val job = launch { bridge.run(peer.channel) }
+            val ws = peer.sockets.receive()
+            ws.sent.receive()
+            ws.receive("""{"setupComplete":{}}""")
+            assertTrue(peer.event() is LiveVoiceEvent.Ready)
+            for (cancel in listOf(false, true)) {
+                ws.receive("""{"toolCall":{"functionCalls":[{"name":"ask_helm","id":"a"},{"name":"send_dtmf","id":"b"}]}}""")
+                repeat(2) { assertTrue(peer.event() is LiveVoiceEvent.DelegationRequested) }
+                peer.command(LiveVoiceWire.encodeNote("wait", "INTERRUPT"))
+                peer.command(LiveVoiceWire.encodePhase("HUMAN"))
+                peer.command(LiveVoiceWire.encodeResolve("b", "send_dtmf", "ok", "SILENT"))
+                assertTrue(ws.sent.receive().has("toolResponse"))
+                // Audio passes through and establishes that earlier controls were processed.
+                peer.audio(remote)
+                assertTrue(ws.sent.receive().getJSONObject("realtimeInput").has("audio"))
+                if (cancel) {
+                    ws.receive("""{"toolCallCancellation":{"ids":["a"]}}""")
+                    assertEquals(LiveVoiceEvent.ToolCancelled(listOf("a")), peer.event())
+                } else {
+                    peer.command(LiveVoiceWire.encodeResolve("a", "ask_helm", "ok", "SILENT"))
+                    assertTrue(ws.sent.receive().has("toolResponse"))
+                }
+                assertTrue(ws.sent.receive().has("clientContent"))
+                assertEquals("Call phase: HUMAN", ws.sent.receive().getJSONObject("realtimeInput").getString("text"))
+            }
+            job.cancelAndJoin()
         }
     }
 

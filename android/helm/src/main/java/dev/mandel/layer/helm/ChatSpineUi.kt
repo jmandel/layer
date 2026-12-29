@@ -326,7 +326,8 @@ private fun SpineRail(index: ChatSpine, spine: SpineState, turn: Int, leftEdge: 
 @Composable
 internal fun SpineRail(
     spine: SpineState, turn: Int, leftEdge: Boolean, highlight: Color,
-    fractionAt: (Int) -> Float, labels: (Float, Float) -> List<SpineLabel>, map: @Composable () -> Unit,
+    fractionAt: (Int) -> Float, labels: (Float, Float) -> List<SpineLabel>, snap: Boolean = false,
+    map: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val muted = colors.onSurfaceVariant
@@ -336,7 +337,7 @@ internal fun SpineRail(
     val style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 14.sp)
     val fraction by animateFloatAsState(
         fractionAt(turn),
-        tween(if (spine.armed) 0 else 150), label = "Spine thumb",
+        tween(if (snap || spine.armed) 0 else 150), label = "Spine thumb",
     )
     Box(Modifier.fillMaxSize().padding(vertical = 16.dp)) {
         map()

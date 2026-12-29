@@ -15,6 +15,19 @@ class CallSpineTest {
         TranscriptStatus.FINAL, at, JSONObject().put("startMs", at).put("endMs", at + duration)
             .put("requestId", request).toString())
 
+    @Test fun liveRailStepsAtBucketBoundariesAndEndedRailUsesExactDuration() {
+        for ((duration, bucket) in listOf(19_000L to 60_000L, 60_000L to 60_000L, 60_001L to 120_000L,
+            120_001L to 300_000L, 300_001L to 600_000L, 600_001L to 600_001L)) {
+            val now = summary.startedAt + duration
+            val live = CallSpine(emptyList(), summary, now)
+            assertEquals(bucket, live.railTotalMs)
+            assertEquals(10_000f / bucket, live.fraction(summary.startedAt + 10_000), 0f)
+            val ended = CallSpine(emptyList(), summary.copy(state = CallState.ENDED, endedAt = now), now + 1000)
+            assertEquals(duration, ended.railTotalMs)
+            assertEquals(1f, ended.fraction(now), 0f)
+        }
+    }
+
     @Test fun exactBoundariesAndInlineDividers() {
         for ((ms, kind) in listOf(1199L to GapKind.CRISP, 1200L to GapKind.CRISP, 1999L to GapKind.CRISP,
             2000L to GapKind.PAUSE, 3999L to GapKind.PAUSE, 4000L to GapKind.AWKWARD,

@@ -106,6 +106,15 @@ internal class CallSpine(entries: List<TranscriptEntry>, summary: CallSummary, n
     val start = summary.startedAt
     private val end = (summary.endedAt ?: if (summary.ongoing) nowMs else start).coerceAtLeast(start)
     val total = end - start
+    val live = summary.ongoing
+    val railTotalMs = when {
+        !live -> total
+        total <= 60_000L -> 60_000L
+        total <= 120_000L -> 120_000L
+        total <= 300_000L -> 300_000L
+        total <= 600_000L -> 600_000L
+        else -> total
+    }
     val rows = entries.map { it.normalize(start, end) }.sortedBy { it.startMs }
     val answers = buildMap<String, CallRow.Entry> {
         val pending = mutableListOf<CallRow.Entry>()
@@ -165,7 +174,7 @@ internal class CallSpine(entries: List<TranscriptEntry>, summary: CallSummary, n
         return if (i >= 0) i else (-i - 2).coerceAtLeast(0)
     }
     override fun contextChange(from: Int, to: Int) = from != to && stops[to].dead
-    fun fraction(ms: Long) = (ms - start).toFloat() / total.coerceAtLeast(1)
+    fun fraction(ms: Long) = (ms - start).toFloat() / railTotalMs.coerceAtLeast(1)
 
     fun masthead(stopIndex: Int): CallReadout {
         val row = stops[stopIndex].row

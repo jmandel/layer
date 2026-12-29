@@ -26,6 +26,15 @@ internal class GeminiLiveBridge(
 ) {
     private var handle: String? = null
 
+    // Interleaving text with an outstanding tool response can stall Gemini's audio turns.
+    private val pendingToolCalls = linkedSetOf<String>()
+    private val deferredControls = ArrayDeque<JSONObject>()
+
+    private fun flushControls() {
+        if (pendingToolCalls.isNotEmpty()) return
+        while (deferredControls.isNotEmpty()) control(deferredControls.removeFirst())
+    }
+
     private fun tool(name: String, description: String, parameter: String) = json(
         "name" to name,
         "description" to description,
@@ -69,7 +78,12 @@ internal class GeminiLiveBridge(
             logWarn("gemini error: ${o.opt("error")}")
             return fail()
         }
-        if (o.has("setupComplete")) started(o.optJSONObject("setupComplete")?.optString("sessionId").orEmpty())
+        if (o.has("setupComplete")) {
+            pendingToolCalls.clear()
+            // Replay older controls before started() drains those queued during reconnect.
+            flushControls()
+            started(o.optJSONObject("setupComplete")?.optString("sessionId").orEmpty())
+        }
         o.optJSONObject("serverContent")?.let { content ->
             if (content.optBoolean("interrupted")) bargeIn()
             val inText = content.optJSONObject("inputTranscription")?.optString("text").orEmpty()
@@ -103,31 +117,49 @@ internal class GeminiLiveBridge(
             if (name !in setOf("ask_helm", "send_dtmf", "end_call")) continue
             val args = call.optJSONObject("args") ?: JSONObject()
             val summary = args.firstText("prompt", "query", "summary", "digits", "reason").ifBlank { args.toString() }
-            emit(LiveVoiceEvent.DelegationRequested(call.getString("id"), name, summary, args.toString()))
+            val id = call.getString("id")
+            pendingToolCalls.add(id)
+            emit(LiveVoiceEvent.DelegationRequested(id, name, summary, args.toString()))
         }
         o.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
-            emit(LiveVoiceEvent.ToolCancelled(List(ids.length()) { ids.getString(it) }))
+            val cancelled = List(ids.length()) { ids.getString(it) }
+            pendingToolCalls.removeAll(cancelled.toSet())
+            emit(LiveVoiceEvent.ToolCancelled(cancelled))
+            flushControls()
         }
         o.optJSONObject("sessionResumptionUpdate")?.firstText("newHandle")?.takeIf { it.isNotBlank() }?.let {
             handle = it
             emit(LiveVoiceEvent.ResumptionToken(it))
         }
-        if (o.has("goAway")) reconnect()
+        if (o.has("goAway")) {
+            pendingToolCalls.clear()
+            reconnect()
+        }
     }
 
     override fun control(o: JSONObject) {
+        val type = o.optString("type")
+        if ((type == "note" || type == "phase") && pendingToolCalls.isNotEmpty()) {
+            deferredControls.addLast(o)
+            return
+        }
         val urgency = when (o.optString("urgency")) {
             "INTERRUPT" -> "INTERRUPT"
             "WHEN_IDLE" -> "WHEN_IDLE"
             else -> "SILENT"
         }
-        when (o.optString("type")) {
-            "resolve" -> send(json("toolResponse" to json("functionResponses" to array(json(
-                "id" to o.getString("requestId"),
-                "name" to o.getString("name"),
-                "response" to json("result" to o.getString("result")),
-                "scheduling" to urgency,
-            )))))
+        when (type) {
+            "resolve" -> {
+                val id = o.getString("requestId")
+                send(json("toolResponse" to json("functionResponses" to array(json(
+                    "id" to id,
+                    "name" to o.getString("name"),
+                    "response" to json("result" to o.getString("result")),
+                    "scheduling" to urgency,
+                )))))
+                pendingToolCalls.remove(id)
+                flushControls()
+            }
             "note" -> note("[Supervisor note] " + o.getString("text"), urgency == "INTERRUPT")
             "phase" -> note("Call phase: " + o.getString("phase"), false)
         }

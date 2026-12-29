@@ -265,6 +265,79 @@ class CallManagerTest {
         assertEquals(2, wake.size)
     }
 
+    private suspend fun TestLine.remoteBurst(): LongRange {
+        // The line supplies five 20 ms frames per meter sample.
+        delay(110)
+        val before = System.currentTimeMillis() - 100L
+        repeat(4) {
+            repeat(5) { port.levels(.03f, 0f) }
+            if (it < 3) delay(100)
+        }
+        val after = System.currentTimeMillis()
+        delay(510)
+        repeat(5) { port.levels(0f, 0f) }
+        return before..after
+    }
+
+    @Test fun batchedRemoteTextUsesReceivedAudioAndConsumesItOnFinal() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, cellularFactory = { line })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GeminiLive("", ""))).id
+        val detail = manager.detail(id).filterNotNull()
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                detail.first { it.summary.state == CallState.ACTIVE && it.summary.driverState == DriverState.READY }
+                val audio = line.remoteBurst()
+                val now = System.currentTimeMillis()
+                peer.send(LiveVoiceEvent.TranscriptDelta("u", 1, "remote", "Hello", "partial", now))
+                peer.send(LiveVoiceEvent.TranscriptDelta("u", 2, "remote", "Hello", "final", now))
+                val entry = detail.first { it.entries.firstOrNull()?.rev == 2 }.entries.single()
+                val meta = JSONObject(entry.metaJson!!)
+                assertEquals(entry.atMs, meta.getLong("startMs"))
+                assertTrue(entry.atMs in audio)
+                assertTrue(meta.getLong("endMs") in (entry.atMs + 300)..audio.last)
+                peer.send(LiveVoiceEvent.TranscriptDelta("v", 1, "remote", "Again", "final", now))
+                assertEquals(now, detail.first { it.entries.size == 2 }.entries.last().atMs)
+                peer.send(LiveVoiceEvent.DelegationRequested("tone", "send_dtmf", "1", """{"digits":"1"}"""))
+                val tone = detail.first { it.entries.size == 3 }.entries.last()
+                assertEquals(tone.atMs + 250L, JSONObject(tone.metaJson!!).getLong("endMs"))
+            }
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun remoteAudioWithoutTextNudgesOnceEvenIfTranscriptArrivesLate() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer,
+            cellularFactory = { line }, silenceTimeoutMs = 100)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GeminiLive("", ""))).id
+        val detail = manager.detail(id).filterNotNull()
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                detail.first { it.summary.state == CallState.ACTIVE && it.summary.driverState == DriverState.READY }
+                line.remoteBurst()
+                assertEquals(LiveVoiceWire.encodeNote("The other party is waiting for your reply. Respond briefly now.",
+                    "INTERRUPT"), peer.control())
+                assertTrue(manager.detail(id).value!!.entries.isEmpty())
+                delay(150)
+                peer.send(LiveVoiceEvent.TranscriptDelta("u", 1, "remote", "Hi", "final", System.currentTimeMillis()))
+                detail.first { it.entries.isNotEmpty() }
+                delay(150)
+                manager.setPhase(id, CallPhase.HOLD)
+                assertEquals(LiveVoiceWire.encodePhase("HOLD"), peer.control())
+            }
+        } finally { manager.hangup(id) }
+    }
+
     private class TestLine(val onOpen: () -> Unit = {}) : CallLine {
         val flushes = Channel<Long>(Channel.UNLIMITED)
         override suspend fun flush(epoch: Long) { flushes.send(epoch) }

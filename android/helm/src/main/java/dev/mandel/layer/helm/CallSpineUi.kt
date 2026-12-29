@@ -17,7 +17,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,7 +70,7 @@ internal fun Modifier.callSpineAccent(spine: SpineState, index: CallSpine, item:
 internal fun CallSpineOverlay(
     index: CallSpine, list: LazyListState, spine: SpineState, left: Boolean, right: Boolean, onArm: () -> Unit,
 ) {
-    if (index.size == 0 || !left && !right) return
+    if ((!left && !right) || index.size < 4 || !(list.canScrollBackward || list.canScrollForward)) return
     SpineOverlay(index, list, spine, 0.dp, left, right, onArm,
         rail = { turn, edge -> CallSpineRail(index, spine, turn, edge) },
         dock = { modifier -> CallSpineDock(index, spine, modifier) })
@@ -82,32 +81,38 @@ private fun CallSpineRail(index: CallSpine, spine: SpineState, turn: Int, left: 
     val colors = MaterialTheme.colorScheme
     SpineRail(spine, turn, left, colors.error,
         fractionAt = { index.fraction(index.stops[it.coerceAtMost(index.size - 1)].row.startMs) },
-        labels = index::labels) {
+        labels = index::labels, snap = index.live) {
         Canvas(Modifier.fillMaxSize()) {
             val x = spineX(size.width, 6.dp.toPx(), left)
             val inset = if (left) 1 else -1
-            val track = x + inset * 6.dp.toPx()
-            val width = 4.dp.toPx()
+            val tick = inset * (if (spine.visible) 7.dp else 3.dp).toPx()
             fun y(ms: Long) = size.height * index.fraction(ms)
             drawLine(colors.outline.copy(alpha = if (spine.visible) .65f else .25f),
-                Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                Offset(x, 0f), Offset(x, size.height), 2.dp.toPx())
             for (gap in index.gaps) {
                 if (!gap.kind.dead && !gap.kind.lookup) continue
                 val dash = if (gap.kind.lookup) PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 2.dp.toPx())) else null
                 drawLine(if (gap.kind.dead) colors.error else colors.secondary,
-                    Offset(track, y(gap.startMs)), Offset(track, y(gap.endMs)), width, pathEffect = dash)
+                    Offset(x, y(gap.startMs)), Offset(x, y(gap.endMs)),
+                    (if (gap.kind.dead) 2.5.dp else 2.dp).toPx(), pathEffect = dash)
             }
-            for (row in index.rows) {
+            for (stop in index.stops) {
+                val row = stop.row as? CallRow.Entry ?: continue
                 val top = y(row.startMs)
-                val rect = Offset(track - width / 2, top)
-                val span = Size(width, (y(row.endMs) - top).coerceAtLeast(3.dp.toPx()))
-                when (row.role) {
-                    CallRole.REMOTE -> drawRect(colors.onSurface, rect, span, style = Stroke(1.dp.toPx()))
-                    CallRole.AGENT -> drawRect(colors.primary, rect, span)
-                    CallRole.DTMF -> drawRect(colors.secondary, rect, Size(width, width))
-                    else -> drawCircle(if (row.role == CallRole.WHISPER) colors.tertiary else colors.secondary,
-                        2.5.dp.toPx(), Offset(track + inset * 2.dp.toPx(), top))
+                val color = when (row.role) {
+                    CallRole.REMOTE -> colors.onSurface
+                    CallRole.AGENT -> colors.primary
+                    CallRole.DTMF -> colors.secondary
+                    else -> {
+                        if (spine.visible && stop.supervision) {
+                            drawCircle(if (row.role == CallRole.WHISPER) colors.tertiary else colors.secondary,
+                                2.dp.toPx(), Offset(x + tick, top))
+                        }
+                        continue
+                    }
                 }
+                drawLine(color.copy(alpha = if (spine.visible) .9f else .55f),
+                    Offset(x, top), Offset(x + tick, top), 1.dp.toPx())
             }
         }
     }

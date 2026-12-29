@@ -73,11 +73,18 @@ internal fun decodeControl(json: String) = with(JSONObject(json)) {
     AudioControl(getBoolean("monitor"), getBoolean("localMic"), getBoolean("agentOutput"), getBoolean("agentListen"))
 }
 
+internal data class RemoteBurst(val startMs: Long, val endMs: Long)
+
 /** Mutations are serialized by lock. The watchdog also covers transport setup. */
-internal class VoiceSession(val detail: MutableStateFlow<CallDetailState?>, val wakeOnRemoteFinal: Boolean?) : FramePort {
+internal class VoiceSession(
+    val detail: MutableStateFlow<CallDetailState?>,
+    val wakeOnRemoteFinal: Boolean?,
+    private val onRemoteAudioBurstEnded: VoiceSession.(Long, Long) -> Unit,
+) : FramePort {
     val lock = Mutex()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    // Last non-blank text change, including partials. Keep the recorder's field name.
+    // Latest remote activity from text (including partials) or received audio.
+    var consumedBurstStartMs: Long? = null
     var lastRemoteUtteranceId: String? = null
     var nudgedUtteranceId: String? = null
     var lastRemoteFinalMs = 0L
@@ -111,9 +118,35 @@ internal class VoiceSession(val detail: MutableStateFlow<CallDetailState?>, val 
 
     override fun playoutStats() = sink.stats
 
+    // Only the audio thread writes these. Publish start/end together for late transcripts.
+    @Volatile private var activeBurst: RemoteBurst? = null
+    @Volatile private var lastBurst: RemoteBurst? = null
+    private var remoteBurstMs = 0L
+    val remoteAudioActive get() = activeBurst != null
+
+    fun transcriptBurst(old: TranscriptEntry?, now: Long): RemoteBurst? {
+        val burst = activeBurst ?: lastBurst ?: return null
+        if (burst.startMs == consumedBurstStartMs || burst.startMs !in (now - 20_000L) until now) return null
+        // A delayed FINAL must not consume the next speaker turn.
+        if (old != null && old.atMs != burst.startMs.coerceAtLeast(summary.startedAt)) return null
+        return burst
+    }
+
     override fun levels(rx: Float, tx: Float) {
-        if (ticks++ % 5 == 0) {
-            meters.value = CallMeters(rx, tx, (System.nanoTime() - start) / 1_000_000_000)
+        if (ticks++ % 5 != 0) return
+        meters.value = CallMeters(rx, tx, (System.nanoTime() - start) / 1_000_000_000)
+        if (summary.state != CallState.ACTIVE) return
+        val now = System.currentTimeMillis()
+        val burst = activeBurst
+        if (rx > .015f) {
+            activeBurst = RemoteBurst(burst?.startMs ?: (now - 100L), now)
+            remoteBurstMs += 100L
+        } else if (burst != null && now - burst.endMs >= 500L) {
+            val speech = remoteBurstMs >= 300L
+            if (speech) lastBurst = burst
+            activeBurst = null
+            remoteBurstMs = 0L
+            if (speech) onRemoteAudioBurstEnded(burst.startMs, burst.endMs)
         }
     }
 

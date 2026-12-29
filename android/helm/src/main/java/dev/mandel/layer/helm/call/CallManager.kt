@@ -106,7 +106,16 @@ class CallManager internal constructor(
         sessions.values.filter { it.summary.chatId == chatId && it.summary.state == CallState.AWAITING_OWNER }
             .forEach { it.requestEnd("Superseded", pendingOnly = true, notify = false, automatic = true) }
         val flow = MutableStateFlow<CallDetailState?>(CallDetailState(row))
-        val session = VoiceSession(flow, spec.wakeOnRemoteFinal)
+        val session = VoiceSession(flow, spec.wakeOnRemoteFinal) { start, end ->
+            scope.launch {
+                lock.withLock {
+                    if (!summary.liveDriver || end <= lastRemoteFinalMs) return@withLock
+                    if (lastRemoteFinalMs < start || lastRemoteUtteranceId == null) lastRemoteUtteranceId = "rx-$start"
+                    lastRemoteFinalMs = end
+                    armWatchdog()
+                }
+            }
+        }
         details[id] = flow
         sessions[id] = session
         session.save(row)
@@ -247,7 +256,7 @@ class CallManager internal constructor(
                 }
                 lock.withLock {
                     if (!isActive || !canNudge() || !unanswered()) return@launch
-                    if (sink.stats.bufferedSamples > 0) {
+                    if (remoteAudioActive || sink.stats.bufferedSamples > 0) {
                         played = true
                         return@withLock
                     }
@@ -320,21 +329,33 @@ class CallManager internal constructor(
                     if (old != null && old.rev > event.entry.rev) return
                     val now = System.currentTimeMillis()
                     val changed = old?.text != event.entry.text
+                    val burst = if (summary.liveDriver && event.entry.speaker == TranscriptSpeaker.REMOTE) {
+                        transcriptBurst(old, now)
+                    } else null
+                    val start = old?.atMs ?: burst?.startMs?.coerceAtLeast(summary.startedAt) ?: event.entry.atMs
                     val end = when {
+                        burst != null -> burst.endMs.coerceIn(start, now)
+                        event.entry.speaker == TranscriptSpeaker.TOOL && event.entry.text.startsWith("DTMF ") ->
+                            start + 250L
                         event.entry.speaker == TranscriptSpeaker.REMOTE && !changed -> old.recordedEnd(now)
                         event.entry.speaker == TranscriptSpeaker.AGENT && summary.liveDriver ->
                             now + sink.stats.bufferedSamples / 16
                         else -> now
                     }
-                    val entry = event.entry.copy(atMs = old?.atMs ?: event.entry.atMs,
+                    val entry = event.entry.copy(atMs = start,
                         metaJson = event.entry.metaJson ?: old?.metaJson).timed(end)
+                    if (burst != null && entry.status == TranscriptStatus.FINAL) consumedBurstStartMs = burst.startMs
                     val firstFinal = old == null || old.status == TranscriptStatus.PARTIAL
                     when (entry.speaker) {
                         TranscriptSpeaker.AGENT, TranscriptSpeaker.TOOL -> agentActivity()
                         TranscriptSpeaker.REMOTE -> if (changed && entry.text.isNotBlank() &&
                             entry.status != TranscriptStatus.INTERRUPTED) {
+                            // Late text identifies the same turn that may already have been nudged.
+                            if (burst != null && nudgedUtteranceId == "rx-${burst.startMs}") {
+                                nudgedUtteranceId = entry.utteranceId
+                            }
                             lastRemoteUtteranceId = entry.utteranceId
-                            lastRemoteFinalMs = now
+                            lastRemoteFinalMs = if (burst != null) end else now
                             armWatchdog()
                         }
                         else -> Unit
