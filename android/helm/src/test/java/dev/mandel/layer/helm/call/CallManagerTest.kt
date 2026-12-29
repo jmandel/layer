@@ -13,6 +13,7 @@ import dev.mandel.layer.client.inference.TYPE_AUDIO_OUT
 import dev.mandel.layer.client.inference.TYPE_AUDIO_IN_EOF
 import dev.mandel.layer.client.inference.LiveVoiceWire
 import dev.mandel.layer.client.inference.LiveAsrEvent
+import dev.mandel.layer.helm.CallSpine
 import dev.mandel.layer.helm.ChatDb
 import java.io.File
 import java.nio.file.Files
@@ -277,6 +278,74 @@ class CallManagerTest {
         delay(510)
         repeat(5) { port.levels(0f, 0f) }
         return before..after
+    }
+
+    @Test fun remoteTurnBoundariesPreserveLateTextAndRestartTheWatchdog() {
+        val ends = mutableListOf<RemoteBurst>()
+        val session = VoiceSession(MutableStateFlow(null), false) { start, end ->
+            ends += RemoteBurst(start, end)
+        }
+        fun burst(at: Long) {
+            repeat(3) { session.sampleLevels(.03f, 0f, at + 100L * (it + 1)) }
+            session.sampleLevels(0f, 0f, at + 800)
+        }
+        burst(1000)
+        burst(2000)
+        session.sampleLevels(0f, .03f, 2900)
+        assertEquals(RemoteBurst(1000, 2300), session.transcriptBurst(null, 2900))
+        burst(3000)
+        session.lastAgentActivityMs = 3900
+        burst(4000)
+        session.consumedBurstStartMs = 4000
+        burst(5000)
+        burst(9300) // exactly four seconds of silence
+        assertEquals(listOf(1000L, 1000L, 3000L, 4000L, 5000L, 9300L), ends.map { it.startMs })
+        assertEquals(listOf(1300L, 2300L, 3300L, 4300L, 5300L, 9600L), ends.map { it.endMs })
+    }
+
+    @Test fun batchedRemoteFinalSpansBreathPausesWithoutDeadAir() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, cellularFactory = { line })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GeminiLive("", ""))).id
+        val detail = manager.detail(id).filterNotNull()
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                val active = detail.first { it.summary.state == CallState.ACTIVE && it.summary.driverState == DriverState.READY }
+                val session = line.port as VoiceSession
+                // Replay a long turn at meter cadence without sleeping through it.
+                val now = System.currentTimeMillis()
+                val onset = now - 23_000L
+                session.detail.value = active.copy(summary = active.summary.copy(startedAt = onset - 1000))
+                var time = onset
+                fun samples(count: Int, rx: Float) = repeat(count) {
+                    time += 100
+                    session.sampleLevels(rx, 0f, time)
+                }
+                repeat(2) {
+                    samples(85, .03f)
+                    samples(7, 0f)
+                    assertFalse(session.remoteAudioActive)
+                }
+                samples(40, .03f)
+                val end = time
+                samples(6, 0f)
+                peer.send(LiveVoiceEvent.TranscriptDelta("maya", 1, "remote", "One. Two. Three.", "final", now))
+                val state = detail.first { it.entries.isNotEmpty() }
+                val entry = state.entries.single()
+                val meta = JSONObject(entry.metaJson!!)
+                assertEquals(onset, meta.getLong("startMs"))
+                assertEquals(end, meta.getLong("endMs"))
+                val agent = TranscriptEntry("agent", 1, TranscriptSpeaker.AGENT, "Okay",
+                    TranscriptStatus.FINAL, onset - 1000, metaJson = """{"startMs":${onset - 1000},"endMs":$onset}""")
+                val spine = CallSpine(listOf(agent, entry), state.summary, now)
+                assertEquals(0, spine.gaps.count { it.kind.dead })
+            }
+        } finally { manager.hangup(id) }
     }
 
     @Test fun batchedRemoteTextUsesReceivedAudioAndConsumesItOnFinal() = runBlocking {

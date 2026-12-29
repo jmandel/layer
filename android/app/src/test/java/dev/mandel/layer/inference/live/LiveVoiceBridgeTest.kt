@@ -274,6 +274,34 @@ class LiveVoiceBridgeTest {
     }
 
     @Test
+    fun geminiDefersIdleControlsDuringAudioButInterruptIsImmediate() = runBlocking {
+        withTimeout(5000) {
+            val peer = Peer()
+            val bridge = GeminiLiveBridge(LiveVoiceWire.WireRequest("gemini_live"), "test", factory = peer)
+            val job = launch { bridge.run(peer.channel) }
+            val ws = peer.sockets.receive()
+            ws.sent.receive()
+            ws.receive("""{"setupComplete":{}}""")
+            assertTrue(peer.event() is LiveVoiceEvent.Ready)
+            for (end in listOf("turnComplete", "generationComplete", "interrupted")) {
+                ws.receive("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$encodedCloud"}}]}}}""")
+                peer.read(TYPE_AUDIO_OUT)
+                peer.command(LiveVoiceWire.encodeNote("wait", "WHEN_IDLE"))
+                peer.command(LiveVoiceWire.encodeNote("quiet", "SILENT"))
+                peer.command(LiveVoiceWire.encodePhase("HUMAN"))
+                peer.command(LiveVoiceWire.encodeNote("now", "INTERRUPT"))
+                assertTrue(ws.sent.receive().has("clientContent"))
+                ws.receive("""{"serverContent":{"$end":true}}""")
+                peer.read(if (end == "interrupted") TYPE_FLUSH else TYPE_TURN_END)
+                for (text in listOf("[Supervisor note] wait", "[Supervisor note] quiet", "Call phase: HUMAN")) {
+                    assertEquals(text, ws.sent.receive().getJSONObject("realtimeInput").getString("text"))
+                }
+            }
+            job.cancelAndJoin()
+        }
+    }
+
+    @Test
     fun geminiDefersTextUntilAllToolsResolveOrCancel() = runBlocking {
         withTimeout(5000) {
             val peer = Peer()

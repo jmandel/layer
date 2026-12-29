@@ -974,6 +974,13 @@ class Agent(private val app: Context) {
     // ---- chats ----
 
     fun chat(id: String): Chat? = store.chat(id)
+
+    internal fun addChat(chat: Chat) {
+        store.add(chat)
+        store.save(chat.id)
+        store.flush()
+    }
+
     internal fun foreground(active: Boolean) {
         worker.foreground = active
         if (!active) scope.launch { questionDrafts.save() }

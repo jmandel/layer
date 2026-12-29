@@ -31,7 +31,7 @@ internal class GeminiLiveBridge(
     private val deferredControls = ArrayDeque<JSONObject>()
 
     private fun flushControls() {
-        if (pendingToolCalls.isNotEmpty()) return
+        if (pendingToolCalls.isNotEmpty() || hasTurnAudio) return
         while (deferredControls.isNotEmpty()) control(deferredControls.removeFirst())
     }
 
@@ -85,7 +85,10 @@ internal class GeminiLiveBridge(
             started(o.optJSONObject("setupComplete")?.optString("sessionId").orEmpty())
         }
         o.optJSONObject("serverContent")?.let { content ->
-            if (content.optBoolean("interrupted")) bargeIn()
+            if (content.optBoolean("interrupted")) {
+                bargeIn()
+                flushControls()
+            }
             val inText = content.optJSONObject("inputTranscription")?.optString("text").orEmpty()
             val outText = content.optJSONObject("outputTranscription")?.optString("text").orEmpty()
             var playedAudio = false
@@ -106,7 +109,10 @@ internal class GeminiLiveBridge(
             if (outText.isNotEmpty()) {
                 transcript("AGENT", outText)
             }
-            if (hasTurnAudio && (content.optBoolean("generationComplete") || content.optBoolean("turnComplete"))) turnEnd()
+            if (hasTurnAudio && (content.optBoolean("generationComplete") || content.optBoolean("turnComplete"))) {
+                turnEnd()
+                flushControls()
+            }
             if (content.optBoolean("turnComplete")) {
                 transcript("REMOTE", "", final = true)
                 transcript("AGENT", "", final = true)
@@ -139,7 +145,9 @@ internal class GeminiLiveBridge(
 
     override fun control(o: JSONObject) {
         val type = o.optString("type")
-        if ((type == "note" || type == "phase") && pendingToolCalls.isNotEmpty()) {
+        val interrupt = type == "note" && o.optString("urgency") == "INTERRUPT"
+        if ((type == "note" || type == "phase") &&
+            (pendingToolCalls.isNotEmpty() || (hasTurnAudio && !interrupt))) {
             deferredControls.addLast(o)
             return
         }
@@ -160,7 +168,7 @@ internal class GeminiLiveBridge(
                 pendingToolCalls.remove(id)
                 flushControls()
             }
-            "note" -> note("[Supervisor note] " + o.getString("text"), urgency == "INTERRUPT")
+            "note" -> note("[Supervisor note] " + o.getString("text"), interrupt)
             "phase" -> note("Call phase: " + o.getString("phase"), false)
         }
     }

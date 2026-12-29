@@ -31,6 +31,7 @@ data class CallDetailState(
 
 data class CallMeters(
     val rxLevel: Float = 0f, val txLevel: Float = 0f, val durationSec: Long = 0,
+    val remoteSpeakingStartMs: Long? = null,
 )
 
 internal val DriverConfig.kind get() = when (this) {
@@ -83,12 +84,11 @@ internal class VoiceSession(
 ) : FramePort {
     val lock = Mutex()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    // Latest remote activity from text (including partials) or received audio.
-    var consumedBurstStartMs: Long? = null
+    @Volatile var consumedBurstStartMs: Long? = null
     var lastRemoteUtteranceId: String? = null
     var nudgedUtteranceId: String? = null
     var lastRemoteFinalMs = 0L
-    var lastAgentActivityMs = 0L
+    @Volatile var lastAgentActivityMs = 0L
     var silenceTimer: Job? = null
     val broker = CallToolBroker()
     val current get() = checkNotNull(detail.value)
@@ -120,13 +120,16 @@ internal class VoiceSession(
 
     // Only the audio thread writes these. Publish start/end together for late transcripts.
     @Volatile private var activeBurst: RemoteBurst? = null
-    @Volatile private var lastBurst: RemoteBurst? = null
+    // Keep the whole turn available for late text, even after agent activity seals it.
+    @Volatile private var remoteTurn: RemoteBurst? = null
+    private var beforeBurst: RemoteBurst? = null
+    private var lastTxMs = 0L
     private var remoteBurstMs = 0L
     val remoteAudioActive get() = activeBurst != null
 
     fun transcriptBurst(old: TranscriptEntry?, now: Long): RemoteBurst? {
-        val burst = activeBurst ?: lastBurst ?: return null
-        if (burst.startMs == consumedBurstStartMs || burst.startMs !in (now - 20_000L) until now) return null
+        val burst = remoteTurn ?: return null
+        if (burst.startMs == consumedBurstStartMs || burst.startMs !in (now - 60_000L) until now) return null
         // A delayed FINAL must not consume the next speaker turn.
         if (old != null && old.atMs != burst.startMs.coerceAtLeast(summary.startedAt)) return null
         return burst
@@ -134,19 +137,36 @@ internal class VoiceSession(
 
     override fun levels(rx: Float, tx: Float) {
         if (ticks++ % 5 != 0) return
-        meters.value = CallMeters(rx, tx, (System.nanoTime() - start) / 1_000_000_000)
-        if (summary.state != CallState.ACTIVE) return
+        val active = summary.state == CallState.ACTIVE
         val now = System.currentTimeMillis()
+        if (active) sampleLevels(rx, tx, now)
+        val liveRemote = if (!active) null else remoteTurn?.takeIf {
+            it.startMs != consumedBurstStartMs &&
+                maxOf(lastTxMs, lastAgentActivityMs) <= it.endMs &&
+                (activeBurst != null || now - it.endMs < 2_000L)
+        }?.startMs
+        meters.value = CallMeters(rx, tx, (System.nanoTime() - start) / 1_000_000_000, liveRemote)
+    }
+
+    internal fun sampleLevels(rx: Float, tx: Float, now: Long) {
+        if (tx > .015f) lastTxMs = now
         val burst = activeBurst
         if (rx > .015f) {
-            activeBurst = RemoteBurst(burst?.startMs ?: (now - 100L), now)
+            val onset = now - 100L
+            val turn = remoteTurn
+            if (burst == null) beforeBurst = turn
+            val merge = turn != null && turn.startMs != consumedBurstStartMs &&
+                maxOf(lastTxMs, lastAgentActivityMs) <= turn.endMs && onset - turn.endMs < 4_000L
+            remoteTurn = RemoteBurst(if (merge) turn.startMs else onset, now)
+            activeBurst = RemoteBurst(burst?.startMs ?: onset, now)
             remoteBurstMs += 100L
         } else if (burst != null && now - burst.endMs >= 500L) {
             val speech = remoteBurstMs >= 300L
-            if (speech) lastBurst = burst
+            val turn = checkNotNull(remoteTurn)
+            if (!speech) remoteTurn = beforeBurst
             activeBurst = null
             remoteBurstMs = 0L
-            if (speech) onRemoteAudioBurstEnded(burst.startMs, burst.endMs)
+            if (speech) onRemoteAudioBurstEnded(turn.startMs, burst.endMs)
         }
     }
 

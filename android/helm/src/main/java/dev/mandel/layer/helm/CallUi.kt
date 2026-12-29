@@ -37,6 +37,8 @@ import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.helm.call.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
 private fun callTime(seconds: Long) =
@@ -176,8 +178,13 @@ internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, spineLe
                             value++
                         }
                     }
+                    val remoteSpeakingStartMs by remember(agent.calls, row.id, row.endedAt) {
+                        agent.calls.meters(row.id).map { it.remoteSpeakingStartMs }.distinctUntilChanged()
+                    }.collectAsState(null)
                     // A growing gap can become a new stop. Freeze the transcript and map together.
-                    val live = remember(state.entries, row, tick) { CallSpine(state.entries, row, System.currentTimeMillis()) }
+                    val live = remember(state.entries, row, tick, remoteSpeakingStartMs) {
+                        CallSpine(state.entries, row, System.currentTimeMillis(), remoteSpeakingStartMs)
+                    }
                     val index = if (spine.visible) remember { live } else live
                     CallSpineHeader(spine, index, gutter) { CallStatusRow(agent.calls, row, gutter, back) }
                     if (!pending) CallTranscript(index, row, list, spine, spineLeft, spineRight,

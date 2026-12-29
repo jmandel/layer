@@ -102,7 +102,9 @@ private fun TranscriptEntry.normalize(start: Long, end: Long): CallRow.Entry {
         meta?.optString("requestId")?.takeIf { it.isNotBlank() })
 }
 
-internal class CallSpine(entries: List<TranscriptEntry>, summary: CallSummary, nowMs: Long) : SpineIndex {
+internal class CallSpine(
+    entries: List<TranscriptEntry>, summary: CallSummary, nowMs: Long, remoteSpeakingStartMs: Long? = null,
+) : SpineIndex {
     val start = summary.startedAt
     private val end = (summary.endedAt ?: if (summary.ongoing) nowMs else start).coerceAtLeast(start)
     val total = end - start
@@ -115,7 +117,16 @@ internal class CallSpine(entries: List<TranscriptEntry>, summary: CallSummary, n
         total <= 600_000L -> 600_000L
         else -> total
     }
-    val rows = entries.map { it.normalize(start, end) }.sortedBy { it.startMs }
+    private val baseRows = entries.map { it.normalize(start, end) }.sortedBy { it.startMs }
+    val rows: List<CallRow.Entry> = if (summary.ongoing && remoteSpeakingStartMs != null &&
+        baseRows.none { it.role == CallRole.REMOTE && it.startMs >= remoteSpeakingStartMs - 200L }
+    ) {
+        val at = remoteSpeakingStartMs.coerceIn(start, end)
+        val speaking = TranscriptEntry("live-remote-$at", 0, TranscriptSpeaker.REMOTE, "Speaking…",
+            TranscriptStatus.PARTIAL, at)
+        (baseRows + CallRow.Entry(speaking, CallRole.REMOTE, at, end, estimated = false, requestId = null))
+            .sortedBy { it.startMs }
+    } else baseRows
     val answers = buildMap<String, CallRow.Entry> {
         val pending = mutableListOf<CallRow.Entry>()
         for (row in rows) when (row.role) {

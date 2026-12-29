@@ -109,6 +109,24 @@ class CallSpineTest {
         }
     }
 
+    @Test fun liveRemoteSpeakingSuppressesFalseTrailingDeadAirUntilTranscriptArrives() {
+        val agent = entry(1000, AGENT, duration = 4000)
+        // Remote starts speaking at 6500ms; by 18000ms without buffered text yet, no false dead air.
+        val live = CallSpine(listOf(agent), summary, 18_000, remoteSpeakingStartMs = 6_500)
+        assertEquals(2, live.rows.size)
+        assertEquals("Speaking…", live.rows.last().entry.text)
+        assertEquals(6_500L, live.rows.last().startMs)
+        assertEquals(18_000L, live.rows.last().endMs)
+        assertTrue(live.gaps.none { it.kind.dead })
+        assertEquals(1_500L, live.gaps.single().let { it.endMs - it.startMs })
+        // Once the real remote transcript lands at 6500ms, no duplicate placeholder is shown.
+        val landed = CallSpine(listOf(agent, entry(6_500, REMOTE, "Got it", duration = 11_500)),
+            summary, 18_000, remoteSpeakingStartMs = 6_500)
+        assertEquals(2, landed.rows.size)
+        assertEquals("Got it", landed.rows.last().entry.text)
+        assertTrue(landed.gaps.none { it.kind.dead })
+    }
+
     @Test fun relativeGrabDetentGearsAndEdgeAdvance() {
         val map = CallSpine((1..21).map { entry(it * 1000L, if (it == 13) OWNER else REMOTE) }, summary, 21000)
         val drag = CallSpineDrag(map, 10, 400f, 200f)
