@@ -34,6 +34,7 @@ class CallManager(
     private val details = ConcurrentHashMap<String, MutableStateFlow<CallDetailState?>>()
     private val calls = MutableStateFlow<List<CallSummary>>(emptyList())
     val allCalls = calls.asStateFlow()
+    fun activeChatId(): String? = calls.value.firstOrNull { it.ongoing }?.chatId ?: calls.value.firstOrNull()?.chatId
 
     init {
         db.later {

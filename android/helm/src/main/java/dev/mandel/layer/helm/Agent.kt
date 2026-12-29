@@ -181,31 +181,9 @@ internal fun validatePaste(options: JSONObject) {
 internal fun ModelChoice.selector(): String =
     if (accountId != null && modelId != null) "$accountId/$modelId" else "auto"
 
-internal fun selectCallModel(models: List<ModelChoice>): ModelChoice? {
-    val cloud = models.filter {
-        !it.onPhone && it.accountId != null && it.modelId != null &&
-            !it.modelId.contains("anthropic", ignoreCase = true) &&
-            !it.modelId.contains("claude", ignoreCase = true) &&
-            !it.label.contains("anthropic", ignoreCase = true) &&
-            !it.label.contains("claude", ignoreCase = true)
-    }
-    fun pickFast(pool: List<ModelChoice>, preferred: List<String>): ModelChoice? {
-        for (needle in preferred) {
-            pool.firstOrNull { model ->
-                model.modelId.orEmpty().contains(needle, ignoreCase = true) ||
-                    model.label.contains(needle, ignoreCase = true)
-            }?.let { return it }
-        }
-        return pool.firstOrNull()
-    }
-    val chatgpt = cloud.filter {
-        it.accountId.orEmpty().contains("chatgpt", ignoreCase = true) ||
-            it.label.contains("chatgpt", ignoreCase = true)
-    }
-    if (chatgpt.isNotEmpty()) {
-        return pickFast(chatgpt, listOf("mini", "nano", "flash", "fast"))
-    }
-    return pickFast(cloud, listOf("deepseek", "flash", "mini"))
+internal fun selectCallModel(chatModel: ModelChoice?, models: List<ModelChoice> = emptyList()): ModelChoice? {
+    if (chatModel != null && !chatModel.onPhone && chatModel.modelId != null) return chatModel
+    return models.firstOrNull { !it.onPhone && it.accountId != null && it.modelId != null }
 }
 
 internal fun resolveModelChoice(models: List<ModelChoice>, query: String): ModelChoice {
@@ -526,17 +504,18 @@ class Agent(private val app: Context) {
     private fun interactiveWatch(id: String) = authority(id).manageAutomation
 
     internal val watches = WatchManager(app, scope, worker, store, ::interactiveWatch, disabled = { chat(it)?.off.orEmpty() }, linux = linux, installationOff = ::without)
-    private fun defaultCallModel(): ModelChoice? = selectCallModel(_models.value)
+    private fun defaultCallModel(chatId: String? = null): ModelChoice? =
+        selectCallModel(chatId?.let(::chat)?.model ?: model.value, _models.value)
 
     internal val calls: CallManager = CallManager(app, chats.db, inference,
         modelCallFactory = { selector ->
             if (selector.isBlank() || selector == "fast" || selector == "fast-local") {
-                LayerCallLlmClient(app, inference, ::defaultCallModel)
+                LayerCallLlmClient(app, inference, { defaultCallModel(calls.activeChatId()) })
             } else {
                 LayerCallLlmClient(app, inference, resolveModel(selector))
             }
         },
-        peerModelProvider = ::defaultCallModel,
+        peerModelProvider = { defaultCallModel(calls.activeChatId()) },
         onWakeCoordinator = worker::wakeCall,
         onApproved = { RunService.start(app) },
         prepareCellular = { check(Phone.connect(app)) { "Phone bridge unavailable" } },

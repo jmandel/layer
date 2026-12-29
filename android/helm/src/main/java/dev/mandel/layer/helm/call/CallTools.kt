@@ -20,7 +20,7 @@ private fun JSONObject.driver(): DriverConfig {
     val d = if (has("driver")) getJSONObject("driver") else JSONObject()
     val options = d.opt("options")?.toString() ?: "{}"
     return when (d.optString("kind", "cascade").replace('_', '-')) {
-        "cascade" -> DriverConfig.Cascade(d.optString("modelSelector", "fast-local"),
+        "cascade" -> DriverConfig.Cascade(d.optString("modelSelector", ""),
             d.optDouble("voiceRate", 1.0).toFloat().also { require(it.isFinite() && it > 0) },
             d.optString("systemPrompt"), d.flag("fillersEnabled") ?: true)
         "script" -> DriverConfig.Script

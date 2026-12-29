@@ -4,6 +4,7 @@ package dev.mandel.layer.helm
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
@@ -77,7 +78,9 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
     }
     val scheme = MaterialTheme.colorScheme
     val models by agent.models.collectAsState()
-    val defaultFastLabel = remember(models) { selectCallModel(models)?.label }
+    val defaultFastLabel = remember(models, row.chatId) {
+        selectCallModel(agent.chat(row.chatId)?.model, models)?.label
+    }
     Card(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 6.dp)) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -127,6 +130,7 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
 
 @Composable
 internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, back: () -> Unit) {
+    BackHandler(onBack = back)
     val id = detail.callId
     val current by produceState<CallDetailState?>(null, agent, id) {
         val flow = withContext(Dispatchers.IO) { agent.calls.detail(id) }

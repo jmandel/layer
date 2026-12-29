@@ -241,7 +241,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     fun follow(dest: ActiveDest) = go(nav.follow(dest))
     fun show(dest: DetailDest) = go(nav.showDetail(dest))
     fun close() = go(nav.closeDetail())
-    fun back() { nav.back()?.let(::go) }
+    fun back() { navigation.nav.back()?.let(::go) }
     fun openChat(id: String) {
         val root = agent.rootFor(id)
         open(ActiveDest.Chat(root, if (root == id) null else ChatDetail.Worker(id)))
@@ -249,7 +249,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     fun openScreen(id: String) {
         runs[id]?.takeIf { it.screen != null }?.let { open(it.screenDestination()) }
     }
-    BackHandler(active != null, onBack = ::back)
+    BackHandler(active != null) { back() }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val screen = detail as? ChatDetail.Screen
         val live = screen?.let { runs[it.sourceChatId] }?.takeIf {
