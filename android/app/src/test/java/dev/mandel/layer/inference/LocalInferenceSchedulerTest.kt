@@ -24,6 +24,93 @@ import java.util.concurrent.atomic.AtomicLong
 
 class LocalInferenceSchedulerTest {
 
+    private val interactive = LocalWorkPriority.INTERACTIVE
+
+    @Test
+    fun gemmaWaitsForBothSpeechLeasesAndEvictsBoth() = runBlocking {
+        withTimeout(2_000L) {
+            val evicted = mutableSetOf<LocalModelSlot>()
+            val scheduler = LocalInferenceScheduler(
+                unloadGemma = {},
+                unloadAsr = { evicted.add(LocalModelSlot.ASR) },
+                unloadTts = { evicted.add(LocalModelSlot.TTS) },
+            )
+            val asr = scheduler.acquire(LocalModelSlot.ASR, interactive)
+            val tts = scheduler.acquire(LocalModelSlot.TTS, interactive)
+            val speech = setOf(LocalModelSlot.ASR, LocalModelSlot.TTS)
+            assertEquals(speech, scheduler.currentResidentSlots())
+            val gemma = async(start = CoroutineStart.UNDISPATCHED) {
+                scheduler.acquire(LocalModelSlot.GEMMA, interactive)
+            }
+            assertFalse(gemma.isCompleted)
+            asr.release()
+            assertTrue(scheduler.hasWaiting())
+            tts.release()
+            gemma.await().release()
+            assertEquals(speech, evicted)
+        }
+    }
+
+    @Test
+    fun onlyLiveAsrAllowsTtsPastQueuedGemma() = runBlocking {
+        withTimeout(2_000L) {
+            for (live in listOf(true, false)) {
+                val scheduler = LocalInferenceScheduler({}, {})
+                val priority = if (live) interactive else LocalWorkPriority.BACKGROUND
+                val asr = scheduler.acquire(LocalModelSlot.ASR, priority, liveSession = live)
+                assertEquals(live, scheduler.hasActiveLiveAsr())
+                var idleCheckRan = false
+                scheduler.unloadIfIdle(LocalModelSlot.TTS, skipDuringLiveAsr = true) {
+                    idleCheckRan = true
+                    false
+                }
+                assertEquals(!live, idleCheckRan)
+                val gemma = async(start = CoroutineStart.UNDISPATCHED) {
+                    scheduler.acquire(LocalModelSlot.GEMMA, interactive)
+                }
+                val voices = List(2) {
+                    async(start = CoroutineStart.UNDISPATCHED) { scheduler.acquire(LocalModelSlot.TTS, interactive) }
+                }
+                assertFalse(gemma.isCompleted)
+                voices.forEach { assertEquals(live, it.isCompleted) }
+                if (live) voices.forEach { it.await().release() }
+                assertTrue(scheduler.hasWaiting())
+                asr.release()
+                val exclusive = gemma.await()
+                assertFalse(scheduler.hasActiveLiveAsr())
+                if (!live) assertTrue(voices.none { it.isCompleted })
+                exclusive.release()
+                if (!live) voices.forEach { it.await().release() }
+            }
+        }
+    }
+
+    @Test
+    fun idleTtsEvictionWhileAsrActiveRequiresFreshAdmission() = runBlocking {
+        var checks = 0
+        val scheduler = LocalInferenceScheduler({}, {}, canAdmit = {
+            if (it == LocalModelSlot.TTS) checks++
+            true
+        })
+        scheduler.withSlot(LocalModelSlot.ASR, interactive) {
+            scheduler.withSlot(LocalModelSlot.TTS, interactive) {
+                scheduler.markUnloaded(LocalModelSlot.TTS)
+                scheduler.unloadIfIdle(LocalModelSlot.TTS) { error("Still active") }
+            }
+            scheduler.unloadIfIdle(LocalModelSlot.TTS) { false }
+            scheduler.acquire(LocalModelSlot.TTS, interactive).release()
+            assertEquals(1, checks)
+            scheduler.markUnloaded(LocalModelSlot.TTS)
+            assertEquals(setOf(LocalModelSlot.ASR), scheduler.currentResidentSlots())
+            scheduler.acquire(LocalModelSlot.TTS, interactive).release()
+            assertEquals(2, checks)
+            scheduler.unloadIfIdle(LocalModelSlot.TTS) { true }
+            assertEquals(setOf(LocalModelSlot.ASR), scheduler.currentResidentSlots())
+            scheduler.acquire(LocalModelSlot.TTS, interactive).release()
+            assertEquals(3, checks)
+        }
+    }
+
     @Test
     fun sharedAsrBlocksGemmaUntilBothReleaseAndLaterAsrWaitsItsTurn() = runBlocking {
         withTimeout(2_000L) {
@@ -95,13 +182,14 @@ class LocalInferenceSchedulerTest {
             },
         )
 
-        // Hammer the scheduler with 80 alternating GEMMA/ASR waiters, cancelling ~1/3 mid-wait or right at handoff.
+        val random = kotlin.random.Random(42)
+        val slots = listOf(LocalModelSlot.GEMMA, LocalModelSlot.ASR, LocalModelSlot.TTS)
         withTimeout(15_000L) {
             val jobs = (0 until 80).map { i ->
-                val slot = if (i % 2 == 0) LocalModelSlot.GEMMA else LocalModelSlot.ASR
-                val prio = if (i % 3 == 0) LocalWorkPriority.INTERACTIVE else LocalWorkPriority.BACKGROUND
+                val slot = slots.random(random)
+                val prio = LocalWorkPriority.entries.random(random)
                 launch {
-                    val lease = scheduler.acquire(slot, prio)
+                    val lease = scheduler.acquire(slot, prio, liveSession = slot == LocalModelSlot.ASR && i % 2 == 0)
                     try {
                         val cur = activeHolders.incrementAndGet()
                         if (slot == LocalModelSlot.GEMMA) {
@@ -109,7 +197,7 @@ class LocalInferenceSchedulerTest {
                             assertEquals(1, cur)
                         }
                         assertEquals(if (slot == LocalModelSlot.GEMMA) 1 else 0, gemmaActive.get())
-                        assertEquals(slot, scheduler.currentResidentSlot())
+                        assertTrue(slot in scheduler.currentResidentSlots())
                         delay(2L)
                     } finally {
                         if (slot == LocalModelSlot.GEMMA) gemmaActive.decrementAndGet()
@@ -135,6 +223,7 @@ class LocalInferenceSchedulerTest {
                 finalAcquired.complete(Unit)
             }
             finalAcquired.await()
+            assertEquals(0, scheduler.queuedAhead(interactive))
         }
     }
 
@@ -252,40 +341,30 @@ class LocalInferenceSchedulerTest {
             },
         )
 
-        // Initial load checks memory headroom once and marks GEMMA resident.
-        scheduler.withSlot(LocalModelSlot.GEMMA, LocalWorkPriority.INTERACTIVE) {
-            assertEquals(LocalModelSlot.GEMMA, scheduler.currentResidentSlot())
-        }
+        scheduler.acquire(LocalModelSlot.ASR, interactive).release()
+        allowAdmit = false
+        scheduler.acquire(LocalModelSlot.ASR, interactive).release()
         assertEquals(1, admitCalls.get())
 
-        // Simulate memory now below headroom threshold because GEMMA itself is already in RAM.
+        suspend fun expectRejected(slot: LocalModelSlot) {
+            try {
+                scheduler.acquire(slot, interactive).release()
+                error("Unexpected admission of $slot")
+            } catch (_: LocalInferenceScheduler.InsufficientMemoryException) {
+                assertEquals(0, scheduler.queuedAhead(interactive))
+            }
+        }
+        expectRejected(LocalModelSlot.TTS)
+        scheduler.markUnloaded(LocalModelSlot.ASR)
+        expectRejected(LocalModelSlot.ASR)
+        assertEquals(3, admitCalls.get())
+
+        // Gemma is incompatible even with itself, so a second lease requires fresh admission.
+        allowAdmit = true
+        scheduler.acquire(LocalModelSlot.GEMMA, interactive).release()
         allowAdmit = false
-
-        // Re-acquiring the already-resident GEMMA slot MUST succeed without calling canAdmit again!
-        scheduler.withSlot(LocalModelSlot.GEMMA, LocalWorkPriority.INTERACTIVE) {
-            assertEquals(LocalModelSlot.GEMMA, scheduler.currentResidentSlot())
-        }
-        assertEquals("Resident slot must skip memory headroom check", 1, admitCalls.get())
-
-        // Switching to a DIFFERENT slot (ASR) still enforces canAdmit and fails cleanly.
-        var asrRejected = false
-        try {
-            scheduler.acquire(LocalModelSlot.ASR, LocalWorkPriority.INTERACTIVE)
-        } catch (_: LocalInferenceScheduler.InsufficientMemoryException) {
-            asrRejected = true
-        }
-        assertTrue("Switching to non-resident ASR must enforce memory check", asrRejected)
-        assertEquals(2, admitCalls.get())
-
-        // After markUnloaded, re-acquiring GEMMA must check canAdmit again.
-        scheduler.markUnloaded(LocalModelSlot.GEMMA)
-        var gemmaRejectedAfterUnload = false
-        try {
-            scheduler.acquire(LocalModelSlot.GEMMA, LocalWorkPriority.INTERACTIVE)
-        } catch (_: LocalInferenceScheduler.InsufficientMemoryException) {
-            gemmaRejectedAfterUnload = true
-        }
-        assertTrue(gemmaRejectedAfterUnload)
+        expectRejected(LocalModelSlot.GEMMA)
+        assertEquals(5, admitCalls.get())
     }
 
     @Test

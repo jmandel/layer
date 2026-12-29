@@ -268,6 +268,20 @@ class LayerInference(context: Context) {
         isTerminal = { it is LiveVoiceEvent.Failed || it is LiveVoiceEvent.Closed },
     )
 
+    /** Supply the pipe's write end and drain its read end concurrently until EOF. */
+    fun synthesizeSpeech(
+        request: LiveTtsRequest,
+        closeInputFdAfterSubmit: Boolean = true,
+    ): Flow<LiveTtsEvent> = liveSession(
+        label = "on-device speech synthesis",
+        ownedFds = if (closeInputFdAfterSubmit) arrayOf(request.pcm16kFd) else emptyArray(),
+        encode = { LiveTtsWire.encodeRequest(request) },
+        decode = LiveTtsWire::decodeEvent,
+        failed = { LiveTtsEvent.Failed(it) },
+        isTerminal = { it is LiveTtsEvent.Completed || it is LiveTtsEvent.Failed || it is LiveTtsEvent.Cancelled },
+        minProtocol = InferenceWire.TTS_PROTOCOL_VERSION,
+    )
+
     private fun <E : Any> liveSession(
         label: String,
         ownedFds: Array<ParcelFileDescriptor>,
@@ -276,6 +290,7 @@ class LayerInference(context: Context) {
         failed: (InferenceError) -> E,
         isTerminal: (E) -> Boolean,
         eofType: String? = null,
+        minProtocol: Int = InferenceWire.TRANSCRIPTION_PROTOCOL_VERSION,
     ): Flow<E> {
         val consumed = AtomicBoolean(false)
         return callbackFlow<E> {
@@ -338,7 +353,7 @@ class LayerInference(context: Context) {
 
                 var submitted = false
                 try {
-                    if (svc.protocolVersion < InferenceWire.TRANSCRIPTION_PROTOCOL_VERSION) {
+                    if (svc.protocolVersion < minProtocol) {
                         fail(InferenceErrorCode.VERSION_UNSUPPORTED, "Update Layer to support $label.")
                         return@callbackFlow
                     }

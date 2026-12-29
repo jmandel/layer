@@ -16,6 +16,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 interface SpeechSynthesizer : AutoCloseable {
+    suspend fun warmUp() {}
     suspend fun speakToSink(
         text: String, generation: Long, itemId: String, sink: InterruptibleAudioSink,
     ): Boolean

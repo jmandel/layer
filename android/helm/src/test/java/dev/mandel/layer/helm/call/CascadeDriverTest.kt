@@ -98,4 +98,55 @@ class CascadeDriverTest {
             collector.cancelAndJoin()
         }
     }
+
+    @Test fun pipelinesAndAccountsForUnheardClausesAndRestartsAfterBlankFinal() = runBlocking {
+        val asr = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val spoken = Channel<String>(Channel.UNLIMITED)
+        val sink = InterruptibleAudioSink(0)
+        val attempts = Channel<Boolean>(Channel.UNLIMITED)
+        val driver = CascadeDriver(LiveSpeechSource { asr.receiveAsFlow() }, TestSynth(spoken), sink,
+            CallLlmClient { request ->
+                flow {
+                    attempts.send(request.speculative)
+                    if (request.speculative) error("speculation failed")
+                    emit("No. ")
+                    emit("We need Thursday. No. ")
+                    emit("5 please.[END_CALL]")
+                }
+            }, false)
+        val events = Channel<DriverEvent>(Channel.UNLIMITED)
+        val collect = launch(start = CoroutineStart.UNDISPATCHED) { driver.events.collect { events.send(it) } }
+        try {
+            withTimeout(5000) {
+                driver.start(CallBrief("id", "number", "goal", emptyList()))
+                asr.send(LiveAsrEvent.Speculative(1, 1, "when", 100))
+                assertTrue(attempts.receive())
+                delay(50)
+                asr.send(LiveAsrEvent.Final(1, 2, "when", 0, 500, 10))
+                assertFalse(attempts.receive())
+                assertEquals("No.", spoken.receive())
+                assertEquals("We need Thursday.", spoken.receive())
+                assertEquals("No. 5 please.", spoken.receive())
+                while (sink.stats.bufferedSamples != 3 * 640) yield()
+                sink.pull(ShortArray(FRAME))
+                asr.send(LiveAsrEvent.SpeechStart(2, 600))
+                val interrupted = events.receiveAsFlow().filterIsInstance<DriverEvent.TranscriptDelta>()
+                    .map { it.entry }.filter { it.status == TranscriptStatus.INTERRUPTED }.take(3).toList()
+                assertEquals("N", interrupted.first().text)
+                assertEquals(0.5, JSONObject(interrupted.first().metaJson!!).getDouble("spokenFraction"), 0.001)
+                for (entry in interrupted.drop(1)) {
+                    assertEquals("", entry.text)
+                    assertEquals(0L, JSONObject(entry.metaJson!!).getLong("playedMs"))
+                }
+                asr.send(LiveAsrEvent.Final(2, 1, "", 600, 700, 1))
+                assertFalse(attempts.receive())
+                assertEquals("No.", spoken.receive())
+                while (sink.stats.bufferedSamples != 3 * 640) yield()
+                sink.pull(ShortArray(FRAME)) // cut fade
+                sink.pull(ShortArray(3 * 640))
+                events.receiveAsFlow().first { it is DriverEvent.CallEndRequested }
+                Unit
+            }
+        } finally { driver.close(); collect.cancelAndJoin() }
+    }
 }

@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm.call
 
+import dev.mandel.layer.helm.Entry
+import dev.mandel.layer.helm.ToolRun
 import dev.mandel.layer.helm.Tools
 import dev.mandel.layer.helm.TurnAuthority
 import dev.mandel.layer.helm.number
@@ -62,8 +64,54 @@ private fun CallSummary.info() = JSONObject().put("id", id).put("state", state.n
     .put("phase", phase.name).put("startedAt", startedAt).put("endedAt", endedAt).put("endReason", endReason)
     .put("maxDurationSec", maxDurationSec).put("control", JSONObject(control.json()))
 
+/** Shared by every JS entry from one model response. */
+internal class CallTurn(sequences: Map<String, Long>) {
+    private val expected = sequences.toMutableMap()
+    private data class RecordedCallOp(val op: String, val callId: String, val ok: Boolean, val interrupted: Boolean)
+    private val operations = mutableMapOf<String, MutableList<RecordedCallOp>>()
+    private val allowed = setOf("callSay", "callDtmf", "callSetPhase", "callHangup")
+    private val blocked = mutableSetOf<String>()
+    private var eligible = true
+
+    fun preventYield() { eligible = false }
+
+    fun expected(id: String) = expected[id]
+    fun heard(id: String, sequence: Long) { expected[id] = sequence }
+
+    suspend fun record(entryId: String, op: String, args: JSONObject, execute: suspend () -> String): String {
+        val ops = operations.getOrPut(entryId) { mutableListOf() }
+        val id = args.optString("id")
+        try {
+            val result = if (id in blocked && op in setOf("callSay", "callDtmf", "callHangup"))
+                """{"ok":false,"interrupted":true,"reason":"previous_say_interrupted"}"""
+            else execute()
+            // Only inspect structured host receipts, never the program's printed text.
+            val receipt = if (op in allowed && result.startsWith("{")) JSONObject(result) else null
+            val recorded = RecordedCallOp(op, id, receipt?.optBoolean("ok") == true,
+                receipt?.optBoolean("interrupted") == true)
+            if (op == "callSay" && (!recorded.ok || recorded.interrupted)) blocked.add(id)
+            if (op == "callListen") blocked.remove(id)
+            ops.add(recorded)
+            return result
+        } catch (e: Throwable) {
+            preventYield()
+            throw e
+        }
+    }
+
+    fun ended(entries: List<Entry>, wakes: (String) -> Boolean): Boolean {
+        if (!eligible) return false
+        val ops = entries.flatMap {
+            if (it.tool?.state != ToolRun.State.DONE) return false
+            operations[it.id] ?: return false
+        }
+        return ops.any { it.op == "callSay" || it.op == "callDtmf" } &&
+            ops.all { it.op in allowed && it.ok && wakes(it.callId) }
+    }
+}
+
 internal suspend fun CallManager.dispatchCall(
-    chatId: String, authority: TurnAuthority, off: Set<Tools.Group>, op: String, a: JSONObject,
+    chatId: String, authority: TurnAuthority, off: Set<Tools.Group>, op: String, a: JSONObject, turn: CallTurn? = null,
 ): String {
     check(authority.coordinator && Tools.Group.CALLS !in off) { "Call tools unavailable" }
     val mine = allCalls.value.filter { it.chatId == chatId }
@@ -102,9 +150,13 @@ internal suspend fun CallManager.dispatchCall(
         "callHangup" -> hangup(id)
         "callListen" -> {
             val timeout = if (a.has("timeoutMs")) a.number("timeoutMs", 1, 3_600_000) else 15_000L
-            return scriptListen(id, timeout)?.let { JSONObject.quote(it) } ?: "null"
+            return scriptListen(id, timeout) { turn?.heard(id, it) }?.let { JSONObject.quote(it) } ?: "null"
         }
-        "callSay" -> scriptSay(id, a.text("text"))
+        "callSay" -> {
+            val r = scriptSay(id, a.text("text"), turn?.expected(id))
+            return JSONObject().put("ok", r.ok).put("interrupted", r.interrupted)
+                .put("spokenText", r.spokenText).put("reason", r.reason).toString()
+        }
         "callDtmf" -> scriptDtmf(id, a.text("digits").also { require(it.length <= 128) })
         else -> error("Unknown call operation")
     }

@@ -102,7 +102,7 @@ internal class LiveAsrEngine(
                 emit(LiveAsrEvent.Failed(InferenceError(InferenceErrorCode.UNSUPPORTED_INPUT, "Unsupported ASR language.")))
                 return
             }
-            lease = scheduler.acquire(LocalModelSlot.ASR, LocalWorkPriority.INTERACTIVE)
+            lease = scheduler.acquire(LocalModelSlot.ASR, LocalWorkPriority.INTERACTIVE, liveSession = true)
             pin = recognizer.acquireLease()
             val path = File(ModelCatalog.installedDir(context, spec.id), ModelCatalog.ASSET_SILERO_VAD)
             vad = SherpaLiveVadDetector(path.absolutePath, req.vadThreshold)
@@ -237,11 +237,11 @@ internal class LiveAsrSession(
 
     private fun commitDelay(text: String): Long {
         val lower = text.trim().lowercase()
-        val tail = lower.trimEnd(',', ':', ';')
+        val tail = lower.trimEnd('.', ',', ':', ';')
         return when {
-            (lower.isNotEmpty() && lower.last() in TERMINAL) || tail in COMPLETE -> req.fastCommitSilenceMs
             tail.endsWith('-') || tail.lastOrNull()?.isDigit() == true ||
                 tail.substringAfterLast(' ') in INCOMPLETE -> req.extendedSilenceMs
+            (lower.isNotEmpty() && lower.last() in TERMINAL) || tail in COMPLETE -> req.fastCommitSilenceMs
             else -> req.commitSilenceMs
         }
     }
@@ -271,6 +271,7 @@ internal class LiveAsrSession(
         val INCOMPLETE = setOf(
             "and", "or", "but", "so", "because", "the", "a", "an", "my", "your", "to", "for", "at",
             "on", "in", "um", "uh", "like",
+            "zero", "oh", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
         )
     }
 }

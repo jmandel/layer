@@ -37,7 +37,9 @@ class LayerCallLlmClient(
             appendLine("Current phase: ${request.phase}. To press phone keypad buttons output [DTMF:1] (or digits/#). Use [ASK_HELM:question] to consult Helm, [PHASE:IVR], [PHASE:HUMAN] or [PHASE:HOLD] to change phase, [END_CALL] to hang up.")
         }
         val prompt = buildString {
-            request.history.takeLast(32).forEach { appendLine("${it.speaker}: ${it.text}") }
+            // Keep the same prefix for 16 history entries after each trim.
+            val blocks = ((request.history.size - 40).coerceAtLeast(0) + 15) / 16
+            request.history.drop(blocks * 16).forEach { appendLine("${it.speaker}: ${it.text}") }
             appendLine("Latest input: ${request.text}")
         }
         val encoded = Conversation(system, listOf(ChatMessage.User(prompt))).encode()
@@ -63,7 +65,7 @@ class LayerCallLlmClient(
             val req = InferenceRequest(
                 target = model?.let(::targetFor) ?: Target.TierTarget(Tier.SMART_CLOUD),
                 privacy = model?.let(::privacyFor) ?: Privacy.ALLOW_CLOUD,
-                parts = listOf(part), conversation = true,
+                parts = listOf(part), conversation = true, cacheScope = brief.callId,
                 maxOutputTokens = if (model?.onPhone == true) 2_048 else 16_000,
             )
             // Collect directly so cancelling a speculative turn cancels Layer's callbackFlow.

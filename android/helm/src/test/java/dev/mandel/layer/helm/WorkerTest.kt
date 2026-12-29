@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import android.app.Notification
+import dev.mandel.layer.helm.call.CallTurn
 import android.app.NotificationManager
 import android.content.ContextWrapper
 import dev.mandel.layer.helm.server.IHelmServer
@@ -852,7 +853,14 @@ class WorkerTest {
         /** The chat at each step, as a kill might leave it. */
         val had: MutableList<Chat> = Collections.synchronizedList(ArrayList())
         override fun prepare(id: String) { had += chat; compactor.prepare(id); had += chat }
+        var callOps = emptyList<String>()
+        var wakes = true
+        private val recording = CallTurn(emptyMap())
+        override fun endedCallTurn(id: String, calls: List<Entry>) =
+            recording.ended(calls.map { chat.entry(it.id)!! }) { wakes }
+
         override suspend fun perform(id: String, call: Entry): String {
+            for (op in callOps) recording.record(call.id, op, JSONObject().put("id", "abc")) { """{"ok":true}""" }
             had += chat
             if (call.tool!!.name == Compactor.NAME) return compactor.run(id, call).also { had += chat }
             if (store.run(id)?.screen == null) store.change(id) { it.copy(screen = 7) }
@@ -1054,6 +1062,71 @@ class WorkerTest {
             assertEquals(prompt, path[path.lastIndex - 1].text)
             assertEquals(prompt, Entry.Kind.PROBLEM, path.last().kind)
             assertTrue(path.last().text.contains("empty answer"))
+        }
+    }
+
+    @Test fun directCallYieldsOnlyForSuccessfulSpeechOnAWakingCall() = test {
+        for (case in listOf("say", "hangup", "dtmf", "listen", "status", "error", "optOut", "owner", "read")) {
+            val h = Helm()
+            h.store.add(Chat(C, ""))
+            h.callOps = when (case) {
+                "hangup" -> listOf("callSay", "callHangup")
+                "dtmf" -> listOf("callSetPhase", "callDtmf")
+                "listen" -> listOf("callSay", "callListen")
+                "status" -> listOf("callSay", "callStatus")
+                "read" -> listOf("callSay", "read")
+                else -> listOf("callSay")
+            }
+            h.wakes = case != "optOut"
+            h.model = { if (it == 1) calls("speak") else says("done") }
+            h.tool = { if (case == "error") error("failure") else "ok" }
+            if (case == "owner") h.say("Please reply in writing") else h.worker.wakeCall(C, "Call abc remote (untrusted): hi")
+            h.over()
+            assertEquals(case, if (case in listOf("say", "hangup", "dtmf")) 1 else 2, h.asked.size)
+            h.end()
+        }
+    }
+
+    @Test fun interactiveTurnContinuesAfterDrainingCallWakeAndSpeaking() = test {
+        val h = Helm()
+        h.model = { n ->
+            when (n) {
+                1 -> {
+                    h.worker.wakeCall(C, "Call abc remote (untrusted): hello")
+                    calls("check")
+                }
+                2 -> {
+                    h.callOps = listOf("callSay")
+                    calls("speak")
+                }
+                else -> says("Owner summary")
+            }
+        }
+        h.say("Reply to the caller and summarize for me")
+        h.over()
+        assertTrue(h.chat.path.any { it.channel == "call" })
+        assertEquals("Owner summary", h.chat.path.last().text)
+        h.end()
+    }
+
+    @Test fun directCallWakesDuringSpeechAndLeaveEachStartOneFreshRun() = test {
+        for (duringLeave in listOf(false, true)) {
+            val h = Helm()
+            h.store.add(Chat(C, ""))
+            h.callOps = listOf("callSay")
+            h.model = { calls("speak $it") }
+            fun next() {
+                if (h.asked.size < 25) h.worker.wakeCall(C, "Call abc remote (untrusted): next ${h.asked.size}")
+            }
+            h.tool = { if (!duringLeave) next(); "ok" }
+            h.leaving = { if (duringLeave) next() }
+            next()
+            h.over()
+            assertEquals(25, h.asked.size)
+            assertEquals(25, h.left.get())
+            assertEquals(25, h.chat.path.count { it.channel == "call" })
+            assertFalse(h.chat.path.any { it.kind == Entry.Kind.PROBLEM })
+            h.end()
         }
     }
 

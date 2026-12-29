@@ -87,7 +87,8 @@ internal fun resolvePaneLayout(
     val gap = if (fixed) maxOf(1f, end - start) else 1f
     val room = extent - gap
     val crease = if (usable) ((start + end - gap) / 2).coerceIn(0f, room) else room / 2
-    val boundary = if (fixed || homeOnLeft || fraction == null) crease
+    val boundary = if (fixed || fraction == null) crease
+        else if (homeOnLeft) room * detailFraction(fraction, room)
         else room * (1 - detailFraction(fraction, room))
     val before = rect(0f, boundary)
     val after = rect(boundary + gap, room - boundary)

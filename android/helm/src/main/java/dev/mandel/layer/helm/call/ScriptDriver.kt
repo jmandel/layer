@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+data class SayResult(val ok: Boolean, val interrupted: Boolean, val spokenText: String, val reason: String? = null)
+
 open class ScriptDriver(
     private val source: LiveSpeechSource,
     private val synth: SpeechSynthesizer,
@@ -32,14 +34,27 @@ open class ScriptDriver(
     }
     private val frames = Channel<ByteArray>(50, BufferOverflow.DROP_OLDEST)
     // A rendezvous makes the decision at ASR arrival, even if persistence lags.
-    private val results = Channel<String>(if (wakeOnRemoteFinal) Channel.RENDEZVOUS else Channel.UNLIMITED)
+    private val results = Channel<Pair<Long, String>>(if (wakeOnRemoteFinal) Channel.RENDEZVOUS else Channel.UNLIMITED)
     private val playback = Mutex()
     private var pipe: Array<ParcelFileDescriptor>? = null
     protected lateinit var brief: CallBrief
     protected val entries = mutableListOf<TranscriptEntry>()
     protected var phase = CallPhase.HUMAN
-    private var streamStartedAt = 0L
-    private var speaking: TranscriptEntry? = null
+    @Volatile private var streamStartedAt = 0L
+    protected var remoteSpeaking = false
+    private var dtmfActive = false
+    private var promptDuringDtmf: LiveAsrEvent.Final? = null
+    @Volatile private var remoteFinalSeq = 0L
+    private var lastInterruptedSpoken: String? = null
+    private var interruptedAwaitingFinal = false
+    fun currentRemoteSeq() = remoteFinalSeq
+
+    private class SpokenItem(val entry: TranscriptEntry, val startMs: Double) {
+        var endMs: Double? = null
+        var spokenText = ""
+    }
+    private val queued = mutableListOf<SpokenItem>()
+    private var speechGeneration = 0L
     private var speechJob: Job? = null
 
     protected fun publish(event: DriverEvent) {
@@ -68,28 +83,43 @@ open class ScriptDriver(
         phase = brief.initialPhase
         transition(DriverState.CONNECTING)
         val pair = ParcelFileDescriptor.createPipe()
-        streamStartedAt = System.currentTimeMillis()
+        streamStartedAt = 0L
         pipe = pair
         scope.launch(Dispatchers.IO) {
             ParcelFileDescriptor.AutoCloseOutputStream(pair[1]).use { out ->
                 for (frame in frames) out.write(frame)
             }
         }
-        asrJob = scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try { synth.warmUp() } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Best effort. Real synthesis reports errors. */ }
+        }
+        asrJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             source.listen(pair[0]).collect { event ->
                 when (event) {
                     is LiveAsrEvent.Ready -> transition(DriverState.READY)
                     is LiveAsrEvent.Failed -> fail(event.error.toString())
                     LiveAsrEvent.Cancelled -> fail("Transcription cancelled")
                     is LiveAsrEvent.SpeechStart -> {
-                        interrupt(InterruptReason.BARGE_IN)
-                        publish(DriverEvent.SpeechStarted)
+                        remoteSpeaking = true
+                        if (!dtmfActive) {
+                            interrupt(InterruptReason.BARGE_IN)
+                            publish(DriverEvent.SpeechStarted)
+                        }
                     }
                     is LiveAsrEvent.Partial -> remote(event.utteranceId, event.rev, event.text, event.atMs, false)
-                    is LiveAsrEvent.Final -> remote(event.utteranceId, event.rev, event.text, event.endMs, true)
+                    is LiveAsrEvent.SpeechEnd -> remoteSpeaking = false
+                    is LiveAsrEvent.Final -> {
+                        remoteSpeaking = false
+                        if (event.text.isNotBlank()) remoteFinalSeq++
+                        remote(event.utteranceId, event.rev, event.text, event.endMs, true)
+                    }
                     else -> Unit
                 }
-                if (!finishingInput) onAsr(event)
+                // A Cascade final can replace the current reply. Let queued tones finish first.
+                if (dtmfActive && event is LiveAsrEvent.Final && event.text.isNotBlank())
+                    promptDuringDtmf = event
+                else if (!finishingInput) onAsr(event)
             }
             if (output.subscriptionCount.value > 0) output.emit(null) else flushed.complete(Unit)
         }
@@ -107,69 +137,128 @@ open class ScriptDriver(
         }
     }
 
-    override fun onRemoteAudio(pcm16kFrame: ByteArray) { frames.trySend(pcm16kFrame.copyOf()) }
+    override fun onRemoteAudio(pcm16kFrame: ByteArray) {
+        if (streamStartedAt == 0L) streamStartedAt = System.currentTimeMillis()
+        frames.trySend(pcm16kFrame.copyOf())
+    }
     protected open fun onAsr(event: LiveAsrEvent) {}
 
     private fun remote(id: Long, rev: Int, text: String, time: Long, final: Boolean) {
+        val start = streamStartedAt.takeUnless { it == 0L } ?: System.currentTimeMillis()
         transcript(TranscriptEntry("remote-$id", rev, TranscriptSpeaker.REMOTE, text,
-            if (final) TranscriptStatus.FINAL else TranscriptStatus.PARTIAL, streamStartedAt + time))
+            if (final) TranscriptStatus.FINAL else TranscriptStatus.PARTIAL, start + time))
     }
 
     protected fun transcript(entry: TranscriptEntry) {
         if (entry.status != TranscriptStatus.PARTIAL) entries.add(entry)
         val delivered = entry.speaker == TranscriptSpeaker.REMOTE && entry.status == TranscriptStatus.FINAL &&
-            entry.text.isNotBlank() && results.trySend(entry.text).isSuccess
-        publish(DriverEvent.TranscriptDelta(entry, delivered))
+            entry.text.isNotBlank() && results.trySend(remoteFinalSeq to entry.text).isSuccess
+        val cut = if (entry.speaker == TranscriptSpeaker.REMOTE && entry.status == TranscriptStatus.FINAL &&
+            interruptedAwaitingFinal) {
+            interruptedAwaitingFinal = false
+            lastInterruptedSpoken.also { lastInterruptedSpoken = null }
+        } else null
+        publish(DriverEvent.TranscriptDelta(entry, delivered, cut))
     }
 
     protected fun entry(text: String, speaker: TranscriptSpeaker) = TranscriptEntry(
         UUID.randomUUID().toString(), 0, speaker, text, TranscriptStatus.FINAL, System.currentTimeMillis(),
     )
 
-    suspend fun listen(timeoutMs: Long): String? = withTimeoutOrNull(timeoutMs) {
+    suspend fun listen(timeoutMs: Long): String? = listenWithSequence(timeoutMs)?.second
+
+    internal suspend fun listenWithSequence(timeoutMs: Long) = withTimeoutOrNull(timeoutMs) {
         results.receiveCatching().getOrNull()
     }
 
-    protected open fun interrupt(reason: InterruptReason) {
-        val active = speaking
-        val duration = active?.let { sink.offeredMs(it.utteranceId) } ?: 0.0
-        val receipt = sink.cut(reason)
-        speechJob?.cancel()
-        speaking = null
-        if (active != null) {
-            val played = if (receipt.itemId == active.utteranceId) receipt.playedMs else 0L
-            val fraction = if (duration > 0) (played / duration).coerceIn(0.0, 1.0) else 0.0
-            transcript(active.copy(rev = 1, status = TranscriptStatus.INTERRUPTED,
-                text = active.text.take((active.text.length * fraction).toInt()),
-                metaJson = """{"playedMs":$played,"spokenFraction":$fraction}"""))
+    // One sink item gives adjacent clauses a shared playback clock.
+    private fun enqueueSpeech(text: String): SpokenItem {
+        if (queued.isEmpty()) speechGeneration = sink.generation
+        val item = SpokenItem(entry(text, TranscriptSpeaker.AGENT), queued.lastOrNull()?.endMs ?: 0.0)
+        queued.add(item)
+        transcript(item.entry.copy(status = TranscriptStatus.PARTIAL))
+        return item
+    }
+
+    protected suspend fun queueClause(text: String) = synthesize(enqueueSpeech(text))
+
+    private suspend fun synthesize(item: SpokenItem) {
+        val id = queued.first().entry.utteranceId
+        val generation = speechGeneration
+        val ok = synth.speakToSink(item.entry.text, generation, id, sink)
+        currentCoroutineContext().ensureActive()
+        check(ok && generation == sink.generation) { "TTS failed" }
+        item.endMs = sink.offeredMs(id)
+    }
+
+    protected suspend fun drainSpeech(): Boolean {
+        if (queued.isEmpty()) return true
+        val receipt = sink.awaitDrained(speechGeneration)
+        if (receipt.truncated || speechGeneration != sink.generation) {
+            finishSpeech(receipt, true)
+            return false
         }
+        finishSpeech(receipt, false)
+        return true
+    }
+
+    private fun finishSpeech(receipt: PlaybackReceipt, cut: Boolean, offered: Double = 0.0) {
+        val played = if (receipt.itemId == queued.firstOrNull()?.entry?.utteranceId) receipt.playedMs else 0L
+        for (item in queued) {
+            val end = item.endMs ?: offered
+            val duration = (end - item.startMs).coerceAtLeast(0.0)
+            val heard = (played - item.startMs).coerceIn(0.0, duration)
+            val complete = !cut || (duration > 0 && item.endMs != null && heard >= duration)
+            val fraction = if (duration > 0) heard / duration else 0.0
+            val text = item.entry.text
+            item.spokenText = if (complete) text else text.take((text.length * fraction).toInt())
+            transcript(if (complete) item.entry.copy(rev = 1) else item.entry.copy(
+                rev = 1, status = TranscriptStatus.INTERRUPTED, text = item.spokenText,
+                metaJson = """{"playedMs":${heard.toLong()},"spokenFraction":$fraction}"""))
+            if (!complete && receipt.reason == InterruptReason.BARGE_IN && !interruptedAwaitingFinal) {
+                lastInterruptedSpoken = item.spokenText
+                interruptedAwaitingFinal = true
+            }
+        }
+        queued.clear()
         if (receipt.itemId != null) publish(DriverEvent.PlaybackFinished(receipt))
     }
 
-    suspend fun say(text: String) = withContext(serial) {
+    protected open fun interrupt(reason: InterruptReason) {
+        val duration = queued.firstOrNull()?.let { sink.offeredMs(it.entry.utteranceId) } ?: 0.0
+        val receipt = sink.cut(reason)
+        speechJob?.cancel()
+        finishSpeech(receipt, true, duration)
+    }
+
+    suspend fun say(text: String, expectedRemoteSeq: Long? = null): SayResult = withContext(serial) {
         playback.withLock {
-            val generation = sink.generation
-            val item = entry(text, TranscriptSpeaker.AGENT)
-            speaking = item
-            transcript(item.copy(status = TranscriptStatus.PARTIAL))
+            if (remoteSpeaking || (expectedRemoteSeq != null && remoteFinalSeq > expectedRemoteSeq)) {
+                if (remoteSpeaking && !interruptedAwaitingFinal) {
+                    lastInterruptedSpoken = ""
+                    interruptedAwaitingFinal = true
+                }
+                return@withLock SayResult(false, true, "", "stale_or_remote_speaking")
+            }
+            val item = enqueueSpeech(text)
+            val generation = speechGeneration
             val job = scope.async {
-                check(synth.speakToSink(text, generation, item.utteranceId, sink)) { "TTS failed" }
-                sink.awaitDrained(generation)
+                synthesize(item)
+                drainSpeech()
             }
             speechJob = job
             try {
-                val receipt = job.await()
-                if (!receipt.truncated && sink.generation == generation) {
-                    transcript(item.copy(rev = 1))
-                    publish(DriverEvent.PlaybackFinished(receipt))
-                }
-            } catch (e: CancellationException) {
-                if (generation == sink.generation) sink.cut(InterruptReason.REPLACED)
+                if (job.await()) SayResult(true, false, text)
+                else SayResult(true, true, item.spokenText)
+            } catch (e: Exception) {
+                val interrupted = generation != sink.generation
+                if (item in queued) interrupt(if (interrupted) InterruptReason.REPLACED else InterruptReason.ERROR)
                 currentCoroutineContext().ensureActive()
+                if (interrupted) SayResult(true, true, item.spokenText)
+                else SayResult(false, false, "", "tts_failed")
             } finally {
                 job.cancel()
                 speechJob = null
-                speaking = null
             }
         }
     }
@@ -179,8 +268,17 @@ open class ScriptDriver(
             val generation = sink.generation
             val chunk = AudioChunk(generation, UUID.randomUUID().toString(), pcm16k = DtmfGenerator.generate(digits), endOfTurn = true)
             transcript(entry("DTMF $digits", TranscriptSpeaker.TOOL))
-            sink.offer(chunk)
-            publish(DriverEvent.PlaybackFinished(sink.awaitDrained(generation)))
+            promptDuringDtmf = null
+            dtmfActive = true
+            try {
+                sink.offer(chunk)
+                publish(DriverEvent.PlaybackFinished(sink.awaitDrained(generation)))
+            } finally {
+                dtmfActive = false
+            }
+            val prompt = promptDuringDtmf
+            promptDuringDtmf = null
+            if (prompt != null && !finishingInput && generation == sink.generation) onAsr(prompt)
         }
     }
 

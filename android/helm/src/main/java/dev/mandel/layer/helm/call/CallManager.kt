@@ -14,6 +14,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
+internal class LocalVoiceModelException : IllegalStateException(
+    "Fast voice cannot use an on-phone LLM while live speech recognition is active. Choose a cloud model.",
+)
+
+internal fun fastVoiceModel(model: ModelChoice?): ModelChoice? {
+    if (model?.onPhone == true) throw LocalVoiceModelException()
+    return model
+}
+
 /** One per process. Queue recovery ahead of any call reads or writes. */
 class CallManager internal constructor(
     ctx: Context, private val db: ChatDb, inference: LayerInference,
@@ -21,7 +30,7 @@ class CallManager internal constructor(
         val model = selector.takeUnless { it.isBlank() || it == "fast" || it == "fast-local" }?.let {
             ModelChoice(it, it.substringBefore('/', ""), it.substringAfter('/'))
         }
-        LayerCallLlmClient(ctx, inference, model)
+        LayerCallLlmClient(ctx, inference, fastVoiceModel(model))
     },
     liveVoiceProviders: () -> Set<String> = { emptySet() },
     private val onWakeCoordinator: (String, String) -> Unit = { _, _ -> },
@@ -29,11 +38,17 @@ class CallManager internal constructor(
     private val prepareCellular: suspend () -> Unit = {},
     private val cellularFactory: () -> CallLine = ::CellularCallTransport,
     private val liveVoice: LiveVoiceTransport = LayerLiveVoiceTransport(inference),
-    private val speech: LiveSpeechSource = LayerLiveSpeechSource(inference),
+    speech: LiveSpeechSource? = null,
     private val silenceTimeoutMs: Long = 12_000L,
-    private val synthFactory: (Float) -> SpeechSynthesizer = { AndroidTtsSynthesizer(ctx, it) },
+    private val synthFactory: (Float) -> SpeechSynthesizer = { rate ->
+        LayerTtsSynthesizer(inference, lazy { AndroidTtsSynthesizer(ctx, rate) }, voiceRate = rate)
+    },
+    peerSynthFactory: (Float) -> SpeechSynthesizer = { AndroidTtsSynthesizer(ctx, it) },
 ) {
-    val exchange = VirtualExchange({ synthFactory(1f) }, LayerPeerSpeechRecognizer(speech),
+    private val directSpeech = speech ?: LayerLiveSpeechSource(inference, LiveAsrProfile.DIRECT)
+    private val fastSpeech = speech ?: LayerLiveSpeechSource(inference, LiveAsrProfile.FAST_VOICE)
+    val exchange = VirtualExchange({ peerSynthFactory(1f) },
+        LayerPeerSpeechRecognizer(speech ?: LayerLiveSpeechSource(inference, LiveAsrProfile.PEER)),
         liveVoice, liveVoiceProviders,
         ctx.externalCacheDir?.let { File(it, "call-recordings") })
     private val requestLock = Mutex()
@@ -180,14 +195,14 @@ class CallManager internal constructor(
                     val engine = when (config) {
                         is DriverConfig.Cascade -> {
                             val client = modelCallFactory(config.modelSelector)
-                            CascadeDriver(speech, synthFactory(config.voiceRate), output, client, config.fillersEnabled)
+                            CascadeDriver(fastSpeech, synthFactory(config.voiceRate), output, client, config.fillersEnabled)
                         }
                         is DriverConfig.GptLive -> LayerLiveVoiceDriver(config.kind, config.model,
                             config.voice, config.optionsJson, output, liveVoice)
                         is DriverConfig.GeminiLive -> LayerLiveVoiceDriver(config.kind, config.model,
                             config.voice, config.optionsJson, output, liveVoice)
                         is DriverConfig.OpenAiRealtime -> error("Unsupported voice driver")
-                        DriverConfig.Script -> ScriptDriver(speech, synthFactory(1f), output, wakeOnRemoteFinal ?: true)
+                        DriverConfig.Script -> ScriptDriver(directSpeech, synthFactory(1f), output, wakeOnRemoteFinal ?: true)
                     }
                     driver = engine
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -198,7 +213,7 @@ class CallManager internal constructor(
                 }
 
                 val cellular = !number.startsWith(TEST_PREFIX)
-                val preconnect = cellular && (config is DriverConfig.GptLive || config is DriverConfig.GeminiLive)
+                val preconnect = cellular || !summary.liveDriver
                 if (cellular) prepareCellular()
                 if (preconnect) lock.withLock {
                     if (summary.state == CallState.ENDED) return@withContext
@@ -213,7 +228,8 @@ class CallManager internal constructor(
                     save(summary.copy(state = CallState.ACTIVE))
                 }
             } catch (e: Exception) {
-                requestEnd("Call setup failed", failed = true)
+                val message = (e as? LocalVoiceModelException)?.message ?: "Call setup failed"
+                requestEnd(message, failed = true)
                 if (e is CancellationException) throw e
             }
         }
@@ -374,10 +390,13 @@ class CallManager internal constructor(
                         put("status", entry.status.name).put("atMs", entry.atMs)
                     }
                     if (firstFinal && entry.speaker == TranscriptSpeaker.REMOTE && entry.status == TranscriptStatus.FINAL &&
-                        entry.text.isNotBlank() && !event.deliveredToListener &&
+                        (entry.text.isNotBlank() || event.interruptedSpoken != null) && !event.deliveredToListener &&
                         (summary.phase != CallPhase.IVR || summary.driver !is DriverConfig.Cascade) &&
                         (wakeOnRemoteFinal ?: (summary.driver == DriverConfig.Script))) {
-                        wake = "Call ${summary.id} remote (untrusted): ${entry.text.take(800)}"
+                        val message = if (entry.text.isBlank()) "Remote interrupted (no speech recognized)"
+                            else "remote (untrusted): ${entry.text.take(800)}"
+                        val cut = event.interruptedSpoken?.let { " (cut off after: ${JSONObject.quote(it)})" }.orEmpty()
+                        wake = "Call ${summary.id} $message$cut"
                     }
                 }
                 is DriverEvent.DelegationsCancelled -> {
@@ -479,8 +498,26 @@ class CallManager internal constructor(
         check(driver is ScriptDriver && driver !is CascadeDriver) { "Choose This chat (direct) for this operation" }
         return driver
     }
-    suspend fun scriptListen(callId: String, timeoutMs: Long) = script(callId).listen(timeoutMs)
-    suspend fun scriptSay(callId: String, text: String) = script(callId).say(text)
+    suspend fun scriptListen(callId: String, timeoutMs: Long, onHeard: (Long) -> Unit = {}): String? {
+        val (sequence, text) = script(callId).listenWithSequence(timeoutMs) ?: return null
+        onHeard(sequence)
+        return text
+    }
+    internal fun wakesOnRemoteFinalOrEnded(callId: String): Boolean {
+        val row = allCalls.value.firstOrNull { it.id == callId } ?: return false
+        return row.state == CallState.ENDED ||
+            (row.driver == DriverConfig.Script && sessions[callId]?.wakeOnRemoteFinal != false)
+    }
+
+    internal fun remoteSequences(chatId: String) = sessions.values.mapNotNull { session ->
+        val row = session.summary
+        if (row.chatId == chatId && row.driver == DriverConfig.Script)
+            row.id to ((session.driver as? ScriptDriver)?.currentRemoteSeq() ?: 0L)
+        else null
+    }.toMap()
+
+    suspend fun scriptSay(callId: String, text: String, expectedRemoteSeq: Long? = null) =
+        script(callId).say(text, expectedRemoteSeq)
     suspend fun scriptDtmf(callId: String, digits: String) = script(callId).sendDtmf(digits)
 
     private fun VoiceSession.recordSupervision(

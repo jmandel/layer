@@ -129,6 +129,8 @@ class LiveAsrEngineTest {
     @Test
     fun textSelectsCommitDelayAndFinalReusesSpeculativeDecode() {
         for ((text, delay) in listOf(
+            "555." to 800L, "5 5 5." to 800L, "five." to 800L, "my." to 800L,
+            "yes." to 320L, "okay" to 320L, "Thursday works." to 320L, "five?" to 320L, "my!" to 320L,
             "Yes" to 320L, "all done!" to 320L, "hello there" to 512L,
             "send it to" to 800L, "number 42" to 800L, "wait-" to 800L,
         )) {

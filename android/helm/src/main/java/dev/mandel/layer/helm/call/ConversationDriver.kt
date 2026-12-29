@@ -24,15 +24,28 @@ fun interface LiveSpeechSource {
     fun listen(pcm16kFd: ParcelFileDescriptor): Flow<LiveAsrEvent>
 }
 
-class LayerLiveSpeechSource(private val inference: LayerInference) : LiveSpeechSource {
+data class LiveAsrProfile(
+    val speculativeSilenceMs: Long, val fastCommitSilenceMs: Long,
+    val commitSilenceMs: Long, val extendedSilenceMs: Long,
+) {
+    companion object {
+        val FAST_VOICE = LiveAsrProfile(200L, 350L, 550L, 900L)
+        val DIRECT = LiveAsrProfile(200L, 400L, 600L, 950L)
+        val PEER = LiveAsrProfile(250L, 550L, 700L, 950L)
+    }
+}
+
+class LayerLiveSpeechSource(
+    private val inference: LayerInference, private val profile: LiveAsrProfile = LiveAsrProfile.FAST_VOICE,
+) : LiveSpeechSource {
     override fun listen(pcm16kFd: ParcelFileDescriptor) =
         inference.liveTranscribe(
             LiveAsrRequest(
                 pcm16kFd = pcm16kFd,
-                speculativeSilenceMs = 250L,
-                fastCommitSilenceMs = 550L,
-                commitSilenceMs = 700L,
-                extendedSilenceMs = 950L,
+                speculativeSilenceMs = profile.speculativeSilenceMs,
+                fastCommitSilenceMs = profile.fastCommitSilenceMs,
+                commitSilenceMs = profile.commitSilenceMs,
+                extendedSilenceMs = profile.extendedSilenceMs,
             ),
         )
 }

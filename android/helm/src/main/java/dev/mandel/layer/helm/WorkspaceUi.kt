@@ -42,23 +42,26 @@ internal fun WorkspaceDivider(layout: PaneLayout, resizable: Boolean, resize: (F
     if (layout.fixed || !resizable) return
     val side = requireNotNull(layout.secondary)
     val room = layout.primary.width + side.width
+    val onLeft = layout.primary.x > side.x
+    val pane = if (onLeft) "Home" else "detail"
     val pixels = room * LocalDensity.current.density
-    var drag by remember(room) { mutableStateOf<Float?>(null) }
+    var drag by remember(room, onLeft) { mutableStateOf<Float?>(null) }
     val state = rememberDraggableState { delta ->
-        val next = detailFraction((drag ?: (side.width / room)) - delta / pixels, room)
+        val change = if (onLeft) delta else -delta
+        val next = detailFraction((drag ?: (side.width / room)) + change / pixels, room)
         drag = next
         resize(next)
     }
     Box(
         Modifier.absoluteOffset((line.x - 23.5f).dp, (line.height / 2 - 36).dp).size(TouchMin, 72.dp)
             .draggable(state, Orientation.Horizontal, onDragStopped = { drag = null })
-            .pointerInput(Unit) { detectTapGestures(onDoubleTap = { resize(.5f) }) }
+            .pointerInput(onLeft) { detectTapGestures(onDoubleTap = { resize(null) }) }
             .semantics {
-                contentDescription = "Resize detail"
+                contentDescription = "Resize $pane"
                 customActions = listOf(
-                    CustomAccessibilityAction("Equal panes") { resize(.5f); true },
-                    CustomAccessibilityAction("Widen detail") { resize(.65f); true },
-                    CustomAccessibilityAction("Narrow detail") { resize(.35f); true },
+                    CustomAccessibilityAction("Reset panes") { resize(null); true },
+                    CustomAccessibilityAction("Widen $pane") { resize(.65f); true },
+                    CustomAccessibilityAction("Narrow $pane") { resize(.35f); true },
                 )
             },
         contentAlignment = Alignment.Center,

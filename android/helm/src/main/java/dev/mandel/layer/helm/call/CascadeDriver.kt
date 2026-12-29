@@ -17,6 +17,7 @@ class CascadeDriver(
     private data class Prediction(
         val id: Long?, val text: String, val tokens: Channel<String>, val producer: Job,
     ) {
+        @Volatile var failed = false
         fun cancel() {
             producer.cancel()
             tokens.cancel()
@@ -26,7 +27,7 @@ class CascadeDriver(
     private var prediction: Prediction? = null
     private var committed: Prediction? = null
     private var reply: Job? = null
-    private var remoteSpeaking = false
+    private var interruptedInput: Pair<Long?, String>? = null
     private val notes = ArrayDeque<String>()
     private val requests = mutableSetOf<String>()
 
@@ -35,15 +36,19 @@ class CascadeDriver(
         val history = entries.filterNot { id != null && it.utteranceId == "remote-$id" }
         val request = CallLlmRequest(brief, history, phase, text, speculative)
         val tokens = Channel<String>(Channel.UNLIMITED)
-        val producer = scope.launch(Dispatchers.IO) {
+        lateinit var result: Prediction
+        val producer = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
                 llm.stream(request).collect { tokens.send(it) }
                 tokens.close()
             } catch (e: Exception) {
+                result.failed = true
                 tokens.close(e)
             }
         }
-        return Prediction(id, text, tokens, producer)
+        result = Prediction(id, text, tokens, producer)
+        producer.start()
+        return result
     }
 
     private fun discard() {
@@ -53,6 +58,9 @@ class CascadeDriver(
 
     override fun interrupt(reason: InterruptReason) {
         discard()
+        if (reason == InterruptReason.BARGE_IN) {
+            committed?.let { interruptedInput = it.id to it.text }
+        } else interruptedInput = null
         committed?.cancel()
         committed = null
         reply?.cancel()
@@ -62,7 +70,6 @@ class CascadeDriver(
 
     override fun onAsr(event: LiveAsrEvent) {
         when (event) {
-            is LiveAsrEvent.SpeechStart -> remoteSpeaking = true
             is LiveAsrEvent.Partial -> discard()
             is LiveAsrEvent.Speculative -> {
                 discard()
@@ -71,13 +78,16 @@ class CascadeDriver(
                 }
             }
             is LiveAsrEvent.Final -> {
-                remoteSpeaking = false
+                val retry = interruptedInput
+                interruptedInput = null
                 if (phase == CallPhase.HOLD || event.text.isBlank()) {
                     discard()
-                    flushNotes()
+                    if (phase != CallPhase.HOLD && retry != null && notes.isEmpty() && reply == null)
+                        respond(predict(retry.first, retry.second, false))
+                    else flushNotes()
                     return
                 }
-                val match = prediction?.takeIf { it.id == event.utteranceId && it.text == event.text }
+                val match = prediction?.takeIf { !it.failed && it.id == event.utteranceId && it.text == event.text }
                 if (match == null) discard() else prediction = null
                 if (reply != null) interrupt(InterruptReason.REPLACED)
                 respond(match ?: predict(event.utteranceId, event.text, false))
@@ -113,9 +123,11 @@ class CascadeDriver(
                     val clause = nextClause(buffer, true) ?: break
                     if (!execute(clause)) break
                 }
+                drainSpeech()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (committed === turn) super.interrupt(InterruptReason.ERROR)
                 publish(DriverEvent.Error(e.message ?: "Reply failed", false))
             } finally {
                 filler?.cancel()
@@ -148,7 +160,7 @@ class CascadeDriver(
                     val atEnd = i + 1 == buffer.length
                     if (atEnd && !finished) break
                     if (atEnd || buffer[i + 1].isWhitespace() || buffer[i + 1] == '[') {
-                        if (c == '.' && isAbbreviation(buffer, i)) continue
+                        if (c == '.' && isAbbreviation(buffer, i, finished)) continue
                         split = i + 1
                         break
                     }
@@ -163,24 +175,29 @@ class CascadeDriver(
         return buffer.substring(0, end).trim().also { buffer.delete(0, end) }
     }
 
-    private fun isAbbreviation(buffer: CharSequence, dotIndex: Int): Boolean {
+    private fun isAbbreviation(buffer: CharSequence, dotIndex: Int, finished: Boolean): Boolean {
         var start = dotIndex
         while (start > 0 && buffer[start - 1].isLetter()) start--
         val word = buffer.subSequence(start, dotIndex).toString().lowercase()
+        if (word == "no") {
+            val next = (dotIndex + 1 until buffer.length).firstOrNull { !buffer[it].isWhitespace() }
+            return if (next == null) !finished else buffer[next].isDigit()
+        }
         return word.length == 1 || word in ABBREVIATIONS
     }
 
     private companion object {
-        val ABBREVIATIONS = setOf("dr", "mr", "mrs", "ms", "st", "jr", "sr", "no", "inc", "prof", "am", "pm")
+        val ABBREVIATIONS = setOf("dr", "mr", "mrs", "ms", "st", "jr", "sr", "inc", "prof", "am", "pm")
     }
 
     private suspend fun execute(clause: String): Boolean {
         currentCoroutineContext().ensureActive()
         if (phase == CallPhase.HOLD) return false
         if (!clause.startsWith('[')) {
-            say(clause)
+            queueClause(clause)
             return true
         }
+        if (!drainSpeech()) return false
         val tag = clause.drop(1).dropLast(1)
         val value = tag.substringAfter(':', "").trim()
         when (tag.substringBefore(':')) {

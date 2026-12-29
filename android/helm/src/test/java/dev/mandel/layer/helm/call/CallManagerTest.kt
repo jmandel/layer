@@ -15,6 +15,8 @@ import dev.mandel.layer.client.inference.LiveVoiceWire
 import dev.mandel.layer.client.inference.LiveAsrEvent
 import dev.mandel.layer.helm.CallSpine
 import dev.mandel.layer.helm.ChatDb
+import dev.mandel.layer.helm.ModelChoice
+import dev.mandel.layer.helm.TurnAuthority
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -153,7 +155,7 @@ class CallManagerTest {
         val providers = MutableStateFlow(emptySet<String>())
         val manager = CallManager(ctx, db, LayerInference(ctx),
             liveVoice = LiveVoiceTransport { request -> peer.open(request).also { opened.complete(request) } },
-            liveVoiceProviders = { providers.value }, synthFactory = { TestSynth(spoken) })
+            liveVoiceProviders = { providers.value }, peerSynthFactory = { TestSynth(spoken) })
         val line = manager.exchange.openLine("+9995550102")
         val caller = InterruptibleAudioSink()
         try {
@@ -200,7 +202,7 @@ class CallManagerTest {
         val opened = CompletableDeferred<Unit>()
         val manager = CallManager(ctx, db, LayerInference(ctx),
             liveVoice = LiveVoiceTransport { peer.open(it).also { opened.complete(Unit) } },
-            liveVoiceProviders = { setOf("gpt_live") }, synthFactory = { TestSynth(spoken) })
+            liveVoiceProviders = { setOf("gpt_live") }, peerSynthFactory = { TestSynth(spoken) })
         val line = manager.exchange.openLine("+9995550102")
         val caller = InterruptibleAudioSink()
         val offlineAudio = CompletableDeferred<Unit>()
@@ -407,7 +409,7 @@ class CallManagerTest {
         } finally { manager.hangup(id) }
     }
 
-    private class TestLine(val onOpen: () -> Unit = {}) : CallLine {
+    internal class TestLine(val onOpen: () -> Unit = {}) : CallLine {
         val flushes = Channel<Long>(Channel.UNLIMITED)
         override suspend fun flush(epoch: Long) { flushes.send(epoch) }
         override val capabilities = CallCapabilities()
@@ -913,5 +915,94 @@ class CallManagerTest {
         db.delete("chat")
         assertTrue(db.listCalls("chat").isEmpty())
         assertTrue(db.listCallEntries(call.id).isEmpty())
+    }
+
+    @Test fun fastVoiceRejectsLocalGemma() {
+        val error = assertThrows(IllegalStateException::class.java) {
+            fastVoiceModel(ModelChoice("Gemma", ModelChoice.ON_PHONE, "gemma"))
+        }
+        assertTrue(error.message!!.contains("Choose a cloud model."))
+    }
+
+    @Test fun interruptionBlocksHangupAndWakesEvenWhenRecognitionIsBlank() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val asr = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val messages = Channel<String>(Channel.UNLIMITED)
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { TestLine() },
+            speech = LiveSpeechSource { asr.receiveAsFlow() }, synthFactory = { TestSynth() },
+            onWakeCoordinator = { _, text -> messages.trySend(text) })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100")).id
+        try {
+            manager.approveCall(id)
+            assertTrue(manager.wakesOnRemoteFinalOrEnded(id))
+            val turn = CallTurn(manager.remoteSequences("chat"))
+            suspend fun perform(op: String): JSONObject {
+                val args = JSONObject().put("id", id).put("text", "Goodbye!")
+                return JSONObject(turn.record("entry", op, args) {
+                    manager.dispatchCall("chat", TurnAuthority.Interactive, emptySet(), op, args, turn)
+                })
+            }
+            withTimeout(5000) {
+                val speech = async { perform("callSay") }
+                manager.detail(id).filterNotNull().first { it.entries.isNotEmpty() }
+                asr.send(LiveAsrEvent.SpeechStart(1, 0))
+                val result = speech.await()
+                assertTrue(result.getBoolean("ok") && result.getBoolean("interrupted"))
+                assertEquals("", result.getString("spokenText"))
+                for (op in listOf("callHangup", "callSay", "callDtmf")) {
+                    assertEquals("previous_say_interrupted", perform(op).getString("reason"))
+                }
+                assertEquals(CallState.ACTIVE, manager.detail(id).value!!.summary.state)
+                asr.send(LiveAsrEvent.Final(1, 1, "", 0, 100, 1))
+                val wake = messages.receive()
+                assertTrue(wake.contains("Remote interrupted (no speech recognized)"))
+                assertTrue(wake.contains("""(cut off after: "")"""))
+            }
+        } finally { manager.hangup(id) }
+        assertTrue(manager.wakesOnRemoteFinalOrEnded(id))
+    }
+
+    @Test fun directPrewarmsBeforeDialAndClosesOnFailure() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        var warmed = false
+        var listening = false
+        var readyAtDial = false
+        var closed = false
+        val synth = object : SpeechSynthesizer by TestSynth() {
+            override suspend fun warmUp() { warmed = true }
+            override fun close() { closed = true }
+        }
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = {
+            TestLine {
+                readyAtDial = warmed && listening
+                error("dial failed")
+            }
+        }, speech = LiveSpeechSource { flow { listening = true; awaitCancellation() } }, synthFactory = { synth })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100")).id
+        manager.approveCall(id)
+        assertTrue(readyAtDial && closed)
+        assertEquals(CallState.ENDED, manager.detail(id).value!!.summary.state)
+    }
+
+    @Test fun listenAdvancesOnlyToTheFinalThatWasActuallyHeard() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val asr = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { TestLine() },
+            speech = LiveSpeechSource { asr.receiveAsFlow() }, synthFactory = { TestSynth() })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100", wakeOnRemoteFinal = false)).id
+        try {
+            manager.approveCall(id)
+            assertFalse(manager.wakesOnRemoteFinalOrEnded(id))
+            val turn = CallTurn(manager.remoteSequences("chat"))
+            val args = JSONObject().put("id", id).put("text", "stale")
+            asr.send(LiveAsrEvent.Final(1, 1, "Hello", 0, 100, 1))
+            asr.send(LiveAsrEvent.Final(2, 1, "Wait", 100, 200, 1))
+            withTimeout(5000) { manager.detail(id).first { it?.entries?.size == 2 } }
+            suspend fun perform(op: String) = manager.dispatchCall("chat", TurnAuthority.Interactive,
+                emptySet(), op, args, turn)
+            assertEquals(JSONObject.quote("Hello"), perform("callListen"))
+            assertEquals(1L, turn.expected(id))
+            assertEquals("stale_or_remote_speaking", JSONObject(perform("callSay")).getString("reason"))
+        } finally { manager.hangup(id) }
     }
 }

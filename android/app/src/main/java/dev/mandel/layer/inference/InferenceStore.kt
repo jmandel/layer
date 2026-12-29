@@ -276,6 +276,12 @@ class InferenceStore private constructor(context: Context) {
 
     fun setDefaultProfile(tier: Tier, profileId: String?) = setSetting("default:${tier.wire}", profileId)
 
+    fun getPreferredTtsModelId(): String? =
+        normalizePreferredTtsModelId(getSetting(KEY_PREFERRED_TTS_MODEL))
+
+    fun setPreferredTtsModelId(modelId: String?) =
+        setSetting(KEY_PREFERRED_TTS_MODEL, normalizePreferredTtsModelId(modelId))
+
     /** Persisted preferred on-device ASR model ID, or null if not explicitly chosen yet. */
     fun getPreferredAsrModelId(): String? =
         normalizePreferredAsrModelId(getSetting(KEY_PREFERRED_ASR_MODEL))
@@ -979,6 +985,7 @@ class InferenceStore private constructor(context: Context) {
 
         internal const val CLOUD_MODELS_CACHE_PREFIX = "cloud_models_cache:"
         internal const val CLOUD_MODEL_OFFERS_PREFIX = "cloud_model_offers:"
+        internal const val KEY_PREFERRED_TTS_MODEL = "tts:preferred_model_id"
         internal const val KEY_PREFERRED_ASR_MODEL = "asr:preferred_model_id"
         private const val OFFERS_SCHEMA_VERSION = 2
 
@@ -1048,6 +1055,9 @@ class InferenceStore private constructor(context: Context) {
 
         fun decodeOfferedModelIds(raw: String?): List<String>? =
             decodeOfferedModels(raw, null)?.filter { it.offered }?.map { it.id }
+
+        fun normalizePreferredTtsModelId(raw: String?): String? =
+            raw?.trim()?.takeIf(ModelCatalog::isTtsModel)
 
         /** Normalizes a preferred ASR model ID against [ModelCatalog.ASR_MODELS], returning null if blank/unknown. */
         fun normalizePreferredAsrModelId(raw: String?): String? {

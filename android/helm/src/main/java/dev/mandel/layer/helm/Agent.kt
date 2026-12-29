@@ -24,6 +24,8 @@ import dev.mandel.layer.client.inference.Part
 import dev.mandel.layer.client.inference.Tier
 import dev.mandel.layer.client.inference.ToolDef
 import dev.mandel.layer.helm.call.CallManager
+import dev.mandel.layer.helm.call.CallTurn
+import dev.mandel.layer.helm.call.fastVoiceModel
 import dev.mandel.layer.helm.call.LayerCallLlmClient
 import dev.mandel.layer.helm.call.dispatchCall
 import dev.mandel.layer.helm.server.IHelmServer
@@ -529,11 +531,9 @@ class Agent(private val app: Context) {
 
     internal val calls: CallManager = CallManager(app, chats.db, inference,
         modelCallFactory = { selector ->
-            if (selector.isBlank() || selector == "fast" || selector == "fast-local") {
-                LayerCallLlmClient(app, inference, { defaultCallModel(calls.activeChatId()) })
-            } else {
-                LayerCallLlmClient(app, inference, resolveModel(selector))
-            }
+            val model = if (selector.isBlank() || selector == "fast" || selector == "fast-local")
+                defaultCallModel(calls.activeChatId()) else resolveModel(selector)
+            LayerCallLlmClient(app, inference, fastVoiceModel(model))
         },
         liveVoiceProviders = { liveVoiceProviders.value },
         onWakeCoordinator = worker::wakeCall,
@@ -1636,6 +1636,8 @@ class Agent(private val app: Context) {
     /** The phone each run began with. */
     private val servers = java.util.concurrent.ConcurrentHashMap<String, IHelmServer>()
 
+    private val callTurns = java.util.concurrent.ConcurrentHashMap<String, CallTurn>()
+
     private inner class OnPhone : World {
         override fun linuxState() = linux.state.value
 
@@ -1657,7 +1659,14 @@ class Agent(private val app: Context) {
             findFunctions(server, id)
         }
 
+        override fun endedCallTurn(id: String, calls: List<Entry>): Boolean {
+            val chat = store.chat(id) ?: return false
+            return callTurns[id]?.ended(calls.map { chat.entry(it.id) ?: return false },
+                this@Agent.calls::wakesOnRemoteFinalOrEnded) == true
+        }
+
         override fun prepare(id: String) {
+            callTurns[id] = CallTurn(calls.remoteSequences(id))
             val run = execution(id)
             val model = run?.spec?.model ?: chat(id)?.model ?: return
             val policy = contextPolicy(id, model, run)
@@ -1721,6 +1730,7 @@ class Agent(private val app: Context) {
 
         /** Leaves the app behind as if the owner had used it and switched away. */
         override suspend fun leave(id: String, leaf: String?) {
+            callTurns.remove(id)
             parentTrials.remove(id)?.let { tid ->
                 trials.remove(tid)?.let { session -> scope.launch { session.close() } }
             }
@@ -1755,7 +1765,9 @@ class Agent(private val app: Context) {
                 val policy = model?.let { contextPolicy(id, it, run) }
                 if (policy?.canCompact != true) "error: compaction isn't available in this run"
                 else store.withHelm(id) { compactor.run(id, call, run?.spec?.model, policy) }
-            } else program(id, call, servers[id])
+            } else program(id, call, servers[id]).also {
+                if (desks[id]?.session?.failed == true) callTurns[id]?.preventYield()
+            }
         } finally { keepWholes(id) }
 
         override suspend fun cut(id: String): String {
@@ -2078,13 +2090,18 @@ class Agent(private val app: Context) {
                     "\nconst triggerData = (function freeze(x){if(x && typeof x==='object'){Object.values(x).forEach(freeze);Object.freeze(x)}return x})(JSON.parse(_triggerInput()));"
                 } ?: "")
         }, nap = {
+            callTurns[id]?.preventYield()
             check(worker.child(id) == null) { "sleep is unavailable to child agents" }
             check(!watches.provisional(id)) { "End the program after arming a Watch (making another call aborts the program and rolls back the watch; call watch(...) last)" }
             desks[id]?.clearObservation()
             awaitRunHelm(id)
             worker.nap(id, it)
             awaitRunHelm(id)
-        }) { what, args -> call(id, server, what, args) }
+        }) { what, args ->
+            val turn = callTurns[id]
+            if (turn == null) call(id, server, what, args)
+            else turn.record(desks.getValue(id).entry, what, args) { call(id, server, what, args) }
+        }
         js.beforeOperation = { if (execution(id)?.effects?.disposition != null) throw Halt() }
         js.triggerInput = context?.triggerInput
         Desk(js, Lookup.One(chats.db, id, File(lookups, "$id.db")))
@@ -2296,7 +2313,7 @@ class Agent(private val app: Context) {
         if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
         if (authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true)
             check(what !in setOf("sh", "shs", "read", "write", "http", "copy") && what !in Tools.LINUX_COMMANDS)
-        if (what in Tools.CALL_CALLS) return calls.dispatchCall(id, authority, without(id), what, a)
+        if (what in Tools.CALL_CALLS) return calls.dispatchCall(id, authority, without(id), what, a, callTurns[id])
         if (what in Tools.TASK_CALLS) {
             check(authority == TurnAuthority.Interactive && worker.working(id)) { "Tasks require an interactive coordinator" }
             return when (what) {

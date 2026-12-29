@@ -220,6 +220,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { focus.clearFocus() }
     var viewing by remember(nav.open) { mutableStateOf<Viewing?>(null) }
     var homeQuery by rememberSaveable { mutableStateOf("") }
+    var homeFraction by rememberSaveable { mutableStateOf<Float?>(null) }
     var fraction by rememberSaveable { mutableStateOf<Float?>(null) }
     val slots = rememberSaveableStateHolder()
     val retained = remember { mutableSetOf<String>() }
@@ -257,7 +258,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         }
         var expanded by remember(screen, live?.displaySession) { mutableStateOf(false) }
         val stage = workspaceLayout(posture, false, fraction)
-        val layout = if (detail != null) stage else workspaceLayout(posture, active != null, null)
+        val layout = if (detail != null) stage else workspaceLayout(posture, active != null, if (active != null) homeFraction else null)
         val density = LocalDensity.current
         val bars = if (stage.tabletop) 0f else WindowInsets.navigationBars.getBottom(density) / density.density
         val bounds = stage.secondary ?: stage.primary
@@ -311,7 +312,9 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                     }
                 }
             }
-            if (!raised) WorkspaceDivider(layout, detail != null) { fraction = it }
+            if (!raised) WorkspaceDivider(layout, resizable = detail != null || active != null) {
+                if (detail != null) fraction = it else if (active != null) homeFraction = it
+            }
         }
         if (expanded && live != null) Expanded(live, Rect.Zero) { expanded = false }
         viewing?.let { v -> Viewer(v) { viewing = null } }

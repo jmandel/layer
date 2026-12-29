@@ -196,8 +196,8 @@ private data class PendingOp(val status: String, val atMs: Long)
 /** Disk measurements taken together on IO so the header and per-model sizes never disagree. */
 private data class StorageSnapshot(val usedBytes: Long, val perModel: Map<String, Long>, val freeBytes: Long)
 
-/** Preferred + resolved transcription model, read together so they never disagree. */
-private data class AsrSelection(val preferredId: String?, val selectedId: String)
+/** Speech preferences read together on the same dispatcher as writes. */
+private data class SpeechSelection(val preferredAsrId: String?, val selectedAsrId: String, val preferredTtsId: String?)
 
 private data class AiUiState(
     val loaded: Boolean = false,
@@ -215,6 +215,7 @@ private data class AiUiState(
     val preferredAsrModelId: String? = null,
     /** The transcription model apps get right now ([ModelCatalog.resolvePreferredAsr]). */
     val selectedAsrModelId: String? = null,
+    val preferredTtsModelId: String? = null,
     val authBusy: AuthBusy? = null,
     val notice: Notice? = null,
     val request: AccessRequest? = null,
@@ -244,11 +245,11 @@ class AiModelsActivity : ComponentActivity() {
     private var openRouterSignInJob: Job? = null
     private val modelRefreshJobs = HashMap<String, Job>()
 
-    /** One FIFO lane for the transcription preference: reads always see every pick made before them. */
-    private val asrIo = Dispatchers.IO.limitedParallelism(1)
+    /** One FIFO lane for speech preferences: reads always see every pick made before them. */
+    private val speechIo = Dispatchers.IO.limitedParallelism(1)
 
     /** Bumped per pick (main thread only); a selection read started before the latest pick is dropped. */
-    private var asrPickSeq = 0
+    private var speechPickSeq = 0
 
     private var requestPkg: String? = null
     private var requestDismissed = false
@@ -281,11 +282,11 @@ class AiModelsActivity : ComponentActivity() {
             // Re-measure disk whenever any model changes state (finished, removed, discarded, paused),
             // so the "On this device" footprint stays honest without polling the filesystem.
             val statusKey = remember(downloads) { downloads.mapValues { it.value.status } }
-            // The active transcription model can change with it (new install, or the active one removed).
+            // The active speech models can change with it (new install, or the active one removed).
             LaunchedEffect(statusKey) {
                 if (statusKey.isNotEmpty()) {
                     refreshStorage()
-                    refreshAsrSelection()
+                    refreshSpeechSelection()
                 }
             }
             LayerTheme(dark = isSystemInDarkTheme()) {
@@ -299,7 +300,7 @@ class AiModelsActivity : ComponentActivity() {
                     onPauseDownload = { id -> runDownloadOp(id, ModelDownloader.STATUS_PAUSED) { it.pause(id) } },
                     onDiscardDownload = { id -> runDownloadOp(id, ModelDownloader.STATUS_NONE) { it.cancel(id) } },
                     onRemoveModel = { id -> runDownloadOp(id, ModelDownloader.STATUS_NONE) { it.deleteInstalled(id) } },
-                    onUseAsrModel = ::useAsrModel,
+                    onUseSpeechModel = ::useSpeechModel,
                     onConnectOpenRouterOAuth = ::startOpenRouterPkce,
                     onSaveOpenRouterKey = ::saveOpenRouterKey,
                     onSetModel = ::setAccountModel,
@@ -370,7 +371,7 @@ class AiModelsActivity : ComponentActivity() {
     private fun reloadState() {
         val reqPkg = requestPkg.takeUnless { requestDismissed }
         val fromOtherApp = !isTaskRoot
-        val pickSeq = asrPickSeq
+        val pickSeq = speechPickSeq
         lifecycleScope.launch {
             val snap = withContext(Dispatchers.IO) {
                 val accounts = store.listAccounts().associate { acc ->
@@ -416,7 +417,7 @@ class AiModelsActivity : ComponentActivity() {
                 }
 
                 val storage = readStorageSnapshot()
-                val asr = withContext(asrIo) { readAsrSelection() }
+                val speech = withContext(speechIo) { readSpeechSelection() }
 
                 AiUiState(
                     loaded = true,
@@ -427,17 +428,19 @@ class AiModelsActivity : ComponentActivity() {
                     usedModelBytes = storage.usedBytes,
                     modelDiskBytes = storage.perModel,
                     freeStorageBytes = storage.freeBytes,
-                    preferredAsrModelId = asr.preferredId,
-                    selectedAsrModelId = asr.selectedId,
+                    preferredAsrModelId = speech.preferredAsrId,
+                    selectedAsrModelId = speech.selectedAsrId,
+                    preferredTtsModelId = speech.preferredTtsId,
                     request = request,
                 )
             }
             // A model picked while this snapshot was being read wins over it.
-            val asrCurrent = pickSeq == asrPickSeq
+            val speechCurrent = pickSeq == speechPickSeq
             uiState.update { cur ->
                 snap.copy(
-                    preferredAsrModelId = if (asrCurrent) snap.preferredAsrModelId else cur.preferredAsrModelId,
-                    selectedAsrModelId = if (asrCurrent) snap.selectedAsrModelId else cur.selectedAsrModelId,
+                    preferredAsrModelId = if (speechCurrent) snap.preferredAsrModelId else cur.preferredAsrModelId,
+                    preferredTtsModelId = if (speechCurrent) snap.preferredTtsModelId else cur.preferredTtsModelId,
+                    selectedAsrModelId = if (speechCurrent) snap.selectedAsrModelId else cur.selectedAsrModelId,
                     // A refresh may have picked a model after this snapshot was read; never regress to "unset".
                     accounts = snap.accounts.mapValues { (id, acc) ->
                         if (acc.model == null) acc.copy(model = cur.accounts[id]?.model) else acc
@@ -479,34 +482,44 @@ class AiModelsActivity : ComponentActivity() {
         }
     }
 
-    // ---- Active transcription model ---------------------------------------------------------
+    // ---- Active speech models ---------------------------------------------------------
 
-    /** Must run on [asrIo]: reads SQLite and checks installed files. */
-    private fun readAsrSelection(): AsrSelection {
+    /** Must run on [speechIo]: reads SQLite and checks installed files. */
+    private fun readSpeechSelection(): SpeechSelection {
         val preferred = store.getPreferredAsrModelId()
-        return AsrSelection(preferred, ModelCatalog.resolvePreferredAsr(this, preferred).id)
+        return SpeechSelection(preferred, ModelCatalog.resolvePreferredAsr(this, preferred).id, store.getPreferredTtsModelId())
     }
 
-    private fun refreshAsrSelection() {
-        val seq = asrPickSeq
-        lifecycleScope.launch { applyAsrSelection(seq, withContext(asrIo) { readAsrSelection() }) }
+    private fun refreshSpeechSelection() {
+        val seq = speechPickSeq
+        lifecycleScope.launch { applySpeechSelection(seq, withContext(speechIo) { readSpeechSelection() }) }
     }
 
-    private fun applyAsrSelection(seq: Int, selection: AsrSelection) {
-        if (seq != asrPickSeq) return
-        uiState.update { it.copy(preferredAsrModelId = selection.preferredId, selectedAsrModelId = selection.selectedId) }
+    private fun applySpeechSelection(seq: Int, selection: SpeechSelection) {
+        if (seq != speechPickSeq) return
+        uiState.update {
+            it.copy(
+                preferredAsrModelId = selection.preferredAsrId,
+                selectedAsrModelId = selection.selectedAsrId,
+                preferredTtsModelId = selection.preferredTtsId,
+            )
+        }
     }
 
     /** "Active" moves on the next frame (§1); the write follows on IO and is read back to confirm it. */
-    private fun useAsrModel(modelId: String) {
-        val seq = ++asrPickSeq
-        uiState.update { it.copy(preferredAsrModelId = modelId, selectedAsrModelId = modelId) }
+    private fun useSpeechModel(modelId: String) {
+        val seq = ++speechPickSeq
+        val tts = ModelCatalog.isTtsModel(modelId)
+        uiState.update {
+            if (tts) it.copy(preferredTtsModelId = modelId)
+            else it.copy(preferredAsrModelId = modelId, selectedAsrModelId = modelId)
+        }
         lifecycleScope.launch {
-            val selection = withContext(asrIo) {
-                store.setPreferredAsrModelId(modelId)
-                readAsrSelection()
+            val selection = withContext(speechIo) {
+                if (tts) store.setPreferredTtsModelId(modelId) else store.setPreferredAsrModelId(modelId)
+                readSpeechSelection()
             }
-            applyAsrSelection(seq, selection)
+            applySpeechSelection(seq, selection)
         }
     }
 
@@ -924,7 +937,7 @@ private fun AiModelsScreen(
     onPauseDownload: (String) -> Unit,
     onDiscardDownload: (String) -> Unit,
     onRemoveModel: (String) -> Unit,
-    onUseAsrModel: (String) -> Unit,
+    onUseSpeechModel: (String) -> Unit,
     onConnectOpenRouterOAuth: () -> Unit,
     onSaveOpenRouterKey: (String) -> Unit,
     onSetModel: (accountId: String, modelId: String) -> Unit,
@@ -1042,6 +1055,7 @@ private fun AiModelsScreen(
                                     pending = pending,
                                     preferredAsrModelId = state.preferredAsrModelId,
                                     selectedAsrModelId = state.selectedAsrModelId,
+                                    preferredTtsModelId = state.preferredTtsModelId,
                                     recommendGeneration = !anyGenerationReady,
                                     onDownload = onDownload,
                                     onPause = onPauseDownload,
@@ -1050,7 +1064,7 @@ private fun AiModelsScreen(
                                         else onDiscardDownload(spec.id)
                                     },
                                     onRemove = { spec, bytes -> confirm = PendingConfirm.RemoveModel(spec, bytes) },
-                                    onUseAsrModel = onUseAsrModel,
+                                    onUseSpeechModel = onUseSpeechModel,
                                 )
                                 Spacer(Modifier.height(24.dp))
                                 CloudAccountsSection(
@@ -1162,16 +1176,25 @@ private fun AiModelsScreen(
     when (val c = confirm) {
         is PendingConfirm.RemoveModel -> ConfirmDialog(
             title = "Remove ${c.spec.label}?",
-            body = if (c.spec.kind == ModelKind.TRANSCRIPTION) {
-                val remaining = readyAsrIds(downloads, pending) - c.spec.id
-                val next = activeAsrModelId(state.selectedAsrModelId, state.preferredAsrModelId, remaining)
-                "Frees ${formatBytes(c.bytes)}. Transcripts your apps already saved are kept. " + when (val spec = next?.let(ModelCatalog::asrById)) {
-                    null -> "New transcription stops until you download it again (${formatBytes(c.spec.expectedBytes)})."
-                    else -> "New transcription uses ${modelRowTitle(spec)}."
+            body = when (c.spec.kind) {
+                ModelKind.TRANSCRIPTION -> {
+                    val remaining = readySpeechIds(ModelCatalog.ASR_MODELS, downloads, pending) - c.spec.id
+                    val next = activeAsrModelId(state.selectedAsrModelId, state.preferredAsrModelId, remaining)
+                    "Frees ${formatBytes(c.bytes)}. Transcripts your apps already saved are kept. " + when (val spec = next?.let(ModelCatalog::asrById)) {
+                        null -> "New transcription stops until you download it again (${formatBytes(c.spec.expectedBytes)})."
+                        else -> "New transcription uses ${modelRowTitle(spec)}."
+                    }
                 }
-            } else {
-                "Frees ${formatBytes(c.bytes)}. Apps that use it will stop until you download it again " +
-                    "(${formatBytes(c.spec.expectedBytes)})."
+                ModelKind.SYNTHESIS -> {
+                    val remaining = readySpeechIds(ModelCatalog.TTS_MODELS, downloads, pending) - c.spec.id
+                    val next = activeTtsModel(state.preferredTtsModelId, remaining)
+                    "Frees ${formatBytes(c.bytes)}. " + if (next == null) "Offline voice synthesis stops until you download a voice model."
+                    else "Offline voice synthesis uses ${next.label}."
+                }
+                ModelKind.GENERATION -> {
+                    "Frees ${formatBytes(c.bytes)}. Apps that use it will stop until you download it again " +
+                        "(${formatBytes(c.spec.expectedBytes)})."
+                }
             },
             confirmLabel = "Remove",
             onConfirm = {
@@ -1319,12 +1342,13 @@ private fun LocalModelsSection(
     pending: Map<String, PendingOp>,
     preferredAsrModelId: String?,
     selectedAsrModelId: String?,
+    preferredTtsModelId: String?,
     recommendGeneration: Boolean,
     onDownload: (String) -> Unit,
     onPause: (String) -> Unit,
     onDiscard: (LocalModelSpec, Long) -> Unit,
     onRemove: (LocalModelSpec, Long) -> Unit,
-    onUseAsrModel: (String) -> Unit,
+    onUseSpeechModel: (String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     // Disk is re-measured on every status change; between measurements, bytes still streaming in are
@@ -1352,14 +1376,18 @@ private fun LocalModelsSection(
     val groups = listOf(
         "Language & vision" to ModelCatalog.LOCAL_MODELS,
         "Speech transcription" to ModelCatalog.ASR_MODELS,
+        "Voice synthesis" to ModelCatalog.TTS_MODELS,
     ).filter { it.second.isNotEmpty() }
 
-    val readyAsr = readyAsrIds(downloads, pending)
+    val readyTts = readySpeechIds(ModelCatalog.TTS_MODELS, downloads, pending)
+    val activeTts = activeTtsModel(preferredTtsModelId, readyTts)?.id
+    val readyAsr = readySpeechIds(ModelCatalog.ASR_MODELS, downloads, pending)
     val activeAsr = activeAsrModelId(selectedAsrModelId, preferredAsrModelId, readyAsr)
     // Each group recommends its top model until something in that group is installed.
     val recommendedIds = setOfNotNull(
         ModelCatalog.LOCAL_MODELS.firstOrNull()?.id?.takeIf { recommendGeneration },
         ModelCatalog.ASR_MODELS.firstOrNull()?.id?.takeIf { readyAsr.isEmpty() },
+        ModelCatalog.TTS_MODELS.firstOrNull()?.id?.takeIf { readyTts.isEmpty() },
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1384,9 +1412,10 @@ private fun LocalModelsSection(
                                 diskBytes = onDisk,
                                 freeBytes = liveFree,
                                 recommended = spec.id in recommendedIds,
-                                active = spec.id == activeAsr,
-                                onUse = if (spec.id in readyAsr && readyAsr.size > 1) {
-                                    { onUseAsrModel(spec.id) }
+                                active = spec.id == activeAsr || spec.id == activeTts,
+                                onUse = if ((spec.id in readyAsr && readyAsr.size > 1) ||
+                                    (spec.id in readyTts && readyTts.size > 1)) {
+                                    { onUseSpeechModel(spec.id) }
                                 } else null,
                                 onDownload = { onDownload(spec.id) },
                                 onPause = { onPause(spec.id) },
@@ -1402,8 +1431,8 @@ private fun LocalModelsSection(
 }
 
 /**
- * One on-device model. [active] marks the transcription model apps currently get; [onUse] is
- * non-null only when there is more than one installed transcription model to choose between.
+ * One on-device model. [active] marks the speech model apps currently get; [onUse] is
+ * non-null only when there is more than one installed model of that kind.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1496,30 +1525,34 @@ private fun LocalModelRow(
         when (status) {
             ModelDownloader.STATUS_READY -> {
                 val footprint = diskBytes.takeIf { it > 0L } ?: spec.expectedBytes
-                if (spec.kind == ModelKind.TRANSCRIPTION) {
-                    // Same height for "Active" and "Use", so switching never moves the rows (§3).
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = if (onUse != null) 48.dp else 24.dp),
-                    ) {
-                        Box(Modifier.weight(1f)) {
-                            StatusLine(lead = "Ready", leadColor = scheme.primary, rest = formatBytes(footprint))
-                        }
-                        // Shares a centerline with "Remove" above it.
-                        Box(Modifier.widthIn(min = 72.dp), contentAlignment = Alignment.Center) {
-                            if (active) {
-                                ActivePill()
-                            } else if (onUse != null) {
-                                val useLabel = "Use ${modelRowTitle(spec)} for transcription"
-                                TextButton(
-                                    onClick = onUse,
-                                    modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = useLabel },
-                                ) { Text("Use") }
+                when (spec.kind) {
+                    ModelKind.TRANSCRIPTION, ModelKind.SYNTHESIS -> {
+                        // Same height for "Active" and "Use", so switching never moves the rows (§3).
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = if (onUse != null) 48.dp else 24.dp),
+                        ) {
+                            Box(Modifier.weight(1f)) {
+                                StatusLine(lead = "Ready", leadColor = scheme.primary, rest = formatBytes(footprint))
+                            }
+                            // Shares a centerline with "Remove" above it.
+                            Box(Modifier.widthIn(min = 72.dp), contentAlignment = Alignment.Center) {
+                                if (active) {
+                                    ActivePill()
+                                } else if (onUse != null) {
+                                    val purpose = if (spec.kind == ModelKind.SYNTHESIS) "voice synthesis" else "transcription"
+                                    val useLabel = "Use ${modelRowTitle(spec)} for $purpose"
+                                    TextButton(
+                                        onClick = onUse,
+                                        modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = useLabel },
+                                    ) { Text("Use") }
+                                }
                             }
                         }
                     }
-                } else {
-                    StatusLine(lead = "Ready", leadColor = scheme.primary, rest = "${formatBytes(footprint)} · SHA-256 verified")
+                    ModelKind.GENERATION -> {
+                        StatusLine(lead = "Ready", leadColor = scheme.primary, rest = "${formatBytes(footprint)} · SHA-256 verified")
+                    }
                 }
             }
             ModelDownloader.STATUS_NONE -> {
@@ -1586,7 +1619,7 @@ private fun LocalModelRow(
     }
 }
 
-/** Quiet marker for the transcription model apps currently get. Status only, not a control. */
+/** Quiet marker for the speech model apps currently get. Status only, not a control. */
 @Composable
 private fun ActivePill() {
     val scheme = MaterialTheme.colorScheme
@@ -1613,19 +1646,26 @@ private fun LowSpaceWarning(needed: Long, freeBytes: Long) {
 private fun ModelDetails(spec: LocalModelSpec) {
     val scheme = MaterialTheme.colorScheme
     val lines = buildList {
-        if (spec.kind == ModelKind.TRANSCRIPTION) {
-            add("Works offline on speech audio. Transcripts stay with the app that asked for them.")
-            // The row shows a count; the names live here.
-            if (spec.languages.size > 1) add("Understands ${languageNames(spec)}.")
-            when {
-                spec.wordTimestamps -> add("Includes word timestamps.")
-                spec.segmentTimestamps -> add("Includes sentence timestamps.")
+        when (spec.kind) {
+            ModelKind.TRANSCRIPTION -> {
+                add("Works offline on speech audio. Transcripts stay with the app that asked for them.")
+                // The row shows a count; the names live here.
+                if (spec.languages.size > 1) add("Understands ${languageNames(spec)}.")
+                when {
+                    spec.wordTimestamps -> add("Includes word timestamps.")
+                    spec.segmentTimestamps -> add("Includes sentence timestamps.")
+                }
+                val files = if (spec.assets.size > 1) "${spec.assets.size} files, each SHA-256 pinned" else "Single file, SHA-256 pinned"
+                add("$files · Revision ${spec.revision}")
             }
-            val files = if (spec.assets.size > 1) "${spec.assets.size} files, each SHA-256 pinned" else "Single file, SHA-256 pinned"
-            add("$files · Revision ${spec.revision}")
-        } else {
-            add("Reads text and images · ${String.format(Locale.US, "%,d", spec.contextTokens)}-token context")
-            add("Single file, SHA-256 pinned · Revision ${spec.revision}")
+            ModelKind.SYNTHESIS -> {
+                add("Synthesizes natural speech completely offline on this phone. Supports 10 voices and 5 languages.")
+                add("${spec.installedAssets.size} files, each SHA-256 pinned · Revision ${spec.revision}")
+            }
+            ModelKind.GENERATION -> {
+                add("Reads text and images · ${String.format(Locale.US, "%,d", spec.contextTokens)}-token context")
+                add("Single file, SHA-256 pinned · Revision ${spec.revision}")
+            }
         }
         add("Shared by every app you allow below. Nothing leaves this phone.")
     }
@@ -1649,10 +1689,14 @@ private fun effectiveStatus(record: ModelDownloadRecord?, pending: PendingOp?): 
     if (pending != null && (record == null || record.updatedAtMs < pending.atMs)) pending.status
     else record?.status ?: ModelDownloader.STATUS_NONE
 
-/** Installed transcription models exactly as the rows show them, including an optimistic remove. */
-private fun readyAsrIds(downloads: Map<String, ModelDownloadRecord>, pending: Map<String, PendingOp>): Set<String> =
-    ModelCatalog.ASR_MODELS.map { it.id }
-        .filterTo(LinkedHashSet()) { effectiveStatus(downloads[it], pending[it]) == ModelDownloader.STATUS_READY }
+/** Installed speech models as shown in the rows, including an optimistic removal. */
+private fun readySpeechIds(
+    models: List<LocalModelSpec>, downloads: Map<String, ModelDownloadRecord>, pending: Map<String, PendingOp>,
+): Set<String> = models.map { it.id }
+    .filterTo(LinkedHashSet()) { effectiveStatus(downloads[it], pending[it]) == ModelDownloader.STATUS_READY }
+
+private fun activeTtsModel(preferredId: String?, readyIds: Set<String>): LocalModelSpec? =
+    if (readyIds.isEmpty()) null else ModelCatalog.resolvePreferredTts(preferredId, readyIds::contains)
 
 /**
  * Which row is "Active". Normally [selectedId], resolved from disk; if that model isn't among
@@ -1674,7 +1718,10 @@ internal fun activeAsrModelId(
  * Row title. Strips any parenthetical qualifier so names stay short on the cover screen.
  */
 internal fun modelRowTitle(spec: LocalModelSpec): String =
-    if (spec.kind == ModelKind.TRANSCRIPTION) spec.label.substringBefore(" (") else spec.label
+    when (spec.kind) {
+        ModelKind.TRANSCRIPTION -> spec.label.substringBefore(" (")
+        ModelKind.GENERATION, ModelKind.SYNTHESIS -> spec.label
+    }
 
 /** What sets this model apart, in a few words; the size lives on the status line so it's never stated twice. */
 internal fun modelDescription(spec: LocalModelSpec): String = when (spec.kind) {
@@ -1691,6 +1738,7 @@ internal fun modelDescription(spec: LocalModelSpec): String = when (spec.kind) {
         }
         listOfNotNull(trait, languages).joinToString(" · ")
     }
+    ModelKind.SYNTHESIS -> spec.subtitle.substringBeforeLast(" · ")
     ModelKind.GENERATION -> spec.subtitle.substringBefore(" · ")
 }
 

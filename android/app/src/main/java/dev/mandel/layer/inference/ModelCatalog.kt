@@ -326,6 +326,7 @@ object CloudModelOffers {
 enum class ModelKind {
     GENERATION,
     TRANSCRIPTION,
+    SYNTHESIS,
 }
 
 enum class AsrArchitecture {
@@ -401,7 +402,7 @@ data class LocalModelSpec(
  * - [LOCAL_MODELS] lists local generation models (Gemma 4 `.litertlm`) for backward compatibility.
  * - [ASR_MODELS] lists local speech transcription models ordered fastest-default first:
  *   Parakeet 110M -> Parakeet TDT 0.6B v2 -> SenseVoice Small.
- * - [ALL_MODELS] combines both for download management and storage accounting.
+ * - [ALL_MODELS] includes voice synthesis for download management and storage accounting.
  */
 object ModelCatalog {
     const val GEMMA_4_E2B_ID = "gemma-4-e2b"
@@ -587,7 +588,103 @@ object ModelCatalog {
         SENSE_VOICE_SMALL_SPEC,
     )
 
-    val ALL_MODELS: List<LocalModelSpec> = LOCAL_MODELS + ASR_MODELS
+    const val SUPERTONIC_TTS_INT8_ID = "supertonic-tts-int8"
+    const val SUPERTONIC_TTS_INT8_REVISION = "r1"
+    private const val SUPERTONIC_ROOT = "sherpa-onnx-supertonic-tts-int8-2026-03-06"
+
+    private fun supertonicMember(name: String, bytes: Long, sha256: String) =
+        ArchiveMember(name, "$SUPERTONIC_ROOT/$name", bytes, sha256)
+
+    private val SUPERTONIC_ARCHIVE = ModelAsset(
+        fileName = "$SUPERTONIC_ROOT.tar.bz2",
+        url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$SUPERTONIC_ROOT.tar.bz2",
+        sizeBytes = 84_692_981L,
+        sha256 = "8c74359f63edd5045d47747f65331f0f6dbcbc91d7e898dd756d631295fe3259",
+        archiveMembers = listOf(
+            supertonicMember("duration_predictor.int8.onnx", 1_521_526L,
+                "6d556b3691165c364be91dc0bd894656b5949f5acd2750d8ec2f954010845011"),
+            supertonicMember("text_encoder.int8.onnx", 27_431_318L,
+                "dd5f535ed629f7df86071043e15f541ce1b2ab7f1bdbce4c7892b307bca79fa3"),
+            supertonicMember("vector_estimator.int8.onnx", 40_686_657L,
+                "9cce89801068dc998719fbc91777f99f3f4d16ee36592281f8703f32e305daa2"),
+            supertonicMember("vocoder.int8.onnx", 25_977_132L,
+                "db99c36fb871fbfb128b903662995f2e22213e875f2434f319f8d10ee0f10e90"),
+            supertonicMember("tts.json", 8_699L,
+                "ee531d9af9b80438a2ed703e22155ee6c83b12595ab22fd3bb6de94c7502fe96"),
+            supertonicMember("unicode_indexer.bin", 262_144L,
+                "06557ec23778a2c67130a99e28f5f550b9598fc1f04049cbb35d864549913154"),
+            supertonicMember("voice.bin", 517_168L,
+                "12e0919ffc641ff20858026a4c655fbd9e5c414800bb1b756c9d4011e2536325"),
+        ),
+    )
+
+    const val SUPERTONIC_3_TTS_INT8_ID = "supertonic-3-tts-int8"
+    private const val SUPERTONIC_3_ROOT = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11"
+
+    private fun supertonic3Member(name: String, bytes: Long, sha256: String) =
+        ArchiveMember(name, "$SUPERTONIC_3_ROOT/$name", bytes, sha256)
+
+    private val SUPERTONIC_3_ARCHIVE = ModelAsset(
+        fileName = "$SUPERTONIC_3_ROOT.tar.bz2",
+        url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$SUPERTONIC_3_ROOT.tar.bz2",
+        sizeBytes = 128_774_318L,
+        sha256 = "82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427",
+        archiveMembers = listOf(
+            supertonic3Member("duration_predictor.int8.onnx", 3_700_147L,
+                "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db"),
+            supertonic3Member("text_encoder.int8.onnx", 36_416_150L,
+                "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff"),
+            supertonic3Member("vector_estimator.int8.onnx", 78_400_833L,
+                "20cd86fa5c6effedfda0e7cffe5b0569ca401c440a0c3a1d72bf39286c0db3fd"),
+            supertonic3Member("vocoder.int8.onnx", 25_991_073L,
+                "e923d60f53f95eb1ce235f1dc33ec56d9c057823c96fa6f8acf98f32b0da6152"),
+            supertonic3Member("tts.json", 8_253L,
+                "42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09"),
+            supertonic3Member("unicode_indexer.bin", 262_144L,
+                "8402ca48e5189a8950138580b0fff64db6f072f24ac07cd54ba8b2fbb9883b30"),
+            supertonic3Member("voice.bin", 517_168L,
+                "67d5209b0ee8ce6c74105ffbe12fe6a7628aea3b4ba2fcb308a4a67938a93ce8"),
+        ),
+    )
+
+    val TTS_MODELS: List<LocalModelSpec> = listOf(
+        LocalModelSpec(
+            id = SUPERTONIC_TTS_INT8_ID,
+            label = "Supertonic TTS",
+            subtitle = "Fast on-device neural voice · 10 voices · 85 MB",
+            downloadUrl = SUPERTONIC_ARCHIVE.url,
+            expectedBytes = SUPERTONIC_ARCHIVE.sizeBytes,
+            sha256 = SUPERTONIC_ARCHIVE.sha256,
+            inputs = setOf(InputModality.TEXT),
+            contextTokens = 0,
+            kind = ModelKind.SYNTHESIS,
+            revision = SUPERTONIC_TTS_INT8_REVISION,
+            languages = setOf("en", "ko", "es", "pt", "fr"),
+            assets = listOf(SUPERTONIC_ARCHIVE),
+            attribution = "Weights: Supertone Supertonic (OpenRAIL-M / MIT). ONNX export & runtime: Sherpa-ONNX (Apache 2.0).",
+        ),
+        LocalModelSpec(
+            id = SUPERTONIC_3_TTS_INT8_ID,
+            label = "Supertonic 3 TTS",
+            subtitle = "Higher-quality on-device voice · 10 voices · 129 MB",
+            downloadUrl = SUPERTONIC_3_ARCHIVE.url,
+            expectedBytes = SUPERTONIC_3_ARCHIVE.sizeBytes,
+            sha256 = SUPERTONIC_3_ARCHIVE.sha256,
+            inputs = setOf(InputModality.TEXT),
+            contextTokens = 0,
+            kind = ModelKind.SYNTHESIS,
+            revision = "r1",
+            languages = setOf("en", "ko", "es", "pt", "fr"),
+            assets = listOf(SUPERTONIC_3_ARCHIVE),
+            attribution = "Weights: Supertone Supertonic 3 (OpenRAIL-M). ONNX export & runtime: Sherpa-ONNX (Apache 2.0).",
+        ),
+    )
+
+    val ALL_MODELS: List<LocalModelSpec> = LOCAL_MODELS + ASR_MODELS + TTS_MODELS
+
+    fun ttsById(id: String): LocalModelSpec? = TTS_MODELS.firstOrNull { it.id == id }
+
+    fun isTtsModel(id: String): Boolean = ttsById(id) != null
 
     fun byId(id: String): LocalModelSpec? = ALL_MODELS.firstOrNull { it.id == id }
 
@@ -611,6 +708,16 @@ object ModelCatalog {
         preferredId: String?,
         isInstalled: (String) -> Boolean,
         catalog: List<LocalModelSpec> = ASR_MODELS,
+    ): LocalModelSpec = resolvePreferred(preferredId, isInstalled, catalog)
+
+    fun resolvePreferredTts(context: Context, preferredId: String?): LocalModelSpec =
+        resolvePreferredTts(preferredId) { isInstalled(context, it) }
+
+    fun resolvePreferredTts(preferredId: String?, isInstalled: (String) -> Boolean): LocalModelSpec =
+        resolvePreferred(preferredId, isInstalled, TTS_MODELS)
+
+    private fun resolvePreferred(
+        preferredId: String?, isInstalled: (String) -> Boolean, catalog: List<LocalModelSpec>,
     ): LocalModelSpec {
         val clean = preferredId?.trim()?.takeIf { it.isNotEmpty() }
         val preferredSpec = clean?.let { id -> catalog.firstOrNull { it.id == id } }

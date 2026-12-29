@@ -22,8 +22,11 @@ class WorkspacePresentationTest {
         assertEquals(PaneRect(337f, 0f, 336f, 800f), wide.secondary)
     }
 
-    @Test fun homeHasItsOwnBalancedWidthAndOnlyDetailResizes() {
-        val home = layout(homeOnLeft = true, fraction = .65f)
+    @Test fun homeAndDetailResizeOnOppositeSides() {
+        val small = layout(801f, homeOnLeft = true, fraction = .35f)
+        assertEquals(280f, small.secondary!!.width, .001f)
+        assertEquals(520f, small.primary.width, .001f)
+        val home = layout(homeOnLeft = true)
         assertEquals(PaneRect(0f, 0f, 336f, 800f), home.secondary)
         assertEquals(337f, home.primary.x, .001f)
         val detail = layout(width = 801f, fraction = .65f)
@@ -46,7 +49,7 @@ class WorkspacePresentationTest {
         val flat = layout(width = 720f, fold = crease)
         assertFalse(flat.fixed)
         assertEquals(352f, flat.divider!!.x + .5f, .001f)
-        assertEquals(351.5f, layout(720f, homeOnLeft = true, fraction = .35f, fold = crease).divider!!.x, .001f)
+        assertEquals(351.5f, layout(720f, homeOnLeft = true, fold = crease).divider!!.x, .001f)
         for (invalid in listOf(crease.copy(bottom = 500), crease.copy(left = 800, right = 800),
             crease.copy(left = 370, right = 340), crease.copy(left = 100, right = 100))) {
             assertEquals(layout(), layout(fold = invalid))
@@ -55,6 +58,10 @@ class WorkspacePresentationTest {
 
     @Test fun separatingHingeOverridesPreferencesAndBothPanesAvoidOcclusion() {
         val hinge = crease.copy(left = 320, right = 340, separating = true, occluding = true)
+        val home = layout(homeOnLeft = true, fraction = .35f, fold = hinge)
+        assertTrue(home.fixed)
+        assertEquals(320f, home.secondary!!.width, 0f)
+        assertEquals(340f, home.primary.x, 0f)
         val fixed = layout(fraction = 0f, fold = hinge)
         assertTrue(fixed.fixed)
         assertEquals(320f, fixed.primary.width, 0f)

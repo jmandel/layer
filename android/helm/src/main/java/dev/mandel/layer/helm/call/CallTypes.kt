@@ -98,7 +98,7 @@ sealed interface DriverConfig {
     ) : DriverConfig
 }
 sealed interface DriverEvent {
-    data class TranscriptDelta(val entry: TranscriptEntry, val deliveredToListener: Boolean = false) : DriverEvent
+    data class TranscriptDelta(val entry: TranscriptEntry, val deliveredToListener: Boolean = false, val interruptedSpoken: String? = null) : DriverEvent
     data class DelegationRequested(
         val requestId: String, val kind: String, val summary: String, val argsJson: String,
     ) : DriverEvent

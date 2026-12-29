@@ -36,6 +36,7 @@ interface World {
     fun ask(id: String, nudge: String?): Flow<InferenceEvent>
     /** Does a call. It gives the result, or throws. */
     suspend fun perform(id: String, call: Entry): String
+    fun endedCallTurn(id: String, calls: List<Entry>): Boolean = false
     /** Stops the commands a chat has running. */
     suspend fun kill(id: String)
     /** Closes the session of a call that was cut off, and says how far it got. */
@@ -896,6 +897,16 @@ class Worker(
         }
     }
 
+    private fun canYieldCallTurn(id: String): Boolean = synchronized(lock) {
+        val run = busy[id] ?: return false
+        if (run.authority != TurnAuthority.Resumption) return false
+        if (run.child != null || run.scheduled != null || run.stopped || run.armed) return false
+        val trigger = store.chat(id)?.path?.lastOrNull {
+            it.kind == Entry.Kind.MESSAGE || it.kind == Entry.Kind.OWNER
+        }
+        trigger?.kind == Entry.Kind.MESSAGE && trigger.channel == "call"
+    }
+
     private suspend fun work(id: String) {
         val child = store.chat(id)?.agent
         var turns = 0
@@ -930,6 +941,10 @@ class Worker(
                 }
             }
             if (reason != null) return
+            if (calls.isNotEmpty() && world.endedCallTurn(id, calls) && canYieldCallTurn(id)) {
+                if (readNext(id, done = true)) continue
+                return
+            }
             if (calls.isEmpty()) {
                 if (child != null) synchronized(lock) {
                     val turn = store.run(id)?.turnId

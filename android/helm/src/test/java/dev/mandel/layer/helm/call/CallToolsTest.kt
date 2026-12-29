@@ -41,6 +41,31 @@ class CallToolsTest {
         return try { js.run(code, 5000) {} } finally { js.close() }
     }
 
+    @Test fun interruptedSpeechOnlyBlocksItsOwnCall() = runBlocking {
+        val turn = CallTurn(emptyMap())
+        val a = JSONObject().put("id", "A")
+        val b = JSONObject().put("id", "B")
+        val ok = """{"ok":true}"""
+        turn.record("1", "callSay", a) { """{"ok":true,"interrupted":true}""" }
+        for (op in listOf("callSay", "callDtmf", "callHangup")) {
+            assertEquals(ok, turn.record("2", op, b) { ok })
+            assertTrue(JSONObject(turn.record("3", op, a) { error("blocked") }).getBoolean("interrupted"))
+        }
+    }
+
+    @Test fun listeningClearsOnlyThatCallEvenOnTimeout() = runBlocking {
+        val turn = CallTurn(emptyMap())
+        val a = JSONObject().put("id", "A")
+        for (result in listOf(JSONObject.quote("hello"), "null")) {
+            turn.record("1", "callSay", a) { """{"ok":false}""" }
+            turn.record("2", "callListen", JSONObject().put("id", "B")) { result }
+            turn.record("3", "callSay", a) { error("still blocked") }
+            turn.record("4", "callListen", a) { result }
+            val ok = """{"ok":true}"""
+            assertEquals(ok, turn.record("5", "callSay", a) { ok })
+        }
+    }
+
     @Test fun directoryAndApprovalThroughPrelude() = runBlocking {
         assertEquals("object true true", runJs("print(typeof call, Object.isFrozen(call), call.start === call.dial)"))
         assertEquals("+9995550100,+9995550101,+9995550102,+9995550103",

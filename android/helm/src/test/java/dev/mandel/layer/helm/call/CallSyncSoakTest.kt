@@ -3,12 +3,13 @@ package dev.mandel.layer.helm.call
 import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.client.inference.LiveVoiceEvent
 import dev.mandel.layer.client.inference.LiveVoiceWire
-import dev.mandel.layer.helm.Chat
-import dev.mandel.layer.helm.ChatDb
-import dev.mandel.layer.helm.Entry
-import dev.mandel.layer.helm.Sync
-import dev.mandel.layer.helm.ToolRun
-import dev.mandel.layer.helm.startSync
+import dev.mandel.layer.client.inference.LiveAsrEvent
+import dev.mandel.layer.client.inference.InferenceEvent
+import dev.mandel.layer.client.inference.ToolUse
+import dev.mandel.layer.client.inference.Usage
+import dev.mandel.layer.helm.*
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import java.io.File
 import java.nio.file.Files
 import kotlin.system.measureNanoTime
@@ -133,6 +134,7 @@ class CallSyncSoakTest {
                     assertEquals(CallState.ENDED, db.getCall(id)!!.state)
                     assertTrue(manager.allCalls.value.none { it.ongoing })
                 }
+                directCallDuringStorm()
                 storm.cancelAndJoin()
                 // Force a distinct final version even if the last storm pass was already consumed.
                 val last = chat.copy(updatedAt = chat.updatedAt + 1)
@@ -153,6 +155,97 @@ class CallSyncSoakTest {
                     manager.exchange.release(line.number)
                 }
             }
+        }
+    }
+
+    private suspend fun directCallDuringStorm() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = Store(db)
+        store.add(Chat("direct", "Direct"))
+        val asr = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val started = Channel<InterruptibleAudioSink>(Channel.UNLIMITED)
+        val late = CompletableDeferred<Unit>()
+        val synth = object : SpeechSynthesizer {
+            override suspend fun speakToSink(
+                text: String, generation: Long, itemId: String, sink: InterruptibleAudioSink,
+            ): Boolean {
+                val bytes = ByteArray(FRAME * 2) { (generation + 1).toByte() }
+                bytes.putSample(FRAME - 1, 0) // Zero crossing avoids a cut fade.
+                val chunk = AudioChunk(generation, itemId, pcm16k = bytes)
+                repeat(4) { sink.offer(chunk); yield() }
+                started.send(sink)
+                if (generation == 0L) try {
+                    awaitCancellation()
+                } finally {
+                    sink.offer(chunk) // A late callback must be ignored.
+                    late.complete(Unit)
+                }
+                return true
+            }
+            override fun close() {}
+        }
+        lateinit var manager: CallManager
+        lateinit var callId: String
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val world = object : World {
+            lateinit var turn: CallTurn
+            override suspend fun arrive(id: String) {}
+            override fun prepare(id: String) { turn = CallTurn(manager.remoteSequences(id)) }
+            override fun ask(id: String, nudge: String?) = flow<InferenceEvent> {
+                val n = requests.incrementAndGet()
+                check(n <= 2)
+                emit(InferenceEvent.ToolCall(ToolUse("say$n", "js", """{"code":"speak"}""")))
+                emit(InferenceEvent.Completed(Usage()))
+            }
+            override suspend fun perform(id: String, call: Entry): String {
+                val args = JSONObject().put("id", callId).put("text", "Answer")
+                return turn.record(call.id, "callSay", args) {
+                    manager.dispatchCall(id, TurnAuthority.Resumption, emptySet(), "callSay", args, turn)
+                }
+            }
+            override fun endedCallTurn(id: String, calls: List<Entry>) =
+                turn.ended(calls.map { store.chat(id)!!.entry(it.id)!! }, manager::wakesOnRemoteFinalOrEnded)
+            override suspend fun kill(id: String) {}
+            override suspend fun cut(id: String) = ""
+            override suspend fun leave(id: String, leaf: String?) {}
+            override fun online() = true
+        }
+        val worker = Worker(scope, store, Drafts(File(dir, "drafts"), scope, { false }, {}),
+            Unread(File(dir, "unread")), world, System::currentTimeMillis, {})
+        val ctx = RuntimeEnvironment.getApplication()
+        val line = CallManagerTest.TestLine()
+        manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
+            onWakeCoordinator = { chat, text -> if ("remote (untrusted)" in text) worker.wakeCall(chat, text) },
+            speech = LiveSpeechSource { asr.receiveAsFlow() }, synthFactory = { synth })
+        val frame = ShortArray(FRAME)
+        fun tick(seq: Long) = line.port.tick(seq, ShortArray(FRAME), frame)
+        try {
+            callId = manager.requestCall("direct", CallSpec("+12125550100", "Test", driver = DriverConfig.Script,
+                control = AudioControl(monitor = false))).id
+            manager.approveCall(callId)
+            asr.send(LiveAsrEvent.Final(1, 1, "Hello", 0, 100, 1))
+            val sink = started.receive()
+            tick(0)
+            assertEquals(257, frame.first().toInt())
+            asr.send(LiveAsrEvent.SpeechStart(2, 150))
+            late.await()
+            assertEquals(0, sink.stats.bufferedSamples)
+            assertEquals(1L, sink.generation)
+            tick(1)
+            assertTrue(frame.all { it == 0.toShort() })
+            asr.send(LiveAsrEvent.Final(2, 1, "Wait", 150, 300, 1))
+            started.receive()
+            repeat(4) {
+                tick(it + 2L)
+                assertTrue(frame.all { sample -> sample.toInt() == 514 || sample.toInt() == 0 })
+            }
+            store.runs.first { it.isEmpty() }
+            assertEquals(2, requests.get())
+            assertEquals(2, store.chat("direct")!!.path.count { it.tool?.state == ToolRun.State.DONE })
+            promptly("direct hangup") { manager.hangup(callId) }
+        } finally {
+            manager.hangupAllForChat("direct")
+            scope.coroutineContext.job.cancelAndJoin()
         }
     }
 }

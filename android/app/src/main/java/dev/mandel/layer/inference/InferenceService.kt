@@ -22,6 +22,10 @@ import dev.mandel.layer.client.inference.InferenceWire
 import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.LiveAsrEvent
 import dev.mandel.layer.client.inference.LiveAsrWire
+import dev.mandel.layer.client.inference.LiveTtsEvent
+import dev.mandel.layer.client.inference.LiveTtsWire
+import dev.mandel.layer.client.inference.SynthesisCapability
+import dev.mandel.layer.inference.tts.TtsEngine
 import dev.mandel.layer.client.inference.LiveVoiceChannel
 import dev.mandel.layer.client.inference.LiveVoiceEvent
 import dev.mandel.layer.client.inference.LiveVoiceWire
@@ -79,7 +83,7 @@ import java.util.concurrent.atomic.AtomicReference
  * - Gates cloud account reads & `SMART_CLOUD` defaults strictly behind `canUseCloud`.
  * - Dispatches Protocol v2 `task = "transcribe"` BEFORE `materializeParts()` so multi-hour podcast
  *   audio streams directly from a seekable read-only `ParcelFileDescriptor` (strictly `LOCAL_ONLY`).
- * - Coordinates Gemma 4 and Parakeet ASR through [LocalInferenceScheduler] so they never hold
+ * - Coordinates Gemma 4 and the speech engines through [LocalInferenceScheduler] so they never hold
  *   resident native sessions concurrently, while allowing up to 2 concurrent cloud calls.
  * - Immediately cancels work on `cancel(requestId)` or client death (`linkToDeath`) without
  *   cross-cancelling unrelated local runtimes, and supports UID-authorized `reprioritize()`.
@@ -92,6 +96,7 @@ class InferenceService : Service() {
     private lateinit var parakeet: ParakeetRecognizer
     private lateinit var thermalGovernor: ThermalGovernor
     private lateinit var localScheduler: LocalInferenceScheduler
+    private lateinit var ttsEngine: TtsEngine
     private lateinit var liveAsrEngine: LiveAsrEngine
     private lateinit var transcriptionEngine: TranscriptionEngine
     private lateinit var openRouter: OpenRouterEngine
@@ -116,8 +121,10 @@ class InferenceService : Service() {
         localScheduler = LocalInferenceScheduler(
             unloadGemma = { gemma.unloadNow() },
             unloadAsr = { parakeet.unloadNow() },
+            unloadTts = { ttsEngine.unloadNow() },
             canAdmit = ::hasSafeMemoryHeadroom,
         )
+        ttsEngine = TtsEngine(this, localScheduler) { store.getPreferredTtsModelId() }
         liveAsrEngine = LiveAsrEngine(this, localScheduler, parakeet)
         transcriptionEngine = TranscriptionEngine(
             context = this,
@@ -130,7 +137,7 @@ class InferenceService : Service() {
         chatGptAuth = ChatGptAuth(store)
         openAi = OpenAiResponsesEngine(chatGptAuth)
 
-        // Periodic idle unload for local Gemma & Parakeet weights (returns multi-GB RAM when unused).
+        // Periodic idle unload for local model weights (returns multi-GB RAM when unused).
         scope.launch {
             while (isActive) {
                 delay(30_000L)
@@ -139,7 +146,13 @@ class InferenceService : Service() {
                     if (!gemma.isLoaded) localScheduler.markUnloaded(LocalModelSlot.GEMMA)
                 }
                 runCatching {
-                    transcriptionEngine.unloadIfIdle(90_000L)
+                    transcriptionEngine.unloadIfIdle(IDLE_UNLOAD_MS)
+                }
+                runCatching {
+                    // Check live ASR under the same lock as eviction so a call cannot start in between.
+                    localScheduler.unloadIfIdle(LocalModelSlot.TTS, skipDuringLiveAsr = true) {
+                        ttsEngine.unloadIfIdle(IDLE_UNLOAD_MS)
+                    }
                 }
             }
         }
@@ -162,6 +175,7 @@ class InferenceService : Service() {
                     gemma.unloadIfIdle(SOFT_TRIM_IDLE_MS)
                     if (!gemma.isLoaded) localScheduler.markUnloaded(LocalModelSlot.GEMMA)
                     transcriptionEngine.unloadIfIdle(SOFT_TRIM_IDLE_MS)
+                    localScheduler.unloadIfIdle(LocalModelSlot.TTS) { ttsEngine.unloadIfIdle(SOFT_TRIM_IDLE_MS) }
                 }
             }
         }
@@ -186,6 +200,7 @@ class InferenceService : Service() {
             withTimeoutOrNull(3_000L) {
                 runCatching { gemma.unloadNow() }
                 runCatching { transcriptionEngine.unloadNow() }
+                runCatching { ttsEngine.unloadNow() }
             }
         }
         scope.cancel()
@@ -239,6 +254,10 @@ class InferenceService : Service() {
             // so multi-hour podcast files stream directly from their seekable read-only FD.
             if (runCatching { LiveVoiceWire.isLiveVoiceRequest(request) }.getOrDefault(false)) {
                 submitLiveVoice("$uid:$requestId", callerPkg, request, fds, callback)
+                return
+            }
+            if (runCatching { LiveTtsWire.isLiveTtsRequest(request) }.getOrDefault(false)) {
+                submitLiveTts("$uid:$requestId", callerPkg, request, fds, callback)
                 return
             }
             if (runCatching { LiveAsrWire.isLiveAsrRequest(request) }.getOrDefault(false)) {
@@ -766,6 +785,46 @@ class InferenceService : Service() {
             }
         }
         registerLiveJob(scopedId, job, fds, callback, LiveAsrWire.encodeEvent(LiveAsrEvent.Cancelled), ::fail)
+    }
+
+    private fun submitLiveTts(
+        scopedId: String,
+        callerPkg: String,
+        request: Bundle,
+        fds: Array<ParcelFileDescriptor>?,
+        callback: IInferenceCallback,
+    ) {
+        fun fail(code: InferenceErrorCode, message: String) {
+            val event = LiveTtsEvent.Failed(InferenceError(code, message))
+            runCatching { callback.onEvent(LiveTtsWire.encodeEvent(event)) }
+        }
+
+        val (req, fd) = try {
+            LiveTtsWire.decodeRequest(request, fds)
+        } catch (t: Throwable) {
+            closeAll(fds)
+            fail(InferenceErrorCode.UNSUPPORTED_INPUT, t.message ?: "Invalid speech synthesis request.")
+            return
+        }
+
+        // The shared job registry handles cancelScoped and service shutdown, including idle pipes.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (!store.getGrant(callerPkg).localAllowed) {
+                    fail(InferenceErrorCode.ACCESS_REQUIRED, "Allow on-device AI access in Layer → AI & Models.")
+                    return@launch
+                }
+                ttsEngine.synthesize(req, fd) { event ->
+                    callback.onEvent(LiveTtsWire.encodeEvent(event))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Speech synthesis execution failed", t)
+                fail(InferenceErrorCode.ENGINE_FAILED, "On-device speech synthesis failed.")
+            }
+        }
+        registerLiveJob(scopedId, job, fds, callback, LiveTtsWire.encodeEvent(LiveTtsEvent.Cancelled), ::fail)
     }
 
     private fun registerLiveJob(
@@ -1512,6 +1571,14 @@ class InferenceService : Service() {
             localGranted = grant.localAllowed,
             cloudGranted = canSeeCloud && grant.cloudAllowed,
             transcription = transcriptionCaps,
+            synthesis = if (!grant.localAllowed) emptyList() else ModelCatalog.TTS_MODELS.map { spec ->
+                val availability = when {
+                    ModelCatalog.isInstalled(this, spec.id) -> Availability.READY
+                    isActivelyDownloading(dlStates[spec.id], nowMs) -> Availability.DOWNLOADING
+                    else -> Availability.DOWNLOADABLE
+                }
+                SynthesisCapability(spec.id, spec.label, availability, voiceCount = 10, languages = spec.languages)
+            },
             liveVoiceProviders = liveVoiceProviders,
         )
     }
@@ -1522,6 +1589,7 @@ class InferenceService : Service() {
         am.getMemoryInfo(info)
         if (info.lowMemory) return false
         val requiredHeadroom = when (slot) {
+            LocalModelSlot.TTS -> TTS_MIN_FREE_BYTES
             LocalModelSlot.ASR -> MIN_ASR_HEADROOM_BYTES
             LocalModelSlot.GEMMA -> MIN_GEMMA_HEADROOM_BYTES
             LocalModelSlot.EMPTY -> 0L
@@ -1634,6 +1702,7 @@ class InferenceService : Service() {
         private const val MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
         const val MAX_TOTAL_BYTES = 24L * 1024L * 1024L
         private const val PART_READ_TIMEOUT_MS = 10_000L
+        private const val TTS_MIN_FREE_BYTES = 256L * 1024L * 1024L
         private const val MIN_ASR_HEADROOM_BYTES = 768L * 1024L * 1024L
         private const val MIN_GEMMA_HEADROOM_BYTES = 512L * 1024L * 1024L
 
