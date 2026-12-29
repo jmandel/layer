@@ -155,7 +155,14 @@ internal class LayerLiveVoiceDriver(
                 tool("DTMF $digits")
                 controls.trySend(LiveVoiceWire.encodeResolve(id, event.kind, "Sent DTMF $digits", "SILENT"))
             }
-            "end_call" -> output.trySend(DriverEvent.CallEndRequested(event.summary))
+            "end_call" -> {
+                controls.trySend(LiveVoiceWire.encodeResolve(id, event.kind, "Ending call", "SILENT"))
+                val gen = sink.generation
+                scope.launch {
+                    withTimeoutOrNull(2_500) { sink.awaitDrained(gen) }
+                    output.trySend(DriverEvent.CallEndRequested(event.summary))
+                }
+            }
             else -> {
                 tool("ask_helm: ${event.summary}")
                 output.trySend(DriverEvent.DelegationRequested(id, "ask_helm", event.summary, event.argsJson))

@@ -74,6 +74,8 @@ internal abstract class LiveVoiceBridge(
     private var ready = false
     private var closed = false
     private var hold = false
+    private var loggedTx = false
+    private var loggedRx = false
     private val frame = ByteArray(1280) // 40 ms at 16 kHz
     private var frameSize = 0
     private val pending = ArrayDeque<JSONObject>()
@@ -85,6 +87,12 @@ internal abstract class LiveVoiceBridge(
     protected abstract fun control(o: JSONObject)
     protected open fun beforeClose() {}
     protected open fun keepAlive() {}
+
+    protected fun logInfo(msg: String) {
+        val safe = msg.replace(Regex("key=[^&\\s]+"), "key=<redacted>")
+            .replace(Regex("Bearer\\s+\\S+"), "Bearer <redacted>")
+        runCatching { android.util.Log.i("LayerLiveVoice", safe) }
+    }
 
     protected fun logWarn(msg: String) {
         val safe = msg.replace(Regex("key=[^&\\s]+"), "key=<redacted>")
@@ -100,7 +108,13 @@ internal abstract class LiveVoiceBridge(
 
     protected fun play(data: String) {
         val pcm = downsample.convert(Base64.getDecoder().decode(data))
-        if (pcm.isNotEmpty()) output.trySend(pcm)
+        if (pcm.isNotEmpty()) {
+            if (!loggedRx) {
+                loggedRx = true
+                logInfo("first output audio chunk (${pcm.size}B @16kHz) from $model")
+            }
+            output.trySend(pcm)
+        }
     }
 
     protected fun clearOutput() {
@@ -110,6 +124,7 @@ internal abstract class LiveVoiceBridge(
     protected fun started(id: String) {
         ready = true
         initialSetup.complete(Unit)
+        logInfo("ready ($model voice=$voice)")
         emit(LiveVoiceEvent.Ready(id.ifBlank { UUID.randomUUID().toString() }, model, voice))
         while (pending.isNotEmpty()) control(pending.removeFirst())
         while (reconnectAudio.isNotEmpty()) send(audio(reconnectAudio.removeFirst()))
@@ -144,7 +159,9 @@ internal abstract class LiveVoiceBridge(
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 val failed = code != 1000 && code != 1001
                 if (failed) logWarn("ws closing ($model): code=$code reason=$reason")
-                post(Input.Server(webSocket, null, failed = failed, detail = "code=$code"))
+                val auth = code == 1008 && (reason.contains("API key", ignoreCase = true) ||
+                    reason.contains("auth", ignoreCase = true) || reason.contains("permission", ignoreCase = true))
+                post(Input.Server(webSocket, null, failed = failed, authFailed = auth, detail = "code=$code"))
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = onClosing(webSocket, code, reason)
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -240,6 +257,10 @@ internal abstract class LiveVoiceBridge(
 
     private fun submitFrame(pcm: ByteArray) {
         if (ready) {
+            if (!loggedTx) {
+                loggedTx = true
+                logInfo("first input audio frame (${pcm.size}B @16kHz) to $model")
+            }
             send(audio(pcm))
         } else {
             // Retain at most two seconds while the replacement socket negotiates setup.

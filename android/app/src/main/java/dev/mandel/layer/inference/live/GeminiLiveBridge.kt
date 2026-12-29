@@ -56,10 +56,10 @@ internal class GeminiLiveBridge(
         "sessionResumption" to JSONObject().put("handle", handle),
     ))
 
-    override fun audio(pcm: ByteArray) = json("realtimeInput" to json("mediaChunks" to array(json(
+    override fun audio(pcm: ByteArray) = json("realtimeInput" to json("audio" to json(
         "mimeType" to "audio/pcm;rate=16000",
         "data" to Base64.getEncoder().encodeToString(pcm),
-    ))))
+    )))
 
     override fun keepAlive() = send(audio(ByteArray(1280)))
 
