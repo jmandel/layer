@@ -3,7 +3,6 @@ package dev.mandel.layer.helm.call
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 data class CallSpec(
@@ -28,6 +27,9 @@ data class DelegationRequest(val requestId: String, val kind: String, val summar
 data class CallDetailState(
     val summary: CallSummary, val grant: DialGrant? = null,
     val entries: List<TranscriptEntry> = emptyList(), val delegations: List<DelegationRequest> = emptyList(),
+)
+
+data class CallMeters(
     val rxLevel: Float = 0f, val txLevel: Float = 0f, val durationSec: Long = 0,
 )
 
@@ -72,31 +74,48 @@ internal fun decodeControl(json: String) = with(JSONObject(json)) {
 }
 
 /** Mutations are serialized by lock. The watchdog also covers transport setup. */
-internal class VoiceSession(val detail: MutableStateFlow<CallDetailState?>, val wakeOnRemoteFinal: Boolean?) {
+internal class VoiceSession(val detail: MutableStateFlow<CallDetailState?>, val wakeOnRemoteFinal: Boolean?) : FramePort {
     val lock = Mutex()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val broker = CallToolBroker()
     val current get() = checkNotNull(detail.value)
     val summary get() = current.summary
-    var transport: CallTransport? = null
-    var driver: ConversationDriver? = null
-    var sink: InterruptibleAudioSink? = null
-    @Volatile var rx = 0f
+    var line: CallLine? = null
+    val recorder get() = (line as? VirtualLine)?.recorder
+    @Volatile var driver: ConversationDriver? = null
+    val sink by lazy {
+        InterruptibleAudioSink().apply {
+            onCut = { receipt ->
+                recorder?.event("cut") {
+                    put("reason", receipt.reason?.name).put("playedMs", receipt.playedMs)
+                }
+            }
+        }
+    }
+    private val bytes = ByteArray(FRAME * 2)
+    val meters = MutableStateFlow(CallMeters())
+    private var start = 0L
+    private var ticks = 0
+
+    override fun tick(seq: Long, rx: ShortArray, tx: ShortArray) {
+        rx.encode(bytes)
+        driver?.onRemoteAudio(bytes)
+        sink.pull(tx)
+    }
+
+    override fun playoutStats() = sink.stats
+
+    override fun levels(rx: Float, tx: Float) {
+        if (ticks++ % 5 == 0) {
+            meters.value = CallMeters(rx, tx, (System.nanoTime() - start) / 1_000_000_000)
+        }
+    }
 
     fun startClock(timeout: suspend () -> Unit) {
-        val start = System.nanoTime()
+        start = System.nanoTime()
         scope.launch {
             delay(summary.maxDurationSec * 1000L)
             timeout()
-        }
-        scope.launch {
-            while (isActive) {
-                delay(80)
-                lock.withLock {
-                    detail.value = current.copy(rxLevel = rx, txLevel = sink?.level?.value ?: 0f,
-                        durationSec = (System.nanoTime() - start) / 1_000_000_000)
-                }
-            }
         }
     }
 }

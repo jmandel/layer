@@ -40,7 +40,7 @@ class AndroidTtsSynthesizer(context: Context, private val voiceRate: Float = 1f)
             val done = CompletableDeferred<Boolean>()
             current = done
             var streamed = false
-            // Let the sink resample the mono stream once, preserving the original sample clock.
+            val resampler = MonoResampler()
             fun emit(bytes: ByteArray, rate: Int, channels: Int, encoding: Int) {
                 require(channels > 0 && rate > 0)
                 val input = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -63,7 +63,7 @@ class AndroidTtsSynthesizer(context: Context, private val voiceRate: Float = 1f)
                     }
                     pcm.putSample(i, sum / channels)
                 }
-                sink.offer(AudioChunk(generation, itemId, pcm16k = pcm, sampleRateHz = rate))
+                sink.offer(AudioChunk(generation, itemId, pcm16k = resampler.convert(pcm, rate)))
             }
             try {
                 engine.setSpeechRate(voiceRate)
@@ -96,6 +96,7 @@ class AndroidTtsSynthesizer(context: Context, private val voiceRate: Float = 1f)
                     return@withLock false
                 val ok = done.await()
                 if (ok && !streamed) readWav(file, ::emit)
+                if (ok) sink.offer(AudioChunk(generation, itemId, pcm16k = ByteArray(0), endOfTurn = true))
                 ok && generation == sink.generation
             } finally {
                 if (!done.isCompleted) engine.stop()

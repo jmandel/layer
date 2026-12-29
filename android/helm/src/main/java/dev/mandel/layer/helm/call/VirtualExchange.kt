@@ -1,8 +1,10 @@
 package dev.mandel.layer.helm.call
 
 import android.media.*
-import java.io.PipedInputStream
-import java.io.PipedOutputStream
+import java.io.DataInputStream
+import java.io.File
+import java.util.concurrent.locks.LockSupport
+import kotlin.concurrent.thread
 import java.net.InetSocketAddress
 import java.net.Socket
 import kotlinx.coroutines.*
@@ -34,6 +36,7 @@ class VirtualExchange(
     private val synthFactory: () -> SpeechSynthesizer = { error("Speech synthesis unavailable") },
     private val recognizer: PeerSpeechRecognizer? = null,
     private val llm: CallLlmClient? = null,
+    private val recordingDir: File? = null,
 ) {
     private val lines = listOf(
         VirtualLineInfo("+9995550100", "Echo & DTMF Test Line", VirtualPeerSpec.Echo, true),
@@ -56,78 +59,44 @@ class VirtualExchange(
         return lines[key]?.builtIn == false && lines.remove(key) != null
     }
 
-    @Synchronized fun openTransport(number: String): CallTransport {
+    @Synchronized fun openLine(number: String): CallLine {
         val line = requireNotNull(lines[DialPolicy.normalize(number)]) { "Unknown virtual line" }
-        return VirtualPeerTransport(line, synthFactory, recognizer, llm)
+        return VirtualLine(line, synthFactory, recognizer, llm, recordingDir)
     }
 }
 
-class RoutingCallTransport(
-    private val cellularFactory: () -> CallTransport, private val exchange: VirtualExchange,
-) : CallTransport {
-    @Volatile private var delegate: CallTransport? = null
-    private val status = MutableStateFlow(CallState.PREPARING)
-    override val state = status.asStateFlow()
-    override val capabilities get() = delegate?.capabilities ?: CallCapabilities()
-    private var observer: Job? = null
-
-    override suspend fun open(callId: String, number: String): DuplexAudioPipes {
-        val normalized = DialPolicy.normalize(number)
-        val route = synchronized(this) {
-            check(delegate == null && status.value == CallState.PREPARING)
-            val next = if (normalized.startsWith(TEST_PREFIX)) exchange.openTransport(normalized) else cellularFactory()
-            delegate = next
-            observer = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.UNDISPATCHED) {
-                next.state.first { value ->
-                    status.update { if (it == CallState.ENDED) it else value }
-                    value == CallState.ENDED
-                }
-            }
-            next
-        }
-        return try {
-            route.open(callId, normalized).also { status.update { if (it == CallState.ENDED) it else route.state.value } }
-        } catch (e: Exception) {
-            withContext(NonCancellable) { runCatching { hangup() } }
-            throw e
-        }
-    }
-
-    override suspend fun setControl(control: AudioControl) = checkNotNull(delegate).setControl(control)
-    override suspend fun hangup() {
-        val route = synchronized(this) {
-            observer?.cancel()
-            status.value = CallState.ENDED
-            delegate
-        }
-        route?.hangup()
-    }
-}
-
-internal class VirtualPeerTransport(
+internal class VirtualLine(
     private val line: VirtualLineInfo, private val synthFactory: () -> SpeechSynthesizer,
     private val recognizer: PeerSpeechRecognizer?, private val llm: CallLlmClient?,
-) : CallTransport {
+    private val recordingDir: File?,
+) : CallLine {
     private val status = MutableStateFlow(CallState.PREPARING)
     override val state = status.asStateFlow()
     override val capabilities = CallCapabilities()
-    private val loop = LoopbackCallTransport()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val socket = if (line.spec is VirtualPeerSpec.TcpBridge) Socket() else null
-    @Volatile private var control = AudioControl()
+    private val mic = dropOldest<ShortArray>(4)
+    private val monitor = Monitor()
+    private val peer = InterruptibleAudioSink()
+    private val control = MutableStateFlow(AudioControl())
+    private val rx = ShortArray(FRAME)
+    private val silence = ShortArray(FRAME)
+    private val tx = ShortArray(FRAME)
+    private val bytes = ByteArray(FRAME * 2)
+    @Volatile var recorder: CallDiagnosticsRecorder? = null
+        private set
 
     override suspend fun setControl(control: AudioControl) {
-        this.control = control
-        loop.setControl(control)
+        this.control.value = control
+        if (!control.monitor) monitor.off()
     }
 
-    override suspend fun open(callId: String, number: String): DuplexAudioPipes = withContext(Dispatchers.IO) {
+    override suspend fun open(callId: String, number: String, port: FramePort) = withContext(Dispatchers.IO) {
         require(DialPolicy.normalize(number) == line.number)
         check(status.compareAndSet(CallState.PREPARING, CallState.DIALING))
         delay(150)
         check(status.compareAndSet(CallState.DIALING, CallState.RINGING))
         delay(350)
-        val local = loop.open(callId, number)
         val spec = line.spec
         if (spec is VirtualPeerSpec.TcpBridge) {
             require(spec.scenario.matches(Regex("[a-zA-Z0-9_.-]+")))
@@ -137,122 +106,162 @@ internal class VirtualPeerTransport(
                 getOutputStream().write("SCENARIO ${spec.scenario} ${line.number}\n".toByteArray())
             }
         }
-        check(status.compareAndSet(CallState.RINGING, CallState.ACTIVE))
+        synchronized(this@VirtualLine) {
+            check(status.compareAndSet(CallState.RINGING, CallState.ACTIVE))
+            recorder = recordingDir?.let { CallDiagnosticsRecorder(it, callId) }
+            recorder?.event("state") { put("state", "ACTIVE") }
+        }
         scope.launch {
             try {
-                if (socket != null) bridge(socket) else runPeer(callId)
+                coroutineScope {
+                    monitor.start()
+                    launch { readMic() }
+                    if (socket != null) {
+                        bridge(socket, port)
+                    } else {
+                        synthFactory().use { synth ->
+                            val runner = VirtualPeerRunner(callId, line, synth, peer, recognizer, llm)
+                            val clock = launch { clock(port, runner::accept) }
+                            try {
+                                runner.run()
+                                delay(600)
+                            } finally {
+                                clock.cancelAndJoin()
+                            }
+                        }
+                    }
+                    coroutineContext.cancelChildren()
+                }
             } catch (e: Exception) {
-                ensureActive() // EOF or a peer failure terminates this line only.
+                if (isActive) recorder?.event("state") { put("error", e.javaClass.simpleName) }
             } finally {
                 withContext(NonCancellable) { hangup() }
             }
         }
-        local
+        Unit
     }
 
-    private suspend fun bridge(socket: Socket) = coroutineScope {
-        launch { inputClock { socket.getOutputStream().write(it) } }
-        Monitor().use { monitor ->
-            val input = socket.getInputStream()
-            val frame = ByteArray(640)
+    private suspend fun bridge(socket: Socket, port: FramePort) = coroutineScope {
+        val outgoing = dropOldest<ByteArray>(8)
+        launch {
+            socket.getOutputStream().use { out ->
+                for (frame in outgoing) out.write(frame)
+            }
+        }
+        launch { clock(port) { outgoing.trySend(it.copyOf()) } }
+        DataInputStream(socket.getInputStream()).use { input ->
+            val frame = ByteArray(FRAME * 2)
             while (isActive) {
-                val n = input.read(frame)
-                if (n < 0) break
-                loop.remote.txOut.write(frame, 0, n)
-                monitor.play(frame, n)
+                input.readFully(frame)
+                peer.offer(AudioChunk(0, "bridge", pcm16k = frame))
             }
         }
         coroutineContext.cancelChildren()
     }
 
-    // Keep both ASR clocks advancing even when the corresponding TTS sink is idle.
-    private suspend fun inputClock(send: (ByteArray) -> Unit) {
-        val txMonitor = Monitor()
-        var mic: AudioRecord? = null
-        try {
-            val input = loop.remote.rxIn
-            while (currentCoroutineContext().isActive) {
-                val frame = ByteArray(640)
-                val count = minOf(frame.size, input.available())
-                if (count > 0) input.read(frame, 0, count)
-                if (control.localMic) {
-                    txMonitor.close()
-                    if (mic == null) {
-                        mic = AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-                            .setAudioFormat(format(AudioFormat.CHANNEL_IN_MONO)).build()
-                        mic.startRecording()
-                    }
-                    frame.fill(0)
-                    check(mic.read(frame, 0, frame.size) >= 0)
-                } else {
-                    mic?.release()
-                    mic = null
-                    txMonitor.play(frame, frame.size)
-                    delay(20)
-                }
-                send(frame)
+    private suspend fun clock(port: FramePort, send: (ByteArray) -> Unit) {
+        val context = currentCoroutineContext()
+        var seq = 0L
+        var next = System.nanoTime()
+        while (context.isActive) {
+            val remaining = next - System.nanoTime()
+            if (remaining > 0) {
+                LockSupport.parkNanos(remaining)
+                continue
             }
-        } finally {
-            txMonitor.close()
-            mic?.release()
+            if (remaining < -100_000_000L) next = System.nanoTime()
+            next += 20_000_000L
+            tick(seq++, port, send)
         }
     }
 
-    private suspend fun runPeer(callId: String) = coroutineScope {
-        PipedInputStream(8192).use { speech ->
-            InterruptibleAudioSink(PipedOutputStream(speech)).use { sink ->
-                synthFactory().use { synth ->
-                    val runner = VirtualPeerRunner(callId, line, synth, sink, recognizer, llm)
-                    val listener = launch { inputClock(runner::accept) }
-                    val output = launch {
-                        Monitor().use { monitor ->
-                            while (isActive) {
-                                val frame = ByteArray(640)
-                                val count = minOf(frame.size, speech.available())
-                                if (count > 0) speech.read(frame, 0, count)
-                                loop.remote.txOut.write(frame)
-                                monitor.play(frame, frame.size)
-                                delay(20)
-                            }
-                        }
-                    }
-                    try {
-                        runner.run()
-                        while (speech.available() > 0) delay(20)
-                        delay(600)
-                    } finally {
-                        listener.cancelAndJoin()
-                        output.cancelAndJoin()
-                    }
-                }
-            }
+    internal fun tick(seq: Long, port: FramePort, send: (ByteArray) -> Unit) {
+        val mode = control.value
+        peer.pull(rx)
+        port.tick(seq, if (mode.agentListen) rx else silence, tx)
+        when {
+            mode.localMic -> (mic.tryReceive().getOrNull() ?: silence).copyInto(tx)
+            !mode.agentOutput -> tx.fill(0)
         }
+        tx.encode(bytes)
+        send(bytes)
+        if (mode.monitor) monitor.offer(rx, tx)
+        val left = rx.rms()
+        val right = tx.rms()
+        port.levels(left, right)
+        recorder?.frame(seq, rx, tx, left, right,
+            if (seq % 50 == 49L) port.playoutStats() ?: peer.stats else null)
     }
 
-    private fun format(channel: Int) = AudioFormat.Builder().setSampleRate(16000)
-        .setChannelMask(channel).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
-
-    private inner class Monitor : AutoCloseable {
-        private var track: AudioTrack? = null
-        private var failed = false
-        fun play(frame: ByteArray, n: Int) {
-            if (!control.monitor) return close()
-            if (failed) return
-            runCatching {
-                val player = track ?: AudioTrack.Builder().setAudioFormat(format(AudioFormat.CHANNEL_OUT_MONO))
-                    .setBufferSizeInBytes(8192).build().also { track = it; it.play() }
-                player.write(frame, 0, n, AudioTrack.WRITE_NON_BLOCKING)
-            }.onFailure { failed = true; close() }
-        }
-        override fun close() {
-            track?.release()
-            track = null
+    private suspend fun readMic() {
+        while (currentCoroutineContext().isActive) {
+            control.first { it.localMic }
+            val record = AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioFormat(format(AudioFormat.CHANNEL_IN_MONO)).build()
+            try {
+                record.startRecording()
+                while (currentCoroutineContext().isActive && control.value.localMic) {
+                    val frame = ShortArray(FRAME)
+                    val n = record.read(frame, 0, FRAME, AudioRecord.READ_BLOCKING)
+                    check(n > 0)
+                    mic.trySend(frame)
+                }
+            } finally {
+                record.release()
+                while (mic.tryReceive().isSuccess) Unit
+            }
         }
     }
 
     override suspend fun hangup() {
-        if (status.getAndUpdate { CallState.ENDED } == CallState.ENDED) return
+        synchronized(this) {
+            if (status.getAndUpdate { CallState.ENDED } == CallState.ENDED) return
+        }
         scope.cancel()
-        try { socket?.close() } finally { loop.hangup() }
+        runCatching { socket?.close() }
+        monitor.close()
+        peer.close()
+        recorder?.apply {
+            event("state") { put("state", "ENDED") }
+            close()
+        }
+    }
+}
+
+private fun format(channel: Int) = AudioFormat.Builder().setSampleRate(16000)
+    .setChannelMask(channel).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
+
+private class Monitor {
+    private val frames = dropOldest<ShortArray?>(8)
+
+    fun offer(rx: ShortArray, tx: ShortArray) {
+        frames.trySend(ShortArray(FRAME) { (rx[it] + tx[it]).coerceIn(-32768, 32767).toShort() })
+    }
+
+    fun off() { frames.trySend(null) }
+    fun close() { frames.close() }
+
+    fun start() {
+        thread(name = "helm-call-monitor", isDaemon = true) {
+            var track: AudioTrack? = null
+            try {
+                runBlocking {
+                    for (frame in frames) {
+                        if (frame == null) {
+                            track?.release()
+                            track = null
+                            continue
+                        }
+                        val player = track ?: AudioTrack.Builder().setAudioFormat(format(AudioFormat.CHANNEL_OUT_MONO))
+                            .setBufferSizeInBytes(16384).build().also { track = it; it.play() }
+                        player.write(frame, 0, frame.size, AudioTrack.WRITE_BLOCKING)
+                    }
+                }
+            } catch (_: Exception) {
+                frames.cancel()
+            } finally {
+                track?.release()
+            }
+        }
     }
 }

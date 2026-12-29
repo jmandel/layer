@@ -83,7 +83,7 @@ internal suspend fun CallManager.dispatchCall(
     when (op) {
         "callStatus" -> {
             val state = checkNotNull(detail(id).value)
-            return state.summary.info().put("durationSec", state.durationSec)
+            return state.summary.info().put("durationSec", meters(id).value.durationSec)
                 .put("delegations", JSONArray(state.delegations.map {
                     JSONObject().put("requestId", it.requestId).put("kind", it.kind).put("summary", it.summary)
                 })).toString()

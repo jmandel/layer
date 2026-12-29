@@ -1,6 +1,5 @@
 package dev.mandel.layer.helm.call
 
-import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import org.junit.Assert.*
@@ -11,7 +10,7 @@ internal class TestSynth(private val spoken: Channel<String>? = null) : SpeechSy
         text: String, generation: Long, itemId: String, sink: InterruptibleAudioSink,
     ): Boolean {
         spoken?.send(text)
-        sink.offer(AudioChunk(generation, itemId, pcm16k = ByteArray(1280) { 12 }))
+        sink.offer(AudioChunk(generation, itemId, pcm16k = ByteArray(1280) { 12 }, endOfTurn = true))
         return true
     }
     override fun close() {}
@@ -36,31 +35,36 @@ class VirtualExchangeTest {
         assertEquals(4, exchange.directory().size)
     }
 
-    @Test fun routeAndDetectOverRealPipes() = runBlocking {
+    @Test(timeout = 3000) fun fullMonitorWithoutAConsumerCannotPaceTheLine() {
+        val line = VirtualExchange().openLine("+9995550100") as VirtualLine
+        val port = FramePort { seq, _, tx -> tx.fill((seq + 1).toShort()) }
+        // No open() and no monitor consumer. Every tick after the eighth must evict a frame.
+        repeat(2000) { i ->
+            line.tick(i.toLong(), port) { bytes ->
+                assertEquals(i + 1, bytes.sample(0))
+                assertEquals(i + 1, bytes.sample(FRAME - 1))
+            }
+        }
+    }
+
+    @Test fun detectOverSingleClock() = runBlocking {
         val spoken = Channel<String>(Channel.UNLIMITED)
         val exchange = VirtualExchange({ TestSynth(spoken) })
-        val cellular = AtomicInteger()
-        fun route() = RoutingCallTransport({ cellular.incrementAndGet(); LoopbackCallTransport() }, exchange)
-        val test = route()
+        val test = exchange.openLine("+999 555-0100")
+        val sink = InterruptibleAudioSink()
         try {
             withTimeout(5000) {
-                val pipes = test.open("test", "+999 555-0100")
                 test.setControl(AudioControl(monitor = false))
+                test.open("test", "+999 555-0100") { _, _, tx -> sink.pull(tx) }
                 assertEquals(CallState.ACTIVE, test.state.value)
                 assertTrue(spoken.receive().contains("Echo"))
-                InterruptibleAudioSink(pipes.txOut).use { sink ->
-                    sink.offer(AudioChunk(0, "test", pcm16k = DtmfGenerator.generate("#")))
-                    assertEquals("Detected tone #", spoken.receive())
-                }
+                sink.offer(AudioChunk(0, "test", pcm16k = DtmfGenerator.generate("#"), endOfTurn = true))
+                assertEquals("Detected tone #", spoken.receive())
             }
         } finally { test.hangup() }
         assertEquals(CallState.ENDED, test.state.value)
-        assertTrue(runCatching { route().open("unknown", "+9995550199") }.isFailure)
-        assertEquals(0, cellular.get())
-        val outside = route()
-        outside.open("outside", "+14155551234")
-        assertEquals(1, cellular.get())
-        outside.hangup()
+        assertThrows(IllegalArgumentException::class.java) { exchange.openLine("+9995550199") }
+        Unit
     }
 
     @Test fun peerIgnoresOnlyBlankOrStandaloneHoldPhrases() {
@@ -78,28 +82,18 @@ class VirtualExchangeTest {
             check(pcm.rms() > .01f)
             utterances.removeFirst()
         })
-        val transport = exchange.openTransport("+9995550102")
+        val transport = exchange.openLine("+9995550102")
         transport.setControl(AudioControl(monitor = false))
         try {
             withTimeout(8000) {
-                val pipes = transport.open("test", "+9995550102")
-                val drain = launch(Dispatchers.IO) {
-                    val frame = ByteArray(640)
-                    runCatching { while (isActive && pipes.rxIn.read(frame) >= 0) Unit }
-                }
-                try {
-                    InterruptibleAudioSink(pipes.txOut).use { sink ->
-                        assertTrue(spoken.receive().contains("scheduling"))
-                        for (expected in listOf("Maya", "30 minutes")) {
-                            // An ignored turn, 500 ms of silence, then the actual request.
-                            val speech = ByteArray(9600) { 18 }
-                            sink.offer(AudioChunk(0, expected, pcm16k = speech + ByteArray(16000) + speech))
-                            assertTrue(spoken.receive().contains(expected))
-                        }
-                    }
-                } finally {
-                    drain.cancel()
-                    transport.hangup()
+                val sink = InterruptibleAudioSink()
+                transport.open("test", "+9995550102") { _, _, tx -> sink.pull(tx) }
+                assertTrue(spoken.receive().contains("scheduling"))
+                for (expected in listOf("Maya", "30 minutes")) {
+                    // An ignored turn, 500 ms of silence, then the actual request.
+                    val speech = ByteArray(9600) { 18 }
+                    sink.offer(AudioChunk(0, expected, pcm16k = speech + ByteArray(16000) + speech))
+                    assertTrue(spoken.receive().contains(expected))
                 }
             }
         } finally { transport.hangup() }

@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -147,35 +148,48 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
 internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, back: () -> Unit) {
     BackHandler(onBack = back)
     val id = detail.callId
-    val current by produceState<CallDetailState?>(null, agent, id) {
-        val flow = withContext(Dispatchers.IO) { agent.calls.detail(id) }
-        flow.collect { value = it }
-    }
-    val state = current?.takeIf { it.summary.id == id && it.summary.chatId == detail.sourceChatId }
-    Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-        if (state == null) {
-            DetailBar("Call", gutter, "No longer available", back)
-        } else {
-            val row = state.summary
-            DetailBar(row.displayLabel, gutter, "${row.normalizedNumber} · ${callTime(state.durationSec)}", back)
-            FlowRow(Modifier.padding(horizontal = gutter, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                CallBadge(row.state.name.replace('_', ' '))
-                CallBadge(row.driverState.name)
-                CallBadge(row.driver.label)
-                CallBadge(row.phase.name)
-                if (row.ongoing) {
-                    Level("RX", state.rxLevel)
-                    Level("TX", state.txLevel)
+    key(id) {
+        val current by produceState(agent.calls.peekDetail(id)?.value, agent, id) {
+            val flow = agent.calls.peekDetail(id) ?: withContext(Dispatchers.IO) { agent.calls.detail(id) }
+            flow.collect { value = it }
+        }
+        val state = current?.takeIf { it.summary.chatId == detail.sourceChatId }
+        BoxWithConstraints(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+            // A weighted child alone can be measured at zero when the IME squeezes the pane.
+            val pane = Modifier.verticalScroll(rememberScrollState())
+            val pending = state?.summary?.state == CallState.AWAITING_OWNER
+            Column(if (pending) pane else pane.height(maxHeight.coerceAtLeast(440.dp))) {
+                if (state == null) {
+                    DetailBar("Call", gutter, "No longer available", back)
+                } else {
+                    val row = state.summary
+                    CallStatusRow(agent.calls, row, gutter, back)
+                    if (!pending) CallTranscript(state.entries, row, gutter, Modifier.weight(1f).heightIn(min = 160.dp))
+                    HorizontalDivider()
+                    if (row.ongoing) CallControls(agent, row, gutter)
+                    else if (pending) CallConsentCard(agent, row, gutter, expanded = true)
+                    else Text(row.endReason ?: "Call ended", Modifier.padding(gutter),
+                        style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            CallTranscript(state.entries, gutter, Modifier.weight(1f))
-            HorizontalDivider()
-            if (row.ongoing) CallControls(agent, row, gutter)
-            else if (row.state == CallState.AWAITING_OWNER) CallConsentCard(agent, row, gutter, expanded = true)
-            else Text(row.endReason ?: "Call ended", Modifier.padding(gutter),
-                style = MaterialTheme.typography.bodyMedium)
         }
+    }
+}
+
+@Composable
+private fun CallStatusRow(manager: CallManager, row: CallSummary, gutter: Dp, back: () -> Unit) {
+    val meters by remember(manager, row.id, row.endedAt) { manager.meters(row.id) }.collectAsState()
+    DetailBar(row.displayLabel, gutter, "${row.normalizedNumber} · ${callTime(meters.durationSec)}", back)
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = gutter, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        CallBadge(row.state.name.replace('_', ' '))
+        CallBadge(row.driverState.name)
+        if (row.ongoing) {
+            Level("RX", meters.rxLevel)
+            Level("TX", meters.txLevel)
+        }
+        CallBadge(row.driver.label)
+        CallBadge(row.phase.name)
     }
 }
 
@@ -188,20 +202,31 @@ private fun Level(name: String, level: Float) {
 }
 
 @Composable
-private fun CallTranscript(entries: List<TranscriptEntry>, gutter: Dp, modifier: Modifier) {
+private fun CallTranscript(entries: List<TranscriptEntry>, row: CallSummary, gutter: Dp, modifier: Modifier) {
     val list = rememberLazyListState()
     var follow by remember { mutableStateOf(true) }
     LaunchedEffect(list) {
-        snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (moving, more) ->
-            if (moving || !more) follow = !more
+        list.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> follow = false
+                is DragInteraction.Stop, is DragInteraction.Cancel -> follow = !list.canScrollBackward
+            }
         }
     }
-    LaunchedEffect(entries.lastOrNull(), entries.size) {
-        if (follow && entries.isNotEmpty()) list.scrollToItem(entries.lastIndex)
+    LaunchedEffect(list) {
+        snapshotFlow { !list.isScrollInProgress && !list.canScrollBackward }.collect { if (it) follow = true }
     }
-    LazyColumn(modifier.fillMaxWidth(), state = list, contentPadding = PaddingValues(gutter),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        items(entries, key = { it.utteranceId }) { entry ->
+    LaunchedEffect(follow, entries) {
+        if (follow && entries.isNotEmpty()) list.scrollToItem(0)
+    }
+    // Anchor the bottom of even a viewport-sized partial as it grows.
+    LazyColumn(modifier.fillMaxWidth(), state = list, reverseLayout = true, contentPadding = PaddingValues(gutter),
+        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Top)) {
+        if (entries.isEmpty() && row.ongoing) item {
+            Text(if (row.state == CallState.ACTIVE) "Listening…" else "Connecting…",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        }
+        items(entries.asReversed(), key = { it.utteranceId }) { entry ->
             val scheme = MaterialTheme.colorScheme
             val (label, tint) = when (entry.speaker) {
                 TranscriptSpeaker.REMOTE -> "Remote" to scheme.onSurface
@@ -247,7 +272,7 @@ private fun CallControls(agent: Agent, row: CallSummary, gutter: Dp) {
     if (row.state == CallState.ACTIVE) {
         var note by remember(id) { mutableStateOf("") }
         Row(Modifier.padding(horizontal = gutter, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(note, { note = it }, Modifier.weight(1f), placeholder = { Text("Tell the agent…") }, maxLines = 3)
+            OutlinedTextField(note, { note = it }, Modifier.weight(1f), placeholder = { Text("Tell the agent…") }, singleLine = true)
             TextButton({
                 val text = note.trim()
                 agent.callAction { whisper(id, text, Urgency.INTERRUPT) }

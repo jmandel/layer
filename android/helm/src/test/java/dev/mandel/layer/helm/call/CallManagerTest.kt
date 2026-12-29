@@ -119,7 +119,17 @@ class CallManagerTest {
 
     @Test fun cleanEofPersistsLastRemoteFinalBeforeEnded() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
-        val line = LoopbackCallTransport()
+        val line = object : CallLine {
+            override val capabilities = CallCapabilities()
+            override val state = MutableStateFlow(CallState.PREPARING)
+            lateinit var port: FramePort
+            override suspend fun open(callId: String, number: String, port: FramePort) {
+                this.port = port
+                state.value = CallState.ACTIVE
+            }
+            override suspend fun setControl(control: AudioControl) {}
+            override suspend fun hangup() { state.value = CallState.ENDED }
+        }
         val remoteEnded = CompletableDeferred<Unit>()
         val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
             speech = LiveSpeechSource { fd ->
@@ -142,8 +152,13 @@ class CallManagerTest {
             withTimeout(5_000) {
                 val detail = manager.detail(id).filterNotNull()
                 detail.first { it.entries.singleOrNull()?.status == TranscriptStatus.PARTIAL }
-                line.remote.txOut.write(ByteArray(640))
-                line.remote.txOut.close()
+                val before = manager.peekDetail(id)!!.value
+                line.port.tick(0, ShortArray(FRAME), ShortArray(FRAME))
+                line.port.levels(.25f, .5f)
+                assertEquals(.25f, manager.meters(id).value.rxLevel, 0f)
+                assertEquals(.5f, manager.meters(id).value.txLevel, 0f)
+                assertSame(before, manager.peekDetail(id)!!.value)
+                line.hangup()
                 remoteEnded.complete(Unit)
                 val ended = detail.first { it.summary.state == CallState.ENDED }
                 val last = ended.entries.single()
@@ -153,6 +168,35 @@ class CallManagerTest {
                 assertEquals(last, db.listCallEntries(id).single())
             }
         } finally { manager.hangup(id) }
+    }
+
+    @Test fun liveRevisionsKeepFirstTimestampWhileDatabaseIsBlocked() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val input = Channel<LiveVoiceEvent>(Channel.UNLIMITED)
+        val manager = CallManager(ctx, db, LayerInference(ctx),
+            liveVoice = LiveVoiceTransport { input.receiveAsFlow() }, synthFactory = { TestSynth() })
+        val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.GptLive("model", "voice"))).id
+        val detail = manager.peekDetail(id)!!
+        val blocked = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            manager.approveCall(id)
+            db.later { blocked.complete(Unit); release.await() }
+            withTimeout(5000) {
+                blocked.await()
+                input.send(LiveVoiceEvent.TranscriptDelta("u", 1, "remote", "He", "partial", 100))
+                detail.first { it?.entries?.singleOrNull()?.status == TranscriptStatus.PARTIAL }
+                assertEquals("He", manager.peekDetail(id)!!.value!!.entries.single().text)
+                input.send(LiveVoiceEvent.TranscriptDelta("u", 2, "remote", "Hello", "final", 900))
+                val final = detail.filterNotNull().first { it.entries.single().status == TranscriptStatus.FINAL }
+                assertEquals(100L, final.entries.single().atMs)
+                assertEquals("Hello", final.entries.single().text)
+            }
+        } finally {
+            release.countDown()
+            manager.hangup(id)
+        }
+        assertEquals(detail.value!!.entries, db.listCallEntries(id))
     }
 
     @Test fun approvedLiveDriversOpenLayerSessions() = runBlocking {

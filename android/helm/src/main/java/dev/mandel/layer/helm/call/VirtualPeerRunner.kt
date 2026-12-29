@@ -123,7 +123,7 @@ internal class VirtualPeerRunner(
         try {
             delay(80)
             val generation = sink.generation
-            check(synth.speakToSink(text, generation, "peer-${item++}", sink))
+            check(synth.speakToSink(text, generation, "peer-${item++}", sink) || generation != sink.generation)
             sink.awaitDrained(generation)
         } finally {
             speech.reset()
@@ -136,7 +136,7 @@ internal class VirtualPeerRunner(
         speaking = true
         try {
             val generation = sink.generation
-            sink.offer(AudioChunk(generation, "peer-${item++}", pcm16k = bytes))
+            sink.offer(AudioChunk(generation, "peer-${item++}", pcm16k = bytes, endOfTurn = true))
             sink.awaitDrained(generation)
         } finally {
             speech.reset()

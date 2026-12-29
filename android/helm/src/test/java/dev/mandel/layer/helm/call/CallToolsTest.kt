@@ -56,7 +56,7 @@ class CallToolsTest {
         assertEquals("AWAITING_OWNER", result.getString("state"))
         assertEquals(CallState.AWAITING_OWNER, db.getCall(row.id)!!.state)
         assertTrue(row.driver is DriverConfig.Cascade)
-        assertFalse(manager.detail(row.id).value!!.grant!!.consumed)
+        assertFalse(manager.peekDetail(row.id)!!.value!!.grant!!.consumed)
         assertTrue(runCatching {
             manager.dispatchCall("other", TurnAuthority.Interactive, emptySet(), "callHangup", JSONObject().put("id", row.id))
         }.isFailure)

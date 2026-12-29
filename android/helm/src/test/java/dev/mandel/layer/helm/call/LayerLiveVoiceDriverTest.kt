@@ -15,7 +15,7 @@ import org.robolectric.RobolectricTestRunner
 class LayerLiveVoiceDriverTest {
     private val incoming = Channel<LiveVoiceEvent>(Channel.UNLIMITED)
     private val played = ByteArrayOutputStream()
-    private val sink = InterruptibleAudioSink(played)
+    private val sink = InterruptibleAudioSink(0)
     private lateinit var request: LiveVoiceRequest
     private val audio = ByteArray(640) { it.toByte() }
     private val driver = LayerLiveVoiceDriver("gpt_live", "model", "voice", "{}", sink,
@@ -26,6 +26,17 @@ class LayerLiveVoiceDriverTest {
             incoming.receiveAsFlow()
         })
 
+    private fun pullAll() {
+        val frame = ShortArray(FRAME)
+        val bytes = ByteArray(FRAME * 2)
+        while (sink.stats.bufferedSamples > 0) {
+            val count = minOf(FRAME, sink.stats.bufferedSamples)
+            assertTrue(sink.pull(frame))
+            frame.encode(bytes)
+            played.write(bytes, 0, count * 2)
+        }
+    }
+
     private fun session(test: suspend () -> Unit) = runBlocking {
         try {
             withTimeout(5_000) {
@@ -34,7 +45,8 @@ class LayerLiveVoiceDriverTest {
                 assertEquals(DriverEvent.DriverStateChanged(DriverState.CONNECTING), driver.events.first())
                 incoming.send(LiveVoiceEvent.Ready("id", "model", "voice"))
                 assertEquals(DriverEvent.DriverStateChanged(DriverState.READY), driver.events.first())
-                while (played.size() < audio.size) delay(5)
+                while (sink.stats.bufferedSamples == 0) delay(5)
+                pullAll()
                 test()
             }
         } finally {
@@ -83,12 +95,26 @@ class LayerLiveVoiceDriverTest {
             while (input.available() < expected.size) delay(5)
             assertArrayEquals(expected, input.readBytes())
         }
+        pullAll()
         sink.awaitDrained(sink.generation)
         assertArrayEquals(audio + DtmfGenerator.generate("1#"), played.toByteArray())
         incoming.send(LiveVoiceEvent.ToolCancelled(listOf("another")))
         assertEquals(DriverEvent.DelegationsCancelled(listOf("another")), driver.events.first())
         incoming.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Goodbye", "{}"))
         assertEquals(DriverEvent.CallEndRequested("Goodbye"), driver.events.first())
+    }
+
+    @Test fun bargeInCancelsPendingGoodbye() = session {
+        sink.offer(AudioChunk(sink.generation, "bye", pcm16k = ByteArray(6400), endOfTurn = true))
+        incoming.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Goodbye", "{}"))
+        incoming.send(LiveVoiceEvent.SpeechStarted)
+        assertEquals(DriverEvent.SpeechStarted, driver.events.first())
+        ParcelFileDescriptor.AutoCloseInputStream(request.controlInFd).use { input ->
+            while (input.available() == 0) delay(5)
+            assertTrue(input.readBytes().decodeToString().contains("Interrupted"))
+        }
+        incoming.send(LiveVoiceEvent.Reconnecting("retry"))
+        assertEquals(DriverEvent.DriverStateChanged(DriverState.RECONNECTING, "retry"), driver.events.first())
     }
 
     @Test fun failureIsFatal() = session {

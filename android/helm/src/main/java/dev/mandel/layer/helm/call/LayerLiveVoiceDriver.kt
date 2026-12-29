@@ -151,16 +151,17 @@ internal class LayerLiveVoiceDriver(
                     controls.trySend(LiveVoiceWire.encodeResolve(id, event.kind, "Invalid DTMF digits", "SILENT"))
                     return
                 }
-                sink.offer(AudioChunk(sink.generation, id, pcm16k = DtmfGenerator.generate(digits)))
+                sink.offer(AudioChunk(sink.generation, id, pcm16k = DtmfGenerator.generate(digits), endOfTurn = true))
                 tool("DTMF $digits")
                 controls.trySend(LiveVoiceWire.encodeResolve(id, event.kind, "Sent DTMF $digits", "SILENT"))
             }
             "end_call" -> {
-                controls.trySend(LiveVoiceWire.encodeResolve(id, event.kind, "Ending call", "SILENT"))
                 val gen = sink.generation
-                scope.launch {
-                    withTimeoutOrNull(2_500) { sink.awaitDrained(gen) }
-                    output.trySend(DriverEvent.CallEndRequested(event.summary))
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    val receipt = sink.awaitDrainedOrCancelled(gen)
+                    val result = if (receipt.truncated) "Interrupted, staying on the call" else "Ending call"
+                    controls.trySend(LiveVoiceWire.encodeResolve(id, event.kind, result, "SILENT"))
+                    if (!receipt.truncated) output.trySend(DriverEvent.CallEndRequested(event.summary))
                 }
             }
             else -> {

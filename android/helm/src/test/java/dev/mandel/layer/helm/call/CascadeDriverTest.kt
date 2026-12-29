@@ -1,7 +1,6 @@
 package dev.mandel.layer.helm.call
 
 import dev.mandel.layer.client.inference.LiveAsrEvent
-import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -18,7 +17,7 @@ class CascadeDriverTest {
         val cancelled = CompletableDeferred<Unit>()
         val spoken = Channel<String>(Channel.UNLIMITED)
         val events = Channel<DriverEvent>(Channel.UNLIMITED)
-        val sink = InterruptibleAudioSink(ByteArrayOutputStream())
+        val sink = InterruptibleAudioSink(0)
         val synth = object : SpeechSynthesizer {
             override suspend fun speakToSink(
                 text: String, generation: Long, itemId: String, sink: InterruptibleAudioSink,
@@ -65,8 +64,10 @@ class CascadeDriverTest {
                 assertTrue(spoken.tryReceive().isFailure)
                 asr.send(final(1, "complete"))
                 assertEquals("First.", spoken.receive())
+                assertTrue(sink.pull(ShortArray(FRAME)))
                 assertEquals("Second.", spoken.receive())
-                sink.level.first { it > 0 }
+                assertTrue(sink.pull(ShortArray(FRAME)))
+                assertTrue(sink.rmsLevel > 0)
                 val generation = sink.generation
                 asr.send(LiveAsrEvent.SpeechStart(2, 600))
                 val interrupted = events.receiveAsFlow().onEach {

@@ -1,13 +1,8 @@
 package dev.mandel.layer.helm.call
 
 import java.io.Closeable
-import java.io.OutputStream
-import kotlin.concurrent.thread
-import kotlin.math.roundToLong
 import kotlin.math.sqrt
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 
 internal fun ByteArray.sample(index: Int): Int =
     (this[index * 2].toInt() and 255) or (this[index * 2 + 1].toInt() shl 8)
@@ -17,157 +12,214 @@ internal fun ByteArray.putSample(index: Int, sample: Int) {
     this[index * 2 + 1] = (sample shr 8).toByte()
 }
 
-/** One writer owns the stream. No stream operation, copying or resampling holds the queue lock.
- * Receipts measure source time submitted to the transport, which has no hardware playback clock.
- * Offer transfers ownership of the byte array. */
-class InterruptibleAudioSink(private val txOut: OutputStream) : Closeable {
-    private val lock = Object()
-    private val queue = ArrayDeque<AudioChunk>()
-    private val receipts = linkedMapOf<Long, PlaybackReceipt>()
-    private val meter = MutableStateFlow(0f)
-    val level: StateFlow<Float> = meter
-    @Volatile var generation = 0L
-        private set
-    private var closed = false
-    private var pending = 0
-    private var drain = CompletableDeferred<PlaybackReceipt>()
-    private var fade: Int? = null
-    private var last = 0
-    private var item: String? = null
-    private val offered = mutableMapOf<String, Double>()
-    internal fun offeredMs(id: String): Double = synchronized(lock) { offered[id] ?: 0.0 }
-    private val durations = mutableMapOf<String, Double>()
-    private val writer = thread(name = "helm-call-tx", isDaemon = true) {
-        try {
-            pump()
-        } catch (e: Exception) {
-            synchronized(lock) {
-                if (!closed) {
-                    closed = true
-                    queue.clear()
-                    meter.value = 0f
-                    drain.completeExceptionally(e)
-                }
-            }
-        } finally {
-            runCatching { txOut.close() }
+internal const val FRAME = 320
+
+internal fun ShortArray.rms(): Float {
+    var energy = 0L
+    for (s in this) energy += s.toLong() * s
+    return (sqrt(energy.toDouble() / size) / 32768).toFloat()
+}
+
+internal fun ShortArray.encode(bytes: ByteArray) {
+    for (i in indices) bytes.putSample(i, this[i].toInt())
+}
+
+// Integer phase and the preceding sample survive arbitrary callback boundaries.
+internal class MonoResampler {
+    private var rate = 0
+    private var phase = 0L
+    private var previous = 0
+
+    fun convert(bytes: ByteArray, hz: Int): ByteArray {
+        if (hz == 16000 || bytes.isEmpty()) return bytes
+        if (hz != rate) {
+            rate = hz
+            phase = 0
+            previous = bytes.sample(0)
         }
+        val count = bytes.size / 2
+        val out = ByteArray(((phase + count * 16000L) / hz).toInt() * 2)
+        var pos = 0
+        repeat(count) { i ->
+            val sample = bytes.sample(i)
+            phase += 16000
+            while (phase >= hz) {
+                phase -= hz
+                out.putSample(pos++, sample - ((sample - previous) * phase / 16000).toInt())
+            }
+            previous = sample
+        }
+        return out
+    }
+}
+
+data class PlayoutStats(
+    val pulledFrames: Long, val underrunFrames: Long, val cutEvents: Long,
+    val overflowSamples: Long, val bufferedSamples: Int,
+)
+
+/** A single consumer advances the sample clock. A drain marks the tail at the time of the request. */
+class InterruptibleAudioSink(private val prebufferFrames: Int = 3) : Closeable {
+    init { require(prebufferFrames >= 0) }
+
+    private class Item(val id: String) {
+        var offered = 0L
+        var played = 0L
+        val resampler = MonoResampler()
     }
 
+    private class Span(val item: Item, var remaining: Int) {
+        var next: Span? = null
+        var end = false
+        var drain: CompletableDeferred<PlaybackReceipt>? = null
+    }
+
+    private val lock = Any()
+    private val pcm = ShortArray(240_000)
+    private var read = 0
+    private var buffered = 0
+    private var head: Span? = null
+    private var tail: Span? = null
+    private var current: Item? = null
+    private var items = mutableMapOf<String, Item>()
+    private val cuts = linkedMapOf<Long, PlaybackReceipt>()
+    private var cancellation = CompletableDeferred<PlaybackReceipt>()
+    private var closed = false
+    private var playing = false
+    private var expecting = false
+    private var waited = 0
+    private var last = 0
+    private var fade = 0
+    private var pulled = 0L
+    private var underruns = 0L
+    private var overflow = 0L
+    @Volatile var generation = 0L
+        private set
+    @Volatile var rmsLevel = 0f
+        private set
+    internal var onCut: ((PlaybackReceipt) -> Unit)? = null
+    val stats get() = synchronized(lock) { PlayoutStats(pulled, underruns, generation, overflow, buffered) }
+
+    internal fun offeredMs(id: String) = synchronized(lock) { (items[id]?.offered ?: 0L) / 16.0 }
+
     fun offer(chunk: AudioChunk): Long = synchronized(lock) {
-        check(!closed)
+        if (closed || chunk.generation != generation) return generation
         require(chunk.sampleRateHz > 0 && chunk.pcm16k.size % 2 == 0)
-        if (chunk.generation == generation && chunk.pcm16k.isNotEmpty()) {
-            if (pending++ == 0) {
-                drain = CompletableDeferred()
-                item = chunk.itemId
+        val item = items.getOrPut(chunk.itemId) { Item(chunk.itemId) }
+        val bytes = item.resampler.convert(chunk.pcm16k, chunk.sampleRateHz)
+        val count = bytes.size / 2
+        item.offered += count
+        val n = minOf(count, pcm.size - buffered)
+        overflow += count - n
+        if (n > 0) {
+            var write = (read + buffered) % pcm.size
+            repeat(n) {
+                pcm[write++] = bytes.sample(it).toShort()
+                if (write == pcm.size) write = 0
             }
-            offered[chunk.itemId] = (offered[chunk.itemId] ?: 0.0) + chunk.pcm16k.size * 500.0 / chunk.sampleRateHz
-            queue.addLast(chunk)
-            lock.notifyAll()
+            buffered += n
+            val lastSpan = tail
+            if (lastSpan != null && lastSpan.item === item && !lastSpan.end && lastSpan.drain == null) {
+                lastSpan.remaining += n
+            } else {
+                val span = Span(item, n)
+                if (lastSpan == null) {
+                    head = span
+                    current = item
+                } else lastSpan.next = span
+                tail = span
+            }
+        }
+        if (chunk.endOfTurn && (tail == null || tail?.item === item)) {
+            tail?.end = true
+            if (tail == null) {
+                expecting = false
+                playing = false
+            }
         }
         generation
     }
 
-    private fun receipt(reason: InterruptReason? = null) = PlaybackReceipt(
-        generation, item ?: queue.firstOrNull()?.itemId,
-        ((item?.let { durations[it] } ?: 0.0) + 1e-7).toLong(), reason != null, reason,
-    )
+    private fun receipt(reason: InterruptReason? = null): PlaybackReceipt {
+        val item = current
+        return PlaybackReceipt(generation, item?.id, (item?.played ?: 0L) / 16, reason != null, reason)
+    }
+
+    fun pull(dst: ShortArray): Boolean = synchronized(lock) {
+        pulled++
+        var pos = 0
+        if (fade != 0) {
+            pos = minOf(dst.size, FRAME)
+            repeat(pos) { dst[it] = (fade * (FRAME - 1 - it) / FRAME).toShort() }
+            fade = 0
+        } else {
+            if (buffered > 0 && !playing &&
+                (buffered >= prebufferFrames * FRAME || tail?.end == true || waited++ >= 3)) {
+                playing = true
+                waited = 0
+            }
+            while (playing && pos < dst.size && buffered > 0) {
+                val span = head!!
+                val n = minOf(span.remaining, dst.size - pos, pcm.size - read)
+                pcm.copyInto(dst, pos, read, read + n)
+                read = (read + n) % pcm.size
+                pos += n
+                buffered -= n
+                span.remaining -= n
+                current = span.item
+                span.item.played += n
+                expecting = !span.end || span.remaining > 0
+                if (span.remaining == 0) {
+                    head = span.next
+                    if (head == null) tail = null
+                    span.drain?.complete(receipt())
+                }
+            }
+            if (pos < dst.size && expecting) underruns++
+            if (pos < dst.size || buffered == 0 && !expecting) playing = false
+        }
+        dst.fill(0, pos)
+        last = dst.last().toInt()
+        rmsLevel = dst.rms()
+        pos > 0
+    }
 
     fun cut(reason: InterruptReason): PlaybackReceipt = synchronized(lock) {
         val result = receipt(reason)
-        receipts[generation] = result
-        generation++
-        if (receipts.size > 128) receipts.remove(receipts.keys.first())
-        queue.clear()
-        pending = 0
-        durations.clear()
-        offered.clear()
-        item = null
+        cuts[generation++] = result
+        if (cuts.size > 128) cuts.remove(cuts.keys.first())
+        head = null
+        tail = null
+        current = null
+        items = mutableMapOf()
+        buffered = 0
+        playing = false
+        expecting = false
+        waited = 0
         fade = last
-        last = 0
-        meter.value = 0f
-        drain.complete(result)
-        lock.notifyAll()
+        rmsLevel = 0f
+        val old = cancellation
+        cancellation = CompletableDeferred()
+        old.complete(result)
+        onCut?.invoke(result)
         result
     }
 
-    suspend fun awaitDrained(generation: Long): PlaybackReceipt {
-        val deferred = synchronized(lock) {
-            receipts[generation]?.let { return it }
-            require(generation == this.generation)
-            if (pending == 0) return receipt()
-            drain
-        }
-        return deferred.await()
-    }
+    suspend fun awaitDrained(generation: Long) = awaitDrainedOrCancelled(generation)
 
-    private fun pump() {
-        while (true) {
-            val tail: Int?
-            val chunk: AudioChunk?
-            synchronized(lock) {
-                while (!closed && fade == null && queue.isEmpty()) lock.wait()
-                if (closed) return
-                tail = fade
-                fade = null
-                chunk = if (tail == null) queue.removeFirst() else null
-                if (chunk != null) item = chunk.itemId
-            }
-            if (tail != null) {
-                val frame = ByteArray(640)
-                repeat(320) { frame.putSample(it, tail * (319 - it) / 320) }
-                txOut.write(frame)
-            }
-            if (chunk != null) play(chunk)
-        }
-    }
-
-    private fun play(chunk: AudioChunk) {
-        val source = chunk.pcm16k
-        val count = source.size / 2
-        val duration = count * 1000.0 / chunk.sampleRateHz
-        val previous = synchronized(lock) { durations[chunk.itemId] ?: 0.0 }
-        // Round cumulative boundaries so fractional samples do not accumulate between chunks.
-        val length = ((previous + duration) * 16).roundToLong() - (previous * 16).roundToLong()
-        var pos = 0L
-        while (pos < length && generation == chunk.generation) {
-            val n = minOf(320L, length - pos).toInt()
-            val frame = ByteArray(n * 2)
-            var energy = 0.0
-            repeat(n) { i ->
-                val x = (pos + i) * count.toDouble() / length
-                val j = x.toInt()
-                val a = source.sample(j)
-                val b = source.sample(minOf(j + 1, count - 1))
-                val value = (a + (b - a) * (x - j)).toInt()
-                frame.putSample(i, value)
-                energy += value.toDouble() * value
-            }
-            if (generation != chunk.generation) return
-            val deadline = System.nanoTime() + n * 62_500L
-            txOut.write(frame)
-            pos += n
-            synchronized(lock) {
-                if (generation != chunk.generation) return
-                item = chunk.itemId
-                durations[chunk.itemId] = previous + duration * pos / length
-                last = frame.sample(n - 1)
-                meter.value = (sqrt(energy / n) / 32768).toFloat()
-                while (generation == chunk.generation) {
-                    val left = deadline - System.nanoTime()
-                    if (left <= 0) break
-                    lock.wait(left / 1_000_000, (left % 1_000_000).toInt())
-                }
-            }
-        }
+    suspend fun awaitDrainedOrCancelled(generation: Long): PlaybackReceipt {
+        val marker: CompletableDeferred<PlaybackReceipt>
+        val cancelled: CompletableDeferred<PlaybackReceipt>
         synchronized(lock) {
-            if (generation != chunk.generation) return
-            durations[chunk.itemId] = previous + duration
-            if (--pending == 0) {
-                meter.value = 0f
-                drain.complete(receipt())
-            }
+            cuts[generation]?.let { return it }
+            require(generation == this.generation)
+            val span = tail ?: return receipt()
+            marker = span.drain ?: CompletableDeferred<PlaybackReceipt>().also { span.drain = it }
+            cancelled = cancellation
+        }
+        return kotlinx.coroutines.selects.select {
+            marker.onAwait { it }
+            cancelled.onAwait { it }
         }
     }
 
@@ -177,7 +229,5 @@ class InterruptibleAudioSink(private val txOut: OutputStream) : Closeable {
             closed = true
             cut(InterruptReason.HANGUP)
         }
-        writer.interrupt()
-        txOut.close()
     }
 }

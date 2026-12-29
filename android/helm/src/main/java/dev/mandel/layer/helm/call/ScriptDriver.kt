@@ -177,7 +177,7 @@ open class ScriptDriver(
     suspend fun sendDtmf(digits: String) = withContext(serial) {
         playback.withLock {
             val generation = sink.generation
-            val chunk = AudioChunk(generation, UUID.randomUUID().toString(), pcm16k = DtmfGenerator.generate(digits))
+            val chunk = AudioChunk(generation, UUID.randomUUID().toString(), pcm16k = DtmfGenerator.generate(digits), endOfTurn = true)
             transcript(entry("DTMF $digits", TranscriptSpeaker.TOOL))
             sink.offer(chunk)
             publish(DriverEvent.PlaybackFinished(sink.awaitDrained(generation)))

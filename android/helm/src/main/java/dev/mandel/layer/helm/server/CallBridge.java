@@ -285,7 +285,6 @@ final class CallBridge {
         while (!s.ended) {
             int n = s.record.read(input, 0, input.length);
             if (n <= 0) throw new IOException("Downlink read: " + n);
-            if (!s.listen) continue;
             short[] samples = convert(input, n, s.rxRate, 16000);
             byte[] frame = new byte[samples.length * 2];
             for (int i = 0; i < samples.length; i++) {
@@ -293,7 +292,9 @@ final class CallBridge {
                 frame[2*i+1] = (byte) (samples[i] >> 8);
             }
             // Writes below PIPE_BUF are atomic. Evict only as much old audio as needed.
-            while (!s.ended && s.listen) {
+            // Downlink reads also clock Helm's uplink. Preserve cadence without forwarding muted audio.
+            while (!s.ended) {
+                if (!s.listen) java.util.Arrays.fill(frame, (byte) 0);
                 try {
                     Os.write(s.rx.getFileDescriptor(), frame, 0, frame.length);
                     break;
