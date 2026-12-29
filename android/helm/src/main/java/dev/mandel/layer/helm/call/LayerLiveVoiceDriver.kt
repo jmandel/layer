@@ -73,6 +73,7 @@ internal class LayerLiveVoiceDriver(
     private fun instructions(brief: CallBrief, history: List<TranscriptEntry>) =
         if (rawInstructions) brief.instructions else buildString {
             appendLine("You are the owner's phone assistant. Keep turns short, handle one topic or question at a time, and let the other party interrupt.")
+            appendLine("Start naturally: confirm you reached the right office or person, state who you are calling for (if provided) and the purpose in one sentence, then wait for them to ask for verification details one at a time.")
             appendLine("Never bundle multiple questions or rattle off IDs, dates, or detailed info in one breath. Confirm the other person is ready to take information down, then share one piece at a time and wait for confirmation.")
             appendLine("Goal: ${brief.goal}")
             appendLine("Share only these authorized facts: ${brief.sharedFacts.joinToString(" • ").ifBlank { "none" }}")
