@@ -1,11 +1,20 @@
 package dev.mandel.layer.inference.live
 
-import dev.mandel.layer.client.inference.LiveVoiceEvent
-import dev.mandel.layer.client.inference.LiveVoiceWire
+import dev.mandel.layer.client.inference.*
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Base64
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeout
 import okhttp3.Request
 import okhttp3.WebSocket
@@ -16,12 +25,6 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.Base64
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.sin
 
 class LiveVoiceBridgeTest {
     private class Socket(private val request: Request, val listener: WebSocketListener) : WebSocket {
@@ -29,7 +32,8 @@ class LiveVoiceBridgeTest {
         var closed = false
         var cancelled = false
         override fun request() = request
-        override fun queueSize() = 0L
+        @Volatile var queued = 0L
+        override fun queueSize() = queued
         override fun send(text: String) = sent.trySend(JSONObject(text)).isSuccess
         override fun send(bytes: ByteString) = error("Unexpected binary request")
         override fun close(code: Int, reason: String?): Boolean {
@@ -43,21 +47,21 @@ class LiveVoiceBridgeTest {
 
     private class Peer : WebSocket.Factory {
         val sockets = Channel<Socket>(Channel.UNLIMITED)
-        val events = Channel<LiveVoiceEvent>(Channel.UNLIMITED)
-        val audio = Channel<ByteArray>(Channel.RENDEZVOUS)
-        val controls = Channel<ByteArray>(Channel.UNLIMITED)
-        val output = Channel<ByteArray>(Channel.UNLIMITED)
-        val pipes = VoicePipes(
-            readAudio = { bytes -> audio.receive().also { it.copyInto(bytes) }.size },
-            readControl = { bytes -> controls.receive().also { it.copyInto(bytes) }.size },
-            writeAudio = { output.send(it) },
-        )
+        private val fromLayer = PipedInputStream(65536)
+        private val toLayer = PipedInputStream(65536)
+        val channel = LiveVoiceChannel(toLayer, PipedOutputStream(fromLayer))
+        private val helm = LiveVoiceChannel(fromLayer, PipedOutputStream(toLayer))
 
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket =
             Socket(request, listener).also { sockets.trySend(it) }
 
-        fun emit(event: LiveVoiceEvent) { events.trySend(event) }
-        suspend fun command(line: String) = controls.send(line.toByteArray())
+        suspend fun read(type: Int) = runInterruptible(Dispatchers.IO) {
+            checkNotNull(helm.read()).also { assertEquals(type, it.type) }
+        }
+        suspend fun event() = read(TYPE_EVENT).event()
+        fun audio(bytes: ByteArray) = helm.write(LiveVoicePacket(TYPE_AUDIO_IN, payload = bytes))
+        fun eof() = helm.write(LiveVoicePacket(TYPE_AUDIO_IN_EOF))
+        fun command(json: String) = helm.write(LiveVoicePacket(TYPE_CONTROL, payload = json.encodeToByteArray()))
     }
 
     private fun pcm(count: Int, sample: (Int) -> Int): ByteArray {
@@ -80,11 +84,38 @@ class LiveVoiceBridgeTest {
         val down = PcmLiveResampler(24_000, 16_000)
         val result = down.convert(converted.copyOfRange(0, 203)) + down.convert(converted.copyOfRange(203, 4800))
         assertEquals(tone.size, result.size)
-        val original = ByteBuffer.wrap(tone).order(ByteOrder.LITTLE_ENDIAN)
-        val actual = ByteBuffer.wrap(result).order(ByteOrder.LITTLE_ENDIAN)
-        // The first interpolation clamps the missing previous sample to the first input.
-        assertTrue(abs(original.short - actual.short) < 500)
-        while (original.hasRemaining()) assertTrue(abs(original.short - actual.short) < 100)
+        assertArrayEquals(PcmLiveResampler(24_000, 16_000).convert(converted), result)
+    }
+
+    @Test
+    fun lineRatesPreserveDcAndExactSampleCounts() {
+        for (rate in listOf(8_000, 24_000, 48_000)) {
+            for ((src, dst) in listOf(rate to 16_000, 16_000 to rate)) {
+                val filter = PcmLiveResampler(src, dst)
+                val input = pcm(src / 10) { -1234 }
+                val result = filter.convert(input.copyOf(1)) + filter.convert(input.copyOfRange(1, input.size))
+                assertArrayEquals(pcm(dst / 10) { -1234 }, result)
+            }
+        }
+    }
+
+    @Test
+    fun downsamplingPassesVoiceAndRejectsAliasedTone() {
+        for (hz in listOf(440, 10_000)) {
+            val tone = pcm(2400) { (16000 * sin(2 * PI * hz * it / 24000)).toInt() }
+            val filter = PcmLiveResampler(24_000, 16_000)
+            val result = tone.asList().chunked(37).fold(byteArrayOf()) { out, part ->
+                out + filter.convert(part.toByteArray())
+            }
+            assertArrayEquals(PcmLiveResampler(24_000, 16_000).convert(tone), result)
+            val samples = ByteBuffer.wrap(result).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            assertEquals(1600, samples.limit())
+            // Output sample i corresponds to input (i+1)*1.5 - 18.
+            for (i in 32 until samples.limit()) {
+                val expected = if (hz == 440) sin(2 * PI * hz * (i - 11) / 16000) else 0.0
+                assertTrue(abs(samples[i] / 16000.0 - expected) < 0.02)
+            }
+        }
     }
 
     @Test
@@ -92,8 +123,8 @@ class LiveVoiceBridgeTest {
         withTimeout(5000) {
             val peer = Peer()
             val config = LiveVoiceWire.WireRequest("gpt_live", optionsJson = """{"model":"bad","temperature":0.5}""")
-            val bridge = GptLiveBridge(config, "test", "ws://localhost/live", peer, peer::emit)
-            val job = launch { bridge.run(peer.pipes) }
+            val bridge = GptLiveBridge(config, "test", "ws://localhost/live", peer)
+            val job = launch { bridge.run(peer.channel) }
             val ws = peer.sockets.receive()
             val session = ws.next("session.start").getJSONObject("session")
             assertEquals("client", session.getJSONObject("delegation").getString("type"))
@@ -101,14 +132,19 @@ class LiveVoiceBridgeTest {
             assertEquals(0.5, session.getDouble("temperature"), 0.0)
             assertEquals(24000, session.getJSONObject("audio").getJSONObject("format").getInt("rate"))
             ws.receive("""{"type":"session.started","session":{"id":"s"}}""")
-            assertEquals(LiveVoiceEvent.Ready("s", "gpt-live-1.2", "marin"), peer.events.receive())
-            peer.audio.send(remote.copyOfRange(0, 511))
-            peer.audio.send(remote.copyOfRange(511, remote.size))
+            assertEquals(LiveVoiceEvent.Ready("s", "gpt-live-1.2", "marin"), peer.event())
+            peer.audio(remote.copyOfRange(0, 511))
+            peer.audio(remote.copyOfRange(511, remote.size))
             assertArrayEquals(cloud, Base64.getDecoder().decode(ws.next("session.input_audio.append").getString("audio")))
             ws.receive("""{"type":"session.output_audio.delta","delta":"$encodedCloud"}""")
-            assertArrayEquals(remote, peer.output.receive())
+            val audio = peer.read(TYPE_AUDIO_OUT)
+            assertEquals(1L, audio.epoch)
+            assertEquals(1L, audio.seq)
+            assertArrayEquals(remote, audio.payload)
+            ws.receive("""{"type":"session.output_audio.done"}""")
+            assertEquals(audio.seq, peer.read(TYPE_TURN_END).seq)
             ws.receive("""{"type":"session.delegation.created","delegation_id":"d","prompt":"Help"}""")
-            val ask = peer.events.receive() as LiveVoiceEvent.DelegationRequested
+            val ask = peer.event() as LiveVoiceEvent.DelegationRequested
             assertEquals("Help", ask.summary)
             peer.command(LiveVoiceWire.encodeResolve(ask.requestId, ask.kind, "yes", "WHEN_IDLE"))
             val response = ws.next("session.commentary.append")
@@ -119,16 +155,14 @@ class LiveVoiceBridgeTest {
             peer.command(LiveVoiceWire.encodePhase("HOLD"))
             ws.next("session.input_audio.mute")
             ws.next("session.instructions.append")
-            // A second read proves the first held frame was queued before unmuting.
-            peer.audio.send(ByteArray(1280))
-            peer.audio.send(ByteArray(0))
+            peer.audio(ByteArray(1280))
             peer.command(LiveVoiceWire.encodePhase("ACTIVE"))
             ws.next("session.input_audio.unmute")
             ws.next("session.instructions.append")
             ws.receive("""{"type":"session.input_audio_transcription.delta","delta":"Hi"}""")
             ws.receive("""{"type":"session.input_audio_transcription.done"}""")
-            val partial = peer.events.receive() as LiveVoiceEvent.TranscriptDelta
-            val final = peer.events.receive() as LiveVoiceEvent.TranscriptDelta
+            val partial = peer.event() as LiveVoiceEvent.TranscriptDelta
+            val final = peer.event() as LiveVoiceEvent.TranscriptDelta
             assertEquals(partial.utteranceId, final.utteranceId)
             assertEquals("FINAL", final.status)
             assertEquals("Hi", final.text)
@@ -143,12 +177,12 @@ class LiveVoiceBridgeTest {
     fun providerErrorDoesNotEchoDiagnosticDetails() = runBlocking {
         withTimeout(5000) {
             val peer = Peer()
-            val bridge = GptLiveBridge(LiveVoiceWire.WireRequest("gpt_live"), "test", factory = peer, emit = peer::emit)
-            val job = launch { bridge.run(peer.pipes) }
+            val bridge = GptLiveBridge(LiveVoiceWire.WireRequest("gpt_live"), "test", factory = peer)
+            val job = launch { bridge.run(peer.channel) }
             val ws = peer.sockets.receive()
             ws.next("session.start")
             ws.receive("""{"type":"error","error":{"message":"sensitive diagnostic"}}""")
-            val failure = peer.events.receive() as LiveVoiceEvent.Failed
+            val failure = peer.event() as LiveVoiceEvent.Failed
             assertTrue("sensitive" !in failure.error.message)
             job.join()
             assertTrue(ws.closed)
@@ -159,8 +193,8 @@ class LiveVoiceBridgeTest {
     fun geminiAudioNonBlockingCallsCancellationAndResumption() = runBlocking {
         withTimeout(5000) {
             val peer = Peer()
-            val bridge = GeminiLiveBridge(LiveVoiceWire.WireRequest("gemini_live"), "test", "ws://localhost/ws", peer, peer::emit)
-            val job = launch { bridge.run(peer.pipes) }
+            val bridge = GeminiLiveBridge(LiveVoiceWire.WireRequest("gemini_live"), "test", "ws://localhost/ws", peer)
+            val job = launch { bridge.run(peer.channel) }
             val ws = peer.sockets.receive()
             val setup = ws.sent.receive().getJSONObject("setup")
             assertTrue(setup.getJSONObject("contextWindowCompression").has("slidingWindow"))
@@ -169,19 +203,23 @@ class LiveVoiceBridgeTest {
             assertEquals(3, tools.length())
             for (i in 0..2) assertEquals("NON_BLOCKING", tools.getJSONObject(i).getString("behavior"))
             ws.receive("""{"setupComplete":{}}""")
-            assertTrue(peer.events.receive() is LiveVoiceEvent.Ready)
-            peer.audio.send(remote)
+            assertTrue(peer.event() is LiveVoiceEvent.Ready)
+            peer.audio(remote)
             val chunk = ws.sent.receive().getJSONObject("realtimeInput").getJSONObject("audio")
             assertEquals("audio/pcm;rate=16000", chunk.getString("mimeType"))
             assertArrayEquals(remote, Base64.getDecoder().decode(chunk.getString("data")))
             ws.receive("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$encodedCloud"}}]}}}""")
-            assertArrayEquals(remote, peer.output.receive())
+            assertArrayEquals(remote, peer.read(TYPE_AUDIO_OUT).payload)
+            ws.receive("""{"serverContent":{"outputTranscription":{"text":"Bye"},"generationComplete":true}}""")
+            assertEquals("PARTIAL", (peer.event() as LiveVoiceEvent.TranscriptDelta).status)
+            assertEquals(1L, peer.read(TYPE_TURN_END).epoch)
             ws.receive("""{"serverContent":{"interrupted":true,"inputTranscription":{"text":"Hi"},"turnComplete":true}}""")
-            assertEquals(LiveVoiceEvent.SpeechStarted, peer.events.receive())
-            assertEquals("REMOTE", (peer.events.receive() as LiveVoiceEvent.TranscriptDelta).speaker)
-            assertEquals("FINAL", (peer.events.receive() as LiveVoiceEvent.TranscriptDelta).status)
+            assertEquals("INTERRUPTED", (peer.event() as LiveVoiceEvent.TranscriptDelta).status)
+            assertEquals(2L, peer.read(TYPE_FLUSH).epoch)
+            assertEquals("REMOTE", (peer.event() as LiveVoiceEvent.TranscriptDelta).speaker)
+            assertEquals("FINAL", (peer.event() as LiveVoiceEvent.TranscriptDelta).status)
             ws.receive("""{"toolCall":{"functionCalls":[{"name":"ask_helm","id":"x","args":{"prompt":"When?"}}]}}""")
-            val call = peer.events.receive() as LiveVoiceEvent.DelegationRequested
+            val call = peer.event() as LiveVoiceEvent.DelegationRequested
             assertEquals("When?", call.summary)
             peer.command(LiveVoiceWire.encodeResolve(call.requestId, call.kind, "now", "INTERRUPT"))
             val response = ws.sent.receive().getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0)
@@ -189,24 +227,51 @@ class LiveVoiceBridgeTest {
             assertEquals("x", response.getString("id"))
             assertEquals("now", response.getJSONObject("response").getString("result"))
             ws.receive("""{"toolCallCancellation":{"ids":["x"]}}""")
-            assertEquals(LiveVoiceEvent.ToolCancelled(listOf("x")), peer.events.receive())
+            assertEquals(LiveVoiceEvent.ToolCancelled(listOf("x")), peer.event())
             ws.receive("""{"sessionResumptionUpdate":{"newHandle":"resume"}}""")
-            assertEquals(LiveVoiceEvent.ResumptionToken("resume"), peer.events.receive())
+            assertEquals(LiveVoiceEvent.ResumptionToken("resume"), peer.event())
             ws.receive("""{"goAway":{}}""")
-            assertEquals(LiveVoiceEvent.Reconnecting("goAway"), peer.events.receive())
+            assertEquals(LiveVoiceEvent.Reconnecting("goAway"), peer.event())
             val resumed = peer.sockets.receive()
             assertTrue(ws.closed)
             val next = resumed.sent.receive().getJSONObject("setup")
             assertEquals("resume", next.getJSONObject("sessionResumption").getString("handle"))
-            peer.audio.send(remote)
-            peer.audio.send(ByteArray(0))
+            peer.audio(remote)
             ws.listener.onClosed(ws, 1000, "")
             resumed.receive("""{"setupComplete":{}}""")
-            assertTrue(peer.events.receive() is LiveVoiceEvent.Ready)
+            assertTrue(peer.event() is LiveVoiceEvent.Ready)
             val replay = resumed.sent.receive().getJSONObject("realtimeInput").getJSONObject("audio")
             assertArrayEquals(remote, Base64.getDecoder().decode(replay.getString("data")))
             job.cancelAndJoin()
             assertTrue(resumed.cancelled)
+        }
+    }
+
+    @Test
+    fun geminiFlushesPartialFrameAndCollectsLateTranscript() = runBlocking {
+        withTimeout(5000) {
+            val peer = Peer()
+            val bridge = GeminiLiveBridge(LiveVoiceWire.WireRequest("gemini_live"), "test", factory = peer)
+            val job = launch { assertEquals(LiveVoiceEvent.Closed("eof"), bridge.run(peer.channel)) }
+            val ws = peer.sockets.receive()
+            ws.sent.receive()
+            ws.receive("""{"setupComplete":{}}""")
+            assertTrue(peer.event() is LiveVoiceEvent.Ready)
+            ws.queued = 256 * 1024L + 1
+            peer.audio(remote)
+            peer.command(LiveVoiceWire.encodeNote("sync", "SILENT"))
+            assertTrue(ws.sent.receive().has("clientContent"))
+            ws.queued = 0
+            peer.audio(remote.copyOf(318))
+            peer.eof()
+            val audio = ws.sent.receive().getJSONObject("realtimeInput").getJSONObject("audio")
+            assertArrayEquals(remote.copyOf(318), Base64.getDecoder().decode(audio.getString("data")))
+            assertTrue(ws.sent.receive().getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
+            ws.receive("""{"serverContent":{"inputTranscription":{"text":"Bye"},"turnComplete":true}}""")
+            assertEquals("PARTIAL", (peer.event() as LiveVoiceEvent.TranscriptDelta).status)
+            assertEquals("FINAL", (peer.event() as LiveVoiceEvent.TranscriptDelta).status)
+            assertEquals(LiveVoiceEvent.Closed("eof"), peer.event())
+            job.join()
         }
     }
 }

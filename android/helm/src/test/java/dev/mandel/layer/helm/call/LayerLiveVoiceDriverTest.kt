@@ -1,30 +1,49 @@
 package dev.mandel.layer.helm.call
 
-import android.os.ParcelFileDescriptor
 import dev.mandel.layer.client.inference.*
 import java.io.ByteArrayOutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
+/** Exercise the real duplex codec without depending on Robolectric socketpair support. */
+internal class VoicePeer(private val terminal: Flow<LiveVoiceEvent> = emptyFlow()) : LiveVoiceTransport {
+    private val toHelm = PipedInputStream(256 * 1024)
+    private val fromHelm = PipedInputStream(256 * 1024)
+    private val layer = LiveVoiceChannel(fromHelm, PipedOutputStream(toHelm))
+    lateinit var request: LiveVoiceWire.WireRequest
+
+    override fun open(config: LiveVoiceWire.WireRequest): LiveVoiceSession {
+        request = config
+        return LiveVoiceSession(LiveVoiceChannel(toHelm, PipedOutputStream(fromHelm)), terminal)
+    }
+
+    fun disconnect() = layer.close()
+    fun send(event: LiveVoiceEvent) = layer.write(LiveVoicePacket.event(event))
+    fun send(packet: LiveVoicePacket) = layer.write(packet)
+    suspend fun read() = runInterruptible(Dispatchers.IO) { checkNotNull(layer.read()) }
+    suspend fun control(): String {
+        while (true) {
+            val packet = read()
+            if (packet.type == TYPE_AUDIO_IN) continue
+            assertEquals(TYPE_CONTROL, packet.type)
+            return packet.payload.decodeToString()
+        }
+    }
+}
+
 @RunWith(RobolectricTestRunner::class)
 class LayerLiveVoiceDriverTest {
-    private val incoming = Channel<LiveVoiceEvent>(Channel.UNLIMITED)
+    private val incoming = VoicePeer()
     private val played = ByteArrayOutputStream()
     private val sink = InterruptibleAudioSink(0)
-    private lateinit var request: LiveVoiceRequest
     private val audio = ByteArray(640) { it.toByte() }
-    private val driver = LayerLiveVoiceDriver("gpt_live", "model", "voice", "{}", sink,
-        LiveVoiceTransport {
-            request = it
-            // Robolectric backs createPipe with a regular file. Write before the first read sees EOF.
-            ParcelFileDescriptor.AutoCloseOutputStream(it.agentPcmOutFd).use { out -> out.write(audio) }
-            incoming.receiveAsFlow()
-        })
+    private val driver = LayerLiveVoiceDriver("gpt_live", "model", "voice", "{}", sink, incoming)
 
     private fun pullAll() {
         val frame = ShortArray(FRAME)
@@ -45,6 +64,7 @@ class LayerLiveVoiceDriverTest {
                 assertEquals(DriverEvent.DriverStateChanged(DriverState.CONNECTING), driver.events.first())
                 incoming.send(LiveVoiceEvent.Ready("id", "model", "voice"))
                 assertEquals(DriverEvent.DriverStateChanged(DriverState.READY), driver.events.first())
+                incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 1, audio))
                 while (sink.stats.bufferedSamples == 0) delay(5)
                 pullAll()
                 test()
@@ -56,28 +76,30 @@ class LayerLiveVoiceDriverTest {
 
     @Test fun duplexAudioAndInterruption() = session {
         for (part in listOf("Confirm visit", "Alex", "Which day?", "untrusted", "ask_helm", "send_dtmf", "end_call"))
-            assertTrue(part in request.instructions)
+            assertTrue(part in incoming.request.instructions)
         assertArrayEquals(audio, played.toByteArray())
         val remote = audio.reversedArray()
         driver.onRemoteAudio(remote.copyOf())
-        ParcelFileDescriptor.AutoCloseInputStream(request.remotePcmInFd).use { input ->
-            while (input.available() < remote.size) delay(5)
-            assertArrayEquals(remote, input.readBytes())
-        }
+        val packet = incoming.read()
+        assertEquals(TYPE_AUDIO_IN, packet.type)
+        assertArrayEquals(remote, packet.payload)
         val generation = sink.generation
-        incoming.send(LiveVoiceEvent.SpeechStarted)
+        incoming.send(LiveVoicePacket(TYPE_FLUSH, 2))
         assertEquals(DriverEvent.SpeechStarted, driver.events.first())
         assertEquals(InterruptReason.BARGE_IN, sink.awaitDrained(generation).reason)
+        incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 2, audio))
         incoming.send(LiveVoiceEvent.TranscriptDelta("u", 2, "remote", "Yes", "final", 100))
         assertEquals(DriverEvent.TranscriptDelta(TranscriptEntry("u", 2, TranscriptSpeaker.REMOTE,
             "Yes", TranscriptStatus.FINAL, 100)), driver.events.first())
+        assertEquals(0, sink.stats.bufferedSamples)
+        assertEquals(0.0, sink.offeredMs("live-1"), 0.0)
         incoming.send(LiveVoiceEvent.Reconnecting("retry"))
         assertEquals(DriverEvent.DriverStateChanged(DriverState.RECONNECTING, "retry"), driver.events.first())
         incoming.send(LiveVoiceEvent.Closed("done"))
         assertEquals(DriverEvent.CallEndRequested("done"), driver.events.first())
     }
 
-    @Test fun keypadAndDelegationUseOrderedJsonLines() = session {
+    @Test fun keypadAndDelegationUseOrderedCommands() = session {
         incoming.send(LiveVoiceEvent.DelegationRequested("keys", "send_dtmf", "", """{"digits":"1#"}"""))
         val keys = (driver.events.first() as DriverEvent.TranscriptDelta).entry
         assertEquals(TranscriptSpeaker.TOOL, keys.speaker)
@@ -88,33 +110,57 @@ class LayerLiveVoiceDriverTest {
         driver.resolve("ask", "Friday", Urgency.WHEN_IDLE)
         driver.note("Café\nvisit", Urgency.SILENT)
         driver.setPhase(CallPhase.HOLD)
-        val expected = (LiveVoiceWire.encodeResolve("keys", "send_dtmf", "Sent DTMF 1#", "SILENT") +
-            LiveVoiceWire.encodeResolve("ask", "ask_helm", "Friday", "WHEN_IDLE") +
-            LiveVoiceWire.encodeNote("Café\nvisit", "SILENT") + LiveVoiceWire.encodePhase("HOLD")).toByteArray()
-        ParcelFileDescriptor.AutoCloseInputStream(request.controlInFd).use { input ->
-            while (input.available() < expected.size) delay(5)
-            assertArrayEquals(expected, input.readBytes())
-        }
+        assertEquals(LiveVoiceWire.encodeResolve("keys", "send_dtmf", "Sent DTMF 1#", "SILENT"), incoming.control())
+        assertEquals(LiveVoiceWire.encodeResolve("ask", "ask_helm", "Friday", "WHEN_IDLE"), incoming.control())
+        assertEquals(LiveVoiceWire.encodeNote("Café\nvisit", "SILENT"), incoming.control())
+        assertEquals(LiveVoiceWire.encodePhase("HOLD"), incoming.control())
         pullAll()
         sink.awaitDrained(sink.generation)
         assertArrayEquals(audio + DtmfGenerator.generate("1#"), played.toByteArray())
         incoming.send(LiveVoiceEvent.ToolCancelled(listOf("another")))
         assertEquals(DriverEvent.DelegationsCancelled(listOf("another")), driver.events.first())
+    }
+
+    private suspend fun goodbye() {
+        incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 2, audio + audio))
+        incoming.send(LiveVoicePacket(TYPE_TURN_END, 1, 2))
         incoming.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Goodbye", "{}"))
+        incoming.send(LiveVoiceEvent.ToolCancelled(listOf("other")))
+        assertEquals(DriverEvent.DelegationsCancelled(listOf("other")), driver.events.first())
+        assertTrue(sink.pull(ShortArray(FRAME)))
+        assertEquals(FRAME, sink.stats.bufferedSamples)
+    }
+
+    @Test fun goodbyeWaitsForLastPull() = session {
+        goodbye()
+        assertNull(withTimeoutOrNull(100) { driver.events.first() })
+        assertTrue(sink.pull(ShortArray(FRAME)))
         assertEquals(DriverEvent.CallEndRequested("Goodbye"), driver.events.first())
+        assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Ending call", "SILENT"), incoming.control())
     }
 
     @Test fun bargeInCancelsPendingGoodbye() = session {
-        sink.offer(AudioChunk(sink.generation, "bye", pcm16k = ByteArray(6400), endOfTurn = true))
-        incoming.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Goodbye", "{}"))
-        incoming.send(LiveVoiceEvent.SpeechStarted)
+        goodbye()
+        incoming.send(LiveVoicePacket(TYPE_FLUSH, 2))
         assertEquals(DriverEvent.SpeechStarted, driver.events.first())
-        ParcelFileDescriptor.AutoCloseInputStream(request.controlInFd).use { input ->
-            while (input.available() == 0) delay(5)
-            assertTrue(input.readBytes().decodeToString().contains("Interrupted"))
-        }
+        assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Caller interrupted; stay on the line", "INTERRUPT"),
+            incoming.control())
         incoming.send(LiveVoiceEvent.Reconnecting("retry"))
         assertEquals(DriverEvent.DriverStateChanged(DriverState.RECONNECTING, "retry"), driver.events.first())
+    }
+
+    @Test fun binderRejectionSurvivesEarlySocketClose() = runBlocking {
+        val failure = LiveVoiceEvent.Failed(InferenceError(InferenceErrorCode.ACCESS_REQUIRED, "Access required"))
+        val peer = VoicePeer(flowOf(failure))
+        val rejected = LayerLiveVoiceDriver("gpt_live", "", "", "{}", sink, peer)
+        try {
+            rejected.start(CallBrief("id", "+9995550100", "Test", emptyList()))
+            peer.disconnect()
+            val error = withTimeout(5_000) { rejected.events.filterIsInstance<DriverEvent.Error>().first() }
+            assertEquals(failure.error.toString(), error.message)
+        } finally {
+            rejected.close()
+        }
     }
 
     @Test fun failureIsFatal() = session {

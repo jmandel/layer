@@ -3,7 +3,7 @@ package dev.mandel.layer.helm.call
 import android.os.ParcelFileDescriptor
 import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.client.inference.LiveVoiceEvent
-import dev.mandel.layer.client.inference.LiveVoiceRequest
+import dev.mandel.layer.client.inference.TYPE_AUDIO_IN_EOF
 import dev.mandel.layer.client.inference.LiveVoiceWire
 import dev.mandel.layer.client.inference.LiveAsrEvent
 import dev.mandel.layer.helm.ChatDb
@@ -11,7 +11,6 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import org.junit.After
 import org.junit.Assert.*
@@ -117,19 +116,46 @@ class CallManagerTest {
         assertEquals(2, wake.size)
     }
 
+    private class TestLine : CallLine {
+        override val capabilities = CallCapabilities()
+        override val state = MutableStateFlow(CallState.PREPARING)
+        lateinit var port: FramePort
+        override suspend fun open(callId: String, number: String, port: FramePort) {
+            this.port = port
+            state.value = CallState.ACTIVE
+        }
+        override suspend fun setControl(control: AudioControl) {}
+        override suspend fun hangup() { state.value = CallState.ENDED }
+    }
+
+    @Test fun lateLiveFinalIsPersistedDuringRemoteDrain() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val line = TestLine()
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line }, liveVoice = peer)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100", driver = DriverConfig.GeminiLive("", ""))).id
+        try {
+            manager.approveCall(id)
+            withTimeout(5_000) {
+                val detail = manager.detail(id).filterNotNull()
+                assertEquals(CallState.ACTIVE, detail.first().summary.state)
+                line.hangup()
+                assertEquals(TYPE_AUDIO_IN_EOF, peer.read().type)
+                assertEquals(CallState.DRAINING, detail.first().summary.state)
+                peer.send(LiveVoiceEvent.TranscriptDelta("u", 2, "REMOTE", "Goodbye", "FINAL", 900))
+                peer.send(LiveVoiceEvent.Closed("eof"))
+                val ended = detail.first { it.summary.state == CallState.ENDED }
+                assertEquals("Remote hangup", ended.summary.endReason)
+                assertEquals("Goodbye", ended.entries.single().text)
+                assertEquals(TranscriptStatus.FINAL, ended.entries.single().status)
+                assertEquals(ended.entries, db.listCallEntries(id))
+            }
+        } finally { manager.hangup(id) }
+    }
+
     @Test fun cleanEofPersistsLastRemoteFinalBeforeEnded() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
-        val line = object : CallLine {
-            override val capabilities = CallCapabilities()
-            override val state = MutableStateFlow(CallState.PREPARING)
-            lateinit var port: FramePort
-            override suspend fun open(callId: String, number: String, port: FramePort) {
-                this.port = port
-                state.value = CallState.ACTIVE
-            }
-            override suspend fun setControl(control: AudioControl) {}
-            override suspend fun hangup() { state.value = CallState.ENDED }
-        }
+        val line = TestLine()
         val remoteEnded = CompletableDeferred<Unit>()
         val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
             speech = LiveSpeechSource { fd ->
@@ -172,9 +198,9 @@ class CallManagerTest {
 
     @Test fun liveRevisionsKeepFirstTimestampWhileDatabaseIsBlocked() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
-        val input = Channel<LiveVoiceEvent>(Channel.UNLIMITED)
+        val input = VoicePeer()
         val manager = CallManager(ctx, db, LayerInference(ctx),
-            liveVoice = LiveVoiceTransport { input.receiveAsFlow() }, synthFactory = { TestSynth() })
+            liveVoice = input, synthFactory = { TestSynth() })
         val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.GptLive("model", "voice"))).id
         val detail = manager.peekDetail(id)!!
         val blocked = CompletableDeferred<Unit>()
@@ -201,25 +227,19 @@ class CallManagerTest {
 
     @Test fun approvedLiveDriversOpenLayerSessions() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
-        val requests = Channel<LiveVoiceRequest>(Channel.UNLIMITED)
-        val manager = CallManager(ctx, db, LayerInference(ctx),
-            liveVoice = LiveVoiceTransport { request ->
-                flow {
-                    requests.send(request)
-                    emit(LiveVoiceEvent.Ready("session", request.model, request.voice))
-                    awaitCancellation()
-                }
-            }, synthFactory = { TestSynth() })
         val options = """{"test":true}"""
         for ((kind, config) in listOf(
             "gpt_live" to DriverConfig.GptLive("model", "voice", options),
             "gemini_live" to DriverConfig.GeminiLive("model", "voice", options),
         )) {
+            val peer = VoicePeer()
+            val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, synthFactory = { TestSynth() })
             val id = manager.requestCall("chat", spec).id
             try {
                 manager.approveCall(id, config)
                 withTimeout(5_000) {
-                    val request = requests.receive()
+                    val request = peer.request
+                    peer.send(LiveVoiceEvent.Ready("session", request.model, request.voice))
                     assertEquals(kind, request.providerKind)
                     assertEquals("model", request.model)
                     assertEquals("voice", request.voice)
@@ -234,29 +254,18 @@ class CallManagerTest {
 
     @Test fun cancelledLiveLookupCanFinishWithoutInterrupting() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
-        val request = CompletableDeferred<LiveVoiceRequest>()
-        val manager = CallManager(ctx, db, LayerInference(ctx),
-            liveVoice = LiveVoiceTransport { session ->
-                request.complete(session)
-                flow {
-                    emit(LiveVoiceEvent.DelegationRequested("lookup", "ask_helm", "Which day?", "{}"))
-                    emit(LiveVoiceEvent.ToolCancelled(listOf("lookup")))
-                    // Wait for this later event in the manager before answering.
-                    emit(LiveVoiceEvent.Ready("session", "model", "voice"))
-                    awaitCancellation()
-                }
-            }, synthFactory = { TestSynth() })
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, synthFactory = { TestSynth() })
         val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.GptLive("", ""))).id
         try {
             manager.approveCall(id)
             withTimeout(5_000) {
+                peer.send(LiveVoiceEvent.DelegationRequested("lookup", "ask_helm", "Which day?", "{}"))
+                peer.send(LiveVoiceEvent.ToolCancelled(listOf("lookup")))
+                peer.send(LiveVoiceEvent.Ready("session", "model", "voice"))
                 manager.detail(id).first { it?.summary?.driverState == DriverState.READY }
                 manager.answerDelegation(id, "lookup", "Friday", Urgency.INTERRUPT)
-                val expected = LiveVoiceWire.encodeResolve("lookup", "ask_helm", "Friday", "WHEN_IDLE").toByteArray()
-                ParcelFileDescriptor.AutoCloseInputStream(request.await().controlInFd).use { input ->
-                    while (input.available() < expected.size) delay(5)
-                    assertArrayEquals(expected, input.readBytes())
-                }
+                assertEquals(LiveVoiceWire.encodeResolve("lookup", "ask_helm", "Friday", "WHEN_IDLE"), peer.control())
                 assertTrue(manager.detail(id).value!!.delegations.isEmpty())
             }
         } finally { manager.hangup(id) }

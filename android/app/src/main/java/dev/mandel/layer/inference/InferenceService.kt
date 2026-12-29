@@ -22,6 +22,7 @@ import dev.mandel.layer.client.inference.InferenceWire
 import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.LiveAsrEvent
 import dev.mandel.layer.client.inference.LiveAsrWire
+import dev.mandel.layer.client.inference.LiveVoiceChannel
 import dev.mandel.layer.client.inference.LiveVoiceEvent
 import dev.mandel.layer.client.inference.LiveVoiceWire
 import dev.mandel.layer.client.inference.ModelInfo
@@ -42,7 +43,6 @@ import dev.mandel.layer.inference.asr.ThermalGovernor
 import dev.mandel.layer.inference.asr.TranscriptionEngine
 import dev.mandel.layer.inference.live.GeminiLiveBridge
 import dev.mandel.layer.inference.live.GptLiveBridge
-import dev.mandel.layer.inference.live.pipes
 import dev.mandel.layer.inference.providers.ChatGptAuth
 import dev.mandel.layer.inference.providers.GemmaEngine
 import dev.mandel.layer.inference.providers.OpenAiResponsesEngine
@@ -698,7 +698,7 @@ class InferenceService : Service() {
                             fail(InferenceErrorCode.SIGN_IN_REQUIRED, "Connect OpenAI API or ChatGPT in Layer.")
                             return@launch
                         }
-                        GptLiveBridge(config, token, emit = ::emit)
+                        GptLiveBridge(config, token)
                     }
                     "gemini_live" -> {
                         val key = store.getAccount(InferenceStore.ACCOUNT_GEMINI_API)?.secret
@@ -706,12 +706,12 @@ class InferenceService : Service() {
                             fail(InferenceErrorCode.SIGN_IN_REQUIRED, "Connect Gemini API in Layer.")
                             return@launch
                         }
-                        GeminiLiveBridge(config, key, emit = ::emit)
+                        GeminiLiveBridge(config, key)
                     }
                     else -> error("Unsupported voice provider")
                 }
                 ensureActive()
-                bridge.run(req.pipes())
+                emit(bridge.run(LiveVoiceChannel(req.channelFd)))
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {

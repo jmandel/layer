@@ -255,13 +255,13 @@ class LayerInference(context: Context) {
         eofType = LiveAsrWire.TYPE_EOF,
     )
 
-    /** Opens one cloud voice session. The first collector takes ownership of all three pipes by default. */
+    /** Collect once to submit the socket and receive terminal status. Session traffic uses the peer socket. */
     fun openLiveVoice(
         request: LiveVoiceRequest,
         closeInputFdsAfterSubmit: Boolean = true,
     ): Flow<LiveVoiceEvent> = liveSession(
         label = "Live voice",
-        ownedFds = if (closeInputFdsAfterSubmit) request.fds() else emptyArray(),
+        ownedFds = if (closeInputFdsAfterSubmit) arrayOf(request.channelFd) else emptyArray(),
         encode = { LiveVoiceWire.encodeRequest(request) },
         decode = LiveVoiceWire::decodeEvent,
         failed = { LiveVoiceEvent.Failed(it) },

@@ -42,6 +42,7 @@ internal fun callSegment(call: CallSummary, selected: Boolean): ActivitySegment 
     }
     val status = when (call.state) {
         CallState.AWAITING_OWNER -> "Pending"
+        CallState.DRAINING -> "Ending…"
         CallState.ENDED -> "Ended"
         else -> callTime(elapsed)
     }
@@ -223,7 +224,11 @@ private fun CallTranscript(entries: List<TranscriptEntry>, row: CallSummary, gut
     LazyColumn(modifier.fillMaxWidth(), state = list, reverseLayout = true, contentPadding = PaddingValues(gutter),
         verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Top)) {
         if (entries.isEmpty() && row.ongoing) item {
-            Text(if (row.state == CallState.ACTIVE) "Listening…" else "Connecting…",
+            Text(when (row.state) {
+                CallState.ACTIVE -> "Listening…"
+                CallState.DRAINING -> "Ending…"
+                else -> "Connecting…"
+            },
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
         }
         items(entries.asReversed(), key = { it.utteranceId }) { entry ->

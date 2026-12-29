@@ -1,16 +1,8 @@
 package dev.mandel.layer.inference.live
 
-import dev.mandel.layer.client.inference.InferenceError
-import dev.mandel.layer.client.inference.InferenceErrorCode
-import dev.mandel.layer.client.inference.LiveVoiceEvent
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
+import dev.mandel.layer.client.inference.*
+import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -36,12 +28,6 @@ internal fun JSONArray?.objects() = sequence {
 internal fun JSONObject.firstText(vararg keys: String): String =
     keys.firstNotNullOfOrNull { (opt(it) as? String)?.takeIf(String::isNotEmpty) }.orEmpty()
 
-internal class VoicePipes(
-    val readAudio: suspend (ByteArray) -> Int,
-    val readControl: suspend (ByteArray) -> Int,
-    val writeAudio: suspend (ByteArray) -> Unit,
-)
-
 // Disable redirects so a credential-bearing handshake always stays on the configured endpoint.
 internal val voiceClient = OkHttpClient.Builder().followRedirects(false).build()
 
@@ -51,7 +37,6 @@ internal abstract class LiveVoiceBridge(
     private val request: Request,
     protected val model: String,
     protected val voice: String,
-    protected val emit: (LiveVoiceEvent) -> Unit,
 ) {
     private sealed interface Input {
         data class Server(
@@ -63,16 +48,24 @@ internal abstract class LiveVoiceBridge(
         ) : Input
         data class Audio(val pcm: ByteArray) : Input
         data class Control(val command: JSONObject) : Input
+        data object Eof : Input
+        data object Disconnected : Input
         data object KeepAlive : Input
     }
 
     private val inputs = Channel<Input>(Channel.UNLIMITED)
-    private val output = Channel<ByteArray>(Channel.UNLIMITED)
-    private val downsample = PcmLiveResampler(24_000, 16_000)
+    private val output = LiveVoiceOutbox()
+    private var downsample = PcmLiveResampler(24_000, 16_000)
+    protected var outputEpoch = 1L
+        private set
+    private var outputSeq = 0L
+    protected var hasTurnAudio = false
+        private set
+    private var eofDeadline: Long? = null
+    private var nextWarning = System.nanoTime()
     private lateinit var socket: WebSocket
-    private val initialSetup = CompletableDeferred<Unit>()
     private var ready = false
-    private var closed = false
+    private var terminal: LiveVoiceEvent? = null
     private var hold = false
     private var loggedTx = false
     private var loggedRx = false
@@ -85,6 +78,7 @@ internal abstract class LiveVoiceBridge(
     protected abstract fun audio(pcm: ByteArray): JSONObject
     protected abstract fun message(o: JSONObject)
     protected abstract fun control(o: JSONObject)
+    protected open fun onInputEof() {}
     protected open fun beforeClose() {}
     protected open fun keepAlive() {}
 
@@ -113,21 +107,35 @@ internal abstract class LiveVoiceBridge(
                 loggedRx = true
                 logInfo("first output audio chunk (${pcm.size}B @16kHz) from $model")
             }
-            output.trySend(pcm)
+            hasTurnAudio = true
+            output.enqueue(LiveVoicePacket(TYPE_AUDIO_OUT, outputEpoch, ++outputSeq, pcm))
         }
     }
 
-    protected fun clearOutput() {
-        while (output.tryReceive().isSuccess) Unit
+    protected fun emit(event: LiveVoiceEvent) = output.enqueue(LiveVoicePacket.event(event))
+
+    protected fun bargeIn() {
+        outputEpoch++
+        hasTurnAudio = false
+        downsample = PcmLiveResampler(24_000, 16_000)
+        active.remove("AGENT")?.let {
+            emit(LiveVoiceEvent.TranscriptDelta(it.id, ++it.rev, "AGENT", it.text, "INTERRUPTED", System.currentTimeMillis()))
+        }
+        output.enqueue(LiveVoicePacket(TYPE_FLUSH, outputEpoch))
+    }
+
+    protected fun turnEnd() {
+        hasTurnAudio = false
+        output.enqueue(LiveVoicePacket(TYPE_TURN_END, outputEpoch, outputSeq))
     }
 
     protected fun started(id: String) {
         ready = true
-        initialSetup.complete(Unit)
         logInfo("ready ($model voice=$voice)")
         emit(LiveVoiceEvent.Ready(id.ifBlank { UUID.randomUUID().toString() }, model, voice))
         while (pending.isNotEmpty()) control(pending.removeFirst())
-        while (reconnectAudio.isNotEmpty()) send(audio(reconnectAudio.removeFirst()))
+        while (reconnectAudio.isNotEmpty()) submitFrame(reconnectAudio.removeFirst())
+        if (eofDeadline != null) onInputEof()
     }
 
     protected fun reconnect() {
@@ -137,10 +145,11 @@ internal abstract class LiveVoiceBridge(
         connect()
     }
 
-    protected fun finish(event: LiveVoiceEvent = LiveVoiceEvent.Closed("remote")) {
-        closed = true
-        socket.close(1000, null)
+    protected fun finish(event: LiveVoiceEvent = LiveVoiceEvent.Closed(if (eofDeadline == null) "remote" else "eof")) {
+        if (terminal != null) return
+        if (::socket.isInitialized) socket.close(1000, null)
         emit(event)
+        terminal = event
     }
 
     protected fun fail(
@@ -175,18 +184,27 @@ internal abstract class LiveVoiceBridge(
         send(setup())
     }
 
-    suspend fun run(pipes: VoicePipes) = coroutineScope {
-        val writer = launch(Dispatchers.IO) {
-            for (pcm in output) pipes.writeAudio(pcm)
-        }
-        val controls = launch(Dispatchers.IO) { readCommands(pipes) }
+    suspend fun run(channel: LiveVoiceChannel): LiveVoiceEvent = coroutineScope {
+        val writer = launch(Dispatchers.IO) { output.writeTo(channel) }
         val reader = launch(Dispatchers.IO) {
-            initialSetup.await()
-            val buffer = ByteArray(frame.size)
-            while (true) {
-                val n = pipes.readAudio(buffer)
-                inputs.send(Input.Audio(buffer.copyOf(n.coerceAtLeast(0))))
-                if (n <= 0) break
+            try {
+                while (isActive) {
+                    val packet = runInterruptible { channel.read() }
+                    if (packet == null) {
+                        inputs.send(Input.Disconnected)
+                        break
+                    }
+                    inputs.send(when (packet.type) {
+                        TYPE_AUDIO_IN -> Input.Audio(packet.payload)
+                        TYPE_AUDIO_IN_EOF -> Input.Eof
+                        TYPE_CONTROL -> Input.Control(JSONObject(packet.payload.decodeToString()))
+                        else -> error("Invalid live voice input")
+                    })
+                }
+            } catch (e: Exception) {
+                // Closing the descriptor wakes a blocked Android read with an IOException.
+                ensureActive()
+                inputs.close(e)
             }
         }
         val timer = launch {
@@ -196,67 +214,95 @@ internal abstract class LiveVoiceBridge(
             }
         }
         try {
-            connect()
-            var setupDeadline = System.nanoTime() + 30_000_000_000L
-            while (!closed) {
-                ensureActive()
-                val input = if (ready) inputs.receive() else {
-                    val remaining = (setupDeadline - System.nanoTime()) / 1_000_000
-                    withTimeoutOrNull(remaining) { inputs.receive() } ?: return@coroutineScope fail(InferenceErrorCode.NETWORK)
+            try {
+                session()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                fail(InferenceErrorCode.ENGINE_FAILED)
+            }
+            output.close()
+            writer.join()
+            checkNotNull(terminal)
+        } finally {
+            if (terminal == null && ::socket.isInitialized) socket.cancel()
+            reader.cancel()
+            timer.cancel()
+            runCatching { channel.close() }
+            inputs.cancel()
+        }
+    }
+
+    private suspend fun session() {
+        connect()
+        var setupDeadline = System.nanoTime() + 30_000_000_000L
+        while (terminal == null) {
+            currentCoroutineContext().ensureActive()
+            val deadline = eofDeadline ?: setupDeadline.takeUnless { ready }
+            val input = if (deadline == null) inputs.receive() else {
+                val remaining = (deadline - System.nanoTime()) / 1_000_000
+                withTimeoutOrNull(remaining) { inputs.receive() }
+                    ?: return if (eofDeadline != null) finish() else fail(InferenceErrorCode.NETWORK)
+            }
+            when (input) {
+                is Input.Server -> if (input.source === socket) {
+                    when {
+                        input.authFailed -> fail(
+                            InferenceErrorCode.SIGN_IN_REQUIRED,
+                            "Voice provider rejected credentials (${input.detail}). Check Layer → AI & Models.",
+                        )
+                        input.failed -> fail(InferenceErrorCode.NETWORK)
+                        input.message == null -> finish()
+                        else -> {
+                            message(JSONObject(input.message))
+                            if (input.source !== socket) setupDeadline = System.nanoTime() + 30_000_000_000L
+                        }
+                    }
                 }
-                when (input) {
-                    is Input.Server -> if (input.source === socket) {
-                        when {
-                            input.authFailed -> fail(
-                                InferenceErrorCode.SIGN_IN_REQUIRED,
-                                "Voice provider rejected credentials (${input.detail}). Check Layer → AI & Models.",
-                            )
-                            input.failed -> fail(InferenceErrorCode.NETWORK)
-                            input.message == null -> finish()
-                            else -> {
-                                message(JSONObject(input.message))
-                                if (input.source !== socket) setupDeadline = System.nanoTime() + 30_000_000_000L
+                is Input.Audio -> if (!hold && eofDeadline == null) appendAudio(input.pcm)
+                Input.Eof -> if (eofDeadline == null) {
+                    eofDeadline = System.nanoTime() + 2_000_000_000L
+                    if (frameSize > 0) submitFrame(frame.copyOf(frameSize))
+                    frameSize = 0
+                    if (ready) onInputEof()
+                }
+                Input.Disconnected -> finish()
+                Input.KeepAlive -> if (ready && hold && eofDeadline == null) keepAlive()
+                is Input.Control -> {
+                    val o = input.command
+                    when (o.optString("type")) {
+                        "close" -> {
+                            beforeClose()
+                            finish(LiveVoiceEvent.Closed(o.optString("reason")))
+                            continue
+                        }
+                        "phase" -> {
+                            hold = o.optString("phase") == "HOLD"
+                            if (hold) {
+                                frameSize = 0
+                                reconnectAudio.clear()
                             }
                         }
                     }
-                    is Input.Audio -> if (!hold) appendAudio(input.pcm)
-                    Input.KeepAlive -> if (ready && hold) keepAlive()
-                    is Input.Control -> {
-                        val o = input.command
-                        when (o.optString("type")) {
-                            "close" -> {
-                                beforeClose()
-                                finish(LiveVoiceEvent.Closed(o.optString("reason")))
-                                continue
-                            }
-                            "phase" -> {
-                                hold = o.optString("phase") == "HOLD"
-                                if (hold) {
-                                    frameSize = 0
-                                    reconnectAudio.clear()
-                                }
-                            }
-                        }
-                        if (ready) control(o) else {
-                            require(pending.size < 64)
-                            pending.addLast(o)
-                        }
+                    if (ready) control(o) else {
+                        require(pending.size < 64)
+                        pending.addLast(o)
                     }
                 }
             }
-        } finally {
-            if (!closed && ::socket.isInitialized) socket.cancel()
-            reader.cancel()
-            controls.cancel()
-            timer.cancel()
-            writer.cancel()
-            inputs.cancel()
-            output.cancel()
         }
     }
 
     private fun submitFrame(pcm: ByteArray) {
         if (ready) {
+            if (socket.queueSize() > 256 * 1024L) {
+                val now = System.nanoTime()
+                if (now - nextWarning >= 0) {
+                    nextWarning = now + 5_000_000_000L
+                    logWarn("Dropping congested uplink audio ($model)")
+                }
+                return
+            }
             if (!loggedTx) {
                 loggedTx = true
                 logInfo("first input audio frame (${pcm.size}B @16kHz) to $model")
@@ -270,35 +316,15 @@ internal abstract class LiveVoiceBridge(
     }
 
     private fun appendAudio(bytes: ByteArray) {
-        if (bytes.isEmpty()) {
-            if (frameSize > 0) submitFrame(frame.copyOf(frameSize))
-            return
-        }
-        val count = minOf(frame.size - frameSize, bytes.size)
-        bytes.copyInto(frame, frameSize, 0, count)
-        frameSize += count
-        if (frameSize == frame.size) {
-            submitFrame(frame)
-            bytes.copyInto(frame, 0, count)
-            frameSize = bytes.size - count
-        }
-    }
-
-    private suspend fun readCommands(pipes: VoicePipes) {
-        val buffer = ByteArray(4096)
-        val line = java.io.ByteArrayOutputStream()
-        while (true) {
-            val n = pipes.readControl(buffer)
-            if (n <= 0) break
-            for (i in 0 until n) {
-                if (buffer[i] == 10.toByte()) {
-                    val command = runCatching { JSONObject(line.toString("UTF-8")) }.getOrNull()
-                    line.reset()
-                    if (command != null) inputs.send(Input.Control(command))
-                } else {
-                    require(line.size() < 64 * 1024)
-                    line.write(buffer[i].toInt())
-                }
+        var offset = 0
+        while (offset < bytes.size) {
+            val count = minOf(frame.size - frameSize, bytes.size - offset)
+            bytes.copyInto(frame, frameSize, offset, offset + count)
+            frameSize += count
+            offset += count
+            if (frameSize == frame.size) {
+                submitFrame(frame)
+                frameSize = 0
             }
         }
     }

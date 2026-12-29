@@ -98,10 +98,10 @@ open class ScriptDriver(
 
     @Volatile private var finishingInput = false
 
-    suspend fun finishRemoteInput(flushTimeoutMs: Long = 1_500L) {
+    override suspend fun finishRemoteInput(timeoutMs: Long) {
         finishingInput = true
         frames.close()
-        withTimeoutOrNull(flushTimeoutMs) {
+        withTimeoutOrNull(timeoutMs) {
             asrJob?.join()
             flushed.await()
         }

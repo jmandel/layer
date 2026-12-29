@@ -8,16 +8,11 @@ data class LiveVoiceRequest(
     val voice: String = "",
     val instructions: String = "",
     val optionsJson: String = "{}",
-    val remotePcmInFd: ParcelFileDescriptor, // 16 kHz mono s16le
-    val agentPcmOutFd: ParcelFileDescriptor, // 16 kHz mono s16le
-    val controlInFd: ParcelFileDescriptor, // UTF-8 JSONL
-) {
-    internal fun fds() = arrayOf(remotePcmInFd, agentPcmOutFd, controlInFd)
-}
+    val channelFd: ParcelFileDescriptor,
+)
 
 sealed interface LiveVoiceEvent {
     data class Ready(val sessionId: String, val model: String, val voice: String) : LiveVoiceEvent
-    data object SpeechStarted : LiveVoiceEvent
     data class TranscriptDelta(
         val utteranceId: String,
         val rev: Int,

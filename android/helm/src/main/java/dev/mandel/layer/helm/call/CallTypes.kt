@@ -1,6 +1,6 @@
 package dev.mandel.layer.helm.call
 
-enum class CallState { PREPARING, AWAITING_OWNER, DIALING, RINGING, ACTIVE, ENDED }
+enum class CallState { PREPARING, AWAITING_OWNER, DIALING, RINGING, ACTIVE, DRAINING, ENDED }
 enum class DriverState { IDLE, CONNECTING, READY, RECONNECTING, FAILED, CLOSED }
 enum class CallPhase { HUMAN, IVR, HOLD }
 enum class Urgency { INTERRUPT, WHEN_IDLE, SILENT }

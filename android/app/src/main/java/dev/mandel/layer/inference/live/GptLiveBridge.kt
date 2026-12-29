@@ -13,10 +13,9 @@ internal class GptLiveBridge(
     token: String,
     url: String = "wss://api.openai.com/v1/live/sessions",
     factory: WebSocket.Factory = voiceClient,
-    emit: (LiveVoiceEvent) -> Unit,
 ) : LiveVoiceBridge(
     factory, Request.Builder().url(url).header("Authorization", "Bearer $token").build(),
-    config.model.ifBlank { "gpt-live-1.2" }, config.voice.ifBlank { "marin" }, emit,
+    config.model.ifBlank { "gpt-live-1.2" }, config.voice.ifBlank { "marin" },
 ) {
     private val upsample = PcmLiveResampler(16_000, 24_000)
     private var muted = false
@@ -50,11 +49,8 @@ internal class GptLiveBridge(
                 .ifBlank { o.firstText("session_id", "id") })
             "session.output_audio.delta" -> play(o.firstText("delta", "audio"))
             "session.delegation.created", "delegation.created" -> delegation(o)
-            "input_audio_buffer.speech_started", "session.input_audio.speech_started" -> {
-                clearOutput()
-                transcript("AGENT", "", final = true)
-                emit(LiveVoiceEvent.SpeechStarted)
-            }
+            "input_audio_buffer.speech_started", "session.input_audio.speech_started" -> bargeIn()
+            "response.done", "session.output_audio.done" -> turnEnd()
             "session.closed" -> finish()
             "error", "session.error" -> {
                 logWarn("gpt_live error: ${o.opt("error")}")

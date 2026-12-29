@@ -34,14 +34,14 @@ object LiveVoiceWire {
         return Bundle().apply {
             putString(KEY_TASK, TASK_LIVE_VOICE)
             putString(InferenceWire.KEY_JSON, encodeRequestJson(wire))
-        } to req.fds()
+        } to arrayOf(req.channelFd)
     }
 
     fun decodeRequest(bundle: Bundle, fds: Array<ParcelFileDescriptor>?): LiveVoiceRequest {
-        require(fds != null && fds.size == 3) { "Expected remote, agent and control pipes." }
+        require(fds != null && fds.size == 1) { "Expected a single voice socket." }
         val req = decodeRequestJson(requireNotNull(bundle.getString(InferenceWire.KEY_JSON)))
         return LiveVoiceRequest(
-            req.providerKind, req.model, req.voice, req.instructions, req.optionsJson, fds[0], fds[1], fds[2],
+            req.providerKind, req.model, req.voice, req.instructions, req.optionsJson, fds[0],
         )
     }
 
@@ -82,7 +82,6 @@ object LiveVoiceWire {
                 o.put("sessionId", ev.sessionId).put("model", ev.model).put("voice", ev.voice)
                 "ready"
             }
-            SpeechStarted -> "speech_started"
             is TranscriptDelta -> {
                 o.put("utteranceId", ev.utteranceId).put("rev", ev.rev).put("speaker", ev.speaker)
                     .put("text", ev.text).put("status", ev.status).put("atMs", ev.atMs)
@@ -120,7 +119,6 @@ object LiveVoiceWire {
         val o by lazy { JSONObject(payload ?: "{}") }
         return when (type) {
             "live_voice_ready" -> Ready(o.getString("sessionId"), o.getString("model"), o.getString("voice"))
-            "live_voice_speech_started" -> SpeechStarted
             "live_voice_transcript_delta" -> TranscriptDelta(
                 o.getString("utteranceId"), o.getInt("rev"), o.getString("speaker"),
                 o.getString("text"), o.getString("status"), o.getLong("atMs"),
@@ -141,15 +139,14 @@ object LiveVoiceWire {
         }
     }
 
-    // Each command includes its line terminator for direct writes to the control pipe.
     fun encodeNote(text: String, urgency: String) =
-        JSONObject().put("type", "note").put("text", text).put("urgency", urgency).toString() + "\n"
+        JSONObject().put("type", "note").put("text", text).put("urgency", urgency).toString()
 
     fun encodeResolve(requestId: String, name: String, result: String, urgency: String) =
         JSONObject().put("type", "resolve").put("requestId", requestId).put("name", name)
-            .put("result", result).put("urgency", urgency).toString() + "\n"
+            .put("result", result).put("urgency", urgency).toString()
 
-    fun encodePhase(phase: String) = JSONObject().put("type", "phase").put("phase", phase).toString() + "\n"
+    fun encodePhase(phase: String) = JSONObject().put("type", "phase").put("phase", phase).toString()
 
-    fun encodeClose(reason: String) = JSONObject().put("type", "close").put("reason", reason).toString() + "\n"
+    fun encodeClose(reason: String) = JSONObject().put("type", "close").put("reason", reason).toString()
 }

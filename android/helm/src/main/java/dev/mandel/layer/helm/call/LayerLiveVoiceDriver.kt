@@ -1,22 +1,27 @@
 package dev.mandel.layer.helm.call
 
 import android.os.ParcelFileDescriptor
-import dev.mandel.layer.client.inference.LayerInference
-import dev.mandel.layer.client.inference.LiveVoiceEvent
-import dev.mandel.layer.client.inference.LiveVoiceRequest
-import dev.mandel.layer.client.inference.LiveVoiceWire
+import dev.mandel.layer.client.inference.*
+import java.io.IOException
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import org.json.JSONObject
 
+internal class LiveVoiceSession(val channel: LiveVoiceChannel, val terminal: Flow<LiveVoiceEvent>)
+
 internal fun interface LiveVoiceTransport {
-    fun open(request: LiveVoiceRequest): Flow<LiveVoiceEvent>
+    fun open(config: LiveVoiceWire.WireRequest): LiveVoiceSession
 }
 
 internal class LayerLiveVoiceTransport(private val inference: LayerInference) : LiveVoiceTransport {
-    override fun open(request: LiveVoiceRequest) = inference.openLiveVoice(request)
+    override fun open(config: LiveVoiceWire.WireRequest): LiveVoiceSession {
+        val (localFd, remoteFd) = ParcelFileDescriptor.createSocketPair()
+        val request = with(config) {
+            LiveVoiceRequest(providerKind, model, voice, instructions, optionsJson, remoteFd)
+        }
+        return LiveVoiceSession(LiveVoiceChannel(localFd), inference.openLiveVoice(request))
+    }
 }
 
 internal class LayerLiveVoiceDriver(
@@ -30,12 +35,18 @@ internal class LayerLiveVoiceDriver(
     override val capabilities = DriverCapabilities(true, true, false, true)
     private val state = MutableStateFlow(DriverState.IDLE)
     override val driverState = state.asStateFlow()
-    private val output = Channel<DriverEvent>(Channel.UNLIMITED)
-    override val events = output.receiveAsFlow()
-    private val frames = Channel<ByteArray>(50, BufferOverflow.DROP_OLDEST)
-    private val controls = Channel<String>(Channel.UNLIMITED)
-    private val pipes = mutableListOf<ParcelFileDescriptor>()
-    private var controlWriter: Job? = null
+    private val output = Channel<DriverEvent?>(Channel.UNLIMITED)
+    private val drained = CompletableDeferred<Unit>()
+    // Acknowledge EOF only after the serial collector has handled every preceding delta.
+    override val events: Flow<DriverEvent> = output.receiveAsFlow().transform {
+        if (it == null) drained.complete(Unit) else emit(it)
+    }
+    private val outbound = LiveVoiceOutbox()
+    private var channel: LiveVoiceChannel? = null
+    private var writer: Job? = null
+    @Volatile private var finishingInput = false
+    @Volatile private var activeEpoch = 0L
+    private var sinkGen = sink.generation
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, error ->
         fail(error.message ?: "Live voice failed")
     })
@@ -68,53 +79,71 @@ internal class LayerLiveVoiceDriver(
         }
     }
 
-    private fun pipe() = ParcelFileDescriptor.createPipe().also { pipes.addAll(it) }
-
     override suspend fun start(brief: CallBrief, history: List<TranscriptEntry>) {
         check(state.value == DriverState.IDLE)
         transition(DriverState.CONNECTING)
         try {
-            val remotePipe = pipe()
-            val agentPipe = pipe()
-            val controlPipe = pipe()
-            val stream = transport.open(LiveVoiceRequest(
+            val session = transport.open(LiveVoiceWire.WireRequest(
                 providerKind, model, voice, instructions(brief, history), optionsJson,
-                remotePipe[0], agentPipe[1], controlPipe[0],
             ))
-            controlWriter = scope.launch {
-                ParcelFileDescriptor.AutoCloseOutputStream(controlPipe[1]).bufferedWriter(Charsets.UTF_8).use { out ->
-                    for (command in controls) {
-                        out.write(command)
-                        out.flush()
-                    }
-                }
-            }
+            channel = session.channel
+            val binder = scope.async(start = CoroutineStart.UNDISPATCHED) { session.terminal.firstOrNull() }
             if (brief.initialPhase != CallPhase.HUMAN) setPhase(brief.initialPhase)
-            scope.launch {
-                ParcelFileDescriptor.AutoCloseOutputStream(remotePipe[1]).use { out ->
-                    for (frame in frames) out.write(frame)
+            writer = scope.launch {
+                try {
+                    outbound.writeTo(session.channel)
+                } catch (_: IOException) {
+                    // A rejected request can close the peer while audio is pending.
+                    // The reader drains any ordered terminal event before consulting Binder.
                 }
             }
             scope.launch {
-                ParcelFileDescriptor.AutoCloseInputStream(agentPipe[0]).use { input ->
+                try {
                     while (isActive) {
-                        val frame = ByteArray(640)
-                        var offset = 0
-                        while (offset < frame.size) {
-                            val count = input.read(frame, offset, frame.size - offset)
-                            if (count < 0) break
-                            offset += count
-                        }
-                        if (offset >= 2) sink.offer(AudioChunk(sink.generation, "live",
-                            pcm16k = if (offset == frame.size) frame else frame.copyOf(offset - offset % 2)))
-                        if (offset < frame.size) break
+                        val packet = try {
+                            runInterruptible { session.channel.read() }
+                        } catch (_: IOException) {
+                            ensureActive()
+                            null // A pre-session rejection may reset a socket with unread microphone data.
+                        } ?: break
+                        if (packet.type == TYPE_EVENT) {
+                            val event = packet.event()
+                            handle(event)
+                            if (event is LiveVoiceEvent.Closed || event is LiveVoiceEvent.Failed) return@launch
+                        } else playback(packet)
                     }
+                    if (!finishingInput) {
+                        val fallback = withTimeoutOrNull(1_000) { binder.await() }
+                        if (fallback != null) handle(fallback) else fail("Live voice disconnected")
+                    }
+                } finally {
+                    output.trySend(null)
                 }
             }
-            scope.launch { stream.collect(::handle) }
         } catch (e: Exception) {
             close()
             throw e
+        }
+    }
+
+    private fun playback(packet: LiveVoicePacket) {
+        val epoch = packet.epoch
+        if (epoch < activeEpoch) return
+        when (packet.type) {
+            TYPE_FLUSH -> if (epoch > activeEpoch) {
+                activeEpoch = epoch
+                sink.cut(InterruptReason.BARGE_IN)
+                sinkGen = sink.generation
+                output.trySend(DriverEvent.SpeechStarted)
+            }
+            TYPE_AUDIO_OUT, TYPE_TURN_END -> {
+                activeEpoch = epoch
+                // Muting or owner takeover can also cut the sink between provider packets.
+                sinkGen = sink.generation
+                val end = packet.type == TYPE_TURN_END
+                sink.offer(AudioChunk(sinkGen, "live-$epoch",
+                    pcm16k = if (end) byteArrayOf() else packet.payload, endOfTurn = end))
+            }
         }
     }
 
@@ -122,10 +151,6 @@ internal class LayerLiveVoiceDriver(
         when (event) {
             is LiveVoiceEvent.Ready -> transition(DriverState.READY)
             is LiveVoiceEvent.Reconnecting -> transition(DriverState.RECONNECTING, event.reason)
-            LiveVoiceEvent.SpeechStarted -> {
-                sink.cut(InterruptReason.BARGE_IN)
-                output.trySend(DriverEvent.SpeechStarted)
-            }
             is LiveVoiceEvent.TranscriptDelta -> output.trySend(DriverEvent.TranscriptDelta(TranscriptEntry(
                 event.utteranceId, event.rev, TranscriptSpeaker.valueOf(event.speaker.uppercase()),
                 event.text, TranscriptStatus.valueOf(event.status.uppercase()), event.atMs,
@@ -134,7 +159,7 @@ internal class LayerLiveVoiceDriver(
             is LiveVoiceEvent.ToolCancelled -> output.trySend(DriverEvent.DelegationsCancelled(event.requestIds))
             is LiveVoiceEvent.ResumptionToken -> Unit
             is LiveVoiceEvent.Failed -> fail(event.error.toString())
-            is LiveVoiceEvent.Closed -> output.trySend(DriverEvent.CallEndRequested(event.reason))
+            is LiveVoiceEvent.Closed -> if (!finishingInput) output.trySend(DriverEvent.CallEndRequested(event.reason))
         }
     }
 
@@ -148,20 +173,25 @@ internal class LayerLiveVoiceDriver(
             "send_dtmf", "dtmf" -> {
                 val digits = runCatching { JSONObject(event.argsJson).getString("digits") }.getOrNull()
                 if (digits == null || !digits.matches(Regex("[0-9A-Da-d*#,wW]{1,128}"))) {
-                    controls.trySend(LiveVoiceWire.encodeResolve(id, event.kind, "Invalid DTMF digits", "SILENT"))
+                    command(LiveVoiceWire.encodeResolve(id, event.kind, "Invalid DTMF digits", "SILENT"))
                     return
                 }
                 sink.offer(AudioChunk(sink.generation, id, pcm16k = DtmfGenerator.generate(digits), endOfTurn = true))
                 tool("DTMF $digits")
-                controls.trySend(LiveVoiceWire.encodeResolve(id, event.kind, "Sent DTMF $digits", "SILENT"))
+                command(LiveVoiceWire.encodeResolve(id, event.kind, "Sent DTMF $digits", "SILENT"))
             }
             "end_call" -> {
-                val gen = sink.generation
+                val targetEpoch = activeEpoch
+                val targetGen = sinkGen
                 scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    val receipt = sink.awaitDrainedOrCancelled(gen)
-                    val result = if (receipt.truncated) "Interrupted, staying on the call" else "Ending call"
-                    controls.trySend(LiveVoiceWire.encodeResolve(id, event.kind, result, "SILENT"))
-                    if (!receipt.truncated) output.trySend(DriverEvent.CallEndRequested(event.summary))
+                    val receipt = withTimeoutOrNull(8_000) { sink.awaitDrainedOrCancelled(targetGen) }
+                    if (finishingInput) return@launch
+                    if (activeEpoch > targetEpoch || receipt?.reason == InterruptReason.BARGE_IN) {
+                        command(LiveVoiceWire.encodeResolve(id, event.kind, "Caller interrupted; stay on the line", "INTERRUPT"))
+                    } else {
+                        command(LiveVoiceWire.encodeResolve(id, event.kind, "Ending call", "SILENT"))
+                        output.trySend(DriverEvent.CallEndRequested(event.summary))
+                    }
                 }
             }
             else -> {
@@ -171,34 +201,50 @@ internal class LayerLiveVoiceDriver(
         }
     }
 
-    override fun onRemoteAudio(pcm16kFrame: ByteArray) { frames.trySend(pcm16kFrame.copyOf()) }
+    @Synchronized override fun onRemoteAudio(pcm16kFrame: ByteArray) {
+        if (!finishingInput) outbound.enqueue(LiveVoicePacket(TYPE_AUDIO_IN, payload = pcm16kFrame.copyOf()))
+    }
+
+    override suspend fun finishRemoteInput(timeoutMs: Long) {
+        synchronized(this) {
+            if (!finishingInput) {
+                finishingInput = true
+                outbound.enqueue(LiveVoicePacket(TYPE_AUDIO_IN_EOF))
+            }
+        }
+        withTimeoutOrNull(timeoutMs) { drained.await() }
+    }
+
+    private fun command(json: String) {
+        outbound.enqueue(LiveVoicePacket(TYPE_CONTROL, payload = json.encodeToByteArray()))
+    }
 
     override suspend fun note(text: String, urgency: Urgency) {
-        controls.send(LiveVoiceWire.encodeNote(text, urgency.name))
+        command(LiveVoiceWire.encodeNote(text, urgency.name))
     }
 
     override suspend fun resolve(requestId: String, resultText: String, urgency: Urgency) {
-        controls.send(LiveVoiceWire.encodeResolve(requestId, "ask_helm", resultText, urgency.name))
+        command(LiveVoiceWire.encodeResolve(requestId, "ask_helm", resultText, urgency.name))
     }
 
     override suspend fun setPhase(phase: CallPhase) {
-        controls.send(LiveVoiceWire.encodePhase(phase.name))
+        command(LiveVoiceWire.encodePhase(phase.name))
     }
 
     @Synchronized override fun close() {
         if (state.value == DriverState.CLOSED) return
         transition(DriverState.CLOSED)
         output.close()
-        frames.cancel()
-        controls.trySend(LiveVoiceWire.encodeClose("Hangup"))
-        controls.close()
-        // Give the last JSONL command a bounded chance to drain even if Layer has stopped reading.
+        finishingInput = true
+        command(LiveVoiceWire.encodeClose("Hangup"))
+        outbound.close()
+        // Give the last command a bounded chance to drain even if Layer has stopped reading.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                withTimeoutOrNull(200) { controlWriter?.join() }
+                withTimeoutOrNull(200) { writer?.join() }
             } finally {
                 scope.cancel()
-                pipes.forEach { runCatching { it.close() } }
+                runCatching { channel?.close() }
             }
         }
         sink.close()

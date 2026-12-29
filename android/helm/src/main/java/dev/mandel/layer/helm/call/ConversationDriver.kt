@@ -13,6 +13,7 @@ interface ConversationDriver : AutoCloseable {
     val events: Flow<DriverEvent>
     suspend fun start(brief: CallBrief, history: List<TranscriptEntry> = emptyList())
     fun onRemoteAudio(pcm16kFrame: ByteArray)
+    suspend fun finishRemoteInput(timeoutMs: Long = 2_000L) {}
     suspend fun note(text: String, urgency: Urgency)
     suspend fun resolve(requestId: String, resultText: String, urgency: Urgency)
     suspend fun setPhase(phase: CallPhase)

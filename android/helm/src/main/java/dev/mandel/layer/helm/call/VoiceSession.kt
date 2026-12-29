@@ -99,7 +99,7 @@ internal class VoiceSession(val detail: MutableStateFlow<CallDetailState?>, val 
 
     override fun tick(seq: Long, rx: ShortArray, tx: ShortArray) {
         rx.encode(bytes)
-        driver?.onRemoteAudio(bytes)
+        if (summary.state == CallState.ACTIVE) driver?.onRemoteAudio(bytes)
         sink.pull(tx)
     }
 

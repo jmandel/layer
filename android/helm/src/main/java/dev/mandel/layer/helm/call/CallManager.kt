@@ -139,7 +139,12 @@ class CallManager internal constructor(
                 scope.launch {
                     route.state.collect { next ->
                         if (next == CallState.ENDED) {
-                            (driver as? ScriptDriver)?.finishRemoteInput(1_200L)
+                            val engine = lock.withLock {
+                                if (summary.state != CallState.ACTIVE) return@withLock null
+                                save(summary.copy(state = CallState.DRAINING))
+                                driver
+                            }
+                            engine?.finishRemoteInput(2_000L)
                             finish("Remote hangup")
                         } else lock.withLock {
                             if (next != CallState.ACTIVE && next.ordinal > summary.state.ordinal) save(summary.copy(state = next))
@@ -180,6 +185,8 @@ class CallManager internal constructor(
     }
 
     private suspend fun VoiceSession.handle(input: DriverEvent) {
+        // Once the line has ended, only the drain (or owner hangup) should close the collector.
+        if (summary.state == CallState.DRAINING && (input is DriverEvent.CallEndRequested || input is DriverEvent.Error)) return
         val event = when (input) {
             is DriverEvent.CallEndRequested -> {
                 Log.i("HelmCall", "call[${summary.id.take(8)}] endRequested: ${input.reason}")

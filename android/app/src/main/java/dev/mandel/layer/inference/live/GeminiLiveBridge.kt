@@ -18,12 +18,11 @@ internal class GeminiLiveBridge(
     apiKey: String,
     url: String = ENDPOINT,
     factory: WebSocket.Factory = voiceClient,
-    emit: (LiveVoiceEvent) -> Unit,
 ) : LiveVoiceBridge(
     factory, Request.Builder().url(url).build().let { base ->
         base.newBuilder().url(base.url.newBuilder().setQueryParameter("key", apiKey).build()).build()
     },
-    normalizedModel(config.model), config.voice.ifBlank { "Aoede" }, emit,
+    normalizedModel(config.model), config.voice.ifBlank { "Aoede" },
 ) {
     private var handle: String? = null
 
@@ -61,6 +60,8 @@ internal class GeminiLiveBridge(
         "data" to Base64.getEncoder().encodeToString(pcm),
     )))
 
+    override fun onInputEof() = send(json("realtimeInput" to json("audioStreamEnd" to true)))
+
     override fun keepAlive() = send(audio(ByteArray(1280)))
 
     override fun message(o: JSONObject) {
@@ -70,11 +71,7 @@ internal class GeminiLiveBridge(
         }
         if (o.has("setupComplete")) started(o.optJSONObject("setupComplete")?.optString("sessionId").orEmpty())
         o.optJSONObject("serverContent")?.let { content ->
-            if (content.optBoolean("interrupted")) {
-                clearOutput()
-                transcript("AGENT", "", final = true)
-                emit(LiveVoiceEvent.SpeechStarted)
-            }
+            if (content.optBoolean("interrupted")) bargeIn()
             val inText = content.optJSONObject("inputTranscription")?.optString("text").orEmpty()
             val outText = content.optJSONObject("outputTranscription")?.optString("text").orEmpty()
             var playedAudio = false
@@ -95,6 +92,7 @@ internal class GeminiLiveBridge(
             if (outText.isNotEmpty()) {
                 transcript("AGENT", outText)
             }
+            if (hasTurnAudio && (content.optBoolean("generationComplete") || content.optBoolean("turnComplete"))) turnEnd()
             if (content.optBoolean("turnComplete")) {
                 transcript("REMOTE", "", final = true)
                 transcript("AGENT", "", final = true)
