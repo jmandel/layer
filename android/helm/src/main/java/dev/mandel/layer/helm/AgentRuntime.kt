@@ -127,9 +127,19 @@ internal class AgentRuntime(
         swarm.setGroupTitle(root(rootId).id, title)
     }
 
-    fun swarmSpawn(rootId: String, spec: SwarmSpec): List<AgentMember> = synchronized(worker.lock) {
+    fun swarmSpawn(rootId: String, spec: SwarmSpec): AgentMember {
+        require(spec.tasks == null && spec.n == null) { "Use swarm.spawnMany for tasks or n" }
+        return spawnWorkers(rootId, spec).single()
+    }
+
+    fun swarmSpawnMany(rootId: String, spec: SwarmSpec): List<AgentMember> {
+        require(spec.tasks != null || spec.n != null) { "swarm.spawnMany requires tasks or n" }
+        require(!spec.idle) { "Use swarm.spawn for idle workers" }
+        return spawnWorkers(rootId, spec)
+    }
+
+    private fun spawnWorkers(rootId: String, spec: SwarmSpec): List<AgentMember> = synchronized(worker.lock) {
         val parent = root(rootId)
-        require(!spec.idle || (spec.tasks == null && spec.n == null)) { "idle cannot be combined with tasks or n" }
         require(spec.tasks == null || spec.n == null) { "Choose tasks or n" }
         AgentPolicy.validateName(spec.name)
         AgentPolicy.validateBody(spec.brief)

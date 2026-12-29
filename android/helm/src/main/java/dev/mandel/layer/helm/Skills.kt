@@ -171,7 +171,8 @@ class Skills internal constructor(
     fun builtin(name: String) = built[clean(name)]
     fun read(name: String) = detail(name)?.text
 
-    private fun allowed(name: String, only: Set<String>?) = only == null || clean(name) in only
+    private fun allowed(name: String, only: Set<String>?) =
+        if (only == null) clean(name) != "subagent-worker" else clean(name) in only
 
     internal fun guide(
         name: String, privateMemory: Boolean, info: Boolean, section: String? = null, only: Set<String>? = null,

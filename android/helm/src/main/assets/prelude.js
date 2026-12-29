@@ -75,6 +75,7 @@ const agents = !_coordinator && _role !== 'direct' ? undefined : Object.freeze({
 const swarm = !_coordinator ? undefined : Object.freeze({
   title: title => JSON.parse(_op('swarmTitle', {title})),
   spawn: spec => JSON.parse(_op('swarmSpawn', spec)),
+  spawnMany: spec => JSON.parse(_op('swarmSpawnMany', spec)),
   status: () => JSON.parse(_op('swarmStatus')),
   inspect: (name, {limit} = {}) => JSON.parse(_op('swarmInspect', {name: _agentTarget(name), limit})),
   model: (name, model) => JSON.parse(_op('swarmModel', {name: _agentTarget(name), model})),
@@ -337,6 +338,9 @@ const models = !_interactive ? undefined : {
 };
 const note = !_canWriteMemory ? undefined : text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });
+linux.write = (path, text) => JSON.parse(_op('linuxWrite', {path, text}));
+linux.read = (path, {maxBytes} = {}) => JSON.parse(_op('linuxRead', {path, maxBytes}));
+linux.edit = (path, oldText, newText) => JSON.parse(_op('linuxEdit', {path, oldText, newText}));
 if (_coordinator) {
   linux.exposePort = (port, {title, expiresIn} = {}) => {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Expected a port from 1 to 65535');

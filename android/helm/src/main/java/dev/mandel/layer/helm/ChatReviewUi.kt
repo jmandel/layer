@@ -48,6 +48,7 @@ internal fun ChatMenu(
 ) {
     var menu by remember(head.id) { mutableStateOf(false) }
     var dialog by remember(head.id) { mutableStateOf<ChatDialog?>(null) }
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val pinned = head.pinnedAt != null
     val archived = head.archivedAt != null
@@ -65,6 +66,11 @@ internal fun ChatMenu(
             DropdownMenuItem({ Text(if (pinned) "Unpin" else "Pin") }, {
                 menu = false
                 scope.launch(Dispatchers.IO) { agent.setPinned(head.id, !pinned) }
+            })
+            DropdownMenuItem({ Text("Stop agents & servers") }, {
+                menu = false
+                scope.launch(Dispatchers.IO) { agent.shutDownThread(head.id) }
+                android.widget.Toast.makeText(context, "Stopped agents and servers", android.widget.Toast.LENGTH_SHORT).show()
             })
             DropdownMenuItem({ Text(if (archived) "Unarchive" else "Archive") }, {
                 menu = false

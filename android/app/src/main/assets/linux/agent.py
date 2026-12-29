@@ -9,7 +9,10 @@ it comes, then \\x1e and its exit code. Other answers are a line of JSON.
 /machine      what agents work in: the base, and whatever they changed (up).
               Starting over is throwing "up" away, except for the chats' files.
 """
-import hashlib, json, os, select, shlex, shutil, signal, socket, subprocess, sys, threading, time
+import hashlib, itertools, json, os, re, select, shlex, shutil, signal, socket, stat, subprocess, sys
+import tempfile, threading, time, uuid
+from contextlib import suppress
+from pathlib import Path
 
 PORT = 7001
 HERE, FILES = "/opt/layer", ("agent.py", "provision.sh", "web.js")
@@ -42,7 +45,73 @@ upgrade_lock = threading.Lock()
 checked_pid = None
 lock = threading.RLock()
 inside_pid = None  # (Popen of the namespaces, pid of the process holding them)
-runs = {}  # run id -> its Popens
+runs_lock = threading.Lock()
+runs = {}  # run id -> {Popen: cgroup}
+sequence = itertools.count()
+WORK = Path("/sys/fs/cgroup/layer-work.slice")
+pending = {}  # still-populated group -> run id after the foreground command exited
+
+
+def boot_id():
+    with suppress(OSError):
+        if value := Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+            return value
+    return str(uuid.uuid4())
+
+
+BOOT_ID = boot_id()
+
+
+def cgroup_name(value):
+    return re.sub(r"[^a-zA-Z0-9_.-]", "_", str(value))[:120]
+
+
+def workspace_group(folder):
+    return WORK / ("chat-" + cgroup_name(folder.strip("/")))
+
+
+def run_group(folder, rid):
+    """Memory control is optional. Even without it we can still kill a whole run."""
+    def setting(path, value):
+        with suppress(OSError):
+            path.write_text(value)
+
+    root = WORK.parent
+    chat = workspace_group(folder)
+    group = chat / f"run-{cgroup_name(rid)}-{next(sequence)}"
+    try:
+        if not (root / "cgroup.controllers").exists():
+            return None
+        for parent, child in ((root, WORK), (WORK, chat), (chat, group)):
+            setting(parent / "cgroup.subtree_control", "+memory")
+            child.mkdir(exist_ok=child != group)
+        setting(WORK / "memory.high", "2147483648")
+        setting(WORK / "memory.max", "2576980377")
+        setting(group / "memory.oom.group", "1")
+        return group
+    except OSError:
+        return None
+
+
+def retire(group, rid):
+    if group is None:
+        return
+    try:
+        group.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pending[group] = rid
+        return
+    pending.pop(group, None)
+
+
+def workload(args, group=None):
+    # Run before nsenter forks, without a preexec_fn in the threaded agent.
+    script = "echo 0 > /proc/self/oom_score_adj || exit 1\n"
+    if group:
+        script += f"echo 0 2>/dev/null > {shlex.quote(str(group))}/cgroup.procs || :\n"
+    return ["/bin/sh", "-c", script + 'exec "$@"', "workload", *args]
 
 
 def ensure():
@@ -65,6 +134,8 @@ mount -t tmpfs -o mode=1777 tmpfs tmp
 cp -L /etc/resolv.conf etc/resolv.conf 2>/dev/null || true
 echo 'DPkg::Lock::Timeout "300";' > etc/apt/apt.conf.d/90wait  # agents share it
 hostname linux
+# Explicit SIG_IGN survives exec and makes the kernel reap PID 1's adopted children.
+trap '' CHLD
 echo ready
 exec chroot . /bin/sleep infinity"""
         p = subprocess.Popen(
@@ -110,7 +181,7 @@ apt-get -qq -y install --no-upgrade --no-install-recommends {TOOLS}
 {VERIFY}
 """
         try:
-            with subprocess.Popen(enter(pid) + ["-ec", script], env=ENV, start_new_session=True,
+            with subprocess.Popen(workload(enter(pid) + ["-ec", script]), env=ENV, start_new_session=True,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as p:
                 try:
                     p.wait(timeout=90)
@@ -123,23 +194,30 @@ apt-get -qq -y install --no-upgrade --no-install-recommends {TOOLS}
 def run(conn, req):
     with lock:
         pid = ensure()
-        if subprocess.run(enter(pid) + ["-c", ":"], capture_output=True, stdin=subprocess.DEVNULL, env=ENV).returncode != 0:
+        if subprocess.run(workload(enter(pid) + ["-c", ":"]), capture_output=True, stdin=subprocess.DEVNULL, env=ENV).returncode != 0:
             op_reset()
             pid = ensure()
             conn.sendall(b"(Linux was too broken to run anything, so it has been started over. Files in /work are still there; installed software isn't.)\n")
     upgrade(pid)
-    folder = shlex.quote("/work/" + req["folder"].strip("/"))
-    p = subprocess.Popen(
-        enter(pid) + ["-c", f"mkdir -p {folder}; cd {folder}\n" + req["command"]],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, env=ENV)
-    rid = req.get("run") or str(id(p))
-    runs.setdefault(rid, set()).add(p)
+    folder = req["folder"].strip("/")
+    path = shlex.quote("/work/" + folder)
+    args = enter(pid) + ["-c", f"mkdir -p {path}; cd {path}\n" + req["command"]]
+    rid = req.get("run") or str(uuid.uuid4())
+    with runs_lock:
+        group = run_group(folder, rid)
+        try:
+            p = subprocess.Popen(workload(args, group), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, start_new_session=True, env=ENV)
+        except (OSError, ValueError):
+            retire(group, rid)
+            raise
+        runs.setdefault(rid, {})[p] = group
     late = threading.Event()
     whole = False
 
     def stop():
         late.set()
-        kill(p)
+        kill(p, group)
     timer = threading.Timer(req.get("seconds", 60), stop)
     timer.start()
     # A background process may hold the output open; the command itself ending is what counts.
@@ -165,11 +243,24 @@ def run(conn, req):
     finally:
         timer.cancel()
         if not whole:
-            kill(p)  # nobody's listening. After a normal end, what it left in the background goes on.
-        runs.get(rid, set()).discard(p)
+            kill(p, group)  # After a normal end, what it left in the background goes on.
+            p.wait()
+        p.stdout.close()
+        with runs_lock:
+            del runs[rid][p]
+            if not runs[rid]:
+                del runs[rid]
+            retire(group, rid)
 
 
-def kill(p):
+def kill_group(group):
+    with suppress(OSError):
+        (group / "cgroup.kill").write_text("1")
+
+
+def kill(p, group=None):
+    if group:
+        kill_group(group)
     try:
         os.killpg(p.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -179,7 +270,8 @@ def kill(p):
 def inside(path):
     """A path in the machine, as seen from out here, with its links followed as they lead in there."""
     root = f"/proc/{ensure()}/root"
-    return root + subprocess.run(["chroot", root, "realpath", "-m", path], capture_output=True, text=True, check=True).stdout.strip()
+    args = workload(["chroot", root, "realpath", "-m", path])
+    return root + subprocess.run(args, capture_output=True, text=True, check=True).stdout.strip()
 
 
 def recvall(conn, n, out):
@@ -217,16 +309,45 @@ def handle(conn):
 
 
 def op_stop(conn, req):
-    for p in list(runs.get(req["run"], ())):
-        kill(p)
+    target = req["run"]
+    if target.startswith("workspace:"):
+        chat = workspace_group(target[len("workspace:"):])
+        with runs_lock:
+            kill_group(chat)
+            for entries in runs.values():
+                for p, group in entries.items():
+                    if group and group.parent == chat:
+                        kill(p, group)
+            for group in list(pending):
+                if group.parent == chat:
+                    kill_group(group)
+        return
+    with runs_lock:
+        for p, group in runs.get(target, {}).items():
+            kill(p, group)
+        for group, rid in pending.items():
+            if rid == target:
+                kill_group(group)
 
 
 def op_put(conn, req):
     path = inside(req["path"])
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".part", "wb") as f:
-        recvall(conn, req["size"], f)
-    os.rename(path + ".part", path)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            recvall(conn, req["size"], f)
+            f.flush()
+            mode = 0o644
+            with suppress(FileNotFoundError):
+                mode = stat.S_IMODE(os.stat(path).st_mode)
+            os.fchmod(fd, mode)
+        os.replace(temp, path)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(temp)
+        raise
 
 
 def op_get(conn, req):
@@ -296,27 +417,48 @@ def op_reset(conn=None, req=None):
 
 
 def jobs():
-    """Processes going on in the machine, beside the one that holds it open."""
-    if not inside_pid or inside_pid[0].poll() is not None:
-        return 0
-    space, n = os.readlink(f"/proc/{inside_pid[1]}/ns/pid"), 0
+    """Count live and zombie processes, excluding the namespace init."""
+    # The slice aggregates all descendants, including nested PID namespaces.
+    populated = 0
+    with suppress(OSError):
+        populated = int("populated 1" in (WORK / "cgroup.events").read_text().splitlines())
+    machine = inside_pid
+    if not machine or machine[0].poll() is not None:
+        return populated, 0
+    live = zombies = 0
+    try:
+        space = os.readlink(f"/proc/{machine[1]}/ns/pid")
+    except OSError:
+        return populated, 0
     for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) == machine[1]:
+            continue
         try:
-            n += d.isdigit() and int(d) != inside_pid[1] and os.readlink(f"/proc/{d}/ns/pid") == space
+            if os.readlink(f"/proc/{d}/ns/pid") != space:
+                continue
+            # comm can contain spaces and closing parentheses.
+            state = Path(f"/proc/{d}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
+            zombies += state == b"Z"
+            live += state not in (b"Z", b"X")
         except OSError:
             pass
-    return n
+    return max(live, populated), zombies
 
 
 def op_status(conn, req):
     s = os.statvfs("/")
-    return {"running": sum(len(x) for x in runs.values()), "jobs": jobs(),
+    with runs_lock:
+        for group, rid in pending.copy().items():
+            retire(group, rid)
+        running = sum(map(len, runs.values()))
+    live, zombies = jobs()
+    return {"running": running, "jobs": live, "zombies": zombies, "bootId": BOOT_ID,
             "ready": os.path.exists(BASE + "/.ready"), "used": (s.f_blocks - s.f_bfree) * s.f_frsize, "size": s.f_blocks * s.f_frsize}
 
 
 def op_debug(conn, req):
     """For working on the agent itself: a command outside the machine."""
-    r = subprocess.run(["bash", "-c", req["command"]], capture_output=True, text=True, timeout=30)
+    r = subprocess.run(workload(["bash", "-c", req["command"]]), capture_output=True, text=True, timeout=30)
     raise RuntimeError(r.stdout + r.stderr)
 
 
@@ -356,11 +498,33 @@ def op_off(conn, req):
 ops = {k[3:]: v for k, v in list(globals().items()) if k.startswith("op_")}
 
 
-VERSION = version()  # of the code that's running, whatever the files say by now
+def ensure_oom_policy():
+    drop = Path("/etc/systemd/system/layer-agent.service.d/10-oom.conf")
+    policy = "[Service]\nOOMPolicy=continue\n"
+    try:
+        if drop.exists() and drop.read_text() == policy:
+            return
+        drop.parent.mkdir(exist_ok=True)
+        drop.write_text(policy)
+        subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("OOM policy:", e, file=sys.stderr)
+
+
+def grow_disk():
+    with suppress(OSError, ValueError):
+        size = int(Path("/sys/block/vda/size").read_text()) * 512
+        fs = os.statvfs("/")
+        # statvfs excludes ext4 metadata, even on a fully grown disk.
+        if fs.f_blocks * fs.f_frsize < size * 0.9:
+            subprocess.run(["resize2fs", "/dev/vda"], capture_output=True)
 
 
 def main():
-    subprocess.run(["resize2fs", "/dev/vda"], capture_output=True)  # the image is small; its disk isn't
+    global VERSION
+    VERSION = version()
+    ensure_oom_policy()
+    grow_disk()
     s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
     s.bind((socket.VMADDR_CID_ANY, PORT))
     s.listen(64)

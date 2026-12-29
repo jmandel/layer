@@ -293,7 +293,7 @@ class SwarmBoardTest : World {
 
     @Test fun idleBriefSurvivesAssignmentCleanupAndRecoveryUntilFirstAssignment() = runBlocking {
         swarm.beginAssignment(root, "setup")
-        val role = agents.swarmSpawn(root, SwarmSpec("reader", "Check totals", idle = true)).single()
+        val role = agents.swarmSpawn(root, SwarmSpec("reader", "Check totals", idle = true))
         assertEquals("idle", agents.describe(role).getString("state"))
         assertTrue(swarm.readBoard(root).isEmpty())
         assertTrue(swarm.pendingDeliveries(role.chatId).isEmpty())
@@ -321,7 +321,7 @@ class SwarmBoardTest : World {
     @Test fun fifthWorkerReportsQueuedUntilAdmitted() = runBlocking {
         val release = CompletableDeferred<Unit>()
         onAsk = { id -> if (id != root) release.await() }
-        val team = agents.swarmSpawn(root, SwarmSpec("team", "review", n = 5))
+        val team = agents.swarmSpawnMany(root, SwarmSpec("team", "review", n = 5))
         assertEquals("queued", agents.inspect(root, "team-5").getString("state"))
         val members = agents.swarmStatus(root).getJSONArray("members")
         val states = List(members.length()) { members.getJSONObject(it).getString("state") }
@@ -357,7 +357,7 @@ class SwarmBoardTest : World {
                         seen += worker.execution(root)
                         when (++turns) {
                             1 -> {
-                                if (index == 1) agents.swarmSpawn(root, SwarmSpec("team", "review", n = 3))
+                                if (index == 1) agents.swarmSpawnMany(root, SwarmSpec("team", "review", n = 3))
                                 else agents.postBoard(root, "review again", listOf("team-1", "team-2", "team-3"))
                             }
                             2 -> {
@@ -446,7 +446,7 @@ class SwarmBoardTest : World {
                 agents.postBoard(id, "second finding")
             } else when (++turns) {
                 1 -> {
-                    val reader = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single()
+                    val reader = agents.swarmSpawn(root, SwarmSpec("reader", "review"))
                     worker.join(reader.chatId)
                     agents.readBoard(root, seqs = listOf(3))
                 }
@@ -466,7 +466,7 @@ class SwarmBoardTest : World {
         onAsk = { id ->
             if (id != root) agents.waitBoard(id, group.value.lastSeq)
             else if (++turns == 1) {
-                val child = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single()
+                val child = agents.swarmSpawn(root, SwarmSpec("reader", "review"))
                 worker.join(child.chatId)
             }
         }
@@ -490,7 +490,7 @@ class SwarmBoardTest : World {
                 release.await()
                 error("worker unavailable")
             } else if (++turns == 1) {
-                agents.swarmSpawn(fresh, SwarmSpec("team", "review", n = 6))
+                agents.swarmSpawnMany(fresh, SwarmSpec("team", "review", n = 6))
                 release.complete(Unit)
             } else if (store.chat(fresh)!!.path.count { "worker unavailable" in it.text } == 6) {
                 if (run.effects.disposition == null)
@@ -528,7 +528,7 @@ class SwarmBoardTest : World {
             if (id != root) awaitCancellation()
             if (++turns == 1) {
                 agents.spawnDirect(root, DirectSpec("astra", "review"))
-                agents.swarmSpawn(root, SwarmSpec("neon", "review", n = 4))
+                agents.swarmSpawnMany(root, SwarmSpec("neon", "review", n = 4))
                 assertEquals(1, swarm.queuedDeliveries().size)
                 val message = js.run("""
                     try { trigger.resolve({outcome:"early"}) } catch (e) { print(e.message) }
@@ -557,7 +557,7 @@ class SwarmBoardTest : World {
         onAsk = { id ->
             if (id != root) awaitCancellation()
             if (run.effects.disposition == null) {
-                agents.swarmSpawn(root, SwarmSpec("team", "review", n = 5))
+                agents.swarmSpawnMany(root, SwarmSpec("team", "review", n = 5))
                 worker.disposed(root, Disposition(TriggerAction.NeedsOwner, """{"question":"Proceed?"}"""))
             }
         }
@@ -572,7 +572,7 @@ class SwarmBoardTest : World {
         val entered = CompletableDeferred<Unit>()
         val late = CompletableDeferred<Boolean>()
         onAsk = { id ->
-            if (id == root) agents.swarmSpawn(root, SwarmSpec("team", "review", n = 6))
+            if (id == root) agents.swarmSpawnMany(root, SwarmSpec("team", "review", n = 6))
             else try { entered.complete(Unit); awaitCancellation() } finally {
                 late.complete(runCatching { agents.postBoard(id, "late", listOf("parent")) }.isFailure)
             }
@@ -648,8 +648,8 @@ class SwarmBoardTest : World {
     }
 
     @Test fun jsOnlyRoutesExplicitRecipients() = runBlocking {
-        val gemma = agents.swarmSpawn(root, SwarmSpec("gemma", "ready", idle = true)).single().chatId
-        val astra = agents.swarmSpawn(root, SwarmSpec("astra", "ready", idle = true)).single().chatId
+        val gemma = agents.swarmSpawn(root, SwarmSpec("gemma", "ready", idle = true)).chatId
+        val astra = agents.swarmSpawn(root, SwarmSpec("astra", "ready", idle = true)).chatId
         val gate = CompletableDeferred<Unit>()
         onAsk = { gate.await() }
         val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
@@ -823,7 +823,7 @@ class SwarmBoardTest : World {
     @Test fun finishPreservesWaitAndOwnerRevivesWithoutDuplicateReply() = runBlocking {
         val parked = CompletableDeferred<JSONObject>()
         onAsk = { id -> parked.complete(agents.waitBoard(id, group.value.lastSeq)) }
-        val id = agents.swarmSpawn(root, SwarmSpec("reader", "read", tools = ChildTools(web = false))).single().chatId
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "read", tools = ChildTools(web = false))).chatId
         worker.join(id)
         assertTrue(withTimeout(5000) { parked.await() }.getBoolean("parked"))
         assertEquals(MemberState.Waiting, member(id).state)
@@ -851,7 +851,7 @@ class SwarmBoardTest : World {
     @Test fun stopAllReleasesAllNamesAndSlotsButKeepsPrivacyLimits() {
         val limits = Restrictions(setOf(Tools.Group.WEB), true)
         swarm.restrict(root, limits)
-        fun fill() = (1..8).map { agents.swarmSpawn(root, SwarmSpec("role-$it", "read", idle = true)).single() }
+        fun fill() = (1..8).map { agents.swarmSpawn(root, SwarmSpec("role-$it", "read", idle = true)) }
         val first = fill()
         assertEquals(8, agents.capacity(root).getInt("idle"))
         assertEquals(0, agents.capacity(root).getInt("available"))
@@ -870,10 +870,10 @@ class SwarmBoardTest : World {
 
     @Test fun staleIncarnationCannotUseBoardOrMutateReplacement() {
         val spec = SwarmSpec("rose", "review", idle = true)
-        val old = agents.swarmSpawn(root, spec).single()
+        val old = agents.swarmSpawn(root, spec)
         agents.swarmKill(root, old.chatId)
         assertEquals(old.chatId, agents.inspect(root, "rose").getString("chatId"))
-        val current = agents.swarmSpawn(root, spec).single()
+        val current = agents.swarmSpawn(root, spec)
         assertNotEquals(old.chatId, current.chatId)
         assertEquals(old.generation, current.generation)
         assertEquals(current.chatId, agents.inspect(root, "rose").getString("chatId"))
@@ -893,10 +893,10 @@ class SwarmBoardTest : World {
         val gate = CompletableDeferred<Unit>()
         onAsk = { gate.await() }
         agents.swarmTitle(root, "Review")
-        assertTrue(runCatching { agents.swarmSpawn(root, SwarmSpec("x", "go", tasks = listOf("a"), n = 1)) }.isFailure)
-        val pair = agents.swarmSpawn(root, SwarmSpec("read", "check", fork = true,
+        assertTrue(runCatching { agents.swarmSpawnMany(root, SwarmSpec("x", "go", tasks = listOf("a"), n = 1)) }.isFailure)
+        val pair = agents.swarmSpawnMany(root, SwarmSpec("read", "check", fork = true,
             tools = ChildTools(web = false, linux = true), tasks = listOf("one", "two")))
-        val trio = agents.swarmSpawn(root, SwarmSpec("write", "draft", n = 3))
+        val trio = agents.swarmSpawnMany(root, SwarmSpec("write", "draft", n = 3))
         assertEquals(listOf("read-1", "read-2"), pair.map { it.name })
         assertEquals("start", store.chat(pair.first().chatId)!!.path.first().text)
         assertEquals("@read-2 check\ntwo", swarm.readBoard(root)[1].body)
@@ -938,6 +938,19 @@ class SwarmBoardTest : World {
         it.kind == Entry.Kind.MESSAGE && it.text.startsWith("Swarm idle.")
     }
 
+    @Test fun parentReportCoversPeerHandoffsButLeavesBoardOnlyFindings() {
+        register("fox")
+        register("owl")
+        repeat(29) { swarm.postBoard(root, "fox", "move $it", listOf("owl")) }
+        assertTrue("Unreported worker posts: 29" in swarm.idleNotice(root)!!.text)
+        swarm.postBoard(root, "owl", "Game finished", listOf("parent"))
+        assertNull(swarm.idleNotice(root))
+        val finding = swarm.postBoard(root, "fox", "unrelated finding")
+        swarm.postBoard(root, "fox", "handoff", listOf("owl"))
+        swarm.postBoard(root, "owl", "done", listOf("all"))
+        assertTrue("seqs:[${finding.seq}]" in swarm.idleNotice(root)!!.text)
+    }
+
     @Test fun lastWorkerWaitCoalescesBothFindingsAndRecoveryDoesNotRepeat() = runBlocking {
         val first = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -958,7 +971,7 @@ class SwarmBoardTest : World {
                 }
             }
         }
-        val pair = agents.swarmSpawn(root, SwarmSpec("team", "review", n = 2))
+        val pair = agents.swarmSpawnMany(root, SwarmSpec("team", "review", n = 2))
         worker.join(pair.first().chatId)
         assertEquals(0, turns.get())
         assertTrue(notices().isEmpty())
@@ -976,7 +989,7 @@ class SwarmBoardTest : World {
     @Test fun busyCoordinatorReadInvalidatesPendingWakeWithoutEmptyTurn() = runBlocking {
         val release = CompletableDeferred<Unit>()
         worker.start(root) { release.await() }
-        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single().chatId
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).chatId
         worker.join(id)
         assertNotNull(swarm.idleNotice(root))
         agents.readBoard(root)
@@ -998,7 +1011,7 @@ class SwarmBoardTest : World {
         }
         worker.start(root)
         withTimeout(5000) { entered.await() }
-        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single().chatId
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).chatId
         worker.join(id)
         release.complete(Unit)
         worker.join(root)
@@ -1010,7 +1023,7 @@ class SwarmBoardTest : World {
     @Test fun restartDefersPendingSummaryUntilNextIdleTransition() = runBlocking {
         val release = CompletableDeferred<Unit>()
         worker.start(root) { release.await() }
-        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single().chatId
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).chatId
         worker.join(id)
         val finish = CompletableDeferred<Unit>()
         onAsk = { if (it != root) finish.await() }
@@ -1040,7 +1053,7 @@ class SwarmBoardTest : World {
                 agents.postBoard(id, "later")
             }
         }
-        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).single().chatId
+        val id = agents.swarmSpawn(root, SwarmSpec("reader", "review")).chatId
         worker.join(id)
         agents.readBoard(root, seqs = listOf(3, 4))
         release.complete(Unit)
@@ -1055,12 +1068,12 @@ class SwarmBoardTest : World {
 
     @Test fun failedSwarmWorkerPostsActionableErrorAndWakesCoordinator() = runBlocking {
         val woke = CompletableDeferred<Unit>()
-        val sibling = agents.swarmSpawn(root, SwarmSpec("gemma", "stand by", idle = true)).single().chatId
+        val sibling = agents.swarmSpawn(root, SwarmSpec("gemma", "stand by", idle = true)).chatId
         onAsk = { id ->
             if (id == root) woke.complete(Unit)
             else if (id != sibling) error("Provider returned HTTP 503 @all")
         }
-        val id = agents.swarmSpawn(root, SwarmSpec("astra", "draft couplets")).single().chatId
+        val id = agents.swarmSpawn(root, SwarmSpec("astra", "draft couplets")).chatId
         worker.join(id)
         withTimeout(5000) { woke.await() }
         worker.join(root)
@@ -1082,16 +1095,22 @@ class SwarmBoardTest : World {
         val ops = mutableListOf<Pair<String, JSONObject>>()
         val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
             ops += op to args
-            JSONObject().put("op", op).toString()
+            when (op) {
+                "swarmSpawn" -> agents.describe(agents.swarmSpawn(root, args.swarmSpec(null))).toString()
+                "swarmSpawnMany" -> org.json.JSONArray(agents.swarmSpawnMany(root, args.swarmSpec(null, many = true))
+                    .map(agents::describe)).toString()
+                else -> JSONObject().put("op", op).toString()
+            }
         }
         try {
-            val output = js.run("""print(swarm.title("test").op, swarm.spawn({name:"a",brief:"go",n:2,tools:{linux:true}}).op,
+            val output = js.run("""print(swarm.title("test").op, swarm.spawn({name:"solo",brief:"go",idle:true}).name,
+                swarm.spawnMany({name:"a",brief:"go",n:1,tools:{linux:true}}).map(m => m.name).join(),
                 swarm.status().op, swarm.inspect("a-1").op, swarm.model("a","auto").op,
                 board.post("hi").op, board.read({seqs:[3]}).op,
                 swarm.kill("a-1").op, swarm.stopAll().op)""", 20000) {}
-            assertEquals("swarmTitle swarmSpawn swarmStatus swarmInspect swarmModel boardPost boardRead swarmKill swarmStopAll", output)
-            assertTrue(ops[1].second.swarmSpec(null).tools.linux)
-            assertEquals(3, ops[6].second.getJSONArray("seqs").getInt(0))
+            assertEquals("swarmTitle solo a-1 swarmStatus swarmInspect swarmModel boardPost boardRead swarmKill swarmStopAll", output)
+            assertTrue(ops[2].second.swarmSpec(null, many = true).tools.linux)
+            assertEquals(3, ops[7].second.getJSONArray("seqs").getInt(0))
             assertEquals("undefined", js.run("print(typeof board.wait)", 3000) {})
             val errors = js.run("""
                 try { board.post("finding", {to:"@gemma"}) } catch (e) { print(e.message) }
@@ -1111,7 +1130,7 @@ class SwarmBoardTest : World {
                 print(board.read().op, board.read({since:0,limit:1}).op)
             """, 5000) {}
             assertEquals("board.post: pass \"gemma\" without @\nboardRead boardRead", errors)
-            assertEquals(11, ops.size)
+            assertEquals(12, ops.size)
         } finally { js.close() }
     }
 }

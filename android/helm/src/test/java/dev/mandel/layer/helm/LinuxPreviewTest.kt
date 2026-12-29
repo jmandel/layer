@@ -6,6 +6,8 @@ import org.junit.Test
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -15,8 +17,7 @@ class LinuxPreviewTest {
     private val server = ServerSocket(0, 8, host).apply { soTimeout = 3000 }
     private val clock = AtomicLong(1000)
     private val manager = LinuxPortManager.forSockets(clock::get) { Socket(host, it) }
-    private val port = manager.expose("chat", server.localPort)
-    private val ExposedPort.token get() = url.substringAfterLast('/')
+    private val port = manager.expose("chat", server.localPort, guestBootId = "boot")
     private val ExposedPort.cookie get() = "__helm_p_$id=$token"
 
     @After fun shutdown() {
@@ -42,8 +43,75 @@ class LinuxPreviewTest {
 
     private fun upstream() = server.accept().apply { soTimeout = 3000 }
 
+    @Test fun persistsAcrossRestartAndKeepsCookieWhileUnavailable() {
+        val dir = Files.createTempDirectory("previews").toFile()
+        val file = dir.resolve("ports.json")
+        fun reopen() = LinuxPortManager.forSockets(clock::get, file) { null }
+        val first = reopen()
+        try {
+            val original = first.expose("root", 8080, "App", guestBootId = "boot")
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(file.toPath())))
+            val snapshot = file.readBytes()
+            first.closeAll()
+            file.writeBytes(snapshot)
+            val next = reopen()
+            try {
+                assertTrue(next.active.value.isEmpty())
+                next.restore("boot")
+                val restored = next.active.value.single()
+                assertEquals(original, restored)
+                assertEquals(original.url, restored.url)
+                restored.request(headers = "Cookie: ${original.cookie}\r\n").use {
+                    assertTrue(it.head().startsWith("HTTP/1.1 502"))
+                }
+                assertTrue(file.exists())
+                assertEquals(restored, next.active.value.single().copy(activeConnections = 0))
+                next.closeForChat("root")
+                assertFalse(file.exists())
+                assertThrows(java.io.IOException::class.java) { restored.request().close() }
+            } finally { next.closeAll() }
+        } finally {
+            first.closeAll()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun busyPortFallsBackAndStoppedChangedOrExpiredGuestsLoseLinks() {
+        val dir = Files.createTempDirectory("previews").toFile()
+        val file = dir.resolve("ports.json")
+        fun reopen() = LinuxPortManager.forSockets(clock::get, file) { null }
+        val first = reopen()
+        try {
+            val original = first.expose("root", 8080, guestBootId = "boot")
+            val snapshot = file.readBytes()
+            val next = reopen()
+            try {
+                next.restore("boot")
+                val moved = next.active.value.single()
+                assertNotEquals(original.localPort, moved.localPort)
+                assertEquals(original.cookie, moved.cookie)
+                assertEquals(moved.localPort, org.json.JSONArray(file.readText()).getJSONObject(0).getInt("localPort"))
+                next.restore("another-boot")
+                assertFalse(next.hasRegistrations())
+                assertFalse(file.exists())
+            } finally { next.closeAll() }
+            first.closeAll()
+            for (boot in listOf(null, "different", "boot")) {
+                file.writeBytes(snapshot)
+                if (boot == "boot") clock.set(original.expiresAt)
+                val restored = reopen()
+                restored.restore(boot)
+                assertFalse(restored.hasRegistrations())
+                assertFalse(file.exists())
+            }
+        } finally {
+            first.closeAll()
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun rejectsMissingWrongOrOtherPreviewCredentials() {
-        val other = manager.expose("other", server.localPort)
+        val other = manager.expose("other", server.localPort, guestBootId = "boot")
         assertNotEquals(port.id, other.id)
         assertNotEquals(port.token, other.token)
         for (client in listOf(port.request(), port.request("/_helm_auth/no"),
@@ -69,7 +137,7 @@ class LinuxPreviewTest {
     }
 
     @Test fun forwardsMethodsAndBodiesWithoutLoopbackSecrets() {
-        val other = manager.expose("other", server.localPort)
+        val other = manager.expose("other", server.localPort, guestBootId = "boot")
         for (method in listOf("GET", "POST", "PUT", "PATCH", "DELETE")) {
             val body = if (method == "GET") "" else """{"text":"hello"}"""
             val headers = "Cookie: ${port.cookie}; theme=blue; ${other.cookie}\r\n" +
@@ -159,7 +227,7 @@ class LinuxPreviewTest {
             guest
         }
         try {
-            val preview = delayed.expose("chat", server.localPort)
+            val preview = delayed.expose("chat", server.localPort, guestBootId = "boot")
             preview.request(headers = "Cookie: ${preview.cookie}\r\n").use { client ->
                 assertTrue(entered.await(3, TimeUnit.SECONDS))
                 upstream().use { guest ->
@@ -190,20 +258,20 @@ class LinuxPreviewTest {
     }
 
     @Test fun renewsCapsAndExpires() {
-        val renewed = manager.expose("chat", server.localPort, "app", 1)
+        val renewed = manager.expose("chat", server.localPort, "app", 1, guestBootId = "boot")
         assertEquals(port.url, renewed.url)
         assertEquals("app", renewed.title)
         assertEquals(61_000L, renewed.expiresAt)
         for (invalid in listOf(0, 65536)) assertThrows(IllegalArgumentException::class.java) {
-            manager.expose("chat", invalid)
+            manager.expose("chat", invalid, guestBootId = "boot")
         }
-        repeat(7) { assertEquals(14_401_000L, manager.expose("other$it", server.localPort, "", 15000).expiresAt) }
-        assertThrows(IllegalStateException::class.java) { manager.expose("overflow", 80) }
+        repeat(7) { assertEquals(14_401_000L, manager.expose("other$it", server.localPort, "", 15000, guestBootId = "boot").expiresAt) }
+        assertThrows(IllegalStateException::class.java) { manager.expose("overflow", 80, guestBootId = "boot") }
         clock.set(renewed.expiresAt)
         val deadline = System.nanoTime() + 3_000_000_000
         while (manager.active.value.size == 8 && System.nanoTime() < deadline) Thread.sleep(10)
         assertEquals(7, manager.active.value.size)
-        assertNotEquals(port.url, manager.expose("chat", server.localPort).url)
+        assertNotEquals(port.url, manager.expose("chat", server.localPort, guestBootId = "boot").url)
         manager.closeAll()
         assertTrue(manager.active.value.isEmpty())
     }

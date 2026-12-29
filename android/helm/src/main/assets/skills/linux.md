@@ -1,10 +1,18 @@
 Using this chat's Debian: Python, documents, media, code, and pages that need a real browser.
 
+## Project files
+
+Use workspace-relative paths. Absolute paths and paths that escape the project are rejected.
+
+- linux.write(path, text) atomically replaces a UTF-8 file up to 2 MiB and returns {path, bytes}.
+- linux.read(path, {maxBytes}) returns UTF-8 text. The default limit is 256 KiB, adjustable up to 512 KiB. Larger files raise an error.
+- linux.edit(path, oldText, newText) requires exactly one match of nonempty oldText. It atomically replaces the file and returns {path, bytes}. Input and output are each limited to 2 MiB.
+
 ## Commands
 
 linux(command, seconds) returns combined output as text. The default is 60 seconds. Children have no preview or phone transfer tools. Check your folder before assuming any attachments are present.
 
-One Debian machine, shared by all your chats. Each command starts in this chat's own folder, which lasts as long as the chat. What you install stays for every chat, so check what's there first, and don't remove or break what others may use: for unusual Python packages, make a venv in your folder. It can't see the phone.
+One Debian machine, shared by all your chats. The coordinator and all Linux-enabled children start in the same project folder. It lasts until the root chat is deleted. Assign separate files to concurrent writers. What you install stays for every chat, so check what's there first, and don't remove or break what others may use: for unusual Python packages, make a venv in your folder. It can't see the phone.
 
 - A nonzero exit throws with the exit code and combined stdout and stderr. Check the error before continuing. Use || true only when failure is expected, such as grep finding no match.
 - python and python3 run Python 3. Preinstalled modules include bs4, lxml, PIL, docx, reportlab, pandas, numpy, matplotlib, openpyxl, pypdf and requests. pip, venv and Python headers are installed. On an older offline machine, check imports first. Tool upgrades retry next boot.
@@ -22,7 +30,7 @@ Start an HTTP server bound to 127.0.0.1 inside Linux, redirect background output
 
 The capability-gated loopback bridge supports full HTTP/1.1 including POST, SSE and WebSockets in Chrome or another browser. The result includes id, url, port, title, expiresAt (epoch milliseconds) and state. Keep the URL secret. Direct the owner to Live or Files & workspace → Open. Only preview trusted apps. Browsers share loopback cookies across ports.
 
-linux.ports() lists this chat’s previews and activeConnections. Exposing the same port renews it. Automatic expiry defaults to one hour (expiresIn accepts 60–14400 seconds). Owner Stop or linux.closePort(id) immediately cuts streams and revokes the link. Stop the Linux process separately when finished.
+linux.ports() lists this chat’s previews and activeConnections. Exposing the same port renews it. Automatic expiry defaults to one hour (expiresIn accepts 60–14400 seconds). Owner Stop or linux.closePort(id) immediately cuts streams and revokes the link. Links survive Helm and Layer restarts during the same guest boot. If the local port was busy, reopen the updated link. Stop the Linux process separately when finished.
 
 ## Preview and phone transfer (coordinator only)
 

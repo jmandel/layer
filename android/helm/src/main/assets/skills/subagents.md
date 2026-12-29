@@ -2,22 +2,6 @@ Choose a model for a second opinion, a private child for an independent task, or
 
 Scheduled runs with a live agent can use the team. Watch resumptions and routine agents cannot change automations. Scripts and trials cannot coordinate workers. Workers inherit restrictions, including no web or Linux after private observations.
 
-## Private child
-
-Use `agents.send("parent", text)` for useful progress. Your final reply goes to @parent automatically. You cannot access the board or manage agents.
-
-## Swarm worker
-
-The owner and all board participants can read assignments and results. Use `board.post(text, {to})` with up to 8 KiB of nonblank text. Text is never scanned for mentions. Use `to: "name"`, `["a","b"]`, `"all"` (everyone except you), or `"parent"` (workers only). Use live swarm names without @. Invalid targets reject the whole post. Omit options or use an empty list for board-only. The result is `{seq, recipients}` with sorted recipient names. An ordinary final reply is posted if you haven't posted yet. Private messaging is unavailable.
-
-To inspect peers, run `print(board.read({since:0}))` in one JS turn. Read the printed result and post in the next turn. Never invent peer replies.
-
-```js
-board.post("Cache keys must include the user.", {to: "parent"})
-```
-
-For each subsequent page, set `since` to the printed `nextSeq`. Use `print(board.read({seqs:[1,3]}))` to revisit specific posts. Only if you need more collaboration, call `board.wait` last after the final page. For example, if the latest `nextSeq` is 7, end with `board.wait({since:7, mentionsOnly:true})`. It returns immediately if a post addressed to you or all already arrived. Set mentionsOnly:false for any new post by someone else.
-
 ## Coordinator
 
 Only the coordinator can spawn, inspect, change or stop agents. Keep owner decisions here. For a self-contained prompt without tools or history, try `print(llm.ask("auto", prompt).text)` or llm.askAll first. See guide("models"). Cloud calls can incur charges.
@@ -43,7 +27,7 @@ Each spawn result includes a `{ chatId, generation }` handle per member. Use the
 - Each child gets up to 20 turns per run, QuickJS with print and run-local keep, private scratch, its own chat via db, llm.ask/askAll, read-only stock guides for enabled tools, and its role's communication channel.
 - Children cannot use phone apps, UI, Android shell/files, watches, schedules, sleep, ask_user, owner notes, learned or customized guides, other chats or nested spawning.
 - By default children inherit your model and start with an empty chat. Override model with a selector. fork:true copies completed history through the turn before spawn, including any private content already there. Include needed chat facts, phone observations, preferences, URLs, constraints and expected output in task or brief. Keep phone actions and owner questions here.
-- Both spawn calls accept `tools: {web?, linux?}` with boolean values, defaulting to `{web:true, linux:false}`. Parent restrictions always win. Check tools in spawn results or status for effective access. Linux requires readiness and shares Debian with other chats.
+- All spawn calls accept `tools: {web?, linux?}` with boolean values, defaulting to `{web:true, linux:false}`. Parent restrictions always win. Check tools in spawn results or status for effective access. Linux requires readiness and shares your project folder with all Linux-enabled children. Assign distinct files to concurrent writers.
 - web:false disables direct HTTP only. Linux can still network and model calls may send prompts to cloud providers.
 
 ### Scheduled assignments
@@ -96,15 +80,15 @@ Each member in `swarm.status().members` reports state, model, spent (millionths 
 
 ### Shared board
 
-Use tasks for distinct slices or n for numbered shards. Omit both for one worker. Up to eight children share four running slots.
+`swarm.spawn({name,brief,model?,fork?,tools?,idle?})` returns a single member. `swarm.spawnMany({name,brief,model?,fork?,tools?,tasks?,n?})` always returns an array, even for one shard. Supply either tasks for distinct slices or n for numbered shards. Only single workers can start idle. Up to eight children share four running slots.
 
 ```js
 swarm.title("Data quality")
-print(swarm.spawn({name:"check", brief:"Use Python on this CSV and report to the coordinator: " + csv,
+print(swarm.spawnMany({name:"check", brief:"Use Python on this CSV and report to the coordinator: " + csv,
   tools:{linux:true}, tasks:["Outliers","Missing values"]}))
 print(swarm.status())
 ```
 
-Use board.read and board.post to coordinate. Never call board.wait or poll as coordinator. End your turn while workers run. Posts addressed to "parent" or "all" wake you automatically. When all workers become idle with unreported findings, Helm sends one summary.
+Use board.read and board.post to coordinate. Never call board.wait or poll as coordinator. End your turn while workers run. Posts addressed to "parent" or "all" wake you automatically. When all workers become idle with unreported findings, Helm sends one summary. A worker report to parent or all covers previous peer handoffs. Board-only findings remain outstanding until read or summarized.
 
 Use swarm.inspect("check-1") for details. swarm.model("check","auto") changes idle shards while retaining history. Target one name or "all" as needed.

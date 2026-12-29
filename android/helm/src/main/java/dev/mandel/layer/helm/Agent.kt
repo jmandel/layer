@@ -94,10 +94,12 @@ internal fun JSONObject.directSpec(model: ModelChoice?): DirectSpec {
     return DirectSpec(getString("name"), getString("task"), model, optBoolean("fork"), childTools())
 }
 
-internal fun JSONObject.swarmSpec(model: ModelChoice?): SwarmSpec {
+internal fun JSONObject.swarmSpec(model: ModelChoice?, many: Boolean = false): SwarmSpec {
+    if (!many) require(!has("tasks") && !has("n")) { "Use swarm.spawnMany for tasks or n" }
+    else require(!isNull("tasks") || !isNull("n")) { "swarm.spawnMany requires tasks or n" }
     require(!has("idle") || opt("idle") is Boolean) { "idle must be a boolean" }
     val idle = optBoolean("idle")
-    require(!idle || (!has("tasks") && !has("n"))) { "idle cannot be combined with tasks or n" }
+    require(!many || !idle) { "Use swarm.spawn for idle workers" }
     val tools = childTools()
     val tasks = if (isNull("tasks")) null else getJSONArray("tasks").let { values ->
         List(values.length()) { values.getString(it) }
@@ -260,6 +262,12 @@ class Agent(private val app: Context) {
     private val inference = LayerInference(app)
     val linux = Linux(app)
     val linuxPreviews = linux.previews
+
+    init {
+        scope.launch {
+            while (linuxPreviews.hasRegistrations() && linux.refreshPreviewAccess(scope) == null) delay(5_000)
+        }
+    }
 
     private val prefs = app.getSharedPreferences("helm", Context.MODE_PRIVATE)
     private val _fullScreen = MutableStateFlow(prefs.getBoolean("fullScreen", true))
@@ -844,6 +852,9 @@ class Agent(private val app: Context) {
         worker.checkingAdmission = { app.jobs.checkAdmission(it) }
         worker.admitting = { run,id -> app.jobs.admit(run,id) }
     }
+
+    private fun linuxFolder(id: String): String = worker.child(id)?.rootId ?: id
+
     private fun childAccess(id: String) = worker.child(id)?.let { worker.agents.access(chat(id), it) }
 
     private fun disabled(id: String): Set<Tools.Group> {
@@ -954,7 +965,8 @@ class Agent(private val app: Context) {
         val c = from.branch(entryId)
         store.branch(chatId, c)
         workingData { this.branch(chatId, c) }
-        if (linux.used(chatId)) scope.launch { linux.copy(chatId, c.id) }
+        val folder = linuxFolder(chatId)
+        if (linux.used(folder)) scope.launch { linux.copy(folder, c.id) }
         return c.id
     }
 
@@ -968,7 +980,19 @@ class Agent(private val app: Context) {
         syncNow()
     }
 
+    /** Stops the coordinator, all subagents, watches, live previews, and Linux workspace servers for this thread. */
+    fun shutDownThread(id: String) {
+        val rootId = worker.child(id)?.rootId ?: id
+        watches.deleteChat(rootId)
+        stop(rootId)
+        runCatching { stopAllAgents(rootId) }
+        linuxPreviews.closeForChat(rootId)
+        val folder = linuxFolder(rootId)
+        if (linux.used(folder)) scope.launch { linux.stopWorkspace(folder) }
+    }
+
     fun setArchived(id: String, archived: Boolean) {
+        if (archived) shutDownThread(id)
         store.setArchived(id, archived)
         syncNow()
     }
@@ -1004,7 +1028,10 @@ class Agent(private val app: Context) {
         runCatching { chats.db.scrub() }.onFailure { _trouble.value = "Couldn't finish compacting chat database." }
         workingData { this.purge(id) }
         compactor.forget(id)
-        if (linux.used(id)) scope.launch { linux.drop(id) }
+        if (linux.used(id)) scope.launch {
+            linux.stopWorkspace(id)
+            linux.drop(id)
+        }
         runCatching { app.jobs.purgeChat(id) }.onFailure(app.jobs::failed)
         worker.forgetQueued(id)
         unread.forget(id)
@@ -1045,7 +1072,10 @@ class Agent(private val app: Context) {
         val files = deleteFamily(id, purge = false)
         workingData { this.delete(id) }
         compactor.forget(id)
-        if (linux.used(id)) scope.launch { linux.drop(id) }
+        if (linux.used(id)) scope.launch {
+            linux.stopWorkspace(id)
+            linux.drop(id)
+        }
         runCatching { app.jobs.chatDeleted(id) }.onFailure(app.jobs::failed)
         worker.forgetQueued(id)
         unread.forget(id)
@@ -1532,7 +1562,7 @@ class Agent(private val app: Context) {
                 privacy = privacyFor(model),
                 maxOutputTokens = outputTokensFor(model, policy.limit, estimate),
                 conversation = true,
-                cacheScope = if (model.onPhone) cacheScopes.computeIfAbsent(id) { java.util.UUID.randomUUID().toString() } else null,
+                cacheScope = cacheScopes.computeIfAbsent(id) { java.util.UUID.randomUUID().toString() },
             )
             store.awaitHelm(id)
             store.phase(id, "Waiting for the model")
@@ -1641,7 +1671,7 @@ class Agent(private val app: Context) {
             val access = worker.agents.access(chat(id), link)
             val tools = if (local) Tools.localOffered(access.off, child = access)
                 else Tools.offered(access.off, child = access)
-            return Tools.childSystem(link.name, access, local) to tools
+            return Tools.childSystem(link.name, access) to tools
         }
         val interactive = authority.manageAutomation
         val hasWorkspace = !guests.containsKey(id) && job != null && job.recurring
@@ -2030,7 +2060,7 @@ class Agent(private val app: Context) {
         if (what.startsWith("agent") || what.startsWith("swarm") || what.startsWith("board")) {
             AgentPolicy.requireAgentAccess(authority(id))
             awaitRunHelm(id)
-            val modelArg = if (what in setOf("agentSpawn", "swarmSpawn", "swarmModel")) {
+            val modelArg = if (what in setOf("agentSpawn", "swarmSpawn", "swarmSpawnMany", "swarmModel")) {
                 a.opt("model")?.takeUnless { it === JSONObject.NULL }?.toString()?.trim()?.takeIf { it.isNotEmpty() }
             } else null
             val resolved = modelArg?.let {
@@ -2057,7 +2087,8 @@ class Agent(private val app: Context) {
                         agents.swarmTitle(id, a.getString("title"))
                         agents.swarmStatus(id)
                     }
-                    "swarmSpawn" -> JSONArray(agents.swarmSpawn(id, a.swarmSpec(resolved)).map(agents::describe))
+                    "swarmSpawn" -> agents.describe(agents.swarmSpawn(id, a.swarmSpec(resolved)))
+                    "swarmSpawnMany" -> JSONArray(agents.swarmSpawnMany(id, a.swarmSpec(resolved, many = true)).map(agents::describe))
                     "swarmStatus" -> agents.swarmStatus(id)
                     "swarmModel" -> JSONObject().put("changed", JSONArray(agents.swarmModel(id,
                         a.getString("name"), requireNotNull(resolved) { "Expected a model" })))
@@ -2129,13 +2160,12 @@ class Agent(private val app: Context) {
         val authority = authority(id)
         if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
         if (authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true)
-            check(what !in setOf("sh", "shs", "read", "write", "http", "linux", "copy"))
+            check(what !in setOf("sh", "shs", "read", "write", "http", "copy") && what !in Tools.LINUX_COMMANDS)
         if (what in setOf("exposePort", "ports", "closePort")) {
             check(authority.coordinator && worker.restrictions(id)?.privateData != true && trials[id] == null) {
                 "Live previews require a coordinator with Linux access"
             }
-            linux.refreshPreviewAccess()
-            check(linux.ready) { "Linux isn't ready" }
+            val bootId = if (what == "closePort") null else linux.refreshPreviewAccess(scope)
             fun ExposedPort.json() = JSONObject().put("id", this.id).put("url", url).put("port", guestPort)
                 .put("title", title).put("expiresAt", expiresAt).put("activeConnections", activeConnections)
             return synchronized(worker.lock) {
@@ -2145,14 +2175,15 @@ class Agent(private val app: Context) {
                     "ports" -> JSONArray(mine.map { it.json() }).toString()
                     "closePort" -> {
                         val target = a.text("id")
-                        (mine.any { it.id == target } && linuxPreviews.close(target)).toString()
+                        linuxPreviews.close(target, chatId = id).toString()
                     }
                     else -> {
                         val port = a.getDouble("port")
                         require(port == port.toInt().toDouble())
                         synchronized(linuxPreviews) {
                             check(linux.ready) { "Linux isn't ready" }
-                            linuxPreviews.expose(id, port.toInt(), a.optString("title"), a.optInt("expiresIn", 3600))
+                            linuxPreviews.expose(id, port.toInt(), a.optString("title"), a.optInt("expiresIn", 3600),
+                                checkNotNull(bootId) { "Linux guest isn't running" })
                         }.json().put("state", "active").toString()
                     }
                 }
@@ -2254,7 +2285,7 @@ class Agent(private val app: Context) {
             if (what == "open") desk.actedOnScreen = false
             desk.report.action(what, a.optString("name"), a.optString("action"))
             if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale", "see")) desk.clearObservation()
-        } else if (what in setOf("sh", "shs", "http", "linux", "routineLinux")) {
+        } else if (what in Tools.LINUX_COMMANDS || what in setOf("sh", "shs", "http", "routineLinux")) {
             desk.clearObservation()
         }
         if (what == "capabilities") {
@@ -2271,7 +2302,7 @@ class Agent(private val app: Context) {
             if (group == Tools.Group.LINUX) {
                 if (!linux.ready) return "error: Linux isn't ready"
                 handOverToLinux(id)
-                return linux.preview(id, path.removePrefix("linux:"), app.cacheDir) { file ->
+                return linux.preview(linuxFolder(id), path.removePrefix("linux:"), app.cacheDir) { file ->
                     // Decode before unlinking. History saves the larger bitmap after this program.
                     val whole = fileAsPicture(file, a.optInt("page", 1), 2 * MODEL_SIDE)
                         ?: return@preview "error: can't show $path as a picture"
@@ -2465,11 +2496,15 @@ class Agent(private val app: Context) {
             if (trial != null) trial.state.workspace(writeArgs, if (trial.inTriageScript) "Script" else "Routine")
             else app.jobs.callWorkspace(run, writeArgs, if (scripts.containsKey(id)) "Script" else "Routine")
         }
+        "linuxRead", "linuxWrite", "linuxEdit" -> {
+            handOverToLinux(id)
+            linux.textFile(id, linuxFolder(id), what, a)
+        }
         "linux" -> {
             handOverToLinux(id)
             val available = currentCoroutineContext()[ProgramBudget]?.left() ?: 3_600_000L
             val limit = a.optInt("seconds", 60).coerceIn(1, (available / 1000).coerceIn(1, 3600).toInt())
-            stream(linux.run(id, a.optString("command"), limit), limit)
+            stream(linux.run(id = id, script = a.optString("command"), seconds = limit, folder = linuxFolder(id)), limit)
         }
         else -> "error: there's no $what"
     }
@@ -2846,7 +2881,7 @@ class Agent(private val app: Context) {
             check(trial == null || trial.liveExternal) { "External files are unavailable in an isolated trial" }
             var expected: Long? = null
             val fd = if (group == Tools.Group.LINUX) {
-                linux.get(id, path.removePrefix("linux:"))
+                linux.get(linuxFolder(id), path.removePrefix("linux:"))
             } else {
                 check(worker.restrictions(id)?.privateData != true) { "Phone files are unavailable with private data" }
                 require(path.startsWith('/')) { "Use an absolute phone path or linux:path" }
@@ -2878,33 +2913,35 @@ class Agent(private val app: Context) {
 
     /** Projects only owner inputs into the Linux workspace. */
     private suspend fun handOverToLinux(id: String) {
-        val pins = scheduled(id)?.bindings.orEmpty().filter { it.type == "file" }.associateBy { it.attachment() }
-        for (a in chatForRun(id)?.path.orEmpty().flatMap { it.ownerFiles } + pins.keys) {
+        val folder = linuxFolder(id)
+        val pins = scheduled(folder)?.bindings.orEmpty().filter { it.type == "file" }.associateBy { it.attachment() }
+        for (a in chatForRun(folder)?.path.orEmpty().flatMap { it.ownerFiles } + pins.keys) {
             val f = pins[a]?.let { app.jobs.bindings.file(it) } ?: chats.attachment(a.id)
-            if ("$id ${a.id}" in inLinux || !f.exists()) continue
-            if (a in pins) linux.pin(id,f,a.inShell) else linux.put(id, f, a.inShell)
-            inLinux += "$id ${a.id}"
+            if ("$folder ${a.id}" in inLinux || !f.exists()) continue
+            if (a in pins) linux.pin(id, folder, f, a.inShell) else linux.put(folder, f, a.inShell)
+            inLinux += "$folder ${a.id}"
         }
     }
 
     private suspend fun copyFile(id: String, server: IHelmServer, from: String, to: String): String {
         fun String.inLinux() = removePrefix("linux:").takeIf { it != this }
+        val folder = linuxFolder(id)
         val source = from.inLinux()
         val target = to.inLinux()
         if(from.startsWith(CACHE,true)){
             check(Tools.Group.PHONE !in disabled(id) && Tools.Group.LINUX !in disabled(id))
             require(!target.isNullOrBlank()){"Copy a capture to linux:path"}
             val file=desks.getValue(id).captures.resolve(from)
-            linux.put(id,file,if(target.endsWith("/"))target+file.name else target)
+            linux.put(folder, file, if (target.endsWith("/")) target + file.name else target)
             return ""
         }
         if ((source == null) == (target == null)) return "error: write exactly one side as linux:path"
         if (target != null) {
             val size = server.shell(null, "stat -Lc %s " + quoted(from), 10_000).trim().toLongOrNull() ?: return "error: can't read $from"
-            linux.put(id, server.shellStream(id, "cat " + quoted(from), 600_000), size, if (target.endsWith("/")) target + from.substringAfterLast('/') else target)
+            linux.put(folder, server.shellStream(id, "cat " + quoted(from), 600_000), size, if (target.endsWith("/")) target + from.substringAfterLast('/') else target)
         } else {
             val path = if (to.endsWith("/")) to + source!!.substringAfterLast('/') else to
-            val r = linux.get(id, source!!).use { server.writeFile(path, it) }
+            val r = linux.get(folder, source!!).use { server.writeFile(path, it) }
             if (r != "ok") return r
             server.shell(null, "content call --uri content://media --method scan_file --arg " + quoted(path) + " >/dev/null 2>&1", 10_000)
         }
@@ -2940,8 +2977,8 @@ class Agent(private val app: Context) {
         @Volatile private var packageReplaced = false
         internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
-        private val NO_PHONE = setOf("http", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "linux", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove")
-        private val EXTERNAL_TRIAL_OPS = setOf("llmAsk", "llmAskAll", "http", "sh", "shs", "read", "write", "linux", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS
+        private val NO_PHONE = setOf("http", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
+        private val EXTERNAL_TRIAL_OPS = setOf("llmAsk", "llmAskAll", "http", "sh", "shs", "read", "write", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS + Tools.LINUX_COMMANDS.keys
         private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)
         private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "

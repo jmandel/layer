@@ -73,6 +73,11 @@ class AgentRuntimeTest : World {
     @Test fun idleIsStrictAndOnlyAppliesToSingleSwarmRoles() {
         fun args() = JSONObject("""{"name":"reader","brief":"read","task":"read"}""")
         assertFalse(args().swarmSpec(null).idle)
+        assertTrue(runCatching { args().swarmSpec(null, many = true) }.isFailure)
+        val shards = args().put("n", 1)
+        assertTrue(runCatching { shards.swarmSpec(null) }.exceptionOrNull()!!.message!!.contains("spawnMany"))
+        assertEquals(1, shards.swarmSpec(null, many = true).n)
+        assertTrue(runCatching { shards.put("idle", true).swarmSpec(null, many = true) }.isFailure)
         for (bad in listOf<Any>("true", 1, JSONObject.NULL))
             assertTrue(runCatching { args().put("idle", bad).swarmSpec(null) }.isFailure)
         for (flag in listOf(true, false))
@@ -87,7 +92,7 @@ class AgentRuntimeTest : World {
     @Test fun standingRolesKeepForkAndLimitsWithoutStartingRuns() {
         val model = ModelChoice("other", "cloud", "test")
         val spec = SwarmSpec("reader", "Read closely", model, fork = true, tools = ChildTools(web = false), idle = true)
-        val role = agents.swarmSpawn(root, spec).single()
+        val role = agents.swarmSpawn(root, spec)
         val chat = store.chat(role.chatId)!!
         assertEquals(model, chat.model)
         assertEquals(listOf("delegate", spec.brief), chat.path.map { it.text })
@@ -307,14 +312,14 @@ class AgentRuntimeTest : World {
         )) {
             val spec = args(if (value.isEmpty()) "" else ""","tools":$value""")
             assertEquals(expected, spec.directSpec(null).tools)
-            assertEquals(expected, spec.swarmSpec(null).tools)
+            assertEquals(expected, spec.swarmSpec(null, many = true).tools)
         }
         for (value in listOf("true", "1", "\"linux\"", "[]", """["linux"]""", """{"phone":false}""", """{"llm":true}""",
             """{"web":"false"}""", """{"linux":1}""", """{"web":null}""", """["linux","memory"]""",
             """["web"]""", """["spawn"]""", """["schedule"]""", """["unknown"]""", "[null]", "[1]")) {
             val spec = args(""","tools":$value""")
             val direct = runCatching { agents.spawnDirect(root, spec.directSpec(null)) }
-            val swarm = runCatching { agents.swarmSpawn(root, spec.swarmSpec(null)) }
+            val swarm = runCatching { agents.swarmSpawnMany(root, spec.swarmSpec(null, many = true)) }
             for (result in listOf(direct, swarm))
                 assertTrue(value, result.exceptionOrNull()?.message?.contains("tools") == true)
         }

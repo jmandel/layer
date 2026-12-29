@@ -11,18 +11,47 @@ import android.os.ParcelFileDescriptor
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.linux.ILayerLinux
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 
-/** The phone's Linux, which Layer keeps. Every chat works in the same one, in a folder of its own. */
+internal fun linuxPath(raw: String): String {
+    val path = raw.trim()
+    require(path.isNotEmpty() && !path.startsWith('/') && !path.endsWith('/') && path.none { it.isISOControl() }) {
+        "Expected a workspace-relative file path"
+    }
+    val parts = mutableListOf<String>()
+    for (part in path.split('/')) when (part) {
+        "", "." -> continue
+        ".." -> {
+            require(parts.isNotEmpty()) { "Path escapes the workspace" }
+            parts.removeAt(parts.lastIndex)
+        }
+        else -> parts.add(part)
+    }
+    require(parts.isNotEmpty()) { "Expected a workspace-relative file path" }
+    return parts.joinToString("/")
+}
+
+internal fun linuxEdit(text: String, old: String, replacement: String): String {
+    require(old.isNotEmpty()) { "oldText must be non-empty" }
+    val start = text.indexOf(old)
+    require(start >= 0) { "oldText was not found" }
+    require(text.indexOf(old, start + 1) < 0) { "oldText matches more than once" }
+    return text.replaceRange(start, start + old.length, replacement)
+}
+
+/** The phone's Linux, which Layer keeps. Each root chat shares its folder with its children. */
 class Linux(ctx: Context) {
     private val app = ctx.applicationContext
     private val lock = Mutex()
@@ -41,34 +70,39 @@ class Linux(ctx: Context) {
     val state = status.asStateFlow()
     val ready get() = state.value == State.READY
 
-    internal val previews = LinuxPortManager(dialGuest = { port ->
-        runBlocking { connect(port) }
+    private val refreshLock = Mutex()
+    internal val previews = LinuxPortManager(File(app.noBackupFilesDir, "linux-previews.json"), dialGuest = { port ->
+        runBlocking { connectPreview(port) }
     })
 
     // Only register when previews are requested. Helm can also run without Layer installed.
     private var observing = false
-    internal suspend fun refreshPreviewAccess() {
+    internal suspend fun refreshPreviewAccess(scope: CoroutineScope): String? {
         lock.withLock {
             if (!observing) {
                 val uri = Uri.parse("content://dev.mandel.layer.linux/previews")
                 app.contentResolver.registerContentObserver(uri, false, object : ContentObserver(null) {
-                    override fun onChange(selfChange: Boolean) = updateState(State.NONE)
+                    override fun onChange(selfChange: Boolean) {
+                        updateState(State.NONE)
+                        scope.launch { checkGuest() }
+                    }
                 })
                 observing = true
             }
         }
-        refresh()
+        return checkGuest()
     }
 
     private fun updateState(next: State) {
         synchronized(previews) {
             status.value = next
-            if (next != State.READY) previews.closeAll()
+            if (next == State.NOT_ALLOWED) previews.closeAll()
         }
     }
 
-    suspend fun connect(port: Int): ParcelFileDescriptor? = withContext(Dispatchers.IO) {
-        if (!ready) return@withContext null
+    private suspend fun connectPreview(port: Int): ParcelFileDescriptor? = withContext(Dispatchers.IO) {
+        // A browser request can be the first activity after Layer restarts.
+        if (checkGuest() == null) return@withContext null
         try {
             service?.connect(port)
         } catch (_: SecurityException) {
@@ -80,13 +114,39 @@ class Linux(ctx: Context) {
         }
     }
 
-    suspend fun refresh() {
-        updateState(when (runCatching { ask { it.state() } }.getOrNull()) {
+    // Never start a stopped VM just to check a link. Unknown status is transient.
+    private suspend fun checkGuest(): String? = refreshLock.withLock {
+        val state = try {
+            ask { it.state() }
+        } catch (_: SecurityException) {
+            ILayerLinux.NOT_ALLOWED
+        } catch (_: Exception) {
+            null
+        }
+        updateState(when (state) {
             ILayerLinux.READY -> State.READY
             ILayerLinux.SETTING_UP -> State.SETTING_UP
             ILayerLinux.NOT_ALLOWED -> State.NOT_ALLOWED
             else -> State.NONE
         })
+        if (!ready) return@withLock null
+        val guest = runCatching { JSONObject(ask { it.status() }) }.getOrNull() ?: return@withLock null
+        val bootId = when (guest.opt("running")) {
+            true -> guest.optString("bootId").takeIf { it.isNotBlank() && it != "null" } ?: return@withLock null
+            false -> null
+            else -> return@withLock null
+        }
+        try {
+            previews.restore(bootId)
+            bootId
+        } catch (_: IOException) {
+            // A failed local bind can be retried on the next refresh.
+            null
+        }
+    }
+
+    suspend fun refresh() {
+        checkGuest()
         // Its first start puts the tools in. Any command begins that.
         if (state.value == State.SETTING_UP) runCatching { run("setup", "true", 1).close() }
     }
@@ -120,6 +180,9 @@ class Linux(ctx: Context) {
 
     suspend fun stop(chat: String) { runCatching { if (service != null) ask { it.stop(chat) } } }
 
+    /** Stops every running or background Linux process in [folder]'s workspace cgroup without booting a stopped VM. */
+    suspend fun stopWorkspace(folder: String) { runCatching { ask { it.stop("workspace:$folder") } } }
+
     /** [path] as given, or in the chat's folder. */
     private fun at(folder: String, path: String) = if (path.startsWith("/")) path else "/work/$folder/$path"
 
@@ -140,11 +203,37 @@ class Linux(ctx: Context) {
         }
     }
 
+    internal suspend fun textFile(id: String, folder: String, op: String, args: JSONObject): String {
+        val path = linuxPath(args.text("path"))
+        fun string(key: String) = args.opt(key) as? String ?: error("Expected a string for $key")
+        if (op == "linuxRead") {
+            val max = if (args.has("maxBytes")) args.opt("maxBytes") as? Number else 256 * 1024
+            require(max != null && max.toDouble() == max.toInt().toDouble() && max.toInt() in 1..512 * 1024) {
+                "maxBytes must be an integer from 1 to 524288"
+            }
+            // Quote file contents so a literal "error: " prefix survives the JS bridge.
+            return JSONObject.quote(readText(folder, path, max.toInt()))
+        }
+        val limit = 2 * 1024 * 1024
+        val text = when (op) {
+            "linuxWrite" -> string("text")
+            "linuxEdit" -> linuxEdit(readText(folder, path, limit), string("oldText"), string("newText"))
+            else -> error("Unknown Linux file operation")
+        }
+        val bytes = text.toByteArray()
+        require(bytes.size <= limit) { "File exceeds 2 MiB" }
+        val stage = File(File(path).parentFile, ".helm-${newId()}").path
+        putBytes(folder, stage, bytes, app.cacheDir)
+        val tmp = quoted(stage)
+        check(quietly("mv -fT -- $tmp ${quoted(path)} || { rm -f -- $tmp; exit 1; }", folder, id)) {
+            "Could not replace $path"
+        }
+        return JSONObject().put("path", path).put("bytes", bytes.size).toString()
+    }
+
     /** Reads a UTF-8 text file from [folder] into Helm (capped at [maxBytes]). */
     suspend fun readText(folder: String, rawPath: String, maxBytes: Int): String = withContext(Dispatchers.IO) {
-        val clean = rawPath.trim()
-        require(clean.isNotEmpty() && !clean.startsWith("/")) { "Use a path relative to routine.dir" }
-        val normalized = RoutineWorkspace.normalizePath(clean)
+        val normalized = linuxPath(rawPath)
         ParcelFileDescriptor.AutoCloseInputStream(get(folder, normalized)).use { input ->
             val buf = java.io.ByteArrayOutputStream()
             val chunk = ByteArray(8192)
@@ -202,10 +291,10 @@ class Linux(ctx: Context) {
 
     suspend fun get(chat: String, path: String): ParcelFileDescriptor = ask { mark(chat); it.get(at(chat, path)) } ?: throw IOException("there's no $path in Linux")
 
-    suspend fun pin(chat: String, file: File, path: String) {
-        check(quietly("rm -f " + quoted(path),chat))
-        put(chat,file,path)
-        check(quietly("chmod 400 " + quoted(path),chat))
+    suspend fun pin(id: String, folder: String, file: File, path: String) {
+        check(quietly("rm -f " + quoted(path), folder, id))
+        put(folder, file, path)
+        check(quietly("chmod 400 " + quoted(path), folder, id))
     }
 
     suspend fun reset(): String = runCatching { previews.closeAll(); ask { it.reset() } }.getOrElse { it.message ?: "Layer didn't answer" }
@@ -232,9 +321,9 @@ class Linux(ctx: Context) {
             }
         }.getOrDefault("")
 
-    private suspend fun quietly(script: String, folder: String = "") =
+    private suspend fun quietly(script: String, folder: String = "", id: String = folder) =
         runCatching {
-            ParcelFileDescriptor.AutoCloseInputStream(ask { it.run(folder, folder, script, 60) }).use {
+            ParcelFileDescriptor.AutoCloseInputStream(ask { it.run(folder, id, script, 60) }).use {
                 String(it.readBytes()).substringAfter('\u001e', "").trim() == "0"
             }
         }.getOrDefault(false)

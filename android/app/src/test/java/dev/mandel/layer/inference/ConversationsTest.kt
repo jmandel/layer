@@ -6,11 +6,13 @@ import dev.mandel.layer.client.inference.InferenceEvent
 import dev.mandel.layer.client.inference.ToolDef
 import dev.mandel.layer.client.inference.ToolUse
 import dev.mandel.layer.inference.providers.CompletionsChat
+import dev.mandel.layer.inference.providers.OpenAiResponsesEngine
 import dev.mandel.layer.inference.providers.ResolvedConversation
 import dev.mandel.layer.inference.providers.ResponsesChat
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationsTest {
@@ -32,23 +34,95 @@ class ConversationsTest {
         val o = ResponsesChat.payload("gpt-6.1-sol", resolved, plan = true, maxOutputTokens = 9, reasons = true)
         for (f in listOf("max_output_tokens", "temperature", "top_p", "user", "metadata", "truncation", "previous_response_id")) assertFalse(f, o.has(f))
         assertEquals(false, o.getBoolean("store"))
-        assertEquals("Be brief.", o.getString("instructions"))
+        assertFalse(o.has("instructions"))
+        assertEquals("reasoning.encrypted_content", o.getJSONArray("include").getString(0))
         val group = o.getJSONArray("tools").getJSONObject(0)
         assertEquals("namespace", group.getString("type"))
         val fn = group.getJSONArray("tools").getJSONObject(0)
         assertEquals("shell", fn.getString("name"))
         assertEquals(false, fn.getBoolean("strict"))
         val input = o.getJSONArray("input")
-        assertEquals(group.getString("name"), input.getJSONObject(2).getString("namespace"))
-        assertEquals("c1", input.getJSONObject(3).getString("call_id"))
+        assertEquals(5, input.length())
+        val first = input.getJSONObject(0)
+        assertEquals("developer", first.getString("role"))
+        val text = first.getJSONArray("content").getJSONObject(0)
+        assertEquals("input_text", text.getString("type"))
+        assertEquals(chat.system, text.getString("text"))
+        assertEquals("user", input.getJSONObject(1).getString("role"))
+        assertEquals(group.getString("name"), input.getJSONObject(3).getString("namespace"))
+        assertEquals("c1", input.getJSONObject(4).getString("call_id"))
     }
 
     @Test fun apiKeysGetPlainFunctions() {
         val o = ResponsesChat.payload("gpt-6.1", resolved, plan = false, maxOutputTokens = 9, reasons = false)
+        assertFalse(o.has("instructions"))
+        assertFalse(o.has("include"))
+        assertEquals("developer", o.getJSONArray("input").getJSONObject(0).getString("role"))
         val fn = o.getJSONArray("tools").getJSONObject(0)
         assertEquals("function", fn.getString("type"))
         assertEquals(false, fn.getBoolean("strict"))
         assertEquals(9, o.getInt("max_output_tokens"))
+    }
+
+    @Test fun responsesPreferTrimmedCacheScopeAndKeepLegacyFallback() {
+        fun key(scope: String?) = ResponsesChat.payload("gpt-6.2", resolved, true, 9, true, cacheKey = scope)
+            .getString("prompt_cache_key")
+        assertEquals("session", key("  session  "))
+        assertEquals("x".repeat(64), key(" " + "x".repeat(80)))
+        assertTrue(key(null).startsWith("helm-"))
+        assertEquals(key(null), key("   "))
+    }
+
+    @Test fun responsesMoveDeveloperPrefixToInstructionsOnlyOnceOnRelevant400() {
+        for (error in listOf(
+            """{"error":{"param":"instructions","message":"required"}}""",
+            """{"error":{"param":"input[0].role","message":"Unsupported developer role"}}""",
+            """{"detail":"Instructions are required"}""",
+        )) {
+            val o = ResponsesChat.payload("gpt-6.2", resolved, true, 9, true)
+            assertFalse(OpenAiResponsesEngine.fallbackToInstructions("""{"error":{"param":"tools"}}""", o))
+            assertTrue(OpenAiResponsesEngine.fallbackToInstructions(error, o))
+            assertEquals(chat.system, o.getString("instructions"))
+            assertEquals(4, o.getJSONArray("input").length())
+            assertEquals("user", o.getJSONArray("input").getJSONObject(0).getString("role"))
+            assertFalse(OpenAiResponsesEngine.fallbackToInstructions(error, o))
+        }
+    }
+
+    @Test fun responsesReplayOnlyTaggedEncryptedReasoningBeforeAssistantAndCalls() {
+        val reader = ResponsesChat.Reader()
+        fun done(item: String) = reader.read("response.output_item.done", JSONObject().put("item", JSONObject(item)))
+        done("""{"type":"reasoning","encrypted_content":null}""")
+        done("""{"type":"reasoning","encrypted_content":""}""")
+        assertTrue(reader.finish().isEmpty())
+        done("""{"type":"reasoning","id":"r1","summary":[{"type":"summary_text","text":"ok"}],"encrypted_content":"a==","status":"completed"}""")
+        done("""{"type":"reasoning","encrypted_content":"b=="}""")
+        val carry = (reader.finish().single() as InferenceEvent.Carry).json
+        val envelope = JSONObject(carry)
+        assertEquals("openai-responses", envelope.getString("provider"))
+        assertEquals(1, envelope.getInt("v"))
+        val items = envelope.getJSONArray("items")
+        assertEquals(2, items.length())
+        assertFalse(items.getJSONObject(0).has("status"))
+
+        fun input(raw: String): org.json.JSONArray {
+            val assistant = (chat.messages[1] as ChatMessage.Assistant).copy(carry = raw)
+            val c = chat.copy(system = "", messages = listOf(chat.messages.first(), assistant))
+            return ResponsesChat.payload("gpt-6.2", ResolvedConversation(c, emptyList()), false, 9, true).getJSONArray("input")
+        }
+        val replay = input(carry)
+        assertEquals("user", replay.getJSONObject(0).getString("role"))
+        val first = replay.getJSONObject(1)
+        assertEquals("reasoning", first.getString("type"))
+        assertEquals("r1", first.getString("id"))
+        assertEquals("ok", first.getJSONArray("summary").getJSONObject(0).getString("text"))
+        assertEquals("a==", first.getString("encrypted_content"))
+        assertEquals("b==", replay.getJSONObject(2).getString("encrypted_content"))
+        assertEquals("assistant", replay.getJSONObject(3).getString("role"))
+        assertEquals("function_call", replay.getJSONObject(4).getString("type"))
+        for (invalid in listOf("bad", items.toString(), envelope.put("v", 2).toString(), carry.replace("openai-responses", "other"))) {
+            assertEquals(3, input(invalid).length())
+        }
     }
 
     @Test fun responsesStreamGivesToolCallsAsTheyForm() {
@@ -82,8 +156,11 @@ class ConversationsTest {
     @Test fun dropsOnlyOptionsItCanDoWithout() {
         val o = ResponsesChat.payload("m", resolved, plan = true, maxOutputTokens = 9, reasons = true)
         fun refused(j: String, explicitEffort: Boolean = false) =
-            dev.mandel.layer.inference.providers.OpenAiResponsesEngine.refusedOption(j, o, explicitEffort)
+            OpenAiResponsesEngine.refusedOption(j, o, explicitEffort)
         assertEquals("reasoning", refused("""{"error":{"param":"reasoning.summary","message":"no"}}"""))
+        assertEquals("include", refused("""{"error":{"param":"include[0]","message":"Unsupported reasoning.encrypted_content"}}"""))
+        assertEquals("include", refused("""{"detail":"Unsupported parameter: include"}"""))
+        assertEquals("reasoning", refused("""{"error":{"param":"reasoning.summary","message":"Cannot include summaries"}}"""))
         assertEquals("prompt_cache_key", refused("""{"error":{"message":"Unsupported parameter: prompt_cache_key"}}"""))
         assertEquals(null, refused("""{"error":{"param":"tools","message":"bad tools"}}"""))
         assertEquals(null, refused("""{"detail":"nope"}"""))

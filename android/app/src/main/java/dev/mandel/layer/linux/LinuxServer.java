@@ -15,7 +15,6 @@ import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.system.Os;
 import android.system.OsConstants;
-import java.util.concurrent.atomic.AtomicInteger;
 import dev.mandel.layer.client.linux.ILayerLinux;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -29,6 +28,14 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 
 /**
@@ -41,7 +48,7 @@ import org.json.JSONObject;
  * also run this class as a command: see {@link #command}.
  */
 public final class LinuxServer extends ILayerLinux.Stub {
-    static final int VERSION = 4;
+    static final int VERSION = 5;
     static final String AUTHORITY = "dev.mandel.layer.linux";
     private static final String SOCKET = "layer-linux";
     private static final File HOME = new File("/data/local/tmp/layer-linux");
@@ -53,10 +60,14 @@ public final class LinuxServer extends ILayerLinux.Stub {
 
     private final Context ctx;
     private final Object machine = new Object();
-    private Object vm;
+    private volatile Object vm;
+    private boolean stopping;
+    // Bound stuck connectVsock calls too. They have no fd to shut down yet.
+    private final ThreadPoolExecutor controls = new ThreadPoolExecutor(
+            0, 16, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
     private FileLock lock;
     private RandomAccessFile lockFile;
-    private int busy;
+    private volatile int busy;
     private long idleSince = SystemClock.elapsedRealtime();
     private volatile String note = "";
 
@@ -157,6 +168,7 @@ public final class LinuxServer extends ILayerLinux.Stub {
     /** Starts the machine unless it's up, and waits until it answers. */
     private void up() throws Exception {
         synchronized (machine) {
+            while (stopping) machine.wait();
             if (running()) return;
             if (!installed()) throw new IOException("Linux isn't installed on this phone");
             // Two machines on one disk ruin it. Nothing below runs without this lock, whoever started us.
@@ -237,10 +249,11 @@ public final class LinuxServer extends ILayerLinux.Stub {
         String want = String.format("%064x", new java.math.BigInteger(1, ours.digest()));
         if (ask(new JSONObject().put("op", "version")).getString("version").equals(want)) return;
         ask(new JSONObject().put("op", "update").put("files", files));
-        for (int i = 0; i < 100; i++) {
+        long deadline = SystemClock.elapsedRealtime() + 10_000;
+        while (SystemClock.elapsedRealtime() < deadline) {
             SystemClock.sleep(100);
             try {
-                if (ask(new JSONObject().put("op", "version")).getString("version").equals(want) && i > 5) { log("updated what runs in Linux"); return; }
+                if (ask(new JSONObject().put("op", "version")).getString("version").equals(want)) { log("updated what runs in Linux"); return; }
             } catch (Exception e) {
                 // restarting
             }
@@ -271,38 +284,54 @@ public final class LinuxServer extends ILayerLinux.Stub {
     private void watchIdle() {
         while (true) {
             SystemClock.sleep(15_000);
+            Object target;
+            long since;
             synchronized (machine) {
-                if (busy > 0 || !running() || SystemClock.elapsedRealtime() - idleSince < IDLE_MS || !provisioned()) continue;
+                if (stopping || busy > 0 || !running() || SystemClock.elapsedRealtime() - idleSince < IDLE_MS) continue;
+                target = vm;
+                since = idleSince;
+            }
+            if (!provisioned()) continue;
+            try {
                 // Something left going in the background is work too, up to a point.
-                try {
-                    if (SystemClock.elapsedRealtime() - idleSince < JOBS_MS && ask(new JSONObject().put("op", "status")).optInt("jobs") > 0) continue;
-                } catch (Exception e) {
-                    log("idle: " + e);
-                }
-                try {
-                    off();
-                } catch (Exception e) {
-                    log("stopping: " + e);
-                }
+                if (SystemClock.elapsedRealtime() - since < JOBS_MS
+                        && ask(new JSONObject().put("op", "status")).optInt("jobs") > 0) continue;
+                off(target, since);
+            } catch (Exception e) {
+                log("idle: " + e);
             }
         }
     }
 
-    /** Shuts Linux down properly, so its disk is left clean, and gives its memory back. */
-    private void off() throws Exception {
+    /** A manual shutdown doesn't depend on an idle snapshot. */
+    private void off() throws Exception { off(null, 0); }
+
+    private void off(Object target, long since) throws Exception {
         synchronized (machine) {
+            while (stopping) machine.wait();
+            if (target != null && (vm != target || busy > 0 || idleSince != since)) return;
             if (!running()) return;
+            stopping = true; // reserve shutdown against up() while the monitor is released
+        }
+        try {
             ask(new JSONObject().put("op", "off"));
             for (int i = 0; i < 100 && running(); i++) SystemClock.sleep(100);
             if (running()) call(vm, "stop");
             vm = null;
             log("off");
+        } finally {
+            synchronized (machine) {
+                stopping = false;
+                machine.notifyAll();
+            }
         }
     }
 
     // ---- talking to it ----
 
-    private ParcelFileDescriptor dial() throws Exception { return (ParcelFileDescriptor) call(vm, "connectVsock", (long) AGENT_PORT); }
+    private static ParcelFileDescriptor dial(Object target) throws Exception {
+        return (ParcelFileDescriptor) call(target, "connectVsock", (long) AGENT_PORT);
+    }
 
     private static void send(OutputStream out, JSONObject req) throws IOException {
         out.write((req + "\n").getBytes(StandardCharsets.UTF_8));
@@ -321,20 +350,43 @@ public final class LinuxServer extends ILayerLinux.Stub {
     }
 
     private JSONObject ask(JSONObject req) throws Exception {
-        try (ParcelFileDescriptor fd = dial()) {
-            send(new FileOutputStream(fd.getFileDescriptor()), req);
-            return answer(new java.io.FileInputStream(fd.getFileDescriptor()));
+        Object target = vm;
+        long deadline = SystemClock.elapsedRealtime() + 10_000;
+        AtomicReference<ParcelFileDescriptor> socket = new AtomicReference<>();
+        Future<JSONObject> reply = controls.submit(() -> {
+            try (ParcelFileDescriptor fd = dial(target)) {
+                socket.set(fd);
+                if (Thread.currentThread().isInterrupted() || SystemClock.elapsedRealtime() >= deadline) {
+                    throw new IOException("Linux timed out on " + req.optString("op"));
+                }
+                send(new FileOutputStream(fd.getFileDescriptor()), req);
+                return answer(new java.io.FileInputStream(fd.getFileDescriptor()));
+            }
+        });
+        try {
+            return reply.get(deadline - SystemClock.elapsedRealtime(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException e) {
+            throw new IOException(e.getCause().getMessage(), e.getCause());
+        } catch (TimeoutException e) {
+            throw new IOException("Linux timed out on " + req.optString("op"), e);
+        } finally {
+            // Interrupt alone won't unblock a vsock read or write.
+            if (reply.cancel(true) && socket.get() != null) shutdown(socket.get(), OsConstants.SHUT_RDWR);
         }
     }
 
     private interface Work<T> { T go() throws Exception; }
 
-    /** Keeps the machine up while [w] runs. */
-    private <T> T using(Work<T> w) throws Exception {
+    private void reserve() throws Exception {
         synchronized (machine) {
             up();
             busy++;
         }
+    }
+
+    /** Keeps the machine up while [w] runs. */
+    private <T> T using(Work<T> w) throws Exception {
+        reserve();
         try {
             return w.go();
         } finally {
@@ -383,9 +435,13 @@ public final class LinuxServer extends ILayerLinux.Stub {
 
     private JSONObject describe() {
         JSONObject o = new JSONObject();
+        boolean on = running();
         try {
-            boolean on = running();
             if (on) o = ask(new JSONObject().put("op", "status"));
+        } catch (Exception e) {
+            note = e.getMessage();
+        }
+        try {
             o.put("installed", installed()).put("running", on).put("commands", busy);
         } catch (Exception e) {
             note = e.getMessage();
@@ -415,7 +471,7 @@ public final class LinuxServer extends ILayerLinux.Stub {
                 try {
                     using(() -> {
                         if (!provisioned()) throw new IOException("Linux is still being set up; this takes some minutes the first time");
-                        try (ParcelFileDescriptor fd = dial()) {
+                        try (ParcelFileDescriptor fd = dial(vm)) {
                             send(new FileOutputStream(fd.getFileDescriptor()),
                                     new JSONObject().put("op", "run").put("folder", folder).put("run", run).put("command", script).put("seconds", seconds));
                             InputStream in = new java.io.FileInputStream(fd.getFileDescriptor());
@@ -460,7 +516,7 @@ public final class LinuxServer extends ILayerLinux.Stub {
         long me = enter();
         try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(data)) {
             return using(() -> {
-                try (ParcelFileDescriptor fd = dial()) {
+                try (ParcelFileDescriptor fd = dial(vm)) {
                     OutputStream out = new FileOutputStream(fd.getFileDescriptor());
                     send(out, new JSONObject().put("op", "put").put("path", path).put("size", size));
                     in.transferTo(out);
@@ -477,14 +533,16 @@ public final class LinuxServer extends ILayerLinux.Stub {
 
     @Override public ParcelFileDescriptor get(String path) {
         long me = enter();
+        boolean reserved = false;
+        ParcelFileDescriptor fd = null;
         try {
-            up();
-            ParcelFileDescriptor fd = dial();
+            reserve();
+            reserved = true;
+            fd = dial(vm);
             InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(fd);
             send(new FileOutputStream(fd.getFileDescriptor()), new JSONObject().put("op", "get").put("path", path));
             answer(in);
             ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
-            synchronized (machine) { busy++; }
             new Thread(() -> {
                 try (in; OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
                     in.transferTo(out);
@@ -495,6 +553,8 @@ public final class LinuxServer extends ILayerLinux.Stub {
             }, "get").start();
             return pipe[0];
         } catch (Exception e) {
+            closeStream(fd);
+            if (reserved) done();
             return null;
         } finally {
             Binder.restoreCallingIdentity(me);
@@ -508,12 +568,9 @@ public final class LinuxServer extends ILayerLinux.Stub {
         ParcelFileDescriptor[] pair = null;
         boolean reserved = false;
         try {
-            synchronized (machine) {
-                up();
-                busy++;
-                reserved = true;
-            }
-            fd = dial();
+            reserve();
+            reserved = true;
+            fd = dial(vm);
             send(new FileOutputStream(fd.getFileDescriptor()), new JSONObject().put("op", "connect").put("port", port));
             answer(new java.io.FileInputStream(fd.getFileDescriptor()));
             pair = ParcelFileDescriptor.createSocketPair();

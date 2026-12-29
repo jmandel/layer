@@ -122,6 +122,10 @@ class InferencePolicyAndCatalogTest {
         assertFalse(OpenAiResponsesEngine.supportsTemperature("o4-mini"))
         assertFalse(OpenAiResponsesEngine.supportsTemperature("gpt-5"))
         assertFalse(OpenAiResponsesEngine.supportsTemperature("gpt-5.4-mini"))
+        for (model in listOf("gpt-6", "gpt-6-mini", "gpt-6.2", "openai/GPT-6.1-sol")) {
+            assertFalse(model, OpenAiResponsesEngine.supportsTemperature(model))
+        }
+        assertTrue(OpenAiResponsesEngine.supportsTemperature("gpt-60"))
         assertTrue(OpenAiResponsesEngine.supportsTemperature("gpt-4.1-mini"))
         assertTrue(OpenAiResponsesEngine.supportsTemperature("gpt-4.1"))
 

@@ -233,7 +233,7 @@ internal class SideChatManager(
                 ensureActive()
                 val request = InferenceRequest(target = targetFor(model), privacy = privacyFor(model),
                     parts = listOf(part(prompt.conversation.encode().toByteArray())), conversation = true,
-                    maxOutputTokens = prompt.outputTokens, cacheScope = if (model.onPhone) id else null)
+                    maxOutputTokens = prompt.outputTokens, cacheScope = id)
                 var painted = 0L
                 var lastCheckpoint = 0L
                 val terminal = generate(request).firstOrNull { event ->

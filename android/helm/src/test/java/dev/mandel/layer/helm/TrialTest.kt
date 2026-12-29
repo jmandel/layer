@@ -41,8 +41,8 @@ class TrialTest {
             "{}"
         }
         try {
-            for (code in listOf("agents.spawn({})", "swarm.spawn({})", "board.post('hello')",
-                "_op('agentSpawn')", "_op('swarmSpawn')", "_op('boardPost')")) {
+            for (code in listOf("agents.spawn({})", "swarm.spawn({})", "swarm.spawnMany({n:1})", "board.post('hello')",
+                "_op('agentSpawn')", "_op('swarmSpawn')", "_op('swarmSpawnMany')", "_op('boardPost')")) {
                 js.run(code, 3000) {}
                 assertTrue(code, js.failed)
             }

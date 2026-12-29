@@ -27,8 +27,42 @@ object ResponsesChat {
     /** Plans accept functions only inside a namespace. */
     const val NAMESPACE = "app"
 
-    fun payload(model: String, c: ResolvedConversation, plan: Boolean, maxOutputTokens: Int, reasons: Boolean): JSONObject {
+    private const val PROVIDER = "openai-responses"
+
+    private fun reasoningItem(item: JSONObject): JSONObject? {
+        if (item.optString("type") != "reasoning") return null
+        val encrypted = item.opt("encrypted_content") as? String ?: return null
+        if (encrypted.isEmpty()) return null
+        return JSONObject().put("type", "reasoning").apply {
+            (item.opt("id") as? String)?.let { put("id", it) }
+            item.optJSONArray("summary")?.let { put("summary", it) }
+            put("encrypted_content", encrypted)
+        }
+    }
+
+    private fun replay(carry: String, input: JSONArray) {
+        val envelope = runCatching { JSONObject(carry) }.getOrNull() ?: return
+        if (envelope.opt("provider") != PROVIDER || envelope.opt("v") != 1) return
+        val items = envelope.optJSONArray("items") ?: return
+        for (i in 0 until items.length()) {
+            items.optJSONObject(i)?.let(::reasoningItem)?.let { input.put(it) }
+        }
+    }
+
+    fun payload(
+        model: String,
+        c: ResolvedConversation,
+        plan: Boolean,
+        maxOutputTokens: Int,
+        reasons: Boolean,
+        cacheKey: String? = null,
+    ): JSONObject {
         val input = JSONArray()
+        // Keep the system prompt in the cacheable prefix even when instructions follow input.
+        if (c.chat.system.isNotEmpty()) {
+            val text = JSONObject().put("type", "input_text").put("text", c.chat.system)
+            input.put(JSONObject().put("role", "developer").put("content", JSONArray().put(text)))
+        }
         for (m in c.chat.messages) when (m) {
             is ChatMessage.User -> {
                 val content = JSONArray()
@@ -37,6 +71,7 @@ object ResponsesChat {
                 input.put(JSONObject().put("role", "user").put("content", content))
             }
             is ChatMessage.Assistant -> {
+                m.carry?.let { replay(it, input) }
                 if (m.text.isNotEmpty()) {
                     input.put(JSONObject().put("role", "assistant").put("content", JSONArray().put(JSONObject().put("type", "output_text").put("text", m.text))))
                 }
@@ -56,7 +91,7 @@ object ResponsesChat {
                 .put("parameters", JSONObject(t.parameters))
                 .put("strict", false),
         )
-        val o = JSONObject().put("model", model).put("stream", true).put("store", false).put("instructions", c.chat.system).put("input", input)
+        val o = JSONObject().put("model", model).put("stream", true).put("store", false).put("input", input)
         if (functions.length() > 0) {
             o.put(
                 "tools",
@@ -64,10 +99,15 @@ object ResponsesChat {
                 else functions,
             )
         }
-        if (reasons) o.put("reasoning", JSONObject().put("summary", "auto"))
+        if (reasons) {
+            o.put("reasoning", JSONObject().put("summary", "auto"))
+            o.put("include", JSONArray().put("reasoning.encrypted_content"))
+        }
         if (!plan) o.put("max_output_tokens", maxOutputTokens)
         // Sends a chat's requests to the same cache.
-        o.put("prompt_cache_key", "helm-" + Integer.toHexString((c.chat.system + c.chat.messages.firstOrNull()).hashCode()))
+        val key = cacheKey?.trim()?.takeIf { it.isNotEmpty() }?.take(64)
+            ?: "helm-" + Integer.toHexString((c.chat.system + c.chat.messages.firstOrNull()).hashCode())
+        o.put("prompt_cache_key", key)
         return o
     }
 
@@ -78,6 +118,14 @@ object ResponsesChat {
         var calls = 0
             private set
         private var thought = false
+        private val reasoningItems = JSONArray()
+        val carryCount: Int get() = reasoningItems.length()
+
+        fun finish(): List<InferenceEvent> {
+            if (carryCount == 0) return emptyList()
+            val carry = JSONObject().put("provider", PROVIDER).put("v", 1).put("items", reasoningItems)
+            return listOf(InferenceEvent.Carry(carry.toString()))
+        }
 
         fun read(type: String, o: JSONObject): InferenceEvent? = when (type) {
             "response.reasoning_summary_text.delta" -> o.nonNullString("delta")?.takeIf { it.isNotEmpty() }?.let {
@@ -94,10 +142,15 @@ object ResponsesChat {
                 val piece = o.nonNullString("delta").orEmpty()
                 InferenceEvent.ToolDelta(b.id, b.name, piece)
             }
-            "response.output_item.done" -> o.optJSONObject("item")?.takeIf { it.optString("type") == "function_call" }?.let {
-                calls++
-                open.remove(it.optString("id"))
-                InferenceEvent.ToolCall(ToolUse(it.optString("call_id"), it.optString("name"), it.nonNullString("arguments").orEmpty()))
+            "response.output_item.done" -> o.optJSONObject("item")?.let { item ->
+                if (item.optString("type") == "function_call") {
+                    calls++
+                    open.remove(item.optString("id"))
+                    InferenceEvent.ToolCall(ToolUse(item.optString("call_id"), item.optString("name"), item.nonNullString("arguments").orEmpty()))
+                } else {
+                    reasoningItem(item)?.let { reasoningItems.put(it) }
+                    null
+                }
             }
             else -> null
         }

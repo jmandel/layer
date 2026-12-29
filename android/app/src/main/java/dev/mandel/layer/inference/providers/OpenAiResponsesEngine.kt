@@ -35,6 +35,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -60,6 +61,7 @@ class OpenAiResponsesEngine(
         displayLabel: String? = null,
         conversation: ResolvedConversation? = null,
         options: CloudModelOptions = CloudModelOptions(),
+        cacheScope: String? = null,
     ): Flow<InferenceEvent> = channelFlow {
         if (parts.any { it.audioBytes != null && it.audioBytes.isNotEmpty() }) {
             send(
@@ -139,7 +141,10 @@ class OpenAiResponsesEngine(
         // A ChatGPT plan refuses max_output_tokens and temperature outright.
         if (!isChatGptPlan) single.put("max_output_tokens", maxOutputTokens)
         val payload = conversation?.let {
-            ResponsesChat.payload(modelId, it, isChatGptPlan, maxOutputTokens, reasons = !supportsTemperature(modelId))
+            ResponsesChat.payload(
+                modelId, it, isChatGptPlan, maxOutputTokens,
+                reasons = !supportsTemperature(modelId), cacheKey = cacheScope,
+            )
         } ?: single
         val explicitReasoningEffort = options.reasoning?.effort != null
         CloudModelOptionsCodec.applyOpenAiOptions(payload, options, isChatGptPlan)
@@ -153,6 +158,10 @@ class OpenAiResponsesEngine(
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
                 .build(),
         )
+        val refusedOptions = mutableListOf<String>()
+        val started = System.nanoTime()
+        fun elapsedMs() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        var ttftMs: Long? = null
         var call = request()
 
         var inTokens: Long? = null
@@ -170,14 +179,20 @@ class OpenAiResponsesEngine(
             // Nice to have, but not every model or plan takes them: drop what's refused and ask again.
             // Never silently strip explicit reasoning.effort or service_tier requested by a model preset.
             while (answer.code == 400) {
-                val refused = refusedOption(answer.peekBody(64 * 1024L).string(), payload, explicitReasoningEffort) ?: break
-                Log.i(TAG, "$modelId refused $refused; asking without it")
-                answer.close()
-                if (refused == "reasoning.summary") {
-                    payload.optJSONObject("reasoning")?.remove("summary")
+                val body = answer.peekBody(64 * 1024L).string()
+                if (fallbackToInstructions(body, payload)) {
+                    refusedOptions += "developer"
+                    Log.w(TAG, "HTTP 400: retrying with top-level instructions instead of the developer prefix")
                 } else {
-                    payload.remove(refused)
+                    val refused = refusedOption(body, payload, explicitReasoningEffort) ?: break
+                    refusedOptions += refused
+                    if (refused == "reasoning.summary") {
+                        payload.optJSONObject("reasoning")?.remove("summary")
+                    } else {
+                        payload.remove(refused)
+                    }
                 }
+                answer.close()
                 call = request()
                 answer = call.awaitResponse()
             }
@@ -212,6 +227,9 @@ class OpenAiResponsesEngine(
                             val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@read true
                             val type = obj.optString("type").ifBlank { ev.event }
 
+                            if (ttftMs == null && type.endsWith(".delta") && !obj.isNull("delta") && obj.optString("delta").isNotEmpty()) {
+                                ttftMs = elapsedMs()
+                            }
                             toolCalls.read(type, obj)?.let { send(it) }
                             when (type) {
                                 "response.created" -> {
@@ -295,6 +313,20 @@ class OpenAiResponsesEngine(
                 return@channelFlow
             }
 
+            val wallMs = elapsedMs()
+            val input = payload.getJSONArray("input")
+            val devPrefix = input.optJSONObject(0)?.optString("role") == "developer"
+            val carryIn = (0 until input.length()).count { input.optJSONObject(it)?.optString("type") == "reasoning" }
+            val keyHash = (payload.opt("prompt_cache_key") as? String)?.let { fingerprint(it) } ?: "none"
+            val prefixHash = fingerprint(payload.opt("tools"), input.opt(0), input.opt(1))
+            Log.i(
+                TAG,
+                "model=$modelId plan=$isChatGptPlan devPrefix=$devPrefix cacheKeyHash=$keyHash " +
+                    "refused=$refusedOptions carryIn=$carryIn carryOut=${toolCalls.carryCount} " +
+                    "inputTokens=$inTokens cachedTokens=$cachedTokens outputTokens=$outTokens " +
+                    "ttftMs=$ttftMs wallMs=$wallMs prefixHash=$prefixHash",
+            )
+            toolCalls.finish().forEach { send(it) }
             send(
                 InferenceEvent.Completed(
                     usage = Usage(
@@ -616,18 +648,42 @@ class OpenAiResponsesEngine(
             return if (v > 0) v else null
         }
 
-        /** Reasoning models (`o1`, `o3`, `o4`, `gpt-5*`) reject `temperature` on `/v1/responses`. */
+        private fun fingerprint(vararg parts: Any?): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            for (part in parts) digest.update(part.toString().toByteArray())
+            return digest.digest().take(6).joinToString("") { "%02x".format(it) }
+        }
+
+        private fun errorFields(body: String): List<String> {
+            val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
+            val error = root.optJSONObject("error") ?: root
+            return listOf(error.optString("param"), error.optString("message"), root.optString("detail"))
+        }
+
+        internal fun fallbackToInstructions(errorBody: String, payload: JSONObject): Boolean {
+            val input = payload.optJSONArray("input") ?: return false
+            val first = input.optJSONObject(0) ?: return false
+            if (first.optString("role") != "developer") return false
+            val prefixField = Regex("""\b(instructions|developer)\b""", RegexOption.IGNORE_CASE)
+            if (errorFields(errorBody).none(prefixField::containsMatchIn)) return false
+            val text = first.getJSONArray("content").getJSONObject(0).getString("text")
+            payload.put("instructions", text)
+            input.remove(0)
+            return true
+        }
+
         /** The optional field an error 400 is about, if it's one we can do without. */
         internal fun refusedOption(
             errorBody: String,
             payload: JSONObject,
             explicitReasoningEffort: Boolean = false,
         ): String? {
-            val e = runCatching { JSONObject(errorBody).optJSONObject("error") }.getOrNull()
-            val about = listOf(e?.optString("param").orEmpty(), e?.optString("message").orEmpty())
-            val matched = listOf("prompt_cache_key", "reasoning", "temperature", "max_output_tokens")
-                .firstOrNull { f -> payload.has(f) && about.any { f in it } }
-                ?: return null
+            val about = errorFields(errorBody)
+            val optional = listOf("prompt_cache_key", "include", "reasoning", "temperature", "max_output_tokens")
+            // Prefer the named parameter over other fields mentioned in the explanation.
+            val matched = about.firstNotNullOfOrNull { field ->
+                optional.firstOrNull { payload.has(it) && field.contains(it, ignoreCase = true) }
+            } ?: return null
             if (matched == "reasoning" && explicitReasoningEffort) {
                 val reasoning = payload.optJSONObject("reasoning")
                 val mentionsSummary = about.any { it.contains("summar", ignoreCase = true) }
@@ -647,7 +703,8 @@ class OpenAiResponsesEngine(
                 m == "o1" || m.startsWith("o1-") ||
                     m == "o3" || m.startsWith("o3-") ||
                     m == "o4" || m.startsWith("o4-") ||
-                    m == "gpt-5" || m.startsWith("gpt-5-") || m.startsWith("gpt-5.")
+                    m == "gpt-5" || m.startsWith("gpt-5-") || m.startsWith("gpt-5.") ||
+                    m == "gpt-6" || m.startsWith("gpt-6-") || m.startsWith("gpt-6.")
                 )
         }
 

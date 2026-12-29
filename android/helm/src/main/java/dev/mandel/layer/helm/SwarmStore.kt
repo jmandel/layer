@@ -341,6 +341,14 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
             }
         }
         if (root in addressed) {
+            // A report to the coordinator covers earlier peer handoffs. Board-only
+            // findings still need an idle notice, even if a subscriber saw them.
+            if (sender != "owner" && sender != root) {
+                execSQL("""update agent_messages set root_unreported=0 where root_id=? and root_unreported=1
+                    and exists (select 1 from agent_deliveries d
+                        where d.root_id=agent_messages.root_id and d.seq=agent_messages.seq
+                        and d.addressed=1 and d.recipient_id!=d.root_id)""", arrayOf(root))
+            }
             recipients += root
             names += "parent"
         }

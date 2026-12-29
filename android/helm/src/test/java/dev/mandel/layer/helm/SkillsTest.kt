@@ -39,7 +39,7 @@ class SkillsTest {
             val text = File("src/main/assets/skills/$name.md").readText()
             for (term in terms) assertTrue("$name needs $term", term in text)
         }
-        covers("subagents", "idle: true", "queued", "working", "waiting", "killed", "spent", "tokensIn", "tokensOut")
+        covers("subagents", "swarm.spawnMany", "idle: true", "queued", "working", "waiting", "killed", "spent", "tokensIn", "tokensOut")
         covers("watches", "checks", "droppedCount", "wakes", "mode", "lastChecked", "lastMatched", "llm.ask", "standing worker")
         covers("notifications", "notify(title, body)", "notifications.recent")
         covers("chat-history", "turn_traces", "duration_ms", "agent_deliveries", "delivered_entry_id")
@@ -92,6 +92,8 @@ class SkillsTest {
         val stock = File("src/main/assets/skills").listFiles()!!.filter { it.extension == "md" }
             .associate { it.nameWithoutExtension to it.readText() }
         skills = Skills(dir, { stock })
+        assertFalse("subagent-worker" in skills.names())
+        assertTrue("subagents" in skills.names())
         edit("models", "Private model preferences")
         skills.learn("private-guide", "Private instructions")
         val flags = listOf(false, true)
@@ -108,15 +110,20 @@ class SkillsTest {
                     put("llmAsk", "llm.ask")
                     put("llmAskAll", "llm.askAll")
                     if (web) put("http", "http")
-                    if (ready) put("linux", "linux")
+                    if (ready) {
+                        put("linux", "linux")
+                        put("linuxRead", "linux.read")
+                        put("linuxWrite", "linux.write")
+                        put("linuxEdit", "linux.edit")
+                    }
                     if (direct) put("agentSend", "agents.send") else {
                         put("boardPost", "board.post")
                         put("boardRead", "board.read")
                         put("boardWait", "board.wait")
                     }
                 }
-                val operations = expected.keys + listOf("http", "linux", "agentSend", "boardPost", "boardRead",
-                    "boardWait", "agentSpawn", "swarmSpawn", "learn", "note", "sh", "sleep", "unknown")
+                val operations = expected.keys + listOf("http", "linux", "linuxRead", "linuxWrite", "linuxEdit", "agentSend", "boardPost", "boardRead",
+                    "boardWait", "agentSpawn", "swarmSpawn", "swarmSpawnMany", "learn", "note", "sh", "sleep", "unknown")
                 assertTrue(access.permits("js"))
                 for (op in operations) assertEquals("$case $op", op in expected, runCatching { access.checkChild(op) }.isSuccess)
                 val caps = Tools.capabilities(off, true, state, child = access)
@@ -126,15 +133,11 @@ class SkillsTest {
                 val tools = if (local) Tools.localOffered(off, child = access) else Tools.offered(off, child = access)
                 assertEquals("js", tools.single().name)
                 val doc = tools.single().description
-                val idiom = "print(board.read({since:0}))"
-                assertEquals(case, !direct, idiom in doc)
-                if (!direct) {
-                    val guide = skills.childGuide(access, "subagents", false)
-                    for (text in listOf(idiom, "Never invent peer replies", "board.post(text, {to})", "never scanned for mentions")) {
-                        assertTrue(case, text in guide && text in doc)
-                    }
-                    assertTrue(case, "one summary" in guide)
-                }
+                assertFalse("print(board.read({since:0}))" in doc)
+                val guide = skills.childGuide(access, "subagent-worker", false)
+                assertTrue(guide.length < 2000 && "## Coordinator" !in guide)
+                assertFalse("swarm.spawn" in guide)
+                if (!direct) assertTrue("only when expecting more work" in doc)
                 for (js in expected.values) assertTrue("$case $js", (if (js == "scratch") "scratch." else "$js(") in doc)
                 for (js in listOf("http", "linux", "agents.send", "board.post", "board.read", "board.wait",
                     "ui.open", "agents.spawn", "learn", "sleep")) assertEquals("$case $js", js in expected.values, "$js(" in doc)
@@ -142,19 +145,16 @@ class SkillsTest {
                     assertTrue("$case $rule", rule in doc)
 
                 val guides = buildSet {
-                    addAll(listOf("chat-history", "models", "subagents"))
+                    addAll(listOf("chat-history", "models", "subagent-worker"))
                     if (web) add("web")
                     if (ready) add("linux")
                 }
-                val system = Tools.childSystem("reader", access, local)
-                assertEquals(system, Tools.childSystem("reader", access, local))
+                val system = Tools.childSystem("reader", access)
                 assertTrue("at most ${AgentPolicy.MAX_TURNS} turns" in system.lowercase())
                 assertFalse("Private model" in system || "private-guide" in system)
                 val index = system.substringAfter("\nGuides:").trim()
-                val names = if (local) index.split(", ") else index.lines().map {
-                    assertTrue(case, it.startsWith("- ") && it.substringAfter(": ", "").isNotBlank())
-                    it.removePrefix("- ").substringBefore(": ")
-                }
+                assertFalse("before guessing" in system)
+                val names = index.split(", ")
                 assertEquals(case, guides, names.toSet())
                 for (name in stock.keys + guides + "private-guide") {
                     val body = skills.childGuide(access, name, false)
@@ -169,7 +169,7 @@ class SkillsTest {
                     }
                 }
                 val role = if (direct) "Private child" else "Swarm worker"
-                assertTrue(skills.childGuide(access, "subagents", false, role).startsWith("## $role"))
+                assertTrue(skills.childGuide(access, "subagent-worker", false, role).startsWith("## $role"))
             }
     }
 

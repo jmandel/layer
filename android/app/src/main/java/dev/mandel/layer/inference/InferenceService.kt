@@ -905,7 +905,10 @@ class InferenceService : Service() {
                     scopedId = scopedId,
                 )
                 Provider.OPENROUTER -> openRouter.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat, resolved.options)
-                Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat, resolved.options)
+                Provider.OPENAI_API, Provider.CHATGPT -> openAi.generate(
+                    account!!, modelId, parts, req.temperature, req.maxOutputTokens, displayLabel, chat, resolved.options,
+                    cacheScope = req.cacheScope,
+                )
                 else -> {
                     sendEvent(
                         callback,

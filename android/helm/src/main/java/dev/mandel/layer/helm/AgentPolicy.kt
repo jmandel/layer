@@ -33,16 +33,15 @@ internal object AgentPolicy {
     private enum class Capability(
         val functions: Map<String, String>,
         val guide: String? = null,
-        val summary: String = "",
     ) {
         CORE(listOf("print", "timeLeft", "capabilities", "scratch", "guide", "guideInfo").associateWith { it }),
-        HISTORY(mapOf("db" to "db"), "chat-history", "Query this chat and recover long outputs."),
-        MODELS(mapOf("llmAsk" to "llm.ask", "llmAskAll" to "llm.askAll"), "models", "Ask models for independent text responses."),
-        WEB(mapOf("http" to "http"), "web", "Fetch public pages and APIs."),
-        LINUX(mapOf("linux" to "linux"), "linux", "Run commands in shared Debian."),
-        DIRECT(mapOf("agentSend" to "agents.send"), "subagents", "Send progress to your parent."),
+        HISTORY(mapOf("db" to "db"), "chat-history"),
+        MODELS(mapOf("llmAsk" to "llm.ask", "llmAskAll" to "llm.askAll"), "models"),
+        WEB(mapOf("http" to "http"), "web"),
+        LINUX(Tools.LINUX_COMMANDS, "linux"),
+        DIRECT(mapOf("agentSend" to "agents.send"), "subagent-worker"),
         SWARM(mapOf("boardPost" to "board.post", "boardRead" to "board.read", "boardWait" to "board.wait"),
-            "subagents", "Read, post and wait on the shared board."),
+            "subagent-worker"),
     }
 
     /** A snapshot for one request or operation. Only spawn restrictions are persisted. */
@@ -65,8 +64,7 @@ internal object AgentPolicy {
             })
         }
         val jsNames get() = enabled.flatMap { it.functions.values }
-        val guides get() = enabled.mapNotNull { cap -> cap.guide?.let { it to cap.summary } }.toMap()
-        val guideNames get() = guides.keys
+        val guideNames get() = enabled.mapNotNull { it.guide }.toSet()
 
         fun permits(operation: String) = operation == "js" || enabled.any { operation in it.functions }
 

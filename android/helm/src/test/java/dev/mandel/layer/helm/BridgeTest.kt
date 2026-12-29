@@ -6,6 +6,35 @@ import org.junit.Test
 import java.io.File
 
 class BridgeTest {
+    @Test fun linuxFileHelpersPreserveTextAndArgumentsForBothRoles() = runBlocking {
+        for (kind in listOf(null, AgentKind.DIRECT, AgentKind.SWARM)) {
+            val role = if (kind == null) TurnAuthority.Interactive else TurnAuthority.Child
+            val js = JsSession({ AgentPolicy.prelude(role, kind) + File("src/main/assets/prelude.js").readText() }) { op, a ->
+                check(a.getString("path") == "app.js")
+                when (op) {
+                    "linuxWrite" -> {
+                        check(a.getString("text") == "é")
+                        """{"path":"app.js","bytes":2}"""
+                    }
+                    "linuxRead" -> {
+                        check(a.getInt("maxBytes") == 42)
+                        org.json.JSONObject.quote("error: literal")
+                    }
+                    "linuxEdit" -> {
+                        check(a.getString("oldText") == "é" && a.getString("newText") == "")
+                        """{"path":"app.js","bytes":0}"""
+                    }
+                    else -> error(op)
+                }
+            }
+            try {
+                assertEquals("2 error: literal 0", js.run("""
+                    print(linux.write("app.js","é").bytes, linux.read("app.js",{maxBytes:42}), linux.edit("app.js","é","").bytes)
+                """, 5000) {})
+            } finally { js.close() }
+        }
+    }
+
     @Test fun livePreviewsUseTheSameBridgeThroughShowAndLinux() = runBlocking {
         val calls = mutableListOf<String>()
         val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->

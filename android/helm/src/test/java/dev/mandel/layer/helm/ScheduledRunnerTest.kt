@@ -33,7 +33,7 @@ class ScheduledRunnerTest {
             error("Model lookup must not be reached")
         }
         try {
-            for (op in listOf("agentSpawn", "swarmSpawn", "boardRead")) {
+            for (op in listOf("agentSpawn", "swarmSpawn", "swarmSpawnMany", "boardRead")) {
                 val error = js.run("""print(_call("$op", '{}'))""", 3000) {}
                 assertTrue(error, "llm.ask" in error && "llm.askAll" in error)
             }

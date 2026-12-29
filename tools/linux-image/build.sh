@@ -38,6 +38,7 @@ Restart=always
 RestartSec=0.1
 KillMode=control-group
 OOMScoreAdjust=-900
+OOMPolicy=continue
 [Install]
 WantedBy=multi-user.target
 X

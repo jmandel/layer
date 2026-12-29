@@ -81,11 +81,11 @@ class ProgramBudgetTest {
             assertTrue(json.getBoolean("scratch"))
             assertEquals("READY", json.getString("linux"))
             fun tools(o: JSONObject) = o.getJSONArray("tools").let { a -> (0 until a.length()).map { a.getString(it) } }
-            assertTrue("http" in tools(json) && "linux" in tools(json))
+            assertTrue(tools(json).containsAll(listOf("http", "linux", "linux.write", "linux.read", "linux.edit")))
             assertFalse("sh" in tools(json) || "copy" in tools(json) || "ui" in tools(json))
             val off = Tools.capabilities(Tools.Group.entries.toSet(), true, Linux.State.READY)
             assertEquals("DISABLED", off.getString("linux"))
-            assertFalse(tools(off).any { it in listOf("http", "ui", "learn", "linux", "copy") })
+            assertFalse(tools(off).any { it.startsWith("linux") || it in listOf("http", "ui", "learn", "copy") })
             assertTrue("look" in tools(json))
             assertFalse("look" in tools(off))
             val linuxOnly = setOf(Tools.Group.PHONE)
@@ -96,7 +96,7 @@ class ProgramBudgetTest {
             assertFalse("linux" in tools(Tools.capabilities(emptySet(), true, Linux.State.SETTING_UP)))
             assertFalse("schedule.add" in tools(Tools.capabilities(emptySet(), true, Linux.State.READY, guest = true)))
             val last = Tools.capabilities(emptySet(), true, Linux.State.READY, authority = TurnAuthority.Resumption)
-            assertTrue("watch.list" in tools(last) && "swarm.spawn" in tools(last))
+            assertTrue("watch.list" in tools(last) && tools(last).containsAll(listOf("swarm.spawn", "swarm.spawnMany")))
             assertFalse("watch" in tools(last) || "schedule.add" in tools(last))
             val script = Tools.capabilities(setOf(Tools.Group.MEMORY), true, Linux.State.READY,
                 job = spec("""{"inSeconds":60}"""), script = true)
