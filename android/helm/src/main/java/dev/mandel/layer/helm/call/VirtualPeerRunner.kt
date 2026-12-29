@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm.call
 
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import dev.mandel.layer.client.inference.LiveAsrEvent
 import java.io.ByteArrayOutputStream
 import kotlin.math.PI
@@ -180,10 +181,11 @@ internal class VirtualPeerRunner(
         }
     }
 
-    private suspend fun attempt(block: suspend () -> String?): String? = try {
-        withTimeoutOrNull(6000) { block()?.trim()?.takeIf(String::isNotEmpty) }
+    private suspend fun attempt(timeoutMs: Long = 15_000L, block: suspend () -> String?): String? = try {
+        withTimeoutOrNull(timeoutMs) { block()?.trim()?.takeIf(String::isNotEmpty) }
     } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
+        Log.w("HelmCall", "peer attempt failed: ${e.message}")
         null
     }
 
@@ -192,12 +194,14 @@ internal class VirtualPeerRunner(
         fun remember(speaker: TranscriptSpeaker, text: String) {
             history += TranscriptEntry(history.size.toString(), 0, speaker, text, TranscriptStatus.FINAL, System.currentTimeMillis())
         }
+        delay(600)
         var gated = persona.ivrPrompt != null
         if (gated) say(checkNotNull(persona.ivrPrompt))
         else say(persona.openingLine)
         remember(TranscriptSpeaker.AGENT, persona.openingLine)
         for (input in inputs) {
-            val text = input.pcm?.let { attempt { recognizer?.recognize(it) } }.orEmpty()
+            val text = input.pcm?.let { attempt(6_000L) { recognizer?.recognize(it) } }.orEmpty()
+            Log.i("HelmCall", "peer rx digit=${input.digit} text=${text.take(80)} gated=$gated")
             if (input.pcm != null && isEmptyOrHoldFiller(text)) continue
             if (gated) {
                 val accepted = input.digit?.toString() == persona.ivrAcceptDigit && input.digit != null ||
@@ -213,12 +217,13 @@ internal class VirtualPeerRunner(
             }
             if (input.pcm == null) continue
             val fallback = desk?.reply(text) ?: "Could you tell me a little more?"
-            val reply = if (llm == null) null else attempt {
+            val reply = if (llm == null) null else attempt(15_000L) {
                 val request = CallLlmRequest(brief, history.toList(), CallPhase.HUMAN, text, false)
                 val result = StringBuilder()
                 llm.stream(request).collect { result.append(it) }
                 result.toString().replace(Regex("\\[[^]]*]"), "")
             }
+            Log.i("HelmCall", "peer reply source=${if (reply != null) "llm" else "fallback"} text=${(reply ?: fallback).take(80)}")
             remember(TranscriptSpeaker.REMOTE, text)
             val answer = reply ?: fallback
             say(answer)

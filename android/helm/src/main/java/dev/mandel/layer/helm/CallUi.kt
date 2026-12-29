@@ -66,7 +66,7 @@ private fun driverRoleSummary(driver: DriverConfig): String = when (driver) {
 @Composable
 internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expanded: Boolean = false) {
     val drivers = remember(row.driver) {
-        listOf("Cascade" to DriverConfig.Cascade("fast-local"), "Direct (Script)" to DriverConfig.Script,
+        listOf("Fast Voice" to DriverConfig.Cascade("fast-local"), "Direct (Script)" to DriverConfig.Script,
             "GPT-Live" to DriverConfig.GptLive("", ""), "Gemini Live" to DriverConfig.GeminiLive("", ""))
             .map { (label, config) -> label to if (config.kind == row.driver.kind) row.driver else config }
     }

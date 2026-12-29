@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm.call
 
 import android.content.Context
+import android.util.Log
 import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.helm.ChatDb
 import dev.mandel.layer.helm.ModelChoice
@@ -175,8 +176,12 @@ class CallManager(
 
     private suspend fun VoiceSession.handle(input: DriverEvent) {
         val event = when (input) {
-            is DriverEvent.CallEndRequested -> return finish(input.reason)
+            is DriverEvent.CallEndRequested -> {
+                Log.i("HelmCall", "call[${summary.id.take(8)}] endRequested: ${input.reason}")
+                return finish(input.reason)
+            }
             is DriverEvent.Error -> {
+                Log.w("HelmCall", "call[${summary.id.take(8)}] error fatal=${input.fatal}: ${input.message}")
                 if (input.fatal) return finish(input.message, failed = true)
                 DriverEvent.TranscriptDelta(TranscriptEntry(
                     UUID.randomUUID().toString(), 0, TranscriptSpeaker.SYSTEM, "Error: ${input.message}",
@@ -189,10 +194,19 @@ class CallManager(
         lock.withLock {
             if (summary.state == CallState.ENDED) return
             when (event) {
-                is DriverEvent.DriverStateChanged -> save(summary.copy(driverState = event.state))
-                is DriverEvent.PhaseChanged -> save(summary.copy(phase = event.phase))
+                is DriverEvent.DriverStateChanged -> {
+                    Log.i("HelmCall", "call[${summary.id.take(8)}] driverState=${event.state} ${event.detail}")
+                    save(summary.copy(driverState = event.state))
+                }
+                is DriverEvent.PhaseChanged -> {
+                    Log.i("HelmCall", "call[${summary.id.take(8)}] phase=${event.phase}")
+                    save(summary.copy(phase = event.phase))
+                }
                 is DriverEvent.TranscriptDelta -> {
                     val entry = event.entry
+                    if (entry.status != TranscriptStatus.PARTIAL) {
+                        Log.i("HelmCall", "call[${summary.id.take(8)}] ${entry.speaker}(${entry.status}): ${entry.text.take(100)}")
+                    }
                     synchronized(details) {
                         if (details[summary.id] !== detail) return
                         db.upsertCallEntry(summary.id, entry)
