@@ -55,7 +55,7 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
 
     private fun syncChats(running: Set<String>): Boolean {
         pushDeletes(CHAT)
-        val remote = layer.listAllPaged(CHAT)
+        val records = layer.listAllPaged(CHAT)
         val removed = layer.deleted(CHAT).associate { it.id to it.deletedAt }
         val local = chats.db.heads().map { it.id }.toSet()
         var changed = false
@@ -63,18 +63,20 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
             if (id in running) continue
             val c = chats.db.skeleton(id) ?: continue
             if (c.agent != null) continue
-            val r = remote.optJSONObject(id)
+            val r = records.optJSONObject(id)
             if (r == null) {
                 if ((removed[id] ?: 0) > c.updatedAt) { store.chat(id); idle(id) { drop(id) }; changed = true } else push(c)
                 continue
             }
-            val merged = merge(c, r)
-            // Opened first, for nobody can send anything while [idle] has them wait.
-            if (merged != c) { store.chat(id); idle(id) { store.edit(id) { merge(it, r) } }; changed = true }
-            if (shared(merged) != shared(merge(empty(id), r))) push(merged)
+            syncChat(c, r, push = ::push) { update ->
+                // Open first, since nobody can send while [idle] has them wait.
+                store.chat(id)
+                idle(id) { store.edit(id, f = update) }
+                changed = true
+            }
         }
-        for (id in remote.keys()) if (id !in local && id !in running && store.chat(id) == null) {
-            store.add(chats.db.back(merge(empty(id), remote.getJSONObject(id))))
+        for (id in records.keys()) if (id !in local && id !in running && store.chat(id) == null) {
+            store.add(chats.db.back(remote(id, records.getJSONObject(id)).numbered()))
             store.save(id)
             changed = true
         }
@@ -136,11 +138,15 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         return skills.revision.value != before
     }
 
-    fun describe() {
+    private var described = false
+
+    @Synchronized fun describe() {
+        if (described) return
         runCatching {
             layer.describe(CHAT, "Helm", listOf("title"), emptyList())
             layer.describe(SKILL, "Helm", listOf("text"), emptyList())
             layer.describe(SKILL_POLICY, "Helm", emptyList(), emptyList())
+            described = true
         }
     }
 
@@ -153,8 +159,6 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
 
         fun hash(s: String) = MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
 
-        private fun empty(id: String) = Chat(id, "")
-
         /** Without what's between Helm and the model that works here. What came after that follows what came before it. */
         private fun common(c: Chat): Chat {
             val ours = c.entries.filter { it.kind == Entry.Kind.COMPACTION || it.tool?.name == Compactor.NAME }.associateBy { it.id }
@@ -164,33 +168,67 @@ class Sync(ctx: Context, private val chats: Chats, private val store: Store, pri
         }
 
         /** A chat as other phones see it: every branch, without what tools returned. */
-        fun shared(chat: Chat): String = common(chat).let { c -> JSONObject().put("originRoutineId", c.originRoutineId).put("originRunId", c.originRunId).put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
-            .put(
-                "entries",
-                JSONArray().apply {
-                    for (e in c.entries.takeLast(ENTRIES_MAX)) if (e.kind != Entry.Kind.THINKING || c.entries.any { it.parent == e.id }) {
-                        put(Chats.encode(e.copy(text = if (e.kind == Entry.Kind.THINKING) "" else e.text, carry = null, seen = "", tool = e.tool?.copy(output = "", pictures = emptyList(), shown = null))))
-                    }
-                },
-            ).toString() }
+        fun shared(chat: Chat): String {
+            val c = common(chat)
+            val kept = c.entries.takeLast(ENTRIES_MAX)
+            // Keep only THINKING ancestors of visible entries, including chains of thoughts.
+            val thoughts = kept.filter { it.kind == Entry.Kind.THINKING }.associateBy { it.id }
+            val needed = mutableSetOf<String>()
+            val entries = JSONArray()
+            for (e in kept) {
+                if (e.kind == Entry.Kind.THINKING) continue
+                var parent = e.parent
+                while (parent != null && parent in thoughts && needed.add(parent)) parent = thoughts.getValue(parent).parent
+            }
+            for (e in kept) {
+                if (e.kind == Entry.Kind.THINKING && e.id !in needed) continue
+                val tool = e.tool?.let { it.copy(state = it.state.kept(), output = "", pictures = emptyList(), shown = null) }
+                entries.put(Chats.encode(e.copy(text = if (e.kind == Entry.Kind.THINKING) "" else e.text, carry = null, seen = "", tool = tool)))
+            }
+            return JSONObject().put("originRoutineId", c.originRoutineId).put("originRunId", c.originRunId)
+                .put("title", c.title).put("updatedAt", c.updatedAt).put("leaf", c.leaf ?: "")
+                .put("entries", entries).toString()
+        }
+
+        /** Decode in stored order. Timestamps need not increase in conversation order. */
+        internal fun remote(id: String, r: JSONObject): Chat {
+            val a = r.optJSONArray("entries") ?: JSONArray()
+            return Chat(
+                id, r.optString("title"),
+                entries = List(a.length()) { Chats.entry(a.getJSONObject(it)).let { e -> e.copy(tool = e.tool?.copy(shown = null)) } },
+                leaf = r.optString("leaf").ifEmpty { null },
+                updatedAt = r.optLong("updatedAt"),
+                originRoutineId = r.opt("originRoutineId") as? String,
+                originRunId = r.opt("originRunId") as? String,
+            )
+        }
+
+        internal fun syncChat(local: Chat, record: JSONObject, push: (Chat) -> Unit, edit: ((Chat) -> Chat) -> Unit) {
+            val other = remote(local.id, record)
+            val merged = merge(local, other)
+            // Reapply to the full chat while idle, preserving local-only details.
+            if (merged != local) edit { merge(it, other) }
+            if (shared(merged) != shared(other)) push(merged)
+        }
+
+        fun merge(local: Chat, remote: JSONObject): Chat = merge(local, Sync.remote(local.id, remote))
 
         /** Both phones' entries. One both have keeps this phone's details, unless they couldn't be read here. */
-        fun merge(local: Chat, remote: JSONObject): Chat {
-            val a = remote.optJSONArray("entries") ?: JSONArray()
+        private fun merge(local: Chat, remote: Chat): Chat {
             val have = local.entries.associateBy { it.id }
-            val incoming = List(a.length()) { Chats.entry(a.getJSONObject(it)).let { e -> e.copy(tool = e.tool?.copy(shown = null)) } }
+            val incoming = remote.entries
             val boundaries = incoming.associate { it.id to it.routineRunId }
             val mine = local.entries.map { e -> boundaries[e.id]?.takeIf { e.routineRunId == null }?.let { e.copy(routineRunId = it) } ?: e }
             val theirs = incoming.filter { e -> have[e.id]?.let { it.standsIn && !e.standsIn } ?: true }
             val ids = theirs.map { it.id }.toSet()
-            val newer = remote.optLong("updatedAt") > local.updatedAt
+            val newer = remote.updatedAt > local.updatedAt
             return local.copy(
-                originRoutineId = local.originRoutineId ?: remote.opt("originRoutineId") as? String,
-                originRunId = local.originRunId ?: remote.opt("originRunId") as? String,
-                title = if (newer) remote.optString("title") else local.title,
+                originRoutineId = local.originRoutineId ?: remote.originRoutineId,
+                originRunId = local.originRunId ?: remote.originRunId,
+                title = if (newer) remote.title else local.title,
                 entries = if (theirs.isEmpty()) mine else (mine.filter { it.id !in ids } + theirs).sortedBy { it.at },
-                leaf = if (newer) remote.optString("leaf").ifEmpty { local.leaf } else local.leaf,
-                updatedAt = maxOf(local.updatedAt, remote.optLong("updatedAt")),
+                leaf = if (newer) remote.leaf ?: local.leaf else local.leaf,
+                updatedAt = maxOf(local.updatedAt, remote.updatedAt),
             ).numbered()
         }
     }

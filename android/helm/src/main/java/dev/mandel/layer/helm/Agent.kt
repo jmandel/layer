@@ -269,6 +269,24 @@ internal fun outputTokensFor(model: ModelChoice, limit: Int?, estimatedInput: In
     return minOf(base, headroom)
 }
 
+/** A burst during a pass schedules just one follow-up, even when Layer notifies us of our own writes. */
+internal fun CoroutineScope.startSync(ready: CompletableDeferred<Unit>, pass: () -> Unit): Channel<Unit> {
+    val requests = Channel<Unit>(Channel.CONFLATED)
+    launch(Dispatchers.IO.limitedParallelism(1)) {
+        ready.await()
+        for (request in requests) {
+            try {
+                pass()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("Helm", "Sync failed", e)
+            }
+        }
+    }
+    return requests
+}
+
 /** Runs chats: streams the model's answer, does what it calls for, and goes on until it's done talking. */
 class Agent(private val app: Context) {
     val chats = Chats(app)
@@ -538,6 +556,14 @@ class Agent(private val app: Context) {
 
     /** Every chat is in the list. Until then, one that isn't may only be yet to come. */
     private val ready = CompletableDeferred<Unit>()
+    private val syncRequests = scope.startSync(ready) {
+        if (sync.run(store.runs.value.keys)) {
+            store.sort()
+            drafts.prune()
+        }
+        sync.describe()
+    }
+
     /** Startup recovery (including auto-resuming update-interrupted runs) has completed. */
     private val recovered = CompletableDeferred<Unit>()
 
@@ -659,13 +685,8 @@ class Agent(private val app: Context) {
     // ---- sync ----
 
     /** Exchanges chats, notes and skills with the owner's other phone, through Layer. */
-    fun syncNow() = scope.launch {
-        ready.await()
-        if (sync.run(store.runs.value.keys)) {
-            store.sort()
-            drafts.prune()
-        }
-        sync.describe()
+    fun syncNow() {
+        syncRequests.trySend(Unit)
     }
 
     fun forgetNote(note: String) {

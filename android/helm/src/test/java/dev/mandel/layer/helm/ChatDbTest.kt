@@ -700,7 +700,18 @@ class ChatDbTest {
             db.write(null, c)
             repeat(5) { val was = c; c = Made.change(Random(seed * 10 + it), c); db.write(was, c) }
             assertEquals(Sync.shared(c), Sync.shared(db.skeleton(c.id)!!))
-            if (c.entries.none { it.kind == Entry.Kind.COMPACTION }) assertEquals(Before.shared(c), Sync.shared(db.skeleton(c.id)!!))
+            if (c.entries.none { it.kind == Entry.Kind.COMPACTION }) {
+                // Older phones may send orphaned thoughts. Compare the legacy format after
+                // repeatedly removing thoughts with no child left in the shared window.
+                var kept = c.entries.takeLast(400)
+                while (true) {
+                    val parents = kept.map { it.parent }.toSet()
+                    val next = kept.filter { it.kind != Entry.Kind.THINKING || it.id in parents }
+                    if (next.size == kept.size) break
+                    kept = next
+                }
+                assertEquals(Before.shared(c.copy(entries = kept)), Sync.shared(db.skeleton(c.id)!!))
+            }
             db.close()
         }
     }
