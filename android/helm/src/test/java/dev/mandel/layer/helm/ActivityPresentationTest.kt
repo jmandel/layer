@@ -1,5 +1,6 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.web.BrowserTabSummary
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
@@ -17,6 +18,34 @@ class ActivityPresentationTest {
 
     private fun segments(watches: List<WatchView> = emptyList(), board: GroupSummary = GroupSummary()) =
         activitySegments(watches, board, now, true, zone)
+
+    @Test fun browserLabelsAndHandoffPriority() {
+        val tab = BrowserTabSummary("a", "root", "https://example.org/path", "Title")
+        val second = tab.copy(id = "b", url = "")
+        fun segment(vararg tabs: BrowserTabSummary, selected: Boolean = false) =
+            activitySegments(emptyList(), group(), browserTabs = tabs.toList(), browserSelected = selected).single()
+        val single = segment(tab)
+        assertEquals(ActivityKind.Browser, single.kind)
+        assertEquals("Browser · example.org", single.full)
+        assertEquals("Browser", single.compact)
+        assertFalse(single.ready)
+        assertEquals("Browser · Title", segment(second).full)
+        val multiple = segment(tab, second)
+        assertEquals("2 tabs · Browser", multiple.full)
+        assertEquals("2 tabs", multiple.compact)
+        for (request in listOf(second.copy(handoffReason = "Sign in"), second.copy(ownerControl = true))) {
+            val ready = segment(tab, request)
+            assertTrue(ready.ready)
+            assertEquals("Browser · Needs you", ready.full)
+            assertEquals("Browser", ready.compact)
+        }
+        val ended = segment(selected = true)
+        assertTrue(ended.selected)
+        assertFalse(ended.ready)
+        assertEquals("Browser ended", ended.full)
+        assertEquals("Browser", ended.compact)
+        assertTrue(segments().isEmpty())
+    }
 
     @Test fun planUsesTheFirstOpenStepAndHidesOnCompletion() {
         val plan = Checklist(listOf(Checklist.Step("Find"), Checklist.Step("Book", true)))

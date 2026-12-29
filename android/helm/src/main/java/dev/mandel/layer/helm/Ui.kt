@@ -1,6 +1,8 @@
 package dev.mandel.layer.helm
 
+import androidx.compose.material3.AlertDialog
 import dev.mandel.layer.helm.call.CallState
+import dev.mandel.layer.helm.web.BrowserPane
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -388,6 +390,7 @@ private fun ChatColumn(
             detail is ChatDetail.Screen -> if (!expanded) {
                 ScreenPane(detail, run, gutter, ::back, expand) { show(detail.copy(sessionId = it.displaySession)) }
             }
+            detail is ChatDetail.Browser -> BrowserPane(agent, detail, gutter, ::back)
             detail is ChatDetail.Call -> CallPane(agent, detail, gutter, left, right, ::back)
             detail is ChatDetail.Tasks -> TasksPane(agent, detail, gutter, ::back)
             source != root && summary != null && group.members.none { it.chatId == source } ->
@@ -989,6 +992,29 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
     val shell by LayerShell.state.collectAsState()
     var pickingModel by remember { mutableStateOf(false) }
     var pickingAssistModel by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var confirmClear by remember { mutableStateOf(false) }
+    var clearingBrowser by remember { mutableStateOf(false) }
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("Clear browser data?") },
+            text = { Text("This closes browser tabs in all chats, clears site data, and signs you out of websites in Helm.") },
+            dismissButton = { TextButton({ confirmClear = false }) { Text("Cancel") } },
+            confirmButton = {
+                TextButton({
+                    confirmClear = false
+                    clearingBrowser = true
+                    scope.launch {
+                        val result = runCatching { agent.browser.clearAllBrowserData() }
+                        clearingBrowser = false
+                        val message = if (result.isSuccess) "Browser data cleared" else "Couldn’t clear all browser data"
+                        android.widget.Toast.makeText(ctx, message, android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+            },
+        )
+    }
     LaunchedEffect(Unit) {
         agent.linux.refresh()
         if (connected == null) Phone.connect(ctx)
@@ -1065,6 +1091,24 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
                         onLinux = host.allowLinux,
                         onAllow = { on -> agent.allow(g, on, null) },
                     )
+                }
+            }
+            item("browser") {
+                HorizontalDivider(Modifier.padding(horizontal = gutter, vertical = 8.dp))
+                SectionTitle("Browser", Modifier.padding(horizontal = gutter))
+                Row(
+                    Modifier.fillMaxWidth().clickable(enabled = !clearingBrowser) { confirmClear = true }
+                        .padding(horizontal = gutter, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(painterResource(LayerIcons.Trash), null, Modifier.size(20.dp))
+                    Column {
+                        Text(if (clearingBrowser) "Clearing browser data…" else "Clear browser data",
+                            style = MaterialTheme.typography.bodyLarge)
+                        Text("Clear cookies, storage, and signed-in sessions for Helm’s built-in browser",
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
             item("div-shortcuts") {
@@ -1603,6 +1647,8 @@ private fun ChatPane(
                     for (row in pending) key(row.id) { CallConsentCard(agent, row, gutter) }
                 }
             }
+            val browserTabs by agent.browser.tabs.collectAsState()
+            val chatBrowserTabs = browserTabs.filter { it.chatId == chat.id }
             ChatActivityStripe(watch, summary, gutter, { detail = it },
                 call = latest?.let { callSegment(it, selected == target) },
                 onCall = { onDetail(if (selected == target) null else target) },
@@ -1610,6 +1656,11 @@ private fun ChatPane(
                 boardSelected = board, checklist = checklist, idle = idle,
                 previewPorts = live.map { it.guestPort },
                 tasks = mine, onTasks = { onDetail(if (tasksSelected) null else ChatDetail.Tasks(chat.id, ids.singleOrNull())) },
+                browserTabs = chatBrowserTabs, browserSelected = selected is ChatDetail.Browser,
+                onBrowser = {
+                    val tab = chatBrowserTabs.firstOrNull { it.handoffReason != null } ?: chatBrowserTabs.firstOrNull()
+                    onDetail(if (selected is ChatDetail.Browser) null else ChatDetail.Browser(chat.id, tab?.id))
+                },
                 onScreen = {
                     val only = screens.singleOrNull()
                     onDetail(when {

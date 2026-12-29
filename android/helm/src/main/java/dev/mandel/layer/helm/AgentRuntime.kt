@@ -439,10 +439,10 @@ internal class AgentRuntime(
 
     fun list(rootId: String): List<AgentMember> = swarm.groupSummary(root(rootId).id).value.allocated
 
-    fun access(child: Chat?, link: AgentLink): AgentPolicy.ChildAccess {
+    fun access(child: Chat?, link: AgentLink, browser: Boolean = true): AgentPolicy.ChildAccess {
         val parent = store.chat(link.parentId)
         return AgentPolicy.ChildAccess(link.kind, child?.off ?: Tools.Group.entries.toSet(),
-            (parent?.off ?: Tools.Group.entries.toSet()) + swarm.limits(link.parentId).effective, linuxState())
+            (parent?.off ?: Tools.Group.entries.toSet()) + swarm.limits(link.parentId).effective, linuxState(), browser)
     }
 
     fun describe(member: AgentMember): JSONObject = synchronized(worker.lock) {

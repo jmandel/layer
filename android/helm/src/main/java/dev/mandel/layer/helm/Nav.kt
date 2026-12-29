@@ -81,6 +81,9 @@ internal sealed interface ChatDetail : DetailDest {
         val threadId: String,
         override val up: OpensSide? = null,
     ) : OpensArtifact, OpensScreen
+    data class Browser(
+        val sourceChatId: String, val tabId: String? = null, override val up: OpensScreen? = null,
+    ) : ChatDetail
     data class Screen(
         val sourceChatId: String,
         val sessionId: Long? = null,
@@ -155,6 +158,7 @@ internal fun ChatDetail.source(root: String) = when (this) {
     is ChatDetail.SideThread -> sourceChatId
     is ChatDetail.Call -> sourceChatId
     is ChatDetail.Tasks -> sourceChatId
+    is ChatDetail.Browser -> sourceChatId
     is ChatDetail.Screen -> sourceChatId
     is ChatDetail.Artifact -> target.chatId
 }
@@ -170,6 +174,7 @@ internal fun DetailDest.entityKey(owner: ActiveDest): String {
         is ChatDetail.SideThread -> "side/$sourceChatId/$threadId"
         is ChatDetail.Call -> "call/$sourceChatId/$callId"
         is ChatDetail.Tasks -> "tasks/$sourceChatId/$focusedId"
+        is ChatDetail.Browser -> "browser/$sourceChatId/$tabId"
         is ChatDetail.Screen -> "screen/$sourceChatId/$sessionId"
         is ChatDetail.Artifact -> "artifact/${target.chatId}/$target"
         is RoutineDetail.Trigger -> "${owner.entityKey}/trigger/$id"

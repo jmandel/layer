@@ -229,6 +229,34 @@ const http = (url, more = {}) => {
   return more.saveTo === undefined ? r : JSON.parse(r);
 };
 const apps = (query = '') => _op('apps', { query });
+const _tabId = t => typeof t === 'string' ? t : t.tab;
+const _web = args => JSON.parse(_op('web', args));
+const _normTarget = v => {
+  if (v instanceof RegExp) return String(v);
+  if (Array.isArray(v)) return v.map(_normTarget);
+  if (v && typeof v === 'object')
+    return Object.fromEntries(Object.entries(v).map(([k, value]) => [k, _normTarget(value)]));
+  return v;
+};
+const web = Object.freeze({
+  open: (url, opts = {}) => _web(Array.isArray(url)
+    ? {action:'open', urls:url.map(String), ..._normTarget(opts)}
+    : {action:'open', url:String(url), ..._normTarget(opts)}),
+  tabs: () => _web({action:'tabs'}),
+  goto: (t, url) => _web({action:'goto', tab:_tabId(t), url:String(url)}),
+  see: (t, opts = {}) => _web({action:'see', tab:_tabId(t), ..._normTarget(opts)}),
+  find: (t, query, opts = {}) => _web({action:'find', tab:_tabId(t), query:_normTarget(query), ..._normTarget(opts)}),
+  wait: (t, query, seconds = 10) => _web({action:'wait', tab:_tabId(t), query:_normTarget(query), seconds}),
+  click: (t, target) => _web({action:'click', tab:_tabId(t), target:_normTarget(target)}),
+  type: (t, target, text, opts = {}) => _web({action:'type', tab:_tabId(t), target:_normTarget(target), text:String(text), ..._normTarget(opts)}),
+  key: (t, key) => _web({action:'key', tab:_tabId(t), key:String(key)}),
+  scroll: (t, dy, target) => _web({action:'scroll', tab:_tabId(t), dy, target:_normTarget(target)}),
+  eval: (t, expression, arg, opts = {}) => _web({action:'eval', tab:_tabId(t),
+    expression:String(expression), isFunction:typeof expression === 'function', arg, ..._normTarget(opts)}),
+  look: (t, opts = {}) => _op('web', {action:'look', tab:_tabId(t), ..._normTarget(opts)}),
+  handoff: (t, reason = '') => _web({action:'handoff', tab:_tabId(t), reason:String(reason)}),
+  close: t => _web({action:'close', tab:_tabId(t)}),
+});
 const guide = (name, {section} = {}) => _op('guide', { name, section });
 const guideInfo = name => JSON.parse(_op('guideInfo', { name }));
 

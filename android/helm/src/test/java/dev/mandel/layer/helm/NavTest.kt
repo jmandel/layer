@@ -22,6 +22,7 @@ class NavTest {
         ChatDetail.Board, worker, folder, ChatDetail.Files(), ChatDetail.Files(""),
         ChatDetail.Tasks("root", "preview", folder), ChatDetail.Tasks("root"),
         ChatDetail.Info, sides, thread, ChatDetail.SideThread("worker", "quote", worker),
+        ChatDetail.Browser("root"), ChatDetail.Browser("worker", "tab", thread),
         ChatDetail.Screen("root"), ChatDetail.Screen("worker", 123, thread),
         ChatDetail.Screen("worker", 123, ChatDetail.Board), artifact,
         ChatDetail.Artifact(ArtifactTarget.File("root", ArtifactFileSource.Stored("id"))),
@@ -29,6 +30,15 @@ class NavTest {
     ).map { chat.copy(detail = it) } + listOf(
         RoutineDetail.Playbook, RoutineDetail.File("script.js"), RoutineDetail.NewFile,
     ).map { trigger.copy(detail = it) }
+
+    @Test fun browserTracksItsSourceTabAndParent() {
+        val browser = ChatDetail.Browser("worker", "tab", thread)
+        val nav = Nav().open(chat)
+        assertEquals("worker", browser.source("root"))
+        assertEquals("browser/worker/tab", browser.entityKey(chat))
+        assertEquals(nav.showDetail(thread), nav.showDetail(browser).back())
+        assertEquals(nav, nav.showDetail(ChatDetail.Browser("root")).back())
+    }
 
     @Test fun triggerContinuationRestoresItsExactParent() {
         val next = start.follow(chat.copy(replyToTriggerId = "trigger"))

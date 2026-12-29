@@ -1,5 +1,6 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.web.BrowserTabSummary
 import android.text.format.DateFormat
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.AnimatedVisibility
@@ -43,8 +44,10 @@ internal fun ChatActivityStripe(
     tasks: List<LinuxTask> = emptyList(),
     onTasks: () -> Unit = {},
     call: ActivitySegment? = null, onCall: () -> Unit = {},
+    onBrowser: () -> Unit = {},
     onScreen: () -> Unit = {},
     screenLive: Boolean = false, screenSelected: Boolean = false, tasksSelected: Boolean = false,
+    browserTabs: List<BrowserTabSummary> = emptyList(), browserSelected: Boolean = false,
 ) {
     val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
     val now by produceState(System.currentTimeMillis(), tasks) {
@@ -53,10 +56,12 @@ internal fun ChatActivityStripe(
             kotlinx.coroutines.delay(30_000)
         }
     }
-    val segments = listOfNotNull(call) + remember(tasks, now, watches, group, is24Hour, boardSelected, checklist, idle, previewPorts, screenLive, screenSelected, tasksSelected) {
+    val segments = listOfNotNull(call) + remember(tasks, now, watches, group, is24Hour, boardSelected, checklist, idle, previewPorts, screenLive, screenSelected,
+        tasksSelected, browserTabs, browserSelected) {
         activitySegments(watches, group, now, is24Hour, tasks = tasks, boardSelected = boardSelected,
             checklist = checklist, idle = idle, previewPorts = previewPorts,
-            screenLive = screenLive, screenSelected = screenSelected, tasksSelected = tasksSelected)
+            screenLive = screenLive, screenSelected = screenSelected, tasksSelected = tasksSelected,
+            browserTabs = browserTabs, browserSelected = browserSelected)
     }
     AnimatedVisibility(
         visible = segments.isNotEmpty(),
@@ -83,6 +88,7 @@ internal fun ChatActivityStripe(
                                 ActivityKind.Watch -> onDetail(ActivityDetail.Watches)
                                 ActivityKind.Board -> onOpenBoard()
                                 ActivityKind.Tasks -> onTasks()
+                                ActivityKind.Browser -> onBrowser()
                                 ActivityKind.Screen -> onScreen()
                             }
                         }
@@ -112,6 +118,7 @@ private fun ActivityButton(
         ActivityKind.Board -> LayerIcons.Board
         ActivityKind.Tasks -> LayerIcons.Play
         ActivityKind.Screen -> LayerIcons.Devices
+        ActivityKind.Browser -> LayerIcons.Link
     }
     val pill = RoundedCornerShape(10.dp)
     BoxWithConstraints(

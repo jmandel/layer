@@ -1,0 +1,328 @@
+package dev.mandel.layer.helm.web
+
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
+
+internal class WebPage(private val session: CdpSession) {
+    private val epoch = AtomicLong()
+    val generation get() = epoch.get()
+    private var snapshot: WebSnapshot? = null
+    private val refs = mutableMapOf<WebTarget.Node, String>()
+    private var nextRef = 0
+    @Volatile private var mainFrameId: String? = null
+    @Volatile private var awaitingCommit = false
+
+    fun navigationStarted() {
+        awaitingCommit = true
+        epoch.incrementAndGet()
+    }
+
+    fun event(name: String, params: JSONObject) {
+        when (name) {
+            "Page.frameNavigated" -> {
+                val frame = params.optJSONObject("frame") ?: return
+                if (frame.has("parentId")) return
+                mainFrameId = frame.getString("id")
+            }
+            "Page.navigatedWithinDocument" -> if (params.optString("frameId") != mainFrameId) return
+            else -> return
+        }
+        epoch.incrementAndGet()
+        awaitingCommit = false
+    }
+
+    suspend fun navigate(url: String) {
+        val (method, params) = when (url) {
+            "reload" -> "Page.reload" to JSONObject()
+            "back", "forward" -> {
+                val history = session.call("Page.getNavigationHistory")
+                val index = history.getInt("currentIndex") + if (url == "back") -1 else 1
+                val entry = history.getJSONArray("entries").optJSONObject(index) ?: error("Cannot go $url")
+                "Page.navigateToHistoryEntry" to json("entryId" to entry.getInt("id"))
+            }
+            else -> "Page.navigate" to json("url" to validateHttpUrl(url))
+        }
+        navigationStarted()
+        try {
+            val result = session.call(method, params)
+            check(!result.has("errorText")) { result.optString("errorText") }
+        } catch (e: Throwable) {
+            awaitingCommit = false
+            throw e
+        }
+        waitReady()
+    }
+
+    private suspend fun evaluate(expression: String) = session.call("Runtime.evaluate",
+        json("expression" to expression, "returnByValue" to true)).getJSONObject("result").opt("value")
+
+    suspend fun waitReady(timeoutMs: Long = 10_000): Boolean = withTimeoutOrNull(timeoutMs) {
+        var ready = false
+        while (!ready) {
+            ready = !awaitingCommit && try {
+                evaluate("document.readyState") in listOf("interactive", "complete")
+            } catch (_: CdpError) { false }
+            if (!ready) delay(50)
+        }
+        true
+    } ?: false
+
+    suspend fun frameTree(): JSONObject {
+        val version = generation
+        val tree = session.call("Page.getFrameTree").getJSONObject("frameTree")
+        if (generation == version) mainFrameId = tree.getJSONObject("frame").getString("id")
+        return tree
+    }
+
+    private suspend fun capture(): WebSnapshot {
+        val version = generation
+        val frames = mutableListOf<AxFrame>()
+        suspend fun collect(tree: JSONObject, child: Boolean) {
+            val id = tree.getJSONObject("frame").getString("id")
+            val params = json("frameId" to id)
+            val owner = if (child) session.call("DOM.getFrameOwner", params).getInt("backendNodeId") else null
+            frames += AxFrame(id, session.call("Accessibility.getFullAXTree", params).getJSONArray("nodes"), owner)
+            tree.optJSONArray("childFrames")?.objects()?.forEach {
+                runCatching { collect(it, true) }.onFailure { e ->
+                    if (e !is CdpError) throw e
+                }
+            }
+        }
+        collect(frameTree(), false)
+        check(generation == version) { "Page changed during snapshot — call web.see(tab) again" }
+        refs.keys.removeAll { it.generation != version }
+        return WebSnapshot(frames, version) { refs.getOrPut(it) { "@${++nextRef}" } }.also { snapshot = it }
+    }
+
+    suspend fun see(opts: JSONObject = JSONObject()) = capture().render(opts.optInt("maxChars", 12_000),
+        opts.optString("within").ifEmpty { null }, opts.optString("around").ifEmpty { null })
+
+    private suspend fun tree(query: Any): WebSnapshot {
+        if (query is String && query.matches(Regex("@[0-9]+"))) {
+            return snapshot?.takeIf { it.generation == generation } ?: stale(query)
+        }
+        if (query is JSONObject && (query.has("css") || query.has("x"))) return WebSnapshot(emptyList(), generation)
+        return capture()
+    }
+
+    private suspend fun css(selector: String): List<Int> {
+        val root = session.call("DOM.getDocument").getJSONObject("root").getInt("nodeId")
+        val ids = session.call("DOM.querySelectorAll", json("nodeId" to root, "selector" to selector)).getJSONArray("nodeIds")
+        return (0 until ids.length()).map { ids.getInt(it) }
+    }
+
+    suspend fun find(query: Any, opts: JSONObject = JSONObject()): JSONArray {
+        val tree = tree(query)
+        val result = JSONArray()
+        val limit = opts.optInt("limit", 50).coerceIn(1, 500)
+        for (match in tree.findAll(query).take(limit)) when (match) {
+            is WebTarget.Node -> result.put(tree.describe(match))
+            is WebTarget.Css -> css(match.selector).take(limit).forEach { result.put(query) }
+            is WebTarget.Point -> if (hit(match) > 0) result.put(query)
+        }
+        return result
+    }
+
+    suspend fun wait(query: Any, seconds: Double = 10.0): JSONArray =
+        withTimeoutOrNull((seconds.coerceIn(0.01, 120.0) * 1000).toLong()) {
+            suspend fun poll() = try {
+                find(query)
+            } catch (_: CdpError) {
+                JSONArray()
+            } catch (e: IllegalStateException) {
+                if (!e.message.orEmpty().startsWith("Page changed during snapshot")) throw e
+                JSONArray()
+            }
+            var result = poll()
+            var pause = 50L
+            while (result.length() == 0) {
+                delay(pause)
+                pause = (pause * 2).coerceAtMost(300)
+                result = poll()
+            }
+            result
+        } ?: JSONArray()
+
+    private suspend fun hit(point: WebTarget.Point) = session.call("DOM.getNodeForLocation",
+        json("x" to point.x.roundToInt(), "y" to point.y.roundToInt())).getInt("backendNodeId")
+
+    private suspend fun backend(target: WebTarget): Int = when (target) {
+        is WebTarget.Node -> target.backendDOMNodeId
+        is WebTarget.Css -> {
+            val id = css(target.selector).firstOrNull() ?: error("No matching CSS element")
+            session.call("DOM.describeNode", json("nodeId" to id)).getJSONObject("node").getInt("backendNodeId")
+        }
+        is WebTarget.Point -> hit(target)
+    }
+
+    private suspend fun center(target: Any, checkHit: Boolean): WebTarget.Point {
+        val resolved = tree(target).resolve(target, generation)
+        if (resolved is WebTarget.Point) return resolved
+        val id = backend(resolved)
+        val params = json("backendNodeId" to id)
+        session.call("DOM.scrollIntoViewIfNeeded", params)
+        val quad = try {
+            session.call("DOM.getContentQuads", params).optJSONArray("quads")?.optJSONArray(0)
+        } catch (_: CdpError) { null }
+            ?: session.call("DOM.getBoxModel", params).getJSONObject("model").getJSONArray("content")
+        fun axis(i: Int) = (0..3).sumOf { quad.getDouble(i + it * 2) } / 4
+        val point = WebTarget.Point(axis(0), axis(1))
+        if (checkHit) {
+            val actual = hit(point)
+            if (actual != id || session.call("DOM.describeNode", params).getJSONObject("node").optInt("nodeType") == 3) {
+                check(related(id, actual)) { "Target covered by another element — check for an overlay or banner" }
+            }
+        }
+        return point
+    }
+
+    private suspend fun related(target: Int, hit: Int): Boolean {
+        suspend fun resolve(id: Int) = session.call("DOM.resolveNode",
+            json("backendNodeId" to id, "objectGroup" to "hit")).getJSONObject("object").getString("objectId")
+        try {
+            val result = session.call("Runtime.callFunctionOn", json("objectId" to resolve(target),
+                "arguments" to JSONArray().put(json("objectId" to resolve(hit))), "returnByValue" to true,
+                "functionDeclaration" to """
+                    function(hit) {
+                      function contains(root, el) {
+                        for (; el; el = el.assignedSlot || el.parentNode || el.host)
+                          if (el === root) return true;
+                        return false;
+                      }
+                      return contains(this, hit) || contains(hit, this);
+                    }
+                """.trimIndent()))
+            return result.getJSONObject("result").optBoolean("value")
+        } catch (_: CdpError) {
+            return false // Different execution contexts cannot share object references.
+        } finally {
+            release("hit")
+        }
+    }
+
+    private suspend fun release(group: String) = withContext(NonCancellable) {
+        runCatching { session.call("Runtime.releaseObjectGroup", json("objectGroup" to group), 1000) }
+    }
+
+    private suspend fun action(block: suspend () -> Unit): JSONObject {
+        val before = generation
+        block()
+        delay(120)
+        val info = runCatching { evaluate("({url:location.href,title:document.title})") }
+            .onFailure { if (it is CancellationException) throw it }.getOrNull() as? JSONObject
+            ?: return json("url" to "", "title" to "", "navigated" to true)
+        return info.put("navigated", generation != before)
+    }
+
+    suspend fun click(target: Any) = action {
+        val point = center(target, true)
+        for (type in listOf("mouseMoved", "mousePressed", "mouseReleased")) {
+            val event = json("type" to type, "x" to point.x, "y" to point.y)
+            if (type != "mouseMoved") event.put("button", "left").put("clickCount", 1)
+            session.call("Input.dispatchMouseEvent", event)
+        }
+    }
+
+    suspend fun type(target: Any, text: String, append: Boolean = false, enter: Boolean = false) = action {
+        val id = backend(tree(target).resolve(target, generation))
+        session.call("Emulation.setFocusEmulationEnabled", json("enabled" to true))
+        session.call("DOM.focus", json("backendNodeId" to id))
+        if (!append) {
+            session.call("Input.dispatchKeyEvent", json("type" to "rawKeyDown", "key" to "a",
+                "code" to "KeyA", "windowsVirtualKeyCode" to 65, "modifiers" to 2, "commands" to JSONArray().put("selectAll")))
+            session.call("Input.dispatchKeyEvent", json("type" to "keyUp", "key" to "a", "code" to "KeyA"))
+            press("Backspace")
+        }
+        session.call("Input.insertText", json("text" to text))
+        if (enter) press("Enter")
+    }
+
+    private suspend fun press(key: String) {
+        val codes = mapOf("Enter" to 13, "Escape" to 27, "Tab" to 9, "Backspace" to 8, "Delete" to 46,
+            "ArrowUp" to 38, "ArrowDown" to 40, "ArrowLeft" to 37, "ArrowRight" to 39,
+            "PageUp" to 33, "PageDown" to 34, "Space" to 32)
+        val value = if (key == "Space") " " else key
+        val code = codes[key] ?: run {
+            require(value.codePointCount(0, value.length) == 1 && !Character.isISOControl(value.codePointAt(0))) {
+                "Unsupported key"
+            }
+            if (value[0] !in 'a'..'z' && value[0] !in 'A'..'Z' && value[0] !in '0'..'9') {
+                session.call("Input.insertText", json("text" to value))
+                return
+            }
+            value[0].uppercaseChar().code
+        }
+        val text = if (key == "Enter") "\r" else value.takeIf { it.length == 1 }
+        for (down in listOf(true, false)) session.call("Input.dispatchKeyEvent", json(
+            "type" to if (down) "keyDown" else "keyUp", "key" to value, "windowsVirtualKeyCode" to code,
+            "text" to text?.takeIf { down }))
+    }
+
+    suspend fun key(key: String) = action { press(key) }
+
+    suspend fun scroll(dy: Int, target: Any? = null) = action {
+        if (target == null) evaluate("window.scrollBy(0,$dy)")
+        else {
+            val p = center(target, false)
+            session.call("Input.dispatchMouseEvent", json("type" to "mouseWheel", "x" to p.x, "y" to p.y,
+                "deltaX" to 0, "deltaY" to dy))
+        }
+    }
+
+    suspend fun eval(expression: String, arg: Any? = null, isFunction: Boolean = false, timeoutMs: Long = 10_000): Any {
+        try {
+            return withTimeout(timeoutMs) {
+                suspend fun runtime(method: String, params: JSONObject): JSONObject {
+                    val reply = session.call(method, params, timeoutMs)
+                    reply.optJSONObject("exceptionDetails")?.let {
+                        val message = it.optJSONObject("exception")?.optString("description") ?: it.optString("text")
+                        error(message + if (isFunction && "ReferenceError" in message) " — pass external values via arg" else "")
+                    }
+                    return reply.getJSONObject("result")
+                }
+                val remote = runtime("Runtime.evaluate", json(
+                    "expression" to if (isFunction) "globalThis" else expression,
+                    "awaitPromise" to !isFunction, "returnByValue" to false,
+                    "allowUnsafeEvalBlockedByCSP" to true, "objectGroup" to "helm"))
+                if (!remote.has("objectId")) {
+                    val value = remote.opt("value") ?: JSONObject.NULL
+                    if (value is String) check(JSONObject.quote(value).toByteArray().size <= 65536) { "Result exceeds 64 KiB" }
+                    return@withTimeout value
+                }
+                val value = if (isFunction) "await ($expression\n)(__arg)" else "this"
+                val declaration = """
+                    async function(__arg) {
+                      const __json = JSON.stringify($value) ?? 'null';
+                      if (new TextEncoder().encode(__json).length > 65536) throw Error('Result exceeds 64 KiB');
+                      return __json;
+                    }
+                """.trimIndent()
+                val params = json("objectId" to remote.getString("objectId"), "functionDeclaration" to declaration,
+                    "awaitPromise" to true, "returnByValue" to true)
+                if (isFunction) params.put("arguments", JSONArray().put(json("value" to (arg ?: JSONObject.NULL))))
+                JSONTokener(runtime("Runtime.callFunctionOn", params).getString("value")).nextValue()
+            }
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) { runCatching { session.call("Runtime.terminateExecution", timeoutMs = 1000) } }
+            throw e
+        } finally {
+            release("helm")
+        }
+    }
+
+    suspend fun screenshot(fullPage: Boolean = false): ByteArray {
+        val params = json("format" to "jpeg", "quality" to 75, "captureBeyondViewport" to fullPage)
+        if (fullPage) {
+            val size = session.call("Page.getLayoutMetrics").getJSONObject("cssContentSize")
+            params.put("clip", json("x" to 0, "y" to 0, "scale" to 1,
+                "width" to size.getDouble("width").coerceAtMost(4096.0),
+                "height" to size.getDouble("height").coerceAtMost(8192.0)))
+        }
+        return Base64.getDecoder().decode(session.call("Page.captureScreenshot", params).getString("data"))
+    }
+}

@@ -1,5 +1,6 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.web.BrowserTabSummary
 import java.time.ZoneId
 
 internal sealed interface ActivityDetail {
@@ -7,7 +8,7 @@ internal sealed interface ActivityDetail {
     data object Watches : ActivityDetail
 }
 
-internal enum class ActivityKind { Call, Plan, Watch, Board, Screen, Tasks }
+internal enum class ActivityKind { Call, Plan, Watch, Board, Screen, Browser, Tasks }
 
 internal data class ActivitySegment(
     val kind: ActivityKind,
@@ -76,6 +77,7 @@ internal fun activitySegments(
     boardSelected: Boolean = false, checklist: Checklist? = null, idle: Boolean = false,
     previewPorts: List<Int> = emptyList(), tasks: List<LinuxTask> = emptyList(),
     screenLive: Boolean = false, screenSelected: Boolean = false, tasksSelected: Boolean = false,
+    browserTabs: List<BrowserTabSummary> = emptyList(), browserSelected: Boolean = false,
 ): List<ActivitySegment> = buildList {
     checklist?.current?.let { step ->
         val label = "${checklist.progress} · ${step.text}"
@@ -92,6 +94,18 @@ internal fun activitySegments(
     if (screenLive || screenSelected) {
         val label = if (screenLive) "Screen live" else "Screen ended"
         add(ActivitySegment(ActivityKind.Screen, label, label, "Screen", selected = screenSelected))
+    }
+    if (browserTabs.isNotEmpty() || browserSelected) {
+        val ready = browserTabs.any { it.handoffReason != null || it.ownerControl }
+        val count = browserTabs.size
+        val label = when {
+            ready -> "Browser · Needs you"
+            count == 1 -> "Browser · ${browserTabs.single().hostOrTitle}"
+            count > 1 -> "$count tabs · Browser"
+            else -> "Browser ended"
+        }
+        val compact = if (!ready && count > 1) "$count tabs" else "Browser"
+        add(ActivitySegment(ActivityKind.Browser, label, label, compact, ready = ready, selected = browserSelected))
     }
     if (previewPorts.isNotEmpty() || tasks.isNotEmpty() || tasksSelected) {
         val live = tasks.filter { it.active }

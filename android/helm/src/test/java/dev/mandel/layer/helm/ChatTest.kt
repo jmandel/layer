@@ -214,7 +214,8 @@ class ChatTest {
         assertTrue("ui." !in Tools.offered(noPhone).single().description)
         assertTrue("sh(" !in Tools.offered(noPhone).single().description)
         assertTrue("http(" in Tools.offered(noPhone).single().description)
-        assertTrue("browser" !in Tools.system("- g: x", emptyList(), "Pixel", off = noPhone))
+        val routes = Tools.system("- g: x", emptyList(), "Pixel", off = noPhone)
+        assertTrue("web.*" in routes && "Canary" !in routes)
         // Looking things up in this chat is always there.
         val none = Tools.offered(Tools.Group.entries.toSet()).single().description
         assertTrue("db(" in none && "this chat:" in none && "ui." !in none && "learn(" !in none && "http(" !in none)

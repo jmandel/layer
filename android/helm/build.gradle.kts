@@ -48,6 +48,7 @@ kotlin {
 dependencies {
     implementation(project(":client"))
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.re2j:re2j:1.8")
     implementation(project(":design"))
 
     val compose = platform("androidx.compose:compose-bom:2024.09.03")
@@ -56,6 +57,7 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.webkit:webkit:1.15.0")
     implementation("androidx.window:window:1.5.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")

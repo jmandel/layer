@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.web.WebTools
+
 internal data class ChildTools(val web: Boolean = true, val linux: Boolean = false)
 
 internal object AgentPolicy {
@@ -37,7 +39,7 @@ internal object AgentPolicy {
         CORE(listOf("print", "timeLeft", "capabilities", "scratch", "guide", "guideInfo").associateWith { it }),
         HISTORY(mapOf("db" to "db"), "chat-history"),
         MODELS(mapOf("llmAsk" to "llm.ask", "llmAskAll" to "llm.askAll"), "models"),
-        WEB(mapOf("http" to "http"), "web"),
+        WEB(mapOf("http" to "http", "web" to "web"), "web"),
         LINUX(Tools.LINUX_COMMANDS, "linux"),
         DIRECT(mapOf("agentSend" to "agents.send"), "subagent-worker"),
         SWARM(mapOf("boardPost" to "board.post", "boardRead" to "board.read", "boardWait" to "board.wait"),
@@ -46,11 +48,12 @@ internal object AgentPolicy {
 
     /** A snapshot for one request or operation. Only spawn restrictions are persisted. */
     class ChildAccess(
-        val kind: AgentKind, stored: Set<Tools.Group>, parent: Set<Tools.Group>, state: Linux.State,
+        val kind: AgentKind, stored: Set<Tools.Group>, parent: Set<Tools.Group>, state: Linux.State, browser: Boolean = true,
     ) {
         val off = stored + parent + mandatory
         val linuxState = if (Tools.Group.LINUX in off) "DISABLED" else state.name
         val web = Tools.Group.WEB !in off
+        val browser = web && browser
         val linux = Tools.Group.LINUX !in off && state == Linux.State.READY
         private val enabled = buildList {
             add(Capability.CORE)
@@ -63,10 +66,13 @@ internal object AgentPolicy {
                 AgentKind.SWARM -> Capability.SWARM
             })
         }
-        val jsNames get() = enabled.flatMap { it.functions.values }
+        val jsNames get() = enabled.flatMap {
+            if (it == Capability.WEB) listOf("http") + if (browser) WebTools.jsNames else emptyList()
+            else it.functions.values
+        }
         val guideNames get() = enabled.mapNotNull { it.guide }.toSet()
 
-        fun permits(operation: String) = operation == "js" || enabled.any { operation in it.functions }
+        fun permits(operation: String) = if (operation == "web") browser else operation == "js" || enabled.any { operation in it.functions }
 
         fun checkChild(operation: String) {
             check(permits(operation)) { "$operation is unavailable to a child agent" }

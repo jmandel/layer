@@ -109,7 +109,10 @@ class SkillsTest {
                         put(name, name)
                     put("llmAsk", "llm.ask")
                     put("llmAskAll", "llm.askAll")
-                    if (web) put("http", "http")
+                    if (web) {
+                        put("http", "http")
+                        put("web", "web.open")
+                    }
                     if (ready) {
                         put("linux", "linux")
                         put("linuxRead", "linux.read")
@@ -122,14 +125,15 @@ class SkillsTest {
                         put("boardWait", "board.wait")
                     }
                 }
-                val operations = expected.keys + listOf("http", "linux", "linuxRead", "linuxWrite", "linuxEdit", "agentSend", "boardPost", "boardRead",
+                val operations = expected.keys + listOf("http", "web", "linux", "linuxRead", "linuxWrite", "linuxEdit", "agentSend", "boardPost", "boardRead",
                     "boardWait", "agentSpawn", "swarmSpawn", "swarmSpawnMany", "learn", "note", "sh", "sleep", "unknown")
                 assertTrue(access.permits("js"))
                 for (op in operations) assertEquals("$case $op", op in expected, runCatching { access.checkChild(op) }.isSuccess)
                 val caps = Tools.capabilities(off, true, state, child = access)
                 assertEquals(case, if (linux) state.name else "DISABLED", caps.getString("linux"))
                 val functions = caps.getJSONArray("tools")
-                assertEquals(case, expected.values.toSet(), List(functions.length()) { functions.getString(it) }.toSet())
+                val methods = expected.values.toSet() + if (web) dev.mandel.layer.helm.web.WebTools.jsNames else emptyList()
+                assertEquals(case, methods, List(functions.length()) { functions.getString(it) }.toSet())
                 val tools = if (local) Tools.localOffered(off, child = access) else Tools.offered(off, child = access)
                 assertEquals("js", tools.single().name)
                 val doc = tools.single().description
@@ -138,7 +142,7 @@ class SkillsTest {
                 assertTrue(guide.length < 2000 && "## Coordinator" !in guide)
                 assertFalse("swarm.spawn" in guide)
                 if (!direct) assertTrue("only when expecting more work" in doc)
-                for (js in expected.values) assertTrue("$case $js", (if (js == "scratch") "scratch." else "$js(") in doc)
+                for (js in methods) assertTrue("$case $js", (if (js == "scratch") "scratch." else "$js(") in doc)
                 for (js in listOf("http", "linux", "agents.send", "board.post", "board.read", "board.wait",
                     "ui.open", "agents.spawn", "learn", "sleep")) assertEquals("$case $js", js in expected.values, "$js(" in doc)
                 for (rule in listOf("QuickJS", "Bare expressions", "14,000", "keep", "Never evaluate", ".text"))
