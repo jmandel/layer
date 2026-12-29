@@ -249,7 +249,7 @@ internal class VirtualPeerRunner(
             val answer = reply ?: fallback
             say(answer)
             remember(TranscriptSpeaker.AGENT, answer)
-            if ("CSD-4829" in answer) return
+            if (CedarDesk.SPOKEN_CODE in answer || "CSD-4829" in answer) return
         }
     }
 }

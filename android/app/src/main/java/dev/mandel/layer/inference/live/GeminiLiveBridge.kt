@@ -1,0 +1,142 @@
+package dev.mandel.layer.inference.live
+
+import dev.mandel.layer.client.inference.LiveVoiceEvent
+import dev.mandel.layer.client.inference.LiveVoiceWire.WireRequest
+import okhttp3.Request
+import okhttp3.WebSocket
+import org.json.JSONObject
+import java.util.Base64
+
+private const val ENDPOINT = "wss://generativelanguage.googleapis.com/ws/" +
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+private fun normalizedModel(model: String) =
+    "models/" + model.ifBlank { "gemini-4-live" }.removePrefix("models/")
+
+internal class GeminiLiveBridge(
+    private val config: WireRequest,
+    apiKey: String,
+    url: String = ENDPOINT,
+    factory: WebSocket.Factory = voiceClient,
+    emit: (LiveVoiceEvent) -> Unit,
+) : LiveVoiceBridge(
+    factory, Request.Builder().url(url).build().let { base ->
+        base.newBuilder().url(base.url.newBuilder().setQueryParameter("key", apiKey).build()).build()
+    },
+    normalizedModel(config.model), config.voice.ifBlank { "Aoede" }, emit,
+) {
+    private var handle: String? = null
+
+    private fun tool(name: String, description: String, parameter: String) = json(
+        "name" to name,
+        "description" to description,
+        "behavior" to "NON_BLOCKING",
+        "parameters" to json(
+            "type" to "OBJECT",
+            "properties" to json(parameter to json("type" to "STRING")),
+            "required" to array(parameter),
+        ),
+    )
+
+    override fun setup() = json("setup" to json(
+        "model" to model,
+        "generationConfig" to json(
+            "responseModalities" to array("AUDIO"),
+            "speechConfig" to json("voiceConfig" to json("prebuiltVoiceConfig" to json("voiceName" to voice))),
+        ),
+        "systemInstruction" to json("parts" to array(json("text" to config.instructions))),
+        "tools" to array(json("functionDeclarations" to array(
+            tool("ask_helm", "Ask the supervisor for help or information.", "prompt"),
+            tool("send_dtmf", "Send keypad digits to the caller.", "digits"),
+            tool("end_call", "End the phone call and explain why.", "reason"),
+        ))),
+        "inputAudioTranscription" to JSONObject(),
+        "outputAudioTranscription" to JSONObject(),
+        "contextWindowCompression" to json("slidingWindow" to JSONObject()),
+        "sessionResumption" to JSONObject().put("handle", handle),
+    ))
+
+    override fun audio(pcm: ByteArray) = json("realtimeInput" to json("mediaChunks" to array(json(
+        "mimeType" to "audio/pcm;rate=16000",
+        "data" to Base64.getEncoder().encodeToString(pcm),
+    ))))
+
+    override fun keepAlive() = send(audio(ByteArray(1280)))
+
+    override fun message(o: JSONObject) {
+        if (o.has("error")) {
+            logWarn("gemini error: ${o.opt("error")}")
+            return fail()
+        }
+        if (o.has("setupComplete")) started(o.optJSONObject("setupComplete")?.optString("sessionId").orEmpty())
+        o.optJSONObject("serverContent")?.let { content ->
+            if (content.optBoolean("interrupted")) {
+                clearOutput()
+                transcript("AGENT", "", final = true)
+                emit(LiveVoiceEvent.SpeechStarted)
+            }
+            val inText = content.optJSONObject("inputTranscription")?.optString("text").orEmpty()
+            val outText = content.optJSONObject("outputTranscription")?.optString("text").orEmpty()
+            var playedAudio = false
+            for (part in content.optJSONObject("modelTurn")?.optJSONArray("parts").objects()) {
+                val data = part.optJSONObject("inlineData") ?: continue
+                if (data.optString("mimeType").startsWith("audio/pcm")) {
+                    play(data.getString("data"))
+                    playedAudio = true
+                }
+            }
+            if (inText.isNotEmpty()) {
+                transcript("AGENT", "", final = true)
+                transcript("REMOTE", inText)
+            }
+            if (playedAudio || outText.isNotEmpty()) {
+                transcript("REMOTE", "", final = true)
+            }
+            if (outText.isNotEmpty()) {
+                transcript("AGENT", outText)
+            }
+            if (content.optBoolean("turnComplete")) {
+                transcript("REMOTE", "", final = true)
+                transcript("AGENT", "", final = true)
+            }
+        }
+        for (call in o.optJSONObject("toolCall")?.optJSONArray("functionCalls").objects()) {
+            val name = call.getString("name")
+            if (name !in setOf("ask_helm", "send_dtmf", "end_call")) continue
+            val args = call.optJSONObject("args") ?: JSONObject()
+            val summary = args.firstText("prompt", "query", "summary", "digits", "reason").ifBlank { args.toString() }
+            emit(LiveVoiceEvent.DelegationRequested(call.getString("id"), name, summary, args.toString()))
+        }
+        o.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
+            emit(LiveVoiceEvent.ToolCancelled(List(ids.length()) { ids.getString(it) }))
+        }
+        o.optJSONObject("sessionResumptionUpdate")?.firstText("newHandle")?.takeIf { it.isNotBlank() }?.let {
+            handle = it
+            emit(LiveVoiceEvent.ResumptionToken(it))
+        }
+        if (o.has("goAway")) reconnect()
+    }
+
+    override fun control(o: JSONObject) {
+        val urgency = when (o.optString("urgency")) {
+            "INTERRUPT" -> "INTERRUPT"
+            "WHEN_IDLE" -> "WHEN_IDLE"
+            else -> "SILENT"
+        }
+        when (o.optString("type")) {
+            "resolve" -> send(json("toolResponse" to json("functionResponses" to array(json(
+                "id" to o.getString("requestId"),
+                "name" to o.getString("name"),
+                "response" to json("result" to o.getString("result")),
+                "scheduling" to urgency,
+            )))))
+            "note" -> note("[Supervisor note] " + o.getString("text"), urgency == "INTERRUPT")
+            "phase" -> note("Call phase: " + o.getString("phase"), false)
+        }
+    }
+
+    private fun note(text: String, interrupt: Boolean) = send(json("clientContent" to json(
+        "turns" to array(json("role" to "user", "parts" to array(json("text" to text)))),
+        "turnComplete" to interrupt,
+    )))
+}

@@ -62,6 +62,25 @@ class CallToolsTest {
         }.isFailure)
     }
 
+    @Test fun driverAliasesReportCanonicalNames() = runBlocking {
+        val kinds = mapOf(
+            "direct" to listOf("direct", "this-chat", "this_chat", "script"),
+            "fast-voice" to listOf("fast-voice", "fast_voice", "cascade"),
+            "gpt-live" to listOf("gpt-live", "gpt_live"),
+            "gemini-live" to listOf("gemini-live", "gemini_live"),
+        )
+        for ((canonical, aliases) in kinds) {
+            val actual = runJs("""
+                const names = ${org.json.JSONArray(aliases)};
+                print(names.map(kind => {
+                    const row = call.dial({number:"+9995550100", goal:"Test", driver:{kind}});
+                    return call.status(row.id).driver.kind;
+                }).join(","));
+            """)
+            assertEquals(aliases.joinToString(",") { canonical }, actual)
+        }
+    }
+
     @Test fun callsRequireAnEnabledCoordinator() = runBlocking {
         assertEquals(Tools.Group.CALLS, Tools.Group.fromName("CALLS"))
         assertEquals(14, Tools.Group.CALLS.calls.size)

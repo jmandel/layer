@@ -23,8 +23,13 @@ open class ScriptDriver(
     protected val scope = CoroutineScope(SupervisorJob() + serial + CoroutineExceptionHandler { _, error ->
         fail(error.message ?: "Driver failed")
     })
-    private val output = MutableSharedFlow<DriverEvent>(extraBufferCapacity = 256)
-    override val events: Flow<DriverEvent> = output.asSharedFlow()
+    private val output = MutableSharedFlow<DriverEvent?>(extraBufferCapacity = 256)
+    private var asrJob: Job? = null
+    private val flushed = CompletableDeferred<Unit>()
+    // The manager collects serially. Passing the EOF marker means it has saved all preceding deltas.
+    override val events: Flow<DriverEvent> = output.transform { event ->
+        if (event == null) flushed.complete(Unit) else emit(event)
+    }
     private val frames = Channel<ByteArray>(50, BufferOverflow.DROP_OLDEST)
     // A rendezvous makes the decision at ASR arrival, even if persistence lags.
     private val results = Channel<String>(if (wakeOnRemoteFinal) Channel.RENDEZVOUS else Channel.UNLIMITED)
@@ -38,7 +43,8 @@ open class ScriptDriver(
     private var speechJob: Job? = null
 
     protected fun publish(event: DriverEvent) {
-        if (!output.tryEmit(event)) scope.launch { output.emit(event) }
+        // Queue a suspended emission immediately so a following EOF marker cannot overtake it.
+        if (!output.tryEmit(event)) scope.launch(start = CoroutineStart.UNDISPATCHED) { output.emit(event) }
     }
 
     private fun transition(next: DriverState, detail: String = "") {
@@ -69,7 +75,7 @@ open class ScriptDriver(
                 for (frame in frames) out.write(frame)
             }
         }
-        scope.launch {
+        asrJob = scope.launch {
             source.listen(pair[0]).collect { event ->
                 when (event) {
                     is LiveAsrEvent.Ready -> transition(DriverState.READY)
@@ -83,10 +89,22 @@ open class ScriptDriver(
                     is LiveAsrEvent.Final -> remote(event.utteranceId, event.rev, event.text, event.endMs, true)
                     else -> Unit
                 }
-                onAsr(event)
+                if (!finishingInput) onAsr(event)
             }
+            if (output.subscriptionCount.value > 0) output.emit(null) else flushed.complete(Unit)
         }
         Unit
+    }
+
+    @Volatile private var finishingInput = false
+
+    suspend fun finishRemoteInput(flushTimeoutMs: Long = 1_500L) {
+        finishingInput = true
+        frames.close()
+        withTimeoutOrNull(flushTimeoutMs) {
+            asrJob?.join()
+            flushed.await()
+        }
     }
 
     override fun onRemoteAudio(pcm16kFrame: ByteArray) { frames.trySend(pcm16kFrame.copyOf()) }

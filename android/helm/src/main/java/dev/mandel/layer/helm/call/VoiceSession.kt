@@ -79,7 +79,7 @@ internal class VoiceSession(val detail: MutableStateFlow<CallDetailState?>, val 
     val current get() = checkNotNull(detail.value)
     val summary get() = current.summary
     var transport: CallTransport? = null
-    var driver: ScriptDriver? = null
+    var driver: ConversationDriver? = null
     var sink: InterruptibleAudioSink? = null
     @Volatile var rx = 0f
 

@@ -20,10 +20,10 @@ private fun JSONObject.driver(): DriverConfig {
     val d = if (has("driver")) getJSONObject("driver") else JSONObject()
     val options = d.opt("options")?.toString() ?: "{}"
     return when (d.optString("kind", "cascade").replace('_', '-')) {
-        "cascade" -> DriverConfig.Cascade(d.optString("modelSelector", ""),
+        "fast-voice", "cascade" -> DriverConfig.Cascade(d.optString("modelSelector", ""),
             d.optDouble("voiceRate", 1.0).toFloat().also { require(it.isFinite() && it > 0) },
             d.optString("systemPrompt"), d.flag("fillersEnabled") ?: true)
-        "script" -> DriverConfig.Script
+        "direct", "this-chat", "script" -> DriverConfig.Script
         "gpt-live" -> DriverConfig.GptLive(d.optString("model"), d.optString("voice"), options)
         "gemini-live" -> DriverConfig.GeminiLive(d.optString("model"), d.optString("voice"), options)
         else -> error("Unknown call driver")
@@ -53,7 +53,11 @@ private fun VirtualLineInfo.info() = JSONObject().put("number", number).put("lab
 
 private fun CallSummary.info() = JSONObject().put("id", id).put("state", state.name)
     .put("number", normalizedNumber).put("displayLabel", displayLabel).put("goal", goal)
-    .put("driver", JSONObject().put("kind", driver.kind.replace('_', '-'))).put("driverState", driverState.name)
+    .put("driver", JSONObject().put("kind", when (driver) {
+        DriverConfig.Script -> "direct"
+        is DriverConfig.Cascade -> "fast-voice"
+        else -> driver.kind.replace('_', '-')
+    })).put("driverState", driverState.name)
     .put("phase", phase.name).put("startedAt", startedAt).put("endedAt", endedAt).put("endReason", endReason)
     .put("maxDurationSec", maxDurationSec).put("control", JSONObject(control.json()))
 

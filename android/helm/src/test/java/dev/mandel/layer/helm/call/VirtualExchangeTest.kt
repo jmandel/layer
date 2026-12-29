@@ -132,7 +132,7 @@ class VirtualExchangeTest {
         assertTrue(desk.reply("test").contains("group number"))
         assertTrue(desk.reply("unknown").contains("date of birth"))
         val result = desk.reply("test")
-        for (part in listOf("CSD-4829", "10 minutes early", "Friday", "90 minutes", "Test plan"))
+        for (part in listOf("C S D, 4 8 2 9", "10 minutes early", "Friday", "90 minutes", "Test plan"))
             assertTrue(result.contains(part))
     }
 }

@@ -390,6 +390,8 @@ class Agent(private val app: Context) {
         }
     }
 
+    private val _liveVoiceProviders = MutableStateFlow<Set<String>>(emptySet())
+    val liveVoiceProviders: StateFlow<Set<String>> = _liveVoiceProviders.asStateFlow()
     private val _models = MutableStateFlow<List<ModelChoice>>(emptyList())
     val models: StateFlow<List<ModelChoice>> = _models.asStateFlow()
 
@@ -739,6 +741,7 @@ class Agent(private val app: Context) {
     internal suspend fun refreshModelsNow(onlyIfEmpty: Boolean = false) = refreshMutex.withLock {
         if (onlyIfEmpty && _models.value.isNotEmpty()) return@withLock
         val caps: Capabilities = inference.capabilities() ?: return@withLock
+        _liveVoiceProviders.value = caps.liveVoiceProviders
         layerProtocolVersion = caps.protocolVersion
         cloudGranted = caps.cloudGranted
         needsLayerUpdate.value = caps.protocolVersion < InferenceWire.CONVERSATION_PROTOCOL_VERSION

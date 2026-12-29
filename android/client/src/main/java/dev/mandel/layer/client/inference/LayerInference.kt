@@ -245,11 +245,42 @@ class LayerInference(context: Context) {
     fun liveTranscribe(
         request: LiveAsrRequest,
         closeInputFdAfterSubmit: Boolean = true,
-    ): Flow<LiveAsrEvent> {
+    ): Flow<LiveAsrEvent> = liveSession(
+        label = "Live ASR",
+        ownedFds = if (closeInputFdAfterSubmit) arrayOf(request.pcm16kFd) else emptyArray(),
+        encode = { LiveAsrWire.encodeRequest(request) },
+        decode = LiveAsrWire::decodeEvent,
+        failed = { LiveAsrEvent.Failed(it) },
+        isTerminal = { it is LiveAsrEvent.Failed || it is LiveAsrEvent.Cancelled },
+        eofType = LiveAsrWire.TYPE_EOF,
+    )
+
+    /** Opens one cloud voice session. The first collector takes ownership of all three pipes by default. */
+    fun openLiveVoice(
+        request: LiveVoiceRequest,
+        closeInputFdsAfterSubmit: Boolean = true,
+    ): Flow<LiveVoiceEvent> = liveSession(
+        label = "Live voice",
+        ownedFds = if (closeInputFdsAfterSubmit) request.fds() else emptyArray(),
+        encode = { LiveVoiceWire.encodeRequest(request) },
+        decode = LiveVoiceWire::decodeEvent,
+        failed = { LiveVoiceEvent.Failed(it) },
+        isTerminal = { it is LiveVoiceEvent.Failed || it is LiveVoiceEvent.Closed },
+    )
+
+    private fun <E : Any> liveSession(
+        label: String,
+        ownedFds: Array<ParcelFileDescriptor>,
+        encode: () -> Pair<Bundle, Array<ParcelFileDescriptor>>,
+        decode: (Bundle) -> E?,
+        failed: (InferenceError) -> E,
+        isTerminal: (E) -> Boolean,
+        eofType: String? = null,
+    ): Flow<E> {
         val consumed = AtomicBoolean(false)
-        return callbackFlow<LiveAsrEvent> {
+        return callbackFlow<E> {
             val terminal = AtomicBoolean(false)
-            fun finish(event: LiveAsrEvent? = null) {
+            fun finish(event: E? = null) {
                 if (terminal.compareAndSet(false, true)) {
                     if (event != null) trySend(event)
                     close()
@@ -257,19 +288,19 @@ class LayerInference(context: Context) {
             }
 
             fun fail(code: InferenceErrorCode, message: String) =
-                finish(LiveAsrEvent.Failed(InferenceError(code, message)))
+                finish(failed(InferenceError(code, message)))
 
             if (!consumed.compareAndSet(false, true)) {
-                fail(InferenceErrorCode.BUSY, "Live ASR is single-consumer.")
+                fail(InferenceErrorCode.BUSY, "$label is single-consumer.")
                 return@callbackFlow
             }
 
             val requestId = UUID.randomUUID().toString()
             var fdClosed = false
             fun closeInputOnce() {
-                if (closeInputFdAfterSubmit && !fdClosed) {
+                if (!fdClosed) {
                     fdClosed = true
-                    runCatching { request.pcm16kFd.close() }
+                    ownedFds.forEach { runCatching { it.close() } }
                 }
             }
 
@@ -280,9 +311,9 @@ class LayerInference(context: Context) {
                     return@callbackFlow
                 }
                 val (bundle, fds) = try {
-                    LiveAsrWire.encodeRequest(request)
+                    encode()
                 } catch (t: Throwable) {
-                    fail(InferenceErrorCode.UNSUPPORTED_INPUT, t.message ?: "Invalid live ASR request.")
+                    fail(InferenceErrorCode.UNSUPPORTED_INPUT, "Invalid $label request.")
                     return@callbackFlow
                 }
                 val binder = svc.asBinder()
@@ -292,12 +323,12 @@ class LayerInference(context: Context) {
                 }
                 val cb = object : IInferenceCallback.Stub() {
                     override fun onEvent(event: Bundle) {
-                        if (event.getString(InferenceWire.KEY_TYPE) == LiveAsrWire.TYPE_EOF) {
+                        if (eofType != null && event.getString(InferenceWire.KEY_TYPE) == eofType) {
                             finish()
                             return
                         }
-                        val decoded = runCatching { LiveAsrWire.decodeEvent(event) }.getOrNull() ?: return
-                        if (decoded is LiveAsrEvent.Failed || decoded is LiveAsrEvent.Cancelled) {
+                        val decoded = runCatching { decode(event) }.getOrNull() ?: return
+                        if (isTerminal(decoded)) {
                             finish(decoded)
                         } else if (!terminal.get()) {
                             trySend(decoded)
@@ -308,7 +339,7 @@ class LayerInference(context: Context) {
                 var submitted = false
                 try {
                     if (svc.protocolVersion < InferenceWire.TRANSCRIPTION_PROTOCOL_VERSION) {
-                        fail(InferenceErrorCode.VERSION_UNSUPPORTED, "Update Layer to support live ASR.")
+                        fail(InferenceErrorCode.VERSION_UNSUPPORTED, "Update Layer to support $label.")
                         return@callbackFlow
                     }
                     binder.linkToDeath(deathRecipient, 0)
@@ -321,7 +352,7 @@ class LayerInference(context: Context) {
                     throw ce
                 } catch (t: Throwable) {
                     if (t is DeadObjectException) clearDeadService(svc)
-                    fail(InferenceErrorCode.INTERRUPTED, "Couldn't submit live ASR request.")
+                    fail(InferenceErrorCode.INTERRUPTED, "Couldn't submit $label request.")
                 } finally {
                     runCatching { binder.unlinkToDeath(deathRecipient, 0) }
                     if (submitted && !terminal.get()) runCatching { svc.cancel(requestId) }

@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.withLock
 
 /** One per process. Queue recovery ahead of any call reads or writes. */
-class CallManager(
+class CallManager internal constructor(
     ctx: Context, private val db: ChatDb, inference: LayerInference,
     private val modelCallFactory: (String) -> CallLlmClient = { selector ->
         val model = selector.takeUnless { it.isBlank() || it == "fast" || it == "fast-local" }?.let {
@@ -25,6 +25,7 @@ class CallManager(
     private val onApproved: () -> Unit = {},
     private val prepareCellular: suspend () -> Unit = {},
     private val cellularFactory: () -> CallTransport = ::CellularCallTransport,
+    private val liveVoice: LiveVoiceTransport = LayerLiveVoiceTransport(inference),
     private val speech: LiveSpeechSource = LayerLiveSpeechSource(inference),
     private val synthFactory: (Float) -> SpeechSynthesizer = { AndroidTtsSynthesizer(ctx, it) },
 ) {
@@ -112,15 +113,20 @@ class CallManager(
             }
             onApproved()
             val config = summary.driver
-            if (config !is DriverConfig.Cascade && config != DriverConfig.Script) {
+            if (config is DriverConfig.OpenAiRealtime) {
                 finish("Provider driver not yet configured", failed = true)
                 return@withContext
             }
             startClock { finish("Maximum duration reached") }
+            var reader: Job? = null
             scope.launch {
                 route.state.collect { next ->
-                    if (next == CallState.ENDED) finish("Remote hangup")
-                    else lock.withLock {
+                    if (next == CallState.ENDED) {
+                        // A transport can signal hangup just before it closes the audio pipe.
+                        val draining = lock.withLock { reader }
+                        withTimeoutOrNull(1_500L) { draining?.join() }
+                        finish("Remote hangup")
+                    } else lock.withLock {
                         if (next != CallState.ACTIVE && next.ordinal > summary.state.ordinal) save(summary.copy(state = next))
                     }
                 }
@@ -140,7 +146,12 @@ class CallManager(
                             val client = modelCallFactory(config.modelSelector)
                             CascadeDriver(speech, synthFactory(config.voiceRate), output, client, config.fillersEnabled)
                         }
-                        else -> ScriptDriver(speech, synthFactory(1f), output, wakeOnRemoteFinal ?: true)
+                        is DriverConfig.GptLive -> LayerLiveVoiceDriver(config.kind, config.model,
+                            config.voice, config.optionsJson, output, liveVoice)
+                        is DriverConfig.GeminiLive -> LayerLiveVoiceDriver(config.kind, config.model,
+                            config.voice, config.optionsJson, output, liveVoice)
+                        is DriverConfig.OpenAiRealtime -> error("Unsupported voice driver")
+                        DriverConfig.Script -> ScriptDriver(speech, synthFactory(1f), output, wakeOnRemoteFinal ?: true)
                     }
                     driver = engine
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -149,14 +160,19 @@ class CallManager(
                     engine.start(CallBrief(callId, summary.normalizedNumber, summary.goal, summary.sharedFacts,
                         (config as? DriverConfig.Cascade)?.systemPrompt.orEmpty(), summary.phase))
                     save(summary.copy(state = CallState.ACTIVE))
-                    scope.launch {
+                    reader = scope.launch {
                         try {
                             val frame = ByteArray(640)
                             while (isActive) {
                                 var offset = 0
                                 while (offset < frame.size) {
                                     val n = pipes.rxIn.read(frame, offset, frame.size - offset)
-                                    if (n < 0) return@launch
+                                    if (n < 0) {
+                                        if (offset >= 2 && summary.control.agentListen) {
+                                            engine.onRemoteAudio(frame.copyOf(offset - offset % 2))
+                                        }
+                                        return@launch
+                                    }
                                     offset += n
                                 }
                                 rx = frame.rms()
@@ -164,7 +180,10 @@ class CallManager(
                             }
                         } catch (_: java.io.IOException) {
                             // Closing either end can wake a blocked read with an exception.
-                        } finally { finish("Audio stream ended") }
+                        } finally {
+                            if (isActive && engine is ScriptDriver) engine.finishRemoteInput(1_200L)
+                            finish("Audio stream ended")
+                        }
                     }
                     Unit
                 }
@@ -224,6 +243,12 @@ class CallManager(
                         wake = "Call ${summary.id} remote (untrusted): ${entry.text.take(800)}"
                     }
                 }
+                is DriverEvent.DelegationsCancelled -> {
+                    broker.cancel(summary.id, event.ids)
+                    detail.value = current.copy(delegations = current.delegations.filterNot {
+                        broker.get(summary.id, it.requestId)?.state == ToolState.CANCELLED
+                    })
+                }
                 is DriverEvent.DelegationRequested -> {
                     broker.submit(summary.id, event.requestId, event.kind)
                     if (!broker.start(summary.id, event.requestId)) return
@@ -270,8 +295,10 @@ class CallManager(
     }
 
     private fun engine(id: String) = checkNotNull(session(id).driver) { "Driver not started" }
-    private fun script(id: String) = engine(id).also {
-        check(it !is CascadeDriver) { "This operation requires the script driver" }
+    private fun script(id: String): ScriptDriver {
+        val driver = engine(id)
+        check(driver is ScriptDriver && driver !is CascadeDriver) { "Choose This chat (direct) for this operation" }
+        return driver
     }
     suspend fun scriptListen(callId: String, timeoutMs: Long) = script(callId).listen(timeoutMs)
     suspend fun scriptSay(callId: String, text: String) = script(callId).say(text)
@@ -288,8 +315,10 @@ class CallManager(
         with(session(callId)) {
             lock.withLock {
                 broker.complete(callId, requestId, text)
-                checkNotNull(broker.deliver(callId, requestId))
-                engine(callId).resolve(requestId, text, urgency)
+                val delivered = checkNotNull(broker.deliver(callId, requestId))
+                val effective = if (delivered.urgency == Urgency.WHEN_IDLE && urgency == Urgency.INTERRUPT)
+                    Urgency.WHEN_IDLE else urgency
+                engine(callId).resolve(requestId, text, effective)
                 detail.value = current.copy(delegations = current.delegations.filterNot { it.requestId == requestId })
             }
         }
@@ -307,7 +336,10 @@ class CallManager(
             check(summary.state != CallState.ENDED)
             val next = change(summary.control)
             if (summary.state == CallState.ACTIVE) transport?.setControl(next)
-            if (!next.agentOutput && summary.control.agentOutput) driver?.takeOver()
+            if (!next.agentOutput && summary.control.agentOutput) {
+                val active = driver
+                if (active is ScriptDriver) active.takeOver() else sink?.cut(InterruptReason.OWNER_TAKEOVER)
+            }
             save(summary.copy(control = next))
         }
     }

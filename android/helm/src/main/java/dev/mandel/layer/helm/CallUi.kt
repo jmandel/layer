@@ -55,6 +55,14 @@ private fun CallBadge(label: String) {
     }
 }
 
+private val DriverConfig.label get() = when (this) {
+    is DriverConfig.Cascade -> "Fast voice"
+    DriverConfig.Script -> "This chat"
+    is DriverConfig.GptLive -> "GPT-Live"
+    is DriverConfig.GeminiLive -> "Gemini Live"
+    is DriverConfig.OpenAiRealtime -> "OpenAI Realtime"
+}
+
 private fun driverRoleSummary(driver: DriverConfig): String = when (driver) {
     is DriverConfig.Cascade ->
         "On-device voice handles live turns; this chat stays in charge of lookups (ask_helm), whispers, and wrap-up."
@@ -66,10 +74,16 @@ private fun driverRoleSummary(driver: DriverConfig): String = when (driver) {
 
 @Composable
 internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expanded: Boolean = false) {
+    val providers by agent.liveVoiceProviders.collectAsState()
+    fun available(driver: DriverConfig) = when (driver) {
+        DriverConfig.Script, is DriverConfig.Cascade -> true
+        is DriverConfig.GptLive, is DriverConfig.GeminiLive -> driver.kind in providers
+        is DriverConfig.OpenAiRealtime -> false
+    }
     val drivers = remember(row.driver) {
-        listOf("Fast Voice" to DriverConfig.Cascade("fast-local"), "Direct (Script)" to DriverConfig.Script,
-            "GPT-Live" to DriverConfig.GptLive("", ""), "Gemini Live" to DriverConfig.GeminiLive("", ""))
-            .map { (label, config) -> label to if (config.kind == row.driver.kind) row.driver else config }
+        listOf(DriverConfig.Cascade("fast-local"), DriverConfig.Script,
+            DriverConfig.GptLive("", ""), DriverConfig.GeminiLive("", ""))
+            .map { if (it.kind == row.driver.kind) row.driver else it }
     }
     var selected by remember(row.id) { mutableStateOf(row.driver) }
     val expired by produceState(false, row.id) {
@@ -102,26 +116,27 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
             }
             HorizontalDivider()
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for ((name, config) in drivers) {
-                    val label = if (config is DriverConfig.Cascade && config.modelSelector !in setOf("", "fast", "fast-local"))
-                        "Fast Voice (${config.modelSelector})" else name
-                    FilterChip(selected == config, { selected = config }, { Text(label) })
+                for (config in drivers) {
+                    FilterChip(selected == config, { selected = config }, { Text(config.label) },
+                        enabled = available(config))
                 }
             }
-            val roleText = if (selected is DriverConfig.Cascade && defaultFastLabel != null) {
-                "Using $defaultFastLabel. ${driverRoleSummary(selected)}"
-            } else driverRoleSummary(selected)
+            val fastModel = (selected as? DriverConfig.Cascade)?.let {
+                it.modelSelector.takeUnless { name -> name in setOf("", "fast", "fast-local") } ?: defaultFastLabel
+            }
+            val roleText = fastModel?.let { "Using $it. " }.orEmpty() + driverRoleSummary(selected)
             Text(roleText, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-            val available = selected is DriverConfig.Cascade || selected == DriverConfig.Script
-            if (!available) Text("Cloud voice provider isn't wired yet — pick Cascade or Direct (Script).",
-                style = MaterialTheme.typography.bodySmall, color = scheme.error)
+            if ("gpt_live" !in providers) Text("Add an OpenAI API key or ChatGPT account in Layer → AI & Models",
+                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            if ("gemini_live" !in providers) Text("Add a Gemini API key in Layer → AI & Models",
+                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             if (expired) Text("Approval expired. Ask the chat to request a new call.",
                 style = MaterialTheme.typography.bodySmall, color = scheme.error)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Button({
                     val driver = selected
                     agent.callAction { approveCall(row.id, driver) }
-                }, enabled = available && !expired) { Text("Approve & Dial") }
+                }, enabled = available(selected) && !expired) { Text("Approve & Dial") }
                 TextButton({ agent.callAction { denyCall(row.id) } }) { Text("Deny") }
             }
         }
@@ -147,7 +162,7 @@ internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, back: (
                 horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 CallBadge(row.state.name.replace('_', ' '))
                 CallBadge(row.driverState.name)
-                CallBadge(row.driver.kind.replace('_', '-'))
+                CallBadge(row.driver.label)
                 CallBadge(row.phase.name)
                 if (row.ongoing) {
                     Level("RX", state.rxLevel)

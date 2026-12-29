@@ -67,7 +67,7 @@ data class UsageRecord(
  * download state, and metadata-only usage log.
  *
  * Completely independent from Go `Layer.node` / `LayerProvider` locks (§12).
- * Cloud secrets (OpenRouter key, OpenAI API key, ChatGPT OAuth tokens) are encrypted at rest
+ * Cloud secrets (OpenRouter key, OpenAI and Gemini API keys, ChatGPT OAuth tokens) are encrypted at rest
  * with an Android Keystore AES-256-GCM key (`setUserAuthenticationRequired(false)`) so approved
  * apps invoke Layer smoothly without biometric nags.
  */
@@ -974,6 +974,7 @@ class InferenceStore private constructor(context: Context) {
 
         const val ACCOUNT_OPENROUTER = "openrouter"
         const val ACCOUNT_OPENAI_API = "openai_api"
+        const val ACCOUNT_GEMINI_API = "gemini_api"
         const val ACCOUNT_CHATGPT = "chatgpt"
 
         internal const val CLOUD_MODELS_CACHE_PREFIX = "cloud_models_cache:"

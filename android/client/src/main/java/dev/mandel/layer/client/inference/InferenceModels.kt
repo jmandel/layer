@@ -32,6 +32,7 @@ enum class Provider(val wire: String, val label: String, val local: Boolean) {
     AICORE_DESCRIPTION("aicore_description", "Gemini Nano", true),
     OPENROUTER("openrouter", "OpenRouter", false),
     OPENAI_API("openai_api", "OpenAI API", false),
+    GEMINI_API("gemini_api", "Gemini API", false),
     CHATGPT("chatgpt", "ChatGPT", false),
     ;
 
@@ -187,6 +188,7 @@ data class Capabilities(
     val localGranted: Boolean,
     val cloudGranted: Boolean,
     val transcription: List<TranscriptionCapability> = emptyList(),
+    val liveVoiceProviders: Set<String> = emptySet(),
 )
 
 data class Route(
@@ -513,6 +515,7 @@ object InferenceWire {
             .put("localGranted", caps.localGranted)
             .put("cloudGranted", caps.cloudGranted)
             .put("transcription", transcription)
+            .put("liveVoiceProviders", JSONArray(caps.liveVoiceProviders))
             .toString()
     }
 
@@ -605,6 +608,11 @@ object InferenceWire {
             localGranted = root.optBoolean("localGranted", false),
             cloudGranted = root.optBoolean("cloudGranted", false),
             transcription = transcription,
+            liveVoiceProviders = buildSet {
+                root.optJSONArray("liveVoiceProviders")?.let { providers ->
+                    for (i in 0 until providers.length()) add(providers.getString(i))
+                }
+            },
         )
     }
 

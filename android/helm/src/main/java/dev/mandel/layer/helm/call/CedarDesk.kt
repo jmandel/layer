@@ -3,6 +3,7 @@ package dev.mandel.layer.helm.call
 /** State is private to a single simulated front desk call. */
 internal class CedarDesk {
     companion object {
+        const val SPOKEN_CODE = "C S D, 4 8 2 9"
         private const val FILE = "I have a routine cleaning with Dr. Patel next Tuesday at 2:15 PM."
         private const val PREP = "Please arrive 10 minutes early with your new insurance card."
         private val slots = listOf(
@@ -18,7 +19,7 @@ internal class CedarDesk {
                 Only offer matching slots: ${slots.joinToString { (slot, lengths) -> "$slot (${lengths.joinToString(" or ")} minutes)" }}.
                 Confirm Delta Dental on file. For an update ask one at a time for new carrier, member ID,
                 group number (ask to check, optional if unknown) and subscriber date of birth.
-                Confirm final day, time, duration, provider and updated insurance. Give code CSD-4829. $PREP
+                Confirm final day, time, duration, provider and updated insurance. Give code $SPOKEN_CODE. $PREP
             """.trimIndent(),
             "Hi, this is Maya. $FILE What kind of visit do you need?",
             "Thank you for calling Cedar Street Dental. For appointments and scheduling, press 1. For billing, press 2.",
@@ -42,7 +43,7 @@ internal class CedarDesk {
         }
         fun confirm() = "Confirmed for $selection, $duration minutes. " +
             (if (update) "Insurance updated to $carrier." else "$carrier is on file.") +
-            " Your confirmation code is CSD-4829. $PREP"
+            " Your confirmation code is $SPOKEN_CODE. $PREP"
         val options = slots.filter { duration in it.second }.map { it.first }
         val carrierQuestion = "What's the new insurance carrier?"
         return when (step) {

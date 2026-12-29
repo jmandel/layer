@@ -226,7 +226,7 @@ private data class AiUiState(
  *   the ASR catalog (speech transcription, with a one-tap choice of which installed model is
  *   active). Real byte progress, pause/resume/cancel/remove.
  * - Cloud accounts: OpenRouter (OAuth PKCE or API key + ZDR), ChatGPT subscription (official SIWC
- *   loopback PKCE), and OpenAI API key
+ *   loopback PKCE), and OpenAI and Gemini API keys
  * - Per-app inference grants (On-device & Cloud switches; Pass & Codes locked to local-only)
  * - One-tap approval when an app deep-links here ([ACTION_REQUEST_ACCESS])
  * - Metadata-only usage log
@@ -309,6 +309,7 @@ class AiModelsActivity : ComponentActivity() {
                     onConnectChatGpt = ::startChatGptSignIn,
                     onCancelAuth = ::cancelActiveAuth,
                     onSaveOpenAiKey = ::saveOpenAiKey,
+                    onSaveGeminiKey = ::saveGeminiKey,
                     onUpdateGrant = { pkg, local, cloud -> updateGrant(pkg, local, cloud) },
                     onGrantRequest = ::grantRequest,
                     onDismissRequest = ::dismissRequest,
@@ -627,6 +628,11 @@ class AiModelsActivity : ComponentActivity() {
         persistApiKey(InferenceStore.ACCOUNT_OPENROUTER, Provider.OPENROUTER, "OpenRouter", clean)
     }
 
+    private fun saveGeminiKey(apiKey: String) {
+        val clean = sanitizePastedKey(InferenceStore.ACCOUNT_GEMINI_API, apiKey) ?: return
+        persistApiKey(InferenceStore.ACCOUNT_GEMINI_API, Provider.GEMINI_API, "Gemini API", clean)
+    }
+
     private fun saveOpenAiKey(apiKey: String) {
         val clean = sanitizePastedKey(InferenceStore.ACCOUNT_OPENAI_API, apiKey) ?: return
         persistApiKey(InferenceStore.ACCOUNT_OPENAI_API, Provider.OPENAI_API, "OpenAI API", clean)
@@ -681,6 +687,7 @@ class AiModelsActivity : ComponentActivity() {
      * throughout (§2); on success it is replaced in place and the active model reconciled.
      */
     private fun refreshCloudModels(accountId: String, force: Boolean = false) {
+        if (accountId == InferenceStore.ACCOUNT_GEMINI_API) return // Live voice only
         val running = modelRefreshJobs[accountId]
         if (running?.isActive == true) {
             if (!force) return
@@ -927,6 +934,7 @@ private fun AiModelsScreen(
     onConnectChatGpt: () -> Unit,
     onCancelAuth: () -> Unit,
     onSaveOpenAiKey: (String) -> Unit,
+    onSaveGeminiKey: (String) -> Unit,
     onUpdateGrant: (pkg: String, local: Boolean, cloud: Boolean) -> Unit,
     onGrantRequest: (local: Boolean, cloud: Boolean, returnNow: Boolean) -> Unit,
     onDismissRequest: () -> Unit,
@@ -939,6 +947,7 @@ private fun AiModelsScreen(
 
     var openRouterKeyDialog by rememberSaveable { mutableStateOf(false) }
     var openAiKeyDialog by rememberSaveable { mutableStateOf(false) }
+    var geminiKeyDialog by rememberSaveable { mutableStateOf(false) }
     var modelPickerFor by rememberSaveable { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<PendingConfirm?>(null) }
 
@@ -1053,6 +1062,7 @@ private fun AiModelsScreen(
                                     onOpenOpenRouterKeyDialog = { openRouterKeyDialog = true },
                                     onConnectChatGpt = onConnectChatGpt,
                                     onOpenOpenAiKeyDialog = { openAiKeyDialog = true },
+                                    onOpenGeminiKeyDialog = { geminiKeyDialog = true },
                                     onCancelAuth = onCancelAuth,
                                     onDismissNotice = onDismissNotice,
                                     onSetZdrOnly = onSetZdrOnly,
@@ -1114,6 +1124,20 @@ private fun AiModelsScreen(
             onSave = {
                 openAiKeyDialog = false
                 onSaveOpenAiKey(it)
+            },
+        )
+    }
+
+    if (geminiKeyDialog) {
+        ApiKeyDialog(
+            title = "Gemini API key",
+            body = "Paste a key from Google AI Studio. It's stored encrypted on this phone only.",
+            hint = "Gemini API key",
+            expectedPrefix = "",
+            onDismiss = { geminiKeyDialog = false },
+            onSave = {
+                geminiKeyDialog = false
+                onSaveGeminiKey(it)
             },
         )
     }
@@ -1726,6 +1750,7 @@ private fun CloudAccountsSection(
     onOpenOpenRouterKeyDialog: () -> Unit,
     onConnectChatGpt: () -> Unit,
     onOpenOpenAiKeyDialog: () -> Unit,
+    onOpenGeminiKeyDialog: () -> Unit,
     onCancelAuth: () -> Unit,
     onDismissNotice: () -> Unit,
     onSetZdrOnly: (Boolean) -> Unit,
@@ -1816,6 +1841,24 @@ private fun CloudAccountsSection(
                 ActiveModelRow(oa, cloudModels[oaId]) { onOpenModelPicker(oaId) }
             }
         }
+
+        val geminiId = InferenceStore.ACCOUNT_GEMINI_API
+        AccountCard(
+            title = "Gemini API",
+            description = "Use Gemini Live for voice calls. Your API key is stored encrypted on this phone.",
+            connectedStatus = if (geminiId in accounts) "Gemini Live voice calls" else null,
+            busy = null,
+            notice = notice?.takeIf { it.accountId == geminiId },
+            onCancelAuth = onCancelAuth,
+            onDismissNotice = onDismissNotice,
+            onDisconnect = { onDisconnect(geminiId, "Gemini API") },
+            disconnectLabel = "Remove key",
+            connectActions = {
+                FilledTonalButton(onClick = onOpenGeminiKeyDialog, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Add API key")
+                }
+            },
+        ) {}
     }
 }
 
@@ -2473,7 +2516,7 @@ private fun ApiKeyDialog(
     onDismiss: () -> Unit,
     onSave: (String) -> Unit,
 ) {
-    var key by rememberSaveable { mutableStateOf("") }
+    var key by remember { mutableStateOf("") }
     val trimmed = key.trim()
     val looksOff = trimmed.length >= 6 && !trimmed.startsWith(expectedPrefix)
     AlertDialog(
@@ -2550,6 +2593,7 @@ private fun providerLabel(p: Provider): String = when (p) {
     Provider.GEMMA, Provider.AICORE_PROMPT, Provider.AICORE_DESCRIPTION -> "On device"
     Provider.OPENROUTER -> "OpenRouter"
     Provider.OPENAI_API -> "OpenAI API"
+    Provider.GEMINI_API -> "Gemini API"
     Provider.CHATGPT -> "ChatGPT plan"
 }
 
@@ -2563,6 +2607,7 @@ private fun accountTitle(accountId: String): String = when (accountId) {
     InferenceStore.ACCOUNT_OPENROUTER -> "OpenRouter"
     InferenceStore.ACCOUNT_CHATGPT -> "ChatGPT"
     InferenceStore.ACCOUNT_OPENAI_API -> "OpenAI API"
+    InferenceStore.ACCOUNT_GEMINI_API -> "Gemini API"
     else -> "this provider"
 }
 

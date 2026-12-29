@@ -1,12 +1,17 @@
 package dev.mandel.layer.helm.call
 
+import android.os.ParcelFileDescriptor
 import dev.mandel.layer.client.inference.LayerInference
+import dev.mandel.layer.client.inference.LiveVoiceEvent
+import dev.mandel.layer.client.inference.LiveVoiceRequest
+import dev.mandel.layer.client.inference.LiveVoiceWire
 import dev.mandel.layer.client.inference.LiveAsrEvent
 import dev.mandel.layer.helm.ChatDb
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import org.junit.After
 import org.junit.Assert.*
@@ -105,11 +110,112 @@ class CallManagerTest {
         assertEquals(CallState.ENDED, manager.detail(denied.id).value!!.summary.state)
         assertTrue(runCatching { manager.approveCall(denied.id) }.isFailure)
         val unsupported = manager.requestCall("chat", spec)
-        manager.approveCall(unsupported.id, DriverConfig.GptLive("test", "test"))
+        manager.approveCall(unsupported.id, DriverConfig.OpenAiRealtime("test", "test"))
         val failed = db.getCall(unsupported.id)!!
         assertEquals(DriverState.FAILED, failed.driverState)
         assertEquals("Provider driver not yet configured", failed.endReason)
         assertEquals(2, wake.size)
+    }
+
+    @Test fun cleanEofPersistsLastRemoteFinalBeforeEnded() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val line = LoopbackCallTransport()
+        val remoteEnded = CompletableDeferred<Unit>()
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
+            speech = LiveSpeechSource { fd ->
+                flow {
+                    emit(LiveAsrEvent.Partial(1, 1, "Good", 10))
+                    // Robolectric uses a file for the pipe. Gate EOF until the remote has hung up.
+                    remoteEnded.await()
+                    ParcelFileDescriptor.AutoCloseInputStream(fd).use { input ->
+                        while (input.available() < 640) delay(5)
+                        input.readBytes()
+                    }
+                    delay(30)
+                    emit(LiveAsrEvent.Final(1, 2, "Goodbye", 0, 20, 10))
+                    emit(LiveAsrEvent.SpeechEnd(1, 20))
+                }
+            }, synthFactory = { TestSynth() })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100")).id
+        try {
+            manager.approveCall(id)
+            withTimeout(5_000) {
+                val detail = manager.detail(id).filterNotNull()
+                detail.first { it.entries.singleOrNull()?.status == TranscriptStatus.PARTIAL }
+                line.remote.txOut.write(ByteArray(640))
+                line.remote.txOut.close()
+                remoteEnded.complete(Unit)
+                val ended = detail.first { it.summary.state == CallState.ENDED }
+                val last = ended.entries.single()
+                assertEquals(TranscriptSpeaker.REMOTE, last.speaker)
+                assertEquals(TranscriptStatus.FINAL, last.status)
+                assertEquals("Goodbye", last.text)
+                assertEquals(last, db.listCallEntries(id).single())
+            }
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun approvedLiveDriversOpenLayerSessions() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val requests = Channel<LiveVoiceRequest>(Channel.UNLIMITED)
+        val manager = CallManager(ctx, db, LayerInference(ctx),
+            liveVoice = LiveVoiceTransport { request ->
+                flow {
+                    requests.send(request)
+                    emit(LiveVoiceEvent.Ready("session", request.model, request.voice))
+                    awaitCancellation()
+                }
+            }, synthFactory = { TestSynth() })
+        val options = """{"test":true}"""
+        for ((kind, config) in listOf(
+            "gpt_live" to DriverConfig.GptLive("model", "voice", options),
+            "gemini_live" to DriverConfig.GeminiLive("model", "voice", options),
+        )) {
+            val id = manager.requestCall("chat", spec).id
+            try {
+                manager.approveCall(id, config)
+                withTimeout(5_000) {
+                    val request = requests.receive()
+                    assertEquals(kind, request.providerKind)
+                    assertEquals("model", request.model)
+                    assertEquals("voice", request.voice)
+                    assertEquals(options, request.optionsJson)
+                    manager.detail(id).first { it?.summary?.driverState == DriverState.READY }
+                    assertEquals(config, db.getCall(id)!!.driver)
+                    assertTrue(runCatching { manager.scriptSay(id, "test") }.isFailure)
+                }
+            } finally { manager.hangup(id) }
+        }
+    }
+
+    @Test fun cancelledLiveLookupCanFinishWithoutInterrupting() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val request = CompletableDeferred<LiveVoiceRequest>()
+        val manager = CallManager(ctx, db, LayerInference(ctx),
+            liveVoice = LiveVoiceTransport { session ->
+                request.complete(session)
+                flow {
+                    emit(LiveVoiceEvent.DelegationRequested("lookup", "ask_helm", "Which day?", "{}"))
+                    emit(LiveVoiceEvent.ToolCancelled(listOf("lookup")))
+                    // Wait for this later event in the manager before answering.
+                    emit(LiveVoiceEvent.Ready("session", "model", "voice"))
+                    awaitCancellation()
+                }
+            }, synthFactory = { TestSynth() })
+        val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.GptLive("", ""))).id
+        try {
+            manager.approveCall(id)
+            withTimeout(5_000) {
+                manager.detail(id).first { it?.summary?.driverState == DriverState.READY }
+                manager.answerDelegation(id, "lookup", "Friday", Urgency.INTERRUPT)
+                val expected = LiveVoiceWire.encodeResolve("lookup", "ask_helm", "Friday", "WHEN_IDLE").toByteArray()
+                ParcelFileDescriptor.AutoCloseInputStream(request.await().controlInFd).use { input ->
+                    while (input.available() < expected.size) delay(5)
+                    assertArrayEquals(expected, input.readBytes())
+                }
+                assertTrue(manager.detail(id).value!!.delegations.isEmpty())
+            }
+        } finally { manager.hangup(id) }
     }
 
     @Test fun upgradeReloadAndDeleteRevisions() = runBlocking {

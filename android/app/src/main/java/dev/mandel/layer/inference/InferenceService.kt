@@ -22,6 +22,8 @@ import dev.mandel.layer.client.inference.InferenceWire
 import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.LiveAsrEvent
 import dev.mandel.layer.client.inference.LiveAsrWire
+import dev.mandel.layer.client.inference.LiveVoiceEvent
+import dev.mandel.layer.client.inference.LiveVoiceWire
 import dev.mandel.layer.client.inference.ModelInfo
 import dev.mandel.layer.client.inference.Part
 import dev.mandel.layer.client.inference.Privacy
@@ -38,6 +40,9 @@ import dev.mandel.layer.inference.asr.LiveAsrEngine
 import dev.mandel.layer.inference.asr.ParakeetRecognizer
 import dev.mandel.layer.inference.asr.ThermalGovernor
 import dev.mandel.layer.inference.asr.TranscriptionEngine
+import dev.mandel.layer.inference.live.GeminiLiveBridge
+import dev.mandel.layer.inference.live.GptLiveBridge
+import dev.mandel.layer.inference.live.pipes
 import dev.mandel.layer.inference.providers.ChatGptAuth
 import dev.mandel.layer.inference.providers.GemmaEngine
 import dev.mandel.layer.inference.providers.OpenAiResponsesEngine
@@ -232,6 +237,10 @@ class InferenceService : Service() {
 
             // Protocol v2: dispatch transcription BEFORE generation decodeRequest() and materializeParts()
             // so multi-hour podcast files stream directly from their seekable read-only FD.
+            if (runCatching { LiveVoiceWire.isLiveVoiceRequest(request) }.getOrDefault(false)) {
+                submitLiveVoice("$uid:$requestId", callerPkg, request, fds, callback)
+                return
+            }
             if (runCatching { LiveAsrWire.isLiveAsrRequest(request) }.getOrDefault(false)) {
                 submitLiveAsr("$uid:$requestId", callerPkg, request, fds, callback)
                 return
@@ -652,6 +661,67 @@ class InferenceService : Service() {
         )
     }
 
+    private fun submitLiveVoice(
+        scopedId: String,
+        callerPkg: String,
+        request: Bundle,
+        fds: Array<ParcelFileDescriptor>?,
+        callback: IInferenceCallback,
+    ) {
+        fun emit(event: LiveVoiceEvent) = callback.onEvent(LiveVoiceWire.encodeEvent(event))
+        fun fail(code: InferenceErrorCode, message: String) {
+            runCatching { emit(LiveVoiceEvent.Failed(InferenceError(code, message))) }
+        }
+
+        val req = try {
+            LiveVoiceWire.decodeRequest(request, fds)
+        } catch (_: Exception) {
+            closeAll(fds)
+            fail(InferenceErrorCode.UNSUPPORTED_INPUT, "Invalid live voice request.")
+            return
+        }
+
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (!store.getGrant(callerPkg).cloudAllowed || InferenceStore.isCloudProhibited(callerPkg)) {
+                    fail(InferenceErrorCode.ACCESS_REQUIRED, "Allow cloud AI access in Layer → AI & Models.")
+                    return@launch
+                }
+                val config = LiveVoiceWire.WireRequest(
+                    req.providerKind, req.model, req.voice, req.instructions, req.optionsJson,
+                )
+                val bridge = when (req.providerKind) {
+                    "gpt_live" -> {
+                        val token = store.getAccount(InferenceStore.ACCOUNT_OPENAI_API)?.secret?.takeIf { it.isNotBlank() }
+                            ?: chatGptAuth.getValidAccessToken().getOrNull()
+                        if (token.isNullOrBlank()) {
+                            fail(InferenceErrorCode.SIGN_IN_REQUIRED, "Connect OpenAI API or ChatGPT in Layer.")
+                            return@launch
+                        }
+                        GptLiveBridge(config, token, emit = ::emit)
+                    }
+                    "gemini_live" -> {
+                        val key = store.getAccount(InferenceStore.ACCOUNT_GEMINI_API)?.secret
+                        if (key.isNullOrBlank()) {
+                            fail(InferenceErrorCode.SIGN_IN_REQUIRED, "Connect Gemini API in Layer.")
+                            return@launch
+                        }
+                        GeminiLiveBridge(config, key, emit = ::emit)
+                    }
+                    else -> error("Unsupported voice provider")
+                }
+                ensureActive()
+                bridge.run(req.pipes())
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Provider exceptions can contain credential-bearing request URLs.
+                fail(InferenceErrorCode.ENGINE_FAILED, "Live voice session failed.")
+            }
+        }
+        registerLiveJob(scopedId, job, fds, callback, LiveVoiceWire.encodeEvent(LiveVoiceEvent.Closed("cancelled")), ::fail)
+    }
+
     private fun submitLiveAsr(
         scopedId: String,
         callerPkg: String,
@@ -695,6 +765,17 @@ class InferenceService : Service() {
                 fail(InferenceErrorCode.ENGINE_FAILED, "On-device live ASR failed.")
             }
         }
+        registerLiveJob(scopedId, job, fds, callback, LiveAsrWire.encodeEvent(LiveAsrEvent.Cancelled), ::fail)
+    }
+
+    private fun registerLiveJob(
+        scopedId: String,
+        job: Job,
+        fds: Array<ParcelFileDescriptor>?,
+        callback: IInferenceCallback,
+        cancelled: Bundle,
+        fail: (InferenceErrorCode, String) -> Unit,
+    ) {
         if (activeJobs.putIfAbsent(scopedId, job) != null) {
             job.cancel()
             closeAll(fds)
@@ -714,7 +795,7 @@ class InferenceService : Service() {
             activeJobs.remove(scopedId, job)
             runCatching { binder.unlinkToDeath(deathRecipient, 0) }
             if (cause is CancellationException) {
-                runCatching { callback.onEvent(LiveAsrWire.encodeEvent(LiveAsrEvent.Cancelled)) }
+                runCatching { callback.onEvent(cancelled) }
             }
         }
         job.start()
@@ -1144,7 +1225,7 @@ class InferenceService : Service() {
 
         // Strictly gate cloud account decryption behind canUseCloud.
         val accounts: Map<String, CloudAccount> = if (canUseCloud) {
-            store.listAccounts().associateBy { it.id }
+            store.listAccounts().filterNot { it.provider == Provider.GEMINI_API }.associateBy { it.id }
         } else {
             emptyMap()
         }
@@ -1344,8 +1425,15 @@ class InferenceService : Service() {
         val canSeeCloud = callerPkg == packageName ||
             (callerPkg != null && !InferenceStore.isCloudProhibited(callerPkg) && grant.cloudAllowed)
 
+        val liveVoiceProviders = mutableSetOf<String>()
         if (canSeeCloud) {
             val accounts = store.listAccounts()
+            if (grant.cloudAllowed) {
+                if (accounts.any { it.provider == Provider.OPENAI_API || it.provider == Provider.CHATGPT }) {
+                    liveVoiceProviders += "gpt_live"
+                }
+                if (accounts.any { it.provider == Provider.GEMINI_API }) liveVoiceProviders += "gemini_live"
+            }
             fun suffix(provider: Provider) = when (provider) {
                 Provider.OPENROUTER -> " · OpenRouter"
                 Provider.CHATGPT -> " · ChatGPT plan"
@@ -1354,7 +1442,7 @@ class InferenceService : Service() {
             }
             fun toModelInfo(acc: CloudAccount, p: CloudModelOffers.ProjectedOffer): ModelInfo {
                 val label = when (acc.provider) {
-                    Provider.OPENROUTER, Provider.CHATGPT, Provider.OPENAI_API -> p.label + suffix(acc.provider)
+                    Provider.OPENROUTER, Provider.CHATGPT, Provider.OPENAI_API, Provider.GEMINI_API -> p.label + suffix(acc.provider)
                     Provider.GEMMA, Provider.AICORE_PROMPT, Provider.AICORE_DESCRIPTION -> acc.label
                 }
                 val inputs = if (p.vision) setOf(InputModality.TEXT, InputModality.IMAGE) else setOf(InputModality.TEXT)
@@ -1375,6 +1463,7 @@ class InferenceService : Service() {
                 )
             }
             for (acc in accounts) {
+                if (acc.provider == Provider.GEMINI_API) continue
                 val cachedModels = store.getCachedCloudModels(acc.id)
                 val modelId = resolveCloudModelId(acc.provider, acc.meta.optString("model"), cachedModels)
                 if (modelId.isBlank()) continue
@@ -1423,6 +1512,7 @@ class InferenceService : Service() {
             localGranted = grant.localAllowed,
             cloudGranted = canSeeCloud && grant.cloudAllowed,
             transcription = transcriptionCaps,
+            liveVoiceProviders = liveVoiceProviders,
         )
     }
 
