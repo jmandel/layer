@@ -10,7 +10,7 @@ Every screen in Helm belongs to exactly one semantic column:
 |---|---|---|
 | **Context** | Persistent top-level browser | `Home` (`Chats`, `Routines`, `Skills`, search, filters) |
 | **Active** | Primary working entity | `Dashboard` (at rest when nothing is selected), `Chat(rootId)`, `Routine(id)`, `Skill(slug)`, `NewSkill(draftId)`, `Settings` |
-| **Detail** | Secondary inspector / sub-view owned by Active | Under `Chat`: `Board`, `Worker(chatId)`, `Files(folder)`, `Previews`, `Tasks`, `Info`, `SideChats`, `SideThread`, `Screen`, `Artifact`. Under `Routine`: `Trigger(id)`, `Playbook`, `File(path)`, `NewFile`. |
+| **Detail** | Secondary inspector / sub-view owned by Active | Under `Chat`: `Board`, `Worker(chatId)`, `Files(folder)`, `Tasks`, `Info`, `SideChats`, `SideThread`, `Screen`, `Artifact`. Under `Routine`: `Trigger(id)`, `Playbook`, `File(path)`, `NewFile`. |
 
 ### Window Projection
 
@@ -48,8 +48,7 @@ Background runtime events (**swarms, live screens, live previews, background tas
 |---|---|---|
 | `2 working` / `8 agents` | `Board` | Live worker count & board activity |
 | `Screen live` | `Screen(sourceChatId, sessionId)` | If multiple screens exist, opens `Board` |
-| `Live :8137` / `N previews` | `Previews(sourceChatId, focusedId)` | Title, port, expiry, **Open in browser**, **Stop** (keyed by preview ID, not port) |
-| `1 task` / `N tasks` *(reserved)* | `Tasks(sourceChatId, focusedId)` | Background Linux script status, live log tail, **Stop**, wake-on-exit |
+| `Transcode · 12m` / `Live :8137` / `N tasks` | `Tasks(sourceChatId, focusedId)` | One pill for background Linux tasks and previews. Shows elapsed time, live log tails, **Stop**, preview expiry, **Open in browser**, **Close preview** and recent exits. |
 | Plan / Watch | Existing bottom sheets | Lightweight transient overlays, not Detail |
 
 - **Unfolded:** Tapping a pill opens that Detail root (collapsing Home) and highlights the pill in `secondaryContainer`. Tapping a highlighted pill collapses Detail; tapping a different pill replaces Detail.
@@ -108,9 +107,9 @@ internal sealed interface ChatDetail : DetailDest {
             else -> Files(folder.substringBeforeLast('/', ""))
         }
     }
-    data class Previews(
+    data class Tasks(
         val sourceChatId: String,
-        val focusedPreviewId: String? = null,
+        val focusedId: String? = null,
         override val up: Files? = null,
     ) : ChatDetail
     data object Info : ChatDetail { override val up: ChatDetail? get() = null }

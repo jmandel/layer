@@ -83,6 +83,7 @@ class Worker(
     private val screens = mutableMapOf<String, Wake.Screen>()
     private val messages = mutableMapOf<String, Wake.Messages>()
 
+    internal var ownerTurn: (String) -> Unit = {}
     internal var idleWatch: (String) -> Unit = {}
     private val owners = mutableMapOf<String, Job>()
     private val recoveredRoots = mutableSetOf<String>()
@@ -384,6 +385,7 @@ class Worker(
      * they're the owner's again, on Home. Then this is false.
      */
     private fun read(id: String, asks: List<Ask>, seen: String = ""): Boolean {
+        ownerTurn(id)
         unread.read(id, asks)
         store.edit(id) { c -> asks.fold(c) { to, a -> to.with(Entry(a.id, to.leaf, Entry.Kind.OWNER, a.text.trim(), files = a.files, seen = seen)) } }
         if (store.open.value[id] != null) return true

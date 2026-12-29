@@ -1,5 +1,8 @@
 package dev.mandel.layer.helm
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
@@ -222,6 +225,8 @@ internal fun ChatFiles(
     var revision by remember(chat.id) { mutableIntStateOf(0) }
     val active by agent.linuxPreviews.active.collectAsState()
     val previews = active.filter { it.chatId == chat.id }
+    val tasks by agent.linuxTasks.all.collectAsState()
+    val resources = previews.map { it.id } + tasks.filter { it.chatId == chat.id }.map { it.id }
     val linked = remember(plans, chat.id) { plans.filter { it.source == chat.id } }
     val files = remember(chat.path) { chat.branchFiles() }
     val pictures = chat.path.flatMap { it.tool?.pictures.orEmpty() }.distinct()
@@ -245,9 +250,9 @@ internal fun ChatFiles(
                 Modifier.fillMaxSize(), state = listState,
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 12.dp),
             ) {
-                if (previews.isNotEmpty()) item {
-                    ReviewRow("Live previews", previews.size.toString()) {
-                        show(ChatDetail.Previews(chat.id, previews.singleOrNull()?.id, filesDetail))
+                if (resources.isNotEmpty()) item {
+                    ReviewRow("Tasks", resources.size.toString()) {
+                        show(ChatDetail.Tasks(chat.id, resources.singleOrNull(), filesDetail))
                     }
                 }
                 for ((purpose, label) in listOf(FilePurpose.DELIVERABLE to "Results", FilePurpose.ATTACHMENT to "Your attachments")) {
@@ -411,17 +416,22 @@ internal fun WorkerSideMenu(chatId: String) {
 }
 
 @Composable
-internal fun PreviewPane(agent: Agent, detail: ChatDetail.Previews, gutter: Dp, back: () -> Unit) {
+internal fun TasksPane(agent: Agent, detail: ChatDetail.Tasks, gutter: Dp, back: () -> Unit) {
     val active by agent.linuxPreviews.active.collectAsState()
     val previews = active.filter { it.chatId == detail.sourceChatId }
-        .sortedByDescending { it.id == detail.focusedPreviewId }
+        .sortedByDescending { it.id == detail.focusedId }
     val context = LocalContext.current
     Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-        DetailBar("Live previews", gutter, previews.size.toString(), back)
-        LazyColumn(contentPadding = PaddingValues(gutter)) {
-            if (previews.isEmpty() || (detail.focusedPreviewId != null && previews.none { it.id == detail.focusedPreviewId })) {
+        val all by agent.linuxTasks.all.collectAsState()
+        val (running, finished) = all.filter { it.chatId == detail.sourceChatId }
+            .sortedByDescending { it.id == detail.focusedId }.partition { it.active }
+        DetailBar("Tasks", gutter, "${running.size + previews.size} active", back)
+        val list = rememberLazyListState()
+        LazyColumn(state = list, contentPadding = PaddingValues(gutter), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (detail.focusedId != null && previews.none { it.id == detail.focusedId } && all.none { it.id == detail.focusedId }) {
                 item { Text("No longer available") }
-            }
+            } else if (running.isEmpty() && previews.isEmpty() && finished.isEmpty()) item { Text("No active tasks or previews") }
+            items(running, key = { it.id }) { TaskRow(agent, it, list) }
             items(previews, key = { it.id }) { preview ->
                 Text(preview.title.ifBlank { "Live preview" }, style = MaterialTheme.typography.titleSmall)
                 val time = android.text.format.DateFormat.getTimeFormat(context).format(Date(preview.expiresAt))
@@ -429,10 +439,54 @@ internal fun PreviewPane(agent: Agent, detail: ChatDetail.Previews, gutter: Dp, 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     FilledTonalButton({ context.openLivePreview(preview.id) }) { Text("Open in browser") }
                     TextButton({ agent.linuxPreviews.close(preview.id) }) {
-                        Text("Stop", color = MaterialTheme.colorScheme.error)
+                        Text("Close preview", color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
+            if (finished.isNotEmpty()) item { SectionHeader("Recently finished") }
+            items(finished, key = { it.id }) { TaskRow(agent, it, list) }
+        }
+    }
+}
+
+@Composable
+private fun TaskRow(agent: Agent, task: LinuxTask, list: androidx.compose.foundation.lazy.LazyListState) {
+    var expanded by rememberSaveable(task.id) { mutableStateOf(false) }
+    val now by produceState(System.currentTimeMillis(), task.active) {
+        while (task.active) {
+            value = System.currentTimeMillis()
+            kotlinx.coroutines.delay(1000)
+        }
+    }
+    fun duration(ms: Long) = android.text.format.DateUtils.formatElapsedTime(ms.coerceAtLeast(0) / 1000)
+    val elapsed = duration(task.elapsedMs ?: (now - task.started))
+    Column {
+        Text(task.title, style = MaterialTheme.typography.titleSmall)
+        Text("${task.state} · $elapsed / ${duration(task.deadline - task.started)}" +
+            (task.exitCode?.let { " · exit $it" } ?: ""), style = MaterialTheme.typography.bodySmall)
+        Row {
+            TextButton({ expanded = !expanded }) { Text(if (expanded) "Hide log" else "Show log") }
+            if (task.active) TextButton({ agent.stopTask(task.chatId, task.id) }) {
+                Text("Stop", color = MaterialTheme.colorScheme.error)
+            }
+        }
+        val visible by remember(list, task.id) {
+            derivedStateOf { list.layoutInfo.visibleItemsInfo.any { it.key == task.id } }
+        }
+        if (expanded && visible) {
+            val owner = LocalLifecycleOwner.current
+            val tail by produceState("Loading…", owner, task) {
+                owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    do {
+                        value = runCatching { agent.linux.taskTail(task) }.getOrNull()?.ifBlank { "No output yet" }
+                            ?: "Log unavailable"
+                        if (task.active) kotlinx.coroutines.delay(2000)
+                    } while (task.active)
+                }
+            }
+            Text(task.log, style = MaterialTheme.typography.labelSmall)
+            Text(tail.lines().takeLast(30).joinToString("\n"), fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall)
         }
     }
 }

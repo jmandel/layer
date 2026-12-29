@@ -43,10 +43,31 @@ internal class WatchManager(
         override fun onReceive(context: Context, intent: Intent) { scope.launch { powerChanged() } }
     }
 
+    private val heldNotice = "Update ready · Send a message to resume task updates."
+
+    private fun showHeldTask(chat: String) {
+        val row = db.get("tasks-$chat") ?: return
+        if (row.checks >= 12 && row.pending > 0) screen.notice(chat, heldNotice)
+    }
+
     init {
+        worker.ownerTurn = { chat ->
+            db.taskOwnerTurn(chat)
+            if (notices.value[chat] == heldNotice) screen.dismissNotice(chat)
+        }
         worker.idleWatch = { chat ->
-            if (views.value[chat].orEmpty().any { it.pending > 0 && it.on != WatchTrigger.Screen })
-                scope.launch { if (RunService.running) deliver(chat, false) else jobs.requestDispatch() }
+            scope.launch {
+                if (chat in db.pendingChats()) {
+                    if (RunService.running) deliver(chat, false) else jobs.requestDispatch()
+                }
+            }
+        }
+    }
+
+    fun taskReady(chat: String) {
+        scope.launch {
+            refresh()
+            if (RunService.running) deliver(chat, false) else jobs.requestDispatch()
         }
     }
 
@@ -55,6 +76,7 @@ internal class WatchManager(
     fun recover() {
         screen.recover()
         db.recover().forEach { screen.notice(it, "A watch answer was interrupted. Check for effects before retrying.") }
+        db.pendingChats().forEach(::showHeldTask)
         refresh()
     }
 
@@ -172,7 +194,11 @@ internal class WatchManager(
             }
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val w = db.claimDelivery(chat) ?: break
+                val w = db.claimDelivery(chat)
+                if (w == null) {
+                    showHeldTask(chat)
+                    break
+                }
                 var admitted = false
                 try {
                     val row = db.get(w.id) ?: continue
@@ -212,7 +238,7 @@ internal class WatchManager(
                     currentCoroutineContext().ensureActive()
             }
             coroutineScope {
-                for (chat in db.list().filter { it.pending > 0 }.map { it.chatId }.distinct())
+                for (chat in db.pendingChats())
                     launch { deliver(chat, true) }
             }
         } finally { refresh() }
@@ -350,6 +376,7 @@ internal class WatchManager(
     }
 
     fun deleteChat(chat: String) {
+        if (notices.value[chat] == heldNotice) screen.dismissNotice(chat)
         screen.stop(chat)
         staged.remove(chat)
         db.deleteChat(chat)
@@ -357,6 +384,7 @@ internal class WatchManager(
     }
 
     fun disabled(chat: String, group: Tools.Group) {
+        if (group == Tools.Group.LINUX && notices.value[chat] == heldNotice) screen.dismissNotice(chat)
         screen.disabled(chat, group)
         db.list().filter { it.chatId == chat && group in it.used }.forEach { db.stop(it.id) }
         scope.launch { refresh() }

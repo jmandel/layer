@@ -48,7 +48,7 @@ import org.json.JSONObject;
  * also run this class as a command: see {@link #command}.
  */
 public final class LinuxServer extends ILayerLinux.Stub {
-    static final int VERSION = 5;
+    static final int VERSION = 6;
     static final String AUTHORITY = "dev.mandel.layer.linux";
     private static final String SOCKET = "layer-linux";
     private static final File HOME = new File("/data/local/tmp/layer-linux");
@@ -493,6 +493,131 @@ public final class LinuxServer extends ILayerLinux.Stub {
             }
         }, "run").start();
         return pipe[0];
+    }
+
+    // A reservation spans both RPCs. Never put a six-hour wait on a Binder
+    // thread or the short-lived control pool. Only terminal results need disk.
+    private final java.util.Map<String, String> activeTasks = new java.util.HashMap<>();
+    private final java.util.Set<String> cancelledTasks = new java.util.HashSet<>();
+    private final android.util.AtomicFile journal = new android.util.AtomicFile(new File(HOME, "tasks.json"));
+
+    private JSONObject outcomes() throws Exception {
+        if (!journal.getBaseFile().exists()) return new JSONObject();
+        return new JSONObject(new String(journal.readFully(), StandardCharsets.UTF_8));
+    }
+
+    private void save(JSONObject rows) throws IOException {
+        FileOutputStream out = journal.startWrite();
+        try {
+            out.write(rows.toString().getBytes(StandardCharsets.UTF_8));
+            journal.finishWrite(out);
+        } catch (IOException e) {
+            journal.failWrite(out);
+            throw e;
+        }
+    }
+
+    @Override public String startTask(String folder, String taskId, String script, int seconds) {
+        long me = enter();
+        try {
+            synchronized (activeTasks) {
+                if (!taskId.matches("t-[a-zA-Z0-9_-]{1,98}") || !folder.matches("[a-zA-Z0-9_-]{1,100}") ||
+                        seconds < 1 || seconds > 21600) throw new IllegalArgumentException("Invalid task");
+                JSONObject rows = outcomes();
+                if (rows.has(taskId) || activeTasks.containsKey(taskId) || activeTasks.size() >= 8 ||
+                        java.util.Collections.frequency(activeTasks.values(), folder) >= 3 ||
+                        rows.length() + activeTasks.size() >= 32) throw new IOException("Task limit reached");
+                reserve();
+                try {
+                    if (!provisioned()) throw new IOException("Linux is still being set up");
+                    long started = System.currentTimeMillis();
+                    JSONObject reply = ask(new JSONObject().put("op", "start").put("taskId", taskId)
+                            .put("folder", folder).put("command", script).put("seconds", seconds));
+                    activeTasks.put(taskId, folder);
+                    Object target = vm;
+                    new Thread(() -> waitTask(target, taskId), "task-" + taskId).start();
+                    return reply.put("started", started).toString();
+                } catch (Exception e) {
+                    activeTasks.remove(taskId);
+                    stopRun(taskId);
+                    done();
+                    throw e;
+                }
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException(e.getMessage(), e);
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    private void waitTask(Object target, String id) {
+        JSONObject result;
+        try (ParcelFileDescriptor fd = dial(target)) {
+            send(new FileOutputStream(fd.getFileDescriptor()), new JSONObject().put("op", "wait").put("taskId", id));
+            result = answer(new java.io.BufferedInputStream(new java.io.FileInputStream(fd.getFileDescriptor())));
+        } catch (Exception e) {
+            log("task wait: " + e);
+            stopRun(id);
+            result = new JSONObject(java.util.Collections.singletonMap("state", "interrupted"));
+        }
+        try {
+            synchronized (activeTasks) {
+                activeTasks.remove(id);
+                if (cancelledTasks.remove(id)) result.put("state", "stopped");
+                save(outcomes().put(id, result));
+            }
+        } catch (Exception e) {
+            log("task journal: " + e);
+        } finally {
+            done();
+        }
+        try { notifyLayer("tasks"); } catch (Exception e) { log("task hint: " + e); }
+    }
+
+    @Override public String listTasks() {
+        long me = enter();
+        try {
+            synchronized (activeTasks) {
+                JSONObject rows = outcomes();
+                for (String id : activeTasks.keySet()) rows.put(id, new JSONObject().put("state", "running"));
+                return rows.toString();
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public void stopTask(String id) {
+        long me = enter();
+        try {
+            synchronized (activeTasks) {
+                if (activeTasks.containsKey(id)) {
+                    ask(new JSONObject().put("op", "stop").put("run", id));
+                    cancelledTasks.add(id);
+                }
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public void ackTask(String id) {
+        long me = enter();
+        try {
+            synchronized (activeTasks) {
+                JSONObject rows = outcomes();
+                if (rows.remove(id) != null) save(rows);
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
     }
 
     @Override public void stop(String run) {

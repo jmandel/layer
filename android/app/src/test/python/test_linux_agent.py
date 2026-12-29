@@ -90,6 +90,83 @@ class AgentTest(unittest.TestCase):
             self.assertFalse(group.exists())
             self.assertFalse(agent.pending)
 
+    def task(self, command, seconds=5):
+        work = self.root / "layer-work.slice"
+        (self.root / "cgroup.controllers").touch()
+        original = agent.run_group
+
+        def scope(*args, **kwargs):
+            group = original(*args, **kwargs)
+            (group / "cgroup.kill").touch()
+            return group
+
+        for name, value in dict(WORK=work, pending={}, runs={}, tasks={}, ensure=lambda: 1,
+                                inside=lambda path: str(self.root / ".tasks"), enter=lambda pid: ["bash", "--norc"],
+                                run_group=scope, workload=lambda args: args).items():
+            stub = patch.object(agent, name, value)
+            stub.start()
+            self.addCleanup(stub.stop)
+        req = dict(folder="chat", taskId="t-1", command=command, seconds=seconds)
+        popen = subprocess.Popen
+
+        def launch(args, **kwargs):
+            args[-1] = args[-1].replace("/work/chat", str(self.root))
+            return popen(args, **kwargs)
+
+        with patch("subprocess.Popen", launch):
+            agent.op_start(None, req)
+        return req, work / "chat-chat/task-t-1"
+
+    def test_task_logs_and_cleanup(self):
+        req, group = self.task("echo first; echo second >&2")
+        result = agent.op_wait(None, req)
+        self.assertEqual(result["state"], "done")
+        self.assertEqual(result["exitCode"], 0)
+        self.assertEqual(result["tail"], "first\nsecond\n")
+        self.assertEqual((self.root / result["log"]).read_text(), result["tail"])
+        self.assertTrue((group / "cgroup.procs").read_text().isdigit())
+        self.assertEqual((group / "cgroup.kill").read_text(), "1")
+
+    def test_task_failure_and_rotation(self):
+        with patch.object(agent, "LOG_LIMIT", 4):
+            req, _ = self.task("printf abcdefghij; exit 7")
+            result = agent.op_wait(None, req)
+        self.assertEqual((result["state"], result["exitCode"]), ("failed", 7))
+        self.assertEqual((self.root / result["log"]).read_text(), "ij")
+        self.assertEqual((self.root / (result["log"] + ".1")).read_text(), "efgh")
+
+    def test_task_timeout(self):
+        req, group = self.task("sleep 30", 1)
+        self.assertEqual(agent.op_wait(None, req)["state"], "timed_out")
+        self.assertEqual((group / "cgroup.kill").read_text(), "1")
+
+    def test_task_stop_isolated(self):
+        req, group = self.task("sleep 30")
+        foreground = Mock(pid=999999)
+        agent.runs["chat"] = {foreground: self.root}
+        with patch("os.killpg"):
+            agent.op_stop(None, {"run": "chat"})
+        self.assertFalse((group / "cgroup.kill").read_text())
+        (self.root / "cgroup.kill").write_text("")
+        agent.op_stop(None, {"run": "t-1"})
+        self.assertEqual(agent.op_wait(None, req)["state"], "failed")
+        self.assertFalse((self.root / "cgroup.kill").read_text())
+
+    def test_workspace_stop_and_oom(self):
+        req, group = self.task("sleep 30")
+        (group / "memory.events").write_text("oom 1\noom_kill 1\n")
+        agent.op_stop(None, {"run": "workspace:other"})
+        self.assertFalse((group / "cgroup.kill").read_text())
+        agent.op_stop(None, {"run": "workspace:chat"})
+        self.assertEqual((group.parent / "cgroup.kill").read_text(), "1")
+        self.assertEqual(agent.op_wait(None, req)["state"], "oom")
+
+    def test_task_requires_cgroups(self):
+        with patch.object(agent, "WORK", self.root / "slice"), patch.object(agent, "ensure"), \
+                patch.object(agent, "inside", return_value=self.root):
+            with self.assertRaisesRegex(RuntimeError, "cgroup"):
+                agent.op_start(None, dict(folder="chat", taskId="task", command="true"))
+
     def test_resize_only_with_room_to_grow(self):
         fs = Mock(f_blocks=97, f_frsize=512)
         with patch.object(Path, "read_text", return_value="100"), patch("os.statvfs", return_value=fs), \

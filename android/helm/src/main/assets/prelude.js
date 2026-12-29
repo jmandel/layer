@@ -341,6 +341,11 @@ const linux = (command, seconds = 60) => _op('linux', { command, seconds });
 linux.write = (path, text) => JSON.parse(_op('linuxWrite', {path, text}));
 linux.read = (path, {maxBytes} = {}) => JSON.parse(_op('linuxRead', {path, maxBytes}));
 linux.edit = (path, oldText, newText) => JSON.parse(_op('linuxEdit', {path, oldText, newText}));
+if (_interactive) {
+  linux.start = (command, {title, seconds = 3600} = {}) => JSON.parse(_op('linuxStart', {command, title, seconds}));
+  linux.tasks = () => JSON.parse(_op('linuxTasks', {}));
+  linux.stop = id => JSON.parse(_op('linuxStop', {id}));
+}
 if (_coordinator) {
   linux.exposePort = (port, {title, expiresIn} = {}) => {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Expected a port from 1 to 65535');

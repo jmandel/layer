@@ -60,7 +60,7 @@ class WatchComposerTest {
                     GroupSummary(members = listOfNotNull(member.takeIf { ActivityKind.Board in kinds.value })),
                     16.dp, {}, {}, checklist = plan.takeIf { ActivityKind.Plan in kinds.value },
                     screenLive = ActivityKind.Screen in kinds.value,
-                    previewPorts = if (ActivityKind.Preview in kinds.value) listOf(8080) else emptyList())
+                    previewPorts = if (ActivityKind.Tasks in kinds.value) listOf(8080) else emptyList())
             }
         }
         for (size in listOf(220, 360)) for (mask in 1 until (1 shl ActivityKind.entries.size)) {
@@ -72,7 +72,7 @@ class WatchComposerTest {
                     ActivityKind.Watch -> "Watch,"
                     ActivityKind.Board -> "Subagent board,"
                     ActivityKind.Screen -> "Screen live"
-                    ActivityKind.Preview -> "Open or stop previews,"
+                    ActivityKind.Tasks -> "Open or stop tasks,"
                 }
                 compose.onNodeWithContentDescription(prefix, substring = true).assertIsDisplayed()
                     .fetchSemanticsNode().boundsInRoot

@@ -36,12 +36,18 @@ internal object DrainHints {
 
 class NotificationReadyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != "dev.mandel.layer.NOTIFICATIONS_READY") return
+        val tasks = intent.action == "dev.mandel.layer.TASKS_READY"
+        if (!tasks && intent.action != "dev.mandel.layer.NOTIFICATIONS_READY") return
         val uid = sentFromUid
         val pending = goAsync()
         context.jobs.scope.launch {
             try {
                 if (uid >= 0 && uid != context.packageManager.getPackageUid("dev.mandel.layer", 0)) return@launch
+                if (tasks) {
+                    context.agent.awaitRecovered()
+                    context.agent.linuxTasks.reconcile()
+                    return@launch
+                }
                 synchronized(DrainHints) {
                     DrainHints.signal()
                     val scheduler = context.getSystemService(JobScheduler::class.java)

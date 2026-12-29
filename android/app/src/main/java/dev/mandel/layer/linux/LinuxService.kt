@@ -45,6 +45,11 @@ class LinuxService : Service() {
         override fun put(path: String, data: ParcelFileDescriptor, size: Long): String = data.use { server().put(path, it, size) }
         override fun get(path: String): ParcelFileDescriptor? = server().get(path)
         override fun connect(port: Int): ParcelFileDescriptor? = server().connect(port)
+        override fun startTask(folder: String, taskId: String, script: String, seconds: Int): String =
+            server().startTask(folder, taskId, script, seconds)
+        override fun listTasks(): String = server().listTasks()
+        override fun stopTask(taskId: String) = server().stopTask(taskId)
+        override fun ackTask(taskId: String) = server().ackTask(taskId)
         override fun reset(): String = server().reset()
     }
 }
@@ -55,6 +60,11 @@ object LinuxHost {
     @Volatile private var server: ILayerLinux? = null
     @Volatile private var version = 0
     private val arrived = SynchronousQueue<ILayerLinux>()
+
+    internal fun tasksChanged(ctx: Context) {
+        ctx.sendBroadcast(Intent("dev.mandel.layer.TASKS_READY")
+            .setClassName(ShellService.HELM, "${ShellService.HELM}.NotificationReadyReceiver"), "dev.mandel.layer.ACCESS")
+    }
 
     internal fun invalidatePreviews(ctx: Context) {
         ctx.contentResolver.notifyChange(Uri.parse("content://dev.mandel.layer.linux/previews"), null, 0)
@@ -67,6 +77,7 @@ object LinuxHost {
                 if (server === s) {
                     server = null
                     invalidatePreviews(ctx)
+                    tasksChanged(ctx)
                 }
             }, 0)
         }.onFailure { return }
@@ -102,6 +113,11 @@ class LinuxProvider : ContentProvider() {
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val uid = Binder.getCallingUid()
         if (uid != 2000 && uid != 0) throw SecurityException("shell only")
+        if (method == "tasks") {
+            val token = Binder.clearCallingIdentity()
+            try { context?.let { LinuxHost.tasksChanged(it) } }
+            finally { Binder.restoreCallingIdentity(token) }
+        }
         if (method == "reset") context?.let { LinuxHost.invalidatePreviews(it) }
         if (method == "server") extras?.getBinder("server")?.let { LinuxHost.attach(requireNotNull(context), it, extras.getInt("version")) }
         return null

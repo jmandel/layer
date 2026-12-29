@@ -496,6 +496,10 @@ class Agent(private val app: Context) {
     private fun interactiveWatch(id: String) = authority(id).manageAutomation
 
     internal val watches = WatchManager(app, scope, worker, store, ::interactiveWatch, disabled = { chat(it)?.off.orEmpty() }, linux = linux, installationOff = ::without)
+    internal val linuxTasks = LinuxTasks(app, scope, linux, watches)
+    internal fun stopTask(chat: String, id: String) {
+        scope.launch { runCatching { linuxTasks.stop(chat, id) }.onFailure(app.jobs::failed) }
+    }
     internal val watchViews = watches.watches
     internal fun stopWatching(id: String, token: String) = watches.stop(id, token)
 
@@ -548,6 +552,7 @@ class Agent(private val app: Context) {
                 }
                 chats.sweep(waiting)
                 worker.recover(resumeActive = wasKilledByPackageUpdate())
+                linuxTasks.reconcile(recover = true)
                 if (worker.needsBackgroundDispatch()) app.jobs.requestDispatch()
                 if (chats.db.aside.isNotEmpty()) drafts.rescue(store::absent)
                 drafts.prune()
@@ -886,7 +891,10 @@ class Agent(private val app: Context) {
         fun Set<Tools.Group>.with() = if (on) this - g else this + g
         if (chatId != null) return synchronized(worker.lock) {
             store.edit(chatId) { it.copy(off = it.off.with()) }
-            if (!on && g == Tools.Group.LINUX) linuxPreviews.closeForChat(chatId)
+            if (!on && g == Tools.Group.LINUX) {
+                linuxTasks.clear(chatId)
+                linuxPreviews.closeForChat(chatId)
+            }
             if (!on) watches.disabled(chatId, g)
             Unit
         }
@@ -1021,8 +1029,11 @@ class Agent(private val app: Context) {
     /** Stops the coordinator, all subagents, watches, live previews, and Linux workspace servers for this thread. */
     fun shutDownThread(id: String) {
         val rootId = worker.child(id)?.rootId ?: id
-        watches.deleteChat(rootId)
-        stop(rootId)
+        synchronized(worker.lock) {
+            linuxTasks.clear(rootId)
+            watches.deleteChat(rootId)
+            stop(rootId)
+        }
         runCatching { stopAllAgents(rootId) }
         linuxPreviews.closeForChat(rootId)
         val folder = linuxFolder(rootId)
@@ -1036,8 +1047,11 @@ class Agent(private val app: Context) {
     }
 
     fun delete(id: String) {
-        watches.deleteChat(id)
-        stop(id)
+        synchronized(worker.lock) {
+            linuxTasks.clear(id)
+            watches.deleteChat(id)
+            stop(id)
+        }
         store.list.update { l -> l?.filter { it.id != id } }
         drafts.drop(id)
         scope.launch {
@@ -1053,8 +1067,11 @@ class Agent(private val app: Context) {
     }
 
     internal suspend fun purgeNow(id: String) {
-        watches.deleteChat(id)
-        stop(id)
+        synchronized(worker.lock) {
+            linuxTasks.clear(id)
+            watches.deleteChat(id)
+            stop(id)
+        }
         cacheScopes.remove(id)
         runCatching { RunService.clear(app, id) }
         store.list.update { l -> l?.filter { it.id != id } }
@@ -1104,6 +1121,7 @@ class Agent(private val app: Context) {
     }
 
     private fun remove(id: String) {
+        linuxTasks.clear(id)
         watches.deleteChat(id)
         cacheScopes.remove(id)
         questionDrafts.drop(id)
@@ -2199,6 +2217,28 @@ class Agent(private val app: Context) {
         if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
         if (authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true)
             check(what !in setOf("sh", "shs", "read", "write", "http", "copy") && what !in Tools.LINUX_COMMANDS)
+        if (what in Tools.TASK_CALLS) {
+            check(authority == TurnAuthority.Interactive && worker.working(id)) { "Tasks require an interactive coordinator" }
+            return when (what) {
+                "linuxTasks" -> { a.only(); linuxTasks.list(id) }
+                "linuxStop" -> linuxTasks.stop(id, taskId(a)).toString()
+                else -> {
+                    val limits = Restrictions(without(id), worker.restrictions(id)?.privateData == true)
+                    val token = requireNotNull(store.run(id)).runToken
+                    val task = taskRequest(id, a, limits, System.currentTimeMillis())
+                    check(linux.ready) { "Linux isn't ready" }
+                    handOverToLinux(id)
+                    linuxTasks.start(task, a.getString("command")) { register ->
+                        synchronized(worker.lock) {
+                            val current = store.run(id)
+                            check(current?.runToken == token && current.ownership == ScreenOwnership.Helm)
+                            check(operationError(id, what) == null && worker.authority(id).manageAutomation)
+                            register()
+                        }
+                    }
+                }
+            }
+        }
         if (what in setOf("exposePort", "ports", "closePort")) {
             check(authority.coordinator && worker.restrictions(id)?.privateData != true && trials[id] == null) {
                 "Live previews require a coordinator with Linux access"

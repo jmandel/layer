@@ -59,7 +59,14 @@ class JobReceiver : BroadcastReceiver() {
                     try {
                         handedOff = alarms.fire(id, rev.toInt(), due.toLong(), key, generation)
                     } finally { if (!handedOff) locks.remove(key, wake) }
-                } else alarms.reconcile()
+                } else {
+                    alarms.reconcile()
+                    if ((intent.action == Intent.ACTION_MY_PACKAGE_REPLACED || intent.action == Intent.ACTION_BOOT_COMPLETED) &&
+                        alarms.watchStore.tasks().any { it.active }) {
+                        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED && !resumeHandedOff) RunService.start(app)
+                        app.agent.awaitRecovered()
+                    }
+                }
             } catch (e: Exception) {
                 alarms.failed(e)
             } finally {

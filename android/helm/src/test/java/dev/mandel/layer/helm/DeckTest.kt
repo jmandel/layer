@@ -16,6 +16,19 @@ class DeckTest {
     private val plan = Plan("job", "a", spec("""{"inSeconds":90}"""), 1, JobState.Active, 3000)
     private val trigger = Occurrence("t", "job", 1, "slot", 0, 1, TriggerState.NeedsOwner, "a", 1, "Flights")
 
+    @Test fun taskIsAResourceAndPreventsQuietWithoutReasoning() {
+        val task = LinuxTask("t-1", "a", "Build", 0, 100)
+        val tasks = listOf(task, task.copy(id = "t-2", state = "done"))
+        val state = chatLiveStates(listOf(head), emptyList(), emptyList(), emptyList(), emptyList(), tasks = tasks).getValue("a")
+        assertTrue(state.matches(ChatFilter.Resources))
+        assertFalse(state.matches(ChatFilter.Running))
+        assertEquals("1 task", state.indicators.single().label)
+        val result = deck(base.copy(tasks = tasks))
+        assertFalse(result.quiet)
+        assertEquals(listOf(task), result.units.single().tasks)
+        assertTrue(deck(base.copy(tasks = tasks.drop(1))).quiet)
+    }
+
     @Test fun loadingAndFirstRunAreDistinctFromQuiet() {
         for (input in listOf(DeckInput(), base.copy(inventory = null), base.copy(jobs = JobList()))) {
             val result = deck(input)

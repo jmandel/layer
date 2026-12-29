@@ -8,6 +8,8 @@ internal data class WatchClaim(val row: WatchRecord, val token: String, val even
 
 internal class WatchStore(private val db: SQLiteDatabase, private val now: () -> Long) {
     fun create() {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS linux_tasks(
+            id TEXT PRIMARY KEY,chat TEXT NOT NULL,data TEXT NOT NULL,active INTEGER NOT NULL)""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS watches(
             id TEXT PRIMARY KEY, chat TEXT NOT NULL, spec TEXT NOT NULL, status TEXT NOT NULL,
             revision INTEGER DEFAULT 1, seq INTEGER DEFAULT 0, state TEXT NOT NULL,
@@ -59,9 +61,62 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     }
 
     fun get(id: String) = rows("id=?", id).singleOrNull()
-    fun list() = rows("status!='Stopped'")
+    fun list() = rows("status!='Stopped' AND id NOT LIKE 'tasks-%'")
+
+    fun pendingChats() = db.all("""SELECT DISTINCT chat FROM watches w WHERE status NOT IN ('Installing','Stopped')
+        AND EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND admitted=0)""") { getString(0) }
+
+    // Task subscriptions have no sampling schedule. The host journal is their
+    // only input. Keep the counter across process death and reset on owner input.
+    fun taskOwnerTurn(chat: String) = sql("UPDATE watches SET checks=0,deferred=0 WHERE id=?", "tasks-$chat")
+
+    fun tasks() = db.all("SELECT chat,data FROM linux_tasks ORDER BY rowid DESC") {
+        LinuxTask.decode(getString(0), JSONObject(getString(1)))
+    }
+
+    fun beginTask(task: LinuxTask) = tx {
+        checkTaskLimit(tasks(), task.chatId)
+        val id = "tasks-${task.chatId}"
+        val spec = WatchSpec("Linux task finished", WatchTrigger.TaskExit, repeat = true)
+        sql("""INSERT OR IGNORE INTO watches(id,chat,spec,status,state,web,privateData,disabled,used,expires,created)
+            VALUES(?,?,?,'Watching','{}',0,0,'','',?,?)""", id, task.chatId, spec.encode(), Long.MAX_VALUE, now())
+        sql("INSERT INTO linux_tasks VALUES(?,?,?,1)", task.id, task.chatId, task.persist().toString())
+    }
+
+    fun confirmTask(task: LinuxTask) = sql("UPDATE linux_tasks SET data=? WHERE id=? AND active=1",
+        task.persist().toString(), task.id)
+
+    fun removeTask(id: String) = sql("DELETE FROM linux_tasks WHERE id=?", id)
+
+    fun clearTasks(chat: String) = tx {
+        delete("tasks-$chat")
+        val ids = db.all("SELECT id FROM linux_tasks WHERE chat=? AND active=1", chat) { getString(0) }
+        sql("DELETE FROM linux_tasks WHERE chat=?", chat)
+        ids
+    }
+
+    fun finishTask(task: LinuxTask, result: JSONObject, stopped: Boolean = false) = tx {
+        val row = get("tasks-${task.chatId}") ?: return@tx false
+        val done = task.finished(result, now(), stopped)
+        // Append in completion order so a long task is still recent even
+        // when many shorter tasks have run since it started.
+        sql("DELETE FROM linux_tasks WHERE id=? AND chat=? AND active=1", task.id, task.chatId)
+        if (db.count("SELECT changes()") != 1L) return@tx false
+        sql("INSERT INTO linux_tasks VALUES(?,?,?,0)", task.id, task.chatId, done.persist().toString())
+        sql("""DELETE FROM linux_tasks WHERE id IN (SELECT id FROM linux_tasks WHERE chat=? AND active=0
+            ORDER BY rowid DESC LIMIT -1 OFFSET 12)""", task.chatId)
+        if (stopped) return@tx false
+        // A batched wake must honor every contributing launch.
+        val off = if (row.pending == 0) task.off else task.off + row.off
+        val privateData = task.privateData || row.pending > 0 && row.privateData
+        queue(row, "task", done.observation(result.optString("tail")), now())
+        sql("UPDATE watches SET seq=seq+1,disabled=?,privateData=?,matched=? WHERE id=?",
+            off.joinToString(","), if (privateData) 1 else 0, now(), row.id)
+        true
+    }
+
     fun install(chat: String, spec: WatchSpec, clock: ClockReading, off: Set<Tools.Group> = emptySet(), epoch: Long? = null) = tx {
-        require(spec.on != WatchTrigger.Screen)
+        require(spec.on != WatchTrigger.Screen && spec.on != WatchTrigger.TaskExit)
         val timer = spec.on as? WatchTrigger.Timer
         val phone = spec.on is WatchTrigger.Notification
         val id = "w-" + newId()
@@ -93,7 +148,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     fun claimCheck(id: String, kind: String = "timer", fast: Boolean = false): WatchClaim? = tx {
         val r = get(id) ?: return@tx null
         val at = now()
-        if (r.checking || at >= r.expiresAt || !(r.active || kind == "start" && r.status == WatchStatus.Installing)) return@tx null
+        if (r.spec.on == WatchTrigger.TaskExit || r.checking || at >= r.expiresAt || !(r.active || kind == "start" && r.status == WatchStatus.Installing)) return@tx null
         if (fast && r.failures == 0 && r.spec.on is WatchTrigger.Poll && r.lastChecked != null &&
             at < r.lastChecked + r.spec.on.seconds * 1000L) return@tx null
         if (r.spec.on is WatchTrigger.Timer && r.nextDue == null) return@tx null
@@ -194,7 +249,8 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         val id = db.all("""SELECT w.id FROM watches w JOIN watch_events e ON e.watch=w.id
             WHERE chat=? AND status NOT IN ('Installing','Stopped') AND e.delivery IS NULL
             AND NOT EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NOT NULL)
-            AND (SELECT count(*) FROM watch_starts WHERE watch=w.id AND at>?)<6
+            AND CASE WHEN w.id LIKE 'tasks-%' THEN w.checks<12
+                ELSE (SELECT count(*) FROM watch_starts WHERE watch=w.id AND at>?)<6 END
             ORDER BY e.observed,e.rowid LIMIT 1""", chat, (now() - HOUR).toString()) { getString(0) }.firstOrNull() ?: return@tx null
         val r = get(id)!!
         val events = db.all("SELECT seq,reason,data,observed FROM watch_events WHERE watch=? AND delivery IS NULL ORDER BY seq", id) {
@@ -218,9 +274,13 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
 
     fun admitDelivery(w: WatchWake) = tx {
         val r = get(w.id) ?: return@tx false
-        if (r.wakes >= 6 || r.status == WatchStatus.Stopped || r.privateData != w.privateData ||
+        val task = r.spec.on == WatchTrigger.TaskExit
+        val limited = if (task) r.checks >= 12 else r.wakes >= 6
+        if (limited) return@tx false
+        if (r.off != w.off || r.status == WatchStatus.Stopped || r.privateData != w.privateData ||
             db.count("SELECT count(*) FROM watch_events WHERE watch=? AND delivery=? AND admitted=0", w.id, w.deliveryId) == 0L) return@tx false
-        sql("INSERT INTO watch_starts VALUES(?,?,?)", w.id, w.deliveryId, now())
+        if (task) sql("UPDATE watches SET checks=checks+1 WHERE id=?", w.id)
+        else sql("INSERT INTO watch_starts VALUES(?,?,?)", w.id, w.deliveryId, now())
         sql("UPDATE watch_events SET admitted=1 WHERE delivery=?", w.deliveryId)
         sql("UPDATE watches SET dropped=max(0,dropped-?),deferred=0 WHERE id=?", w.droppedCount, w.id)
         true
@@ -270,7 +330,10 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         sql("DELETE FROM watches WHERE id=?", id)
     }
 
-    fun deleteChat(chat: String) = tx { rows("chat=?", chat).forEach { delete(it.id) } }
+    fun deleteChat(chat: String) = tx {
+        rows("chat=?", chat).forEach { delete(it.id) }
+        sql("DELETE FROM linux_tasks WHERE chat=?", chat)
+    }
 
     fun recover() = tx {
         rows("status='Installing'").forEach { delete(it.id) }
@@ -282,11 +345,12 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     }
 
     fun nextDue(): Long? = db.all("""SELECT min(deadline) FROM (
-        SELECT expires deadline FROM watches WHERE status='Watching'
+        SELECT expires deadline FROM watches WHERE status='Watching' AND id NOT LIKE 'tasks-%'
         UNION ALL SELECT coalesce(due,0) FROM watches w WHERE status='Watching' AND claim IS NULL
             AND (due IS NOT NULL OR EXISTS(SELECT 1 FROM watch_inputs WHERE watch=w.id))
         UNION ALL SELECT max(deferred,coalesce((SELECT CASE WHEN count(*)>=6 THEN min(at)+$HOUR END FROM watch_starts WHERE watch=w.id AND at>?),0))
-            FROM watches w WHERE status!='Installing' AND EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NULL)
+            FROM watches w WHERE status!='Installing' AND (id NOT LIKE 'tasks-%' OR checks<12)
+            AND EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NULL)
             AND NOT EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NOT NULL)
         )""", (now() - HOUR).toString()) { if (isNull(0)) null else getLong(0) }.single()
 }

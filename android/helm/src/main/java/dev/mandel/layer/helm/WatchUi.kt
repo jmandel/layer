@@ -40,6 +40,7 @@ internal fun WatchSheet(
                     is WatchTrigger.Notification -> "Notifications from ${on.filter.packageName}"
                     is WatchTrigger.Timer -> "Check back at ${formatHumanTime(watch.due ?: on.due, now, is24Hour = clock)}"
                     WatchTrigger.Screen -> "Screen changes in ${watch.app}"
+                    WatchTrigger.TaskExit -> return@key
                 }
                 Text(watch.purpose, style = MaterialTheme.typography.titleMedium)
                 Text(if (watch.renewable) "Watch expired" else trigger,

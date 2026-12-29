@@ -7,7 +7,7 @@ internal sealed interface ActivityDetail {
     data object Watches : ActivityDetail
 }
 
-internal enum class ActivityKind { Plan, Watch, Board, Screen, Preview }
+internal enum class ActivityKind { Plan, Watch, Board, Screen, Tasks }
 
 internal data class ActivitySegment(
     val kind: ActivityKind,
@@ -74,8 +74,8 @@ internal fun activitySegments(
     watches: List<WatchView>, group: GroupSummary, now: Long = System.currentTimeMillis(),
     is24Hour: Boolean = false, zone: ZoneId = ZoneId.systemDefault(),
     boardSelected: Boolean = false, checklist: Checklist? = null, idle: Boolean = false,
-    previewPorts: List<Int> = emptyList(),
-    screenLive: Boolean = false, screenSelected: Boolean = false, previewSelected: Boolean = false,
+    previewPorts: List<Int> = emptyList(), tasks: List<LinuxTask> = emptyList(),
+    screenLive: Boolean = false, screenSelected: Boolean = false, tasksSelected: Boolean = false,
 ): List<ActivitySegment> = buildList {
     checklist?.current?.let { step ->
         val label = "${checklist.progress} · ${step.text}"
@@ -93,8 +93,16 @@ internal fun activitySegments(
         val label = if (screenLive) "Screen live" else "Screen ended"
         add(ActivitySegment(ActivityKind.Screen, label, label, "Screen", selected = screenSelected))
     }
-    if (previewPorts.isNotEmpty() || previewSelected) {
-        val label = if (previewPorts.isEmpty()) "Previews" else previewPorts.singleOrNull()?.let { "Live :$it" } ?: "${previewPorts.size} previews"
-        add(ActivitySegment(ActivityKind.Preview, "Open or stop previews, $label", label, "Previews", selected = previewSelected))
+    if (previewPorts.isNotEmpty() || tasks.isNotEmpty() || tasksSelected) {
+        val live = tasks.filter { it.active }
+        val count = live.size + previewPorts.size
+        val label = when {
+            count > 1 -> "$count tasks"
+            live.isNotEmpty() -> live.first().let { "${it.title} · ${compactElapsed(it.started, now) ?: "<1m"}" }
+            count == 1 -> "Live :${previewPorts.single()}"
+            tasks.isNotEmpty() -> tasks.first().let { "${it.title} · ${it.state}" }
+            else -> "Preview ended"
+        }
+        add(ActivitySegment(ActivityKind.Tasks, "Open or stop tasks, $label", label, "Tasks", selected = tasksSelected))
     }
 }

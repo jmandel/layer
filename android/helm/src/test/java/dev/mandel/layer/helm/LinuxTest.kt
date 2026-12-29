@@ -33,6 +33,7 @@ class LinuxTest {
         val commands = mutableListOf<String>()
         val runs = mutableListOf<Pair<String, String>>()
         fun output() = ParcelFileDescriptor.open(result, ParcelFileDescriptor.MODE_READ_ONLY)
+        val tasks = JSONObject()
         var stateCode = ILayerLinux.READY
         var guestStatus = """{"running":false}"""
         val service = object : ILayerLinux.Stub() {
@@ -54,6 +55,13 @@ class LinuxTest {
             }
             override fun connect(port: Int): ParcelFileDescriptor? = null
             override fun reset() = ""
+            override fun startTask(folder: String, taskId: String, script: String, seconds: Int): String {
+                tasks.put(taskId, JSONObject().put("folder", folder).put("seconds", seconds).put("state", "running"))
+                return """{"started":100}"""
+            }
+            override fun listTasks() = tasks.toString()
+            override fun stopTask(taskId: String) { tasks.getJSONObject(taskId).put("state", "stopped") }
+            override fun ackTask(taskId: String) { tasks.remove(taskId) }
         }
         val ctx = object : ContextWrapper(app) {
             override fun getApplicationContext(): Context = this
@@ -66,6 +74,20 @@ class LinuxTest {
     }
 
     private fun withLinux(test: suspend Fixture.() -> Unit) = runBlocking { Fixture().test() }
+
+    @Test fun taskOperationsDoNotUseForegroundRuns() = withLinux {
+        val task = LinuxTask("t-1", "chat", "Build", 100, 6100)
+        linux.startTask(task, "make")
+        assertTrue(linux.used("chat"))
+        val info = linux.taskResults().getJSONObject(task.id)
+        assertEquals("chat", info.getString("folder"))
+        assertEquals(6, info.getInt("seconds"))
+        linux.stopTask(task.id)
+        assertEquals("stopped", linux.taskResults().getJSONObject(task.id).getString("state"))
+        linux.ackTask(task.id)
+        assertEquals(0, linux.taskResults().length())
+        assertTrue(runs.isEmpty())
+    }
 
     @Test fun workspaceUseIncludesTransfersAndSurvivesReopening() = withLinux {
         linux.refresh()

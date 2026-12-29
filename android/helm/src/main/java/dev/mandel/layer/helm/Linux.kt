@@ -194,6 +194,22 @@ class Linux(ctx: Context) {
         // stat of a missing chat folder has no side effects.
         ask { it.run("", "live-$chat", script, seconds) }
 
+    internal suspend fun startTask(task: LinuxTask, command: String) = ask {
+        mark(task.chatId)
+        it.startTask(task.chatId, task.id, command, ((task.deadline - task.started) / 1000).toInt())
+    }
+    internal suspend fun taskResults() = JSONObject(ask { it.listTasks() })
+    internal suspend fun stopTask(id: String) = ask { it.stopTask(id) }
+    internal suspend fun ackTask(id: String) = ask { it.ackTask(id) }
+
+    internal suspend fun taskTail(task: LinuxTask) = withContext(Dispatchers.IO) {
+        val path = quoted("/work/${task.chatId}/${task.log}")
+        val pipe = observationPipe(task.chatId, "tail -c 4096 -- $path")
+        ParcelFileDescriptor.AutoCloseInputStream(pipe).use {
+            cleanTaskOutput(it.readNBytes(8192).decodeToString().substringBeforeLast('\u001e'))
+        }
+    }
+
     suspend fun stop(chat: String) { runCatching { if (service != null) ask { it.stop(chat) } } }
 
     /** Stops every running or background Linux process in [folder]'s workspace cgroup without booting a stopped VM. */

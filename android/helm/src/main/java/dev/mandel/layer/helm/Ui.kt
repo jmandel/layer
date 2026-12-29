@@ -382,7 +382,7 @@ private fun ChatColumn(
             detail is ChatDetail.Screen -> if (!expanded) {
                 ScreenPane(detail, run, gutter, ::back, expand) { show(detail.copy(sessionId = it.displaySession)) }
             }
-            detail is ChatDetail.Previews -> PreviewPane(agent, detail, gutter, ::back)
+            detail is ChatDetail.Tasks -> TasksPane(agent, detail, gutter, ::back)
             source != root && summary != null && group.members.none { it.chatId == source } ->
                 Column { DetailBar("Agent", gutter, "No longer available", ::back) }
             chat == null -> Unread(source in lost, gutter, fill, ::back)
@@ -1579,12 +1579,15 @@ private fun ChatPane(
             val live = previews.filter { it.chatId == chat.id }
             val board = selected == ChatDetail.Board
             val screen = selected is ChatDetail.Screen
-            val preview = selected is ChatDetail.Previews
+            val tasksSelected = selected is ChatDetail.Tasks
+            val tasks by agent.linuxTasks.all.collectAsState()
+            val mine = tasks.filter { it.chatId == chat.id }
+            val ids = live.map { it.id } + mine.filter { it.active }.map { it.id }
             ChatActivityStripe(watch, summary, gutter, { detail = it },
                 onOpenBoard = { onDetail(if (board) null else ChatDetail.Board) },
                 boardSelected = board, checklist = checklist, idle = idle,
                 previewPorts = live.map { it.guestPort },
-                onPreviews = { onDetail(if (preview) null else ChatDetail.Previews(chat.id, live.singleOrNull()?.id)) },
+                tasks = mine, onTasks = { onDetail(if (tasksSelected) null else ChatDetail.Tasks(chat.id, ids.singleOrNull())) },
                 onScreen = {
                     val only = screens.singleOrNull()
                     onDetail(when {
@@ -1593,7 +1596,7 @@ private fun ChatPane(
                         else -> ChatDetail.Screen(only.chatId, only.displaySession)
                     })
                 },
-                screenLive = screens.isNotEmpty(), screenSelected = screen, previewSelected = preview)
+                screenLive = screens.isNotEmpty(), screenSelected = screen, tasksSelected = tasksSelected)
             ActivitySheets(detail, agent, watch, checklist, idle, { agent.clearPlan(chat.id) }) { detail = null }
         }
         if (link != null) {

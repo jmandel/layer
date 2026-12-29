@@ -70,7 +70,7 @@ def workspace_group(folder):
     return WORK / ("chat-" + cgroup_name(folder.strip("/")))
 
 
-def run_group(folder, rid):
+def run_group(folder, rid, task=False):
     """Memory control is optional. Even without it we can still kill a whole run."""
     def setting(path, value):
         with suppress(OSError):
@@ -78,7 +78,7 @@ def run_group(folder, rid):
 
     root = WORK.parent
     chat = workspace_group(folder)
-    group = chat / f"run-{cgroup_name(rid)}-{next(sequence)}"
+    group = chat / f"task-{rid}" if task else chat / f"run-{cgroup_name(rid)}-{next(sequence)}"
     try:
         if not (root / "cgroup.controllers").exists():
             return None
@@ -306,6 +306,130 @@ def handle(conn):
                 conn.sendall(("error: " + text + "\x1e1").encode() if op == "run" else json.dumps({"ok": False, "error": text}).encode() + b"\n")
     except (BrokenPipeError, ConnectionResetError, OSError):
         pass
+
+
+# Keep a short result cache for commands which exit before the host attaches.
+tasks = {}
+LOG_LIMIT = 8 << 20
+
+
+def drain_task(pipe, path, tail):
+    size = 0
+    out = path.open("xb", buffering=0)
+    try:
+        while data := os.read(pipe.fileno(), 65536):
+            tail.extend(data)
+            del tail[:-2048]
+            while data:
+                if size == LOG_LIMIT:
+                    out.close()
+                    path.replace(str(path) + ".1")
+                    out = path.open("xb", buffering=0)
+                    size = 0
+                n = out.write(data[:LOG_LIMIT - size])
+                size += n
+                data = data[n:]
+    finally:
+        out.close()
+
+
+def supervise_task(p, group, tid, seconds, path, result, finished):
+    start = time.monotonic()
+    tail = bytearray()
+    failed = threading.Event()
+
+    def drain():
+        try:
+            drain_task(p.stdout, path, tail)
+        except OSError:
+            failed.set()
+            kill(p, group)
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    try:
+        try:
+            code = p.wait(timeout=seconds)
+            state = "done" if code == 0 and not failed.is_set() else "failed"
+        except subprocess.TimeoutExpired:
+            state = "timed_out"
+            kill(p, group)
+            code = p.wait()
+    finally:
+        # Descendants can inherit the pipe, so terminate them before joining.
+        kill_group(group)
+        reader.join()
+        p.stdout.close()
+        with runs_lock:
+            runs.pop(tid, None)
+            with suppress(OSError, ValueError):
+                events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
+                if int(events.get("oom_kill", 0)):
+                    state = "oom"
+            retire(group, tid)
+    result.update(state=state, exitCode=code if code >= 0 else 128 - code,
+                  elapsedMs=int((time.monotonic() - start) * 1000), tail=tail.decode(errors="replace"))
+    finished.set()
+
+
+def op_start(conn, req):
+    folder, tid = req["folder"], req["taskId"]
+    seconds = req.get("seconds", 3600)
+    if not all(re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", x) for x in (folder, tid)):
+        raise ValueError("invalid workspace or task id")
+    if type(seconds) is not int or not 1 <= seconds <= 21600:
+        raise ValueError("invalid task duration")
+    pid = ensure()
+    cwd = "/work/" + folder
+    directory = Path(inside(cwd + "/.tasks"))
+    directory.mkdir(parents=True, exist_ok=True)
+    log = f".tasks/{tid}.log"
+    args = enter(pid) + ["-c", f"cd {cwd} || exit 1\n" + req["command"]]
+    with runs_lock:
+        if tid in tasks or tid in runs:
+            raise ValueError("duplicate task")
+        group = run_group(folder, tid, task=True)
+        if not group or not (group / "cgroup.kill").exists():
+            retire(group, tid)
+            raise RuntimeError("tasks require cgroup v2 with cgroup.kill")
+        p = None
+        try:
+            # Gate exec until the parent has successfully moved the child. No
+            # preexec_fn, and no fallback to an unscoped process on failure.
+            gate = ["/bin/sh", "-c", 'read ready || exit 1; exec "$@"', "task"]
+            p = subprocess.Popen(gate + workload(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, start_new_session=True, env=ENV)
+            (group / "cgroup.procs").write_text(str(p.pid))
+            p.stdin.write(b"go\n")
+            p.stdin.close()
+            result, finished = {"log": log}, threading.Event()
+            runs[tid] = {p: group}
+            tasks[tid] = result, finished
+            threading.Thread(target=supervise_task, daemon=True, args=(
+                p, group, tid, seconds, directory / (tid + ".log"), result, finished)).start()
+        except Exception:
+            if p:
+                kill(p, group)
+                p.wait()
+                p.stdin.close()
+                p.stdout.close()
+            runs.pop(tid, None)
+            tasks.pop(tid, None)
+            retire(group, tid)
+            raise
+        for key in [k for k, (_, event) in tasks.items() if event.is_set()][:-32]:
+            del tasks[key]
+    return {"state": "running", "log": log}
+
+
+def op_wait(conn, req):
+    tid = req["taskId"]
+    with runs_lock:
+        result, finished = tasks[tid]
+    finished.wait()
+    with runs_lock:
+        tasks.pop(tid, None)
+    return result
 
 
 def op_stop(conn, req):

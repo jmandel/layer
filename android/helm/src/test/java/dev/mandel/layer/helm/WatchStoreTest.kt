@@ -27,6 +27,52 @@ class WatchStoreTest {
         assertTrue(store.commitCheck(c, WatchEvaluation(state, fresh, true, false)))
     }
 
+    @Test fun oneHiddenTaskSubscriptionBatchesAndSurvivesRestart() {
+        val task = LinuxTask("t-1", "chat", "Build", now, now + 1000, off = setOf(Tools.Group.PHONE))
+        val result = org.json.JSONObject().put("state", "done").put("exitCode", 0)
+        store.beginTask(task)
+        val other = task.copy(id = "t-2")
+        store.beginTask(other)
+        assertEquals(listOf(id), store.list().map { it.id })
+        assertTrue(store.finishTask(task, result))
+        assertFalse(store.finishTask(task, result))
+        assertTrue(store.finishTask(other, result))
+        reopen()
+        val wake = store.claimDelivery("chat")!!
+        assertEquals("tasks-chat", wake.id)
+        assertEquals(2, wake.observations.length())
+        assertFalse(wake.privateData)
+        assertEquals(task.off, wake.off)
+        assertTrue(store.admitDelivery(wake))
+        store.finishDelivery(wake)
+        val third = task.copy(id = "t-3")
+        store.beginTask(third)
+        assertFalse(store.finishTask(third, result, stopped = true))
+        assertNull(store.claimDelivery("chat"))
+        store.clearTasks("chat")
+        assertNull(store.get(wake.id))
+        assertTrue(store.tasks().isEmpty())
+    }
+
+    @Test fun taskWakesHoldUntilOwnerTurn() {
+        store.stop(id)
+        repeat(13) {
+            val task = LinuxTask("t-$it", "chat", "Build", now, now + 1000, privateData = true)
+            store.beginTask(task)
+            store.finishTask(task, org.json.JSONObject().put("state", "lost"))
+            if (it < 12) {
+                val wake = store.claimDelivery("chat")!!
+                assertTrue(wake.privateData)
+                assertTrue(store.admitDelivery(wake))
+                store.finishDelivery(wake)
+            }
+        }
+        assertNull(store.claimDelivery("chat"))
+        assertNull(store.nextDue())
+        store.taskOwnerTurn("chat")
+        assertNotNull(store.claimDelivery("chat"))
+    }
+
     @Test fun versionEightPreservesWatchesAndCountsOnlySuccessfulCommits() {
         sample("old")
         jobs.close()

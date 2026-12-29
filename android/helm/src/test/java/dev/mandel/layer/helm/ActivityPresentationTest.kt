@@ -112,6 +112,17 @@ class ActivityPresentationTest {
         assertTrue(empty.last().selected)
     }
 
+    @Test fun onePillForTasksAndPreviews() {
+        val task = LinuxTask("t-1", "chat", "Build", 0, 9999999)
+        fun label(vararg ports: Int) = activitySegments(emptyList(), group(), 720000,
+            previewPorts = ports.toList(), tasks = listOf(task)).single().full
+        assertEquals("Build · 12m", label())
+        assertEquals("2 tasks", label(8137))
+        val done = activitySegments(emptyList(), group(), tasks = listOf(task.copy(state = "done")), tasksSelected = true).single()
+        assertTrue(done.selected)
+        assertEquals("Build · done", done.full)
+    }
+
     @Test fun selectedContextRemainsAvailableAfterTheRuntimeEnds() {
         val live = activitySegments(emptyList(), group(), previewPorts = listOf(8137), screenLive = true)
         assertEquals(listOf("Screen live", "Live :8137"), live.map { it.full })
@@ -119,8 +130,8 @@ class ActivityPresentationTest {
         val ended = activitySegments(emptyList(), group(), screenSelected = true).single()
         assertEquals("Screen ended", ended.full)
         assertTrue(ended.selected)
-        val expired = activitySegments(emptyList(), group(), previewSelected = true).single()
-        assertEquals(ActivityKind.Preview, expired.kind)
+        val expired = activitySegments(emptyList(), group(), tasksSelected = true).single()
+        assertEquals(ActivityKind.Tasks, expired.kind)
         assertTrue(expired.selected)
     }
 

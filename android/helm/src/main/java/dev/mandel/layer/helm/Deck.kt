@@ -56,12 +56,14 @@ internal data class DeckInput(
     val health: Health = Health(), val now: Long = 0,
     val activity: ActivitySnapshot = ActivitySnapshot(),
     val routines: RoutineActivitySnapshot = RoutineActivitySnapshot(),
+    val tasks: List<LinuxTask> = emptyList(),
 )
 
 internal data class WorkUnit(
     val id: String, val title: String, val runs: List<RunFact>, val workers: List<WorkerFact>,
     val previews: List<PreviewFact>, val watches: List<WatchFact>,
     val routine: Plan? = null, val claimId: String? = null, val claimedAt: Long? = null,
+    val tasks: List<LinuxTask> = emptyList(),
 ) {
     val coordinator = runs.find { it.chatId == id }
     val startedAt = claimedAt ?: runs.minOfOrNull { it.startedAt }
@@ -81,12 +83,13 @@ internal data class Deck(
     val needs: List<Need> = emptyList(), val wakes: List<Wake> = emptyList(), val listening: Int = 0,
     val health: Health = Health(), val activity: ActivitySnapshot = ActivitySnapshot(),
     val routines: RoutineActivitySnapshot = RoutineActivitySnapshot(),
+    val tasks: List<LinuxTask> = emptyList(),
     val lanes: List<Plan> = emptyList(), val active: Int = 0, val paused: Int = 0,
 ) {
     data class Wake(val job: String, val title: String, val at: Long)
 
     val running = units.filter { it.running }
-    val busy = running.isNotEmpty() || needs.isNotEmpty()
+    val busy = running.isNotEmpty() || needs.isNotEmpty() || units.any { it.tasks.isNotEmpty() }
     val quiet = ready && !firstRun && !busy
     val title = when {
         !ready -> ""
@@ -146,6 +149,7 @@ internal fun deck(input: DeckInput): Deck = with(input) {
     val data = dashboard(jobs, heads, runs.associate { it.chatId to it.ownership }, alarmAccess, "", now)
     val byRoot = runs.groupBy { it.rootId }
     val groups = workers.filter { it.state.active || it.queued }.groupBy { it.rootId }
+    val activeTasks = tasks.filter { it.active }.groupBy { it.chatId }
     val ports = previews.groupBy { it.chatId }
     val watching = watches.filter {
         !it.view.expired && (it.view.status == WatchStatus.Watching || it.view.status == WatchStatus.Installing)
@@ -154,14 +158,14 @@ internal fun deck(input: DeckInput): Deck = with(input) {
     // The claim exists before admission and between script and chat execution.
     val attached = runs.mapNotNullTo(mutableSetOf()) { it.routineId }
     val pending = data.running.filter { it.id !in attached }.associateBy { "routine/${it.id}" }
-    val units = (pending.keys + byRoot.keys + groups.keys + ports.keys + watching.keys).map { id ->
+    val units = (pending.keys + byRoot.keys + groups.keys + ports.keys + watching.keys + activeTasks.keys).map { id ->
         val live = byRoot[id].orEmpty()
         val root = live.find { it.chatId == id }
         val plan = pending[id] ?: plans[root?.routineId]
         val title = plan?.spec?.name ?: data.titles[id] ?: root?.status ?: "Chat"
         val claim = root?.claimId ?: plan?.let { jobs.running[it.id] }
         WorkUnit(id, title, live, groups[id].orEmpty(), ports[id].orEmpty(), watching[id].orEmpty(),
-            plan, claim, claim?.let { key -> jobs.history.find { it.id == key }?.at })
+            plan, claim, claim?.let { key -> jobs.history.find { it.id == key }?.at }, activeTasks[id].orEmpty())
     }.sortedWith(compareBy<WorkUnit> { it.startedAt ?: Long.MAX_VALUE }.thenBy { it.id })
 
     val armed = (data.active + data.running).filter { it.wakeable }
@@ -204,7 +208,9 @@ internal fun nextBoundaryMs(deck: Deck, now: Long): Long? {
         if (at > now && at < (next ?: Long.MAX_VALUE)) next = at
     }
     for (unit in deck.units) {
-        unit.startedAt?.let { consider(it + ((now - it).coerceAtLeast(0) / 60_000 + 1) * 60_000) }
+        fun elapsed(start: Long) = consider(start + ((now - start).coerceAtLeast(0) / 60_000 + 1) * 60_000)
+        unit.startedAt?.let(::elapsed)
+        unit.tasks.forEach { elapsed(it.started) }
         unit.previews.forEach { consider(it.expiresAt) }
         unit.watches.forEach { it.view.due?.let(::consider) }
     }
@@ -238,9 +244,10 @@ internal data class ChatLiveState(
     val hasScreen: Boolean = false,
     val hasQuestion: Boolean = false,
     val needsAttention: Boolean = false,
+    val tasks: Int = 0,
 ) {
     val hasResources: Boolean
-        get() = previewPorts.isNotEmpty() || watches > 0 || hasScreen || allocatedAgents > 0
+        get() = tasks > 0 || previewPorts.isNotEmpty() || watches > 0 || hasScreen || allocatedAgents > 0
     val hasOutstandingQuestion: Boolean
         get() = hasQuestion || needsAttention
 
@@ -250,6 +257,7 @@ internal data class ChatLiveState(
             else if (running) add(ChatIndicator("Running", IndicatorTone.Primary))
             if (hasQuestion) add(ChatIndicator("Question", IndicatorTone.Attention))
             else if (needsAttention) add(ChatIndicator("Needs you", IndicatorTone.Attention))
+            if (tasks > 0) add(ChatIndicator(if (tasks == 1) "1 task" else "$tasks tasks", IndicatorTone.Neutral))
             when (previewPorts.size) {
                 0 -> Unit
                 1 -> add(ChatIndicator(":${previewPorts.single()}", IndicatorTone.Neutral))
@@ -275,9 +283,11 @@ internal fun chatLiveStates(
     previews: Collection<PreviewFact>,
     watches: Collection<WatchFact>,
     jobs: JobList = JobList(),
+    tasks: Collection<LinuxTask> = emptyList(),
 ): Map<String, ChatLiveState> {
     val runsByRoot = runs.groupBy { it.rootId }
     val workersByRoot = workers.filter { it.state.active || it.queued }.groupBy { it.rootId }
+    val tasksByChat = tasks.filter { it.active }.groupingBy { it.chatId }.eachCount()
     val previewsByChat = previews.groupBy { it.chatId }
     val watchesByChat = watches.groupBy { it.view.chatId }
     val triggerNeeds = jobs.triggers.filter { it.chat != null && (it.state == TriggerState.NeedsOwner || it.state == TriggerState.Unresolved) }
@@ -289,6 +299,7 @@ internal fun chatLiveStates(
         heads.forEach { add(it.id) }
         addAll(runsByRoot.keys)
         addAll(workersByRoot.keys)
+        addAll(tasksByChat.keys)
         addAll(previewsByChat.keys)
         addAll(watchesByChat.keys)
     }
@@ -313,6 +324,7 @@ internal fun chatLiveStates(
                 queuedAgents = queuedAgents,
                 allocatedAgents = chatWorkers.size,
                 previewPorts = ports,
+                tasks = tasksByChat[id] ?: 0,
                 watches = activeWatches,
                 hasScreen = hasScreen,
                 hasQuestion = head?.hasPendingQuestion == true || id in triggerNeeds,

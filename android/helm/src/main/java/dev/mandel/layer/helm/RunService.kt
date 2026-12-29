@@ -55,6 +55,11 @@ class RunService : Service() {
         } finally {
             JobReceiver.release(intent?.getStringExtra(HANDOFF))
         }
+        if (intent?.action == STOP_TASK) {
+            val chat = intent.getStringExtra(CHAT)
+            val id = intent.identifier
+            if (chat != null && id != null) agent.stopTask(chat, id)
+        }
         if (intent?.action == STOP_WATCH) {
             val id = intent.getStringExtra(CHAT)
             val watch = intent.getStringExtra(WATCH_TOKEN)
@@ -96,7 +101,7 @@ class RunService : Service() {
                 }
                 while (true) {
                     manager(this@RunService).notify(ID, working())
-                    val boards = combine(agent.activeGroups, usage, agent.list) { _, _, _ -> Unit }
+                    val boards = combine(agent.activeGroups, usage, agent.list, agent.linuxTasks.all) { _, _, _, _ -> Unit }
                     combine(agent.runs, jobs.foreground, resuming, agent.watches.foreground, boards) { _, _, _, _, _ ->
                         idle() || shown != text()
                     }.first { it }
@@ -114,7 +119,7 @@ class RunService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun idle() = !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty() && (agent.watches.foreground.value == null)
+    private fun idle() = agent.linuxTasks.all.value.none { it.active } && !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty() && (agent.watches.foreground.value == null)
 
     override fun onDestroy() {
         if (running) agent.watches.serviceEnded()
@@ -140,6 +145,7 @@ class RunService : Service() {
         for ((root, group) in agent.activeGroups.value) {
             append(root).append(groupTitle(root)).append(groupStatus(root, group))
         }
+        for (task in agent.linuxTasks.all.value) if (task.active) append(task.id).append(task.title)
         append(agent.watches.foreground.value?.id)
     }
 
@@ -189,6 +195,16 @@ class RunService : Service() {
 
     private fun title(r: Run) = agent.list.value?.firstOrNull { it.id == r.chatId }?.title ?: "Helm"
 
+    private fun taskNotification(task: LinuxTask): Notification {
+        val stop = PendingIntent.getService(this, 0, Intent(this, RunService::class.java)
+            .setAction(STOP_TASK).setIdentifier(task.id).putExtra(CHAT, task.chatId), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, WORKING)
+            .setSmallIcon(R.drawable.ic_helm_status).setOnlyAlertOnce(true).setOngoing(true)
+            .setContentTitle(task.title).setContentText("Linux task · ${groupTitle(task.chatId)}")
+            .setUsesChronometer(true).setWhen(task.started).setContentIntent(open(this, task.chatId))
+            .addAction(Notification.Action.Builder(null, "Stop", stop).build()).build()
+    }
+
     private fun working(): Notification {
         shown = text()
         val groups = agent.activeGroups.value
@@ -199,11 +215,17 @@ class RunService : Service() {
         val primary = runs.singleOrNull()?.takeIf { (agent.watches.foreground.value == null) && jobs.foreground.value.isEmpty() && it.transfer != null }
         val extra = transfers.filter { it != primary }.associateBy { it.chatId }
         val boards = groups.filterKeys { it != primaryBoard }.mapKeys { "board/${it.key}" }
-        val tags = extra.keys + boards.keys
+        val scripts = agent.linuxTasks.all.value.filter { it.active }
+        val primaryTask = scripts.firstOrNull()?.takeIf { runs.isEmpty() && groups.isEmpty() &&
+            jobs.foreground.value.isEmpty() && agent.watches.foreground.value == null }
+        val otherTasks = scripts.filter { it != primaryTask }.associateBy { "task/${it.id}" }
+        val tags = extra.keys + boards.keys + otherTasks.keys
         (additional - tags).forEach { manager(this).cancel(it, WAITING) }
         extra.forEach { (id, run) -> manager(this).notify(id, WAITING, waiting(run)) }
         boards.forEach { (tag, group) -> manager(this).notify(tag, WAITING, board(tag.removePrefix("board/"), group)) }
+        otherTasks.forEach { (tag, task) -> manager(this).notify(tag, WAITING, taskNotification(task)) }
         additional = tags
+        if (primaryTask != null) return taskNotification(primaryTask)
         if (primaryBoard != null) return board(primaryBoard, groups.getValue(primaryBoard))
         if (primary != null) return waiting(primary)
         val one = runs.singleOrNull()
@@ -262,6 +284,7 @@ class RunService : Service() {
     companion object {
         @Volatile internal var running = false
             private set
+        private const val STOP_TASK = "stop_task"
         private const val STOP_WATCH = "stop_watch"
         private const val WATCH_TOKEN = "watch_token"
         private const val ID = 1

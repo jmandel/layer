@@ -89,8 +89,8 @@ private fun Agent.deckFlow(jobs: JobAlarms, hour: StateFlow<Long>): Flow<Deck> {
     val activity = historyFlow(chats.db.traceRevision, hour, lastDeck.activity, chats.db::activitySnapshot)
     val revisions = jobs.list.filter { it.loaded }.map { it.activityRevision }.distinctUntilChanged()
     val routines = historyFlow(revisions, hour, lastDeck.routines, jobs::activitySnapshot)
-    val inputWithHistory = combine(base, activity, routines) { input, chat, routine ->
-        input.copy(activity = chat, routines = routine)
+    val inputWithHistory = combine(base, activity, routines, linuxTasks.all) { input, chat, routine, tasks ->
+        input.copy(activity = chat, routines = routine, tasks = tasks)
     }
     return combine(inputWithHistory, live, workers, previews, watches) { input, runs, agents, ports, views ->
         input.copy(runs = runs, workers = agents, previews = ports, watches = views, now = System.currentTimeMillis())
@@ -311,6 +311,15 @@ private fun UnitRow(
             }
         }
         if (unit.workers.isNotEmpty()) SwarmRow(unit, tier, board)
+        for (task in unit.tasks) key(task.id) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    DeckDetail(task.title)
+                    DeckDetail("Linux task · ${compactElapsed(task.started, now) ?: "<1m"}")
+                }
+                TextButton({ agent.stopTask(unit.id, task.id) }) { Text("Stop") }
+            }
+        }
         for (preview in unit.previews) key(preview.id) {
             val open = { context.openLivePreview(preview.id) }
             val close: () -> Unit = { agent.linuxPreviews.close(preview.id) }
@@ -423,7 +432,7 @@ private fun RuntimeSheet(deck: Deck, agent: Agent, dismiss: () -> Unit, settings
             HorizontalDivider()
             Text("${units.sumOf { it.runs.size }} runs · ${units.sumOf { it.workers.size }} agents")
             Text("${units.sumOf { it.runs.count { run -> run.screen != null } }} screens · " +
-                "${units.sumOf { it.previews.size }} previews · ${units.sumOf { it.watches.size }} watches")
+                "${units.sumOf { it.tasks.size }} tasks · ${units.sumOf { it.previews.size }} previews · ${units.sumOf { it.watches.size }} watches")
             TextButton({ confirm = true }, enabled = units.isNotEmpty()) {
                 Text("Shut everything down", color = MaterialTheme.colorScheme.error)
             }
@@ -431,7 +440,7 @@ private fun RuntimeSheet(deck: Deck, agent: Agent, dismiss: () -> Unit, settings
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false },
         title = { Text("Shut everything down?") },
-        text = { Text("Stop runs, agents, watches, live previews and Linux workspace servers in all active threads. Scheduled routines stay configured.") },
+        text = { Text("Stop runs, agents, tasks, watches, live previews and Linux workspace servers in all active threads. Scheduled routines stay configured.") },
         confirmButton = {
             TextButton({ agent.shutDownAllActive(units.map { it.id }); dismiss() }) {
                 Text("Shut everything down", color = MaterialTheme.colorScheme.error)
@@ -449,16 +458,17 @@ internal fun rememberChatLiveStates(
 ): Map<String, ChatLiveState> {
     val groups by agent.activeGroups.collectAsState()
     val queued by agent.queuedAgents.collectAsState()
+    val tasks by agent.linuxTasks.all.collectAsState()
     val previews by agent.linuxPreviews.active.collectAsState()
     val watches by agent.watchViews.collectAsState()
-    return remember(heads, runs, groups, queued, previews, watches, jobs) {
+    return remember(heads, runs, groups, queued, previews, watches, jobs, tasks) {
         val runFacts = runs.values.map(Run::runFact)
         val workerFacts = groups.values.flatMap { group ->
             group.allocated.map { m -> WorkerFact(m.rootId, m.chatId, m.name, m.state, m.chatId in queued) }
         }
         val previewFacts = previews.map(ExposedPort::previewFact)
         val watchFacts = watches.values.flatten().map(WatchView::watchFact)
-        chatLiveStates(heads, runFacts, workerFacts, previewFacts, watchFacts, jobs)
+        chatLiveStates(heads, runFacts, workerFacts, previewFacts, watchFacts, jobs, tasks)
     }
 }
 

@@ -38,4 +38,10 @@ interface ILayerLinux {
     String reset();
     /** Opens a bidirectional TCP stream to 127.0.0.1:<port> inside Linux. Null if unavailable or refused. */
     ParcelFileDescriptor connect(int port);
+
+    String startTask(String folder, String taskId, String script, int seconds);
+    /** JSON keyed by task ID. Does not boot the VM. */
+    String listTasks();
+    void stopTask(String taskId);
+    void ackTask(String taskId);
 }

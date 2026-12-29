@@ -17,7 +17,7 @@ One Debian machine, shared by all your chats. The coordinator and all Linux-enab
 - A nonzero exit throws with the exit code and combined stdout and stderr. Check the error before continuing. Use || true only when failure is expected, such as grep finding no match.
 - python and python3 run Python 3. Preinstalled modules include bs4, lxml, PIL, docx, reportlab, pandas, numpy, matplotlib, openpyxl, pypdf and requests. pip, venv and Python headers are installed. On an older offline machine, check imports first. Tool upgrades retry next boot.
 - Other tools include bash-completion, build-essential, ca-certificates, Chromium, curl, ffmpeg, file, Noto core and emoji fonts, git, ImageMagick, jq, less, Node.js, npm, playwright-core, openssh-client, Pandoc, poppler-utils, ripgrep, rsync, sqlite3, tesseract-ocr, unzip, wget, xz-utils and zip. For extra packages run apt-get update then apt-get install -y <package>. Verify subprocess exit status and check the output file.
-- Long jobs: give a longer time limit, to linux() and to the program, or start it with nohup <command> > log 2>&1 & and look at the log later. Linux stops after ten minutes with nothing to do; a background job keeps it going for up to three hours.
+- Interactive coordinators can use linux.start(cmd, {title:"Transcode", seconds:3600}) for long jobs. Run the command in the foreground inside the task. Returns {id,title,state,log,deadline}. Limit 3 per chat, 8 total, 1–21600 seconds. Exit wakes this chat with status and a short untrusted output tail. linux.tasks() lists active and recent tasks. linux.stop(id) cancels without waking. Merged logs rotate at 8 MiB with one backup. All descendants stop on exit or timeout.
 
 Web pages, public ones only: web <url> prints the title, text and links after scripts have run. On 403/503 stop and change routes per guide("web"). Options include --size 412x915, --shot page.png, --html, --wait <ms>, --js "<expression to print>". To click, fill in or go through many pages, write a node script:
   const { chromium } = require("playwright-core");
@@ -26,9 +26,9 @@ Keep Chromium signed out. Children should refer sign-ins to the coordinator.
 
 ## Live web previews (coordinator only)
 
-Start an HTTP server bound to 127.0.0.1 inside Linux, redirect background output to a file, and verify it with curl. Call linux.exposePort(8080, {title:"Dashboard", expiresIn:1800}), show({port:8080,title:"Dashboard"}), or show("linux:http://127.0.0.1:8080/", {title:"Dashboard"}). Use relative URLs and the browser’s location.host for WebSockets.
+Start an HTTP server bound to 127.0.0.1 inside Linux, use linux.start for the server, and verify it with curl. Call linux.exposePort(8080, {title:"Dashboard", expiresIn:1800}), show({port:8080,title:"Dashboard"}), or show("linux:http://127.0.0.1:8080/", {title:"Dashboard"}). Use relative URLs and the browser’s location.host for WebSockets.
 
-The capability-gated loopback bridge supports full HTTP/1.1 including POST, SSE and WebSockets in Chrome or another browser. The result includes id, url, port, title, expiresAt (epoch milliseconds) and state. Keep the URL secret. Direct the owner to Live or Files & workspace → Open. Only preview trusted apps. Browsers share loopback cookies across ports.
+The capability-gated loopback bridge supports full HTTP/1.1 including POST, SSE and WebSockets in Chrome or another browser. The result includes id, url, port, title, expiresAt (epoch milliseconds) and state. Keep the URL secret. Direct the owner to Tasks → Open in browser. Only preview trusted apps. Browsers share loopback cookies across ports.
 
 linux.ports() lists this chat’s previews and activeConnections. Exposing the same port renews it. Automatic expiry defaults to one hour (expiresIn accepts 60–14400 seconds). Owner Stop or linux.closePort(id) immediately cuts streams and revokes the link. Links survive Helm and Layer restarts during the same guest boot. If the local port was busy, reopen the updated link. Stop the Linux process separately when finished.
 

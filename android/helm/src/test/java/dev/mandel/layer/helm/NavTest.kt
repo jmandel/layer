@@ -20,7 +20,7 @@ class NavTest {
         ActiveDest.NewSkill("new"), ActiveDest.Settings,
     ) + listOf(
         ChatDetail.Board, worker, folder, ChatDetail.Files(), ChatDetail.Files(""),
-        ChatDetail.Previews("root", "preview", folder), ChatDetail.Previews("root"),
+        ChatDetail.Tasks("root", "preview", folder), ChatDetail.Tasks("root"),
         ChatDetail.Info, sides, thread, ChatDetail.SideThread("worker", "quote", worker),
         ChatDetail.Screen("root"), ChatDetail.Screen("worker", 123, thread),
         ChatDetail.Screen("worker", 123, ChatDetail.Board), artifact,
@@ -61,8 +61,8 @@ class NavTest {
         assertEquals(start.follow(chat).showDetail(ChatDetail.Info), nav.showDetail(ChatDetail.Info))
     }
 
-    @Test fun foldersAndPreviewsUnwindThroughRootAndOverview() {
-        val previews = ChatDetail.Previews("root", "preview", folder)
+    @Test fun foldersAndTasksUnwindThroughRootAndOverview() {
+        val previews = ChatDetail.Tasks("root", "preview", folder)
         val nav = Nav().open(chat).showDetail(previews)
         assertEquals(listOf(previews, folder, ChatDetail.Files("a"), ChatDetail.Files(""), ChatDetail.Files()),
             nav.open!!.active.chain.toList())

@@ -8,6 +8,7 @@ internal sealed interface WatchTrigger {
     data class Notification(val filter: NotificationFilter) : WatchTrigger
     data class Timer(val due: Long, val delayMs: Long?) : WatchTrigger
     data object Screen : WatchTrigger
+    data object TaskExit : WatchTrigger
 
     val notification get() = (this as? Notification)?.filter
     val everySeconds get() = (this as? Poll)?.seconds
@@ -19,11 +20,13 @@ internal data class WatchSpec(
 ) {
     fun encode() = JSONObject().put("purpose", purpose).put("repeat", repeat).put("check", check)
         .put("prompt", prompt).put("poll", on.everySeconds).put("filter", on.notification?.json())
+        .put("taskExit", true.takeIf { on == WatchTrigger.TaskExit })
         .put("due", (on as? WatchTrigger.Timer)?.due).put("delay", (on as? WatchTrigger.Timer)?.delayMs).toString()
 
     companion object {
         fun decode(raw: String) = with(JSONObject(raw)) {
             WatchSpec(getString("purpose"), when {
+                has("taskExit") -> WatchTrigger.TaskExit
                 has("poll") -> WatchTrigger.Poll(getInt("poll"))
                 has("filter") -> WatchTrigger.Notification(NotificationFilter.parse(getJSONObject("filter")))
                 else -> WatchTrigger.Timer(getLong("due"), optLong("delay").takeIf { has("delay") })
@@ -69,7 +72,8 @@ internal data class WatchRecord(
 ) {
     val subscription get() = "watch/$id/$revision"
     val active get() = status == WatchStatus.Watching
-    val visible get() = active || (pending > 0 && status != WatchStatus.Installing) || status == WatchStatus.Expired && spec.repeat
+    val visible get() = spec.on != WatchTrigger.TaskExit &&
+        (active || (pending > 0 && status != WatchStatus.Installing) || status == WatchStatus.Expired && spec.repeat)
     fun view(until: Long? = null) = WatchView(chatId, id, spec.purpose, spec.on, spec.check.orEmpty(),
         expiresAt, status, checking, repeat = spec.repeat, liveUntil = until, lastChecked = lastChecked,
         lastMatched = lastMatched, failures = failures, pending = pending, wakes = wakes, due = nextDue,
@@ -117,6 +121,7 @@ internal data class WatchView(
         is WatchTrigger.Notification -> WatchMode.Notification
         is WatchTrigger.Timer -> WatchMode.Timer
         WatchTrigger.Screen -> WatchMode.Screen
+        WatchTrigger.TaskExit -> error("Internal task subscriptions have no Watch UI")
     }
     val renewable get() = status == WatchStatus.Expired && repeat
     val canCheck get() = status == WatchStatus.Watching && !checking && mode != WatchMode.Timer

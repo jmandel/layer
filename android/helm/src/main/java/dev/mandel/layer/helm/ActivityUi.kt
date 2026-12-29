@@ -40,15 +40,22 @@ internal fun ChatActivityStripe(
     checklist: Checklist? = null,
     idle: Boolean = false,
     previewPorts: List<Int> = emptyList(),
-    onPreviews: () -> Unit = {},
+    tasks: List<LinuxTask> = emptyList(),
+    onTasks: () -> Unit = {},
     onScreen: () -> Unit = {},
-    screenLive: Boolean = false, screenSelected: Boolean = false, previewSelected: Boolean = false,
+    screenLive: Boolean = false, screenSelected: Boolean = false, tasksSelected: Boolean = false,
 ) {
     val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
-    val segments = remember(watches, group, is24Hour, boardSelected, checklist, idle, previewPorts, screenLive, screenSelected, previewSelected) {
-        activitySegments(watches, group, System.currentTimeMillis(), is24Hour, boardSelected = boardSelected,
+    val now by produceState(System.currentTimeMillis(), tasks) {
+        while (tasks.any { it.active }) {
+            value = System.currentTimeMillis()
+            kotlinx.coroutines.delay(30_000)
+        }
+    }
+    val segments = remember(tasks, now, watches, group, is24Hour, boardSelected, checklist, idle, previewPorts, screenLive, screenSelected, tasksSelected) {
+        activitySegments(watches, group, now, is24Hour, tasks = tasks, boardSelected = boardSelected,
             checklist = checklist, idle = idle, previewPorts = previewPorts,
-            screenLive = screenLive, screenSelected = screenSelected, previewSelected = previewSelected)
+            screenLive = screenLive, screenSelected = screenSelected, tasksSelected = tasksSelected)
     }
     AnimatedVisibility(
         visible = segments.isNotEmpty(),
@@ -73,7 +80,7 @@ internal fun ChatActivityStripe(
                                 ActivityKind.Plan -> onDetail(ActivityDetail.Plan)
                                 ActivityKind.Watch -> onDetail(ActivityDetail.Watches)
                                 ActivityKind.Board -> onOpenBoard()
-                                ActivityKind.Preview -> onPreviews()
+                                ActivityKind.Tasks -> onTasks()
                                 ActivityKind.Screen -> onScreen()
                             }
                         }
@@ -100,7 +107,7 @@ private fun ActivityButton(
         ActivityKind.Plan -> R.drawable.ic_helm_checklist
         ActivityKind.Watch -> LayerIcons.Visibility
         ActivityKind.Board -> LayerIcons.Board
-        ActivityKind.Preview -> LayerIcons.Play
+        ActivityKind.Tasks -> LayerIcons.Play
         ActivityKind.Screen -> LayerIcons.Devices
     }
     val pill = RoundedCornerShape(10.dp)
