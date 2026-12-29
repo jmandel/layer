@@ -130,6 +130,7 @@ class CascadeDriver(
     }
 
     // Hold incomplete directives across arbitrary token boundaries. Never read them aloud.
+    // Never split on commas/semicolons or abbreviations like "Dr." / "a.m." — mid-sentence TTS gaps invite false barge-ins.
     private fun nextClause(buffer: StringBuilder, finished: Boolean): String? {
         while (buffer.isNotEmpty() && buffer.first().isWhitespace()) buffer.deleteCharAt(0)
         if (buffer.isEmpty()) return null
@@ -138,14 +139,39 @@ class CascadeDriver(
             if (close < 0) return null
             close + 1
         } else {
-            val index = buffer.indexOfFirst { it in ".!?,;\n[" }
+            var split = -1
+            for (i in buffer.indices) {
+                val c = buffer[i]
+                if (c == '[') { split = i; break }
+                if (c == '\n') { split = i + 1; break }
+                if (c in ".!?") {
+                    val atEnd = i + 1 == buffer.length
+                    if (atEnd && !finished) break
+                    if (atEnd || buffer[i + 1].isWhitespace() || buffer[i + 1] == '[') {
+                        if (c == '.' && isAbbreviation(buffer, i)) continue
+                        split = i + 1
+                        break
+                    }
+                }
+            }
             when {
-                index >= 0 -> if (buffer[index] == '[') index else index + 1
+                split > 0 -> split
                 finished -> buffer.length
                 else -> return null
             }
         }
         return buffer.substring(0, end).trim().also { buffer.delete(0, end) }
+    }
+
+    private fun isAbbreviation(buffer: CharSequence, dotIndex: Int): Boolean {
+        var start = dotIndex
+        while (start > 0 && buffer[start - 1].isLetter()) start--
+        val word = buffer.subSequence(start, dotIndex).toString().lowercase()
+        return word.length == 1 || word in ABBREVIATIONS
+    }
+
+    private companion object {
+        val ABBREVIATIONS = setOf("dr", "mr", "mrs", "ms", "st", "jr", "sr", "no", "inc", "prof", "am", "pm")
     }
 
     private suspend fun execute(clause: String): Boolean {

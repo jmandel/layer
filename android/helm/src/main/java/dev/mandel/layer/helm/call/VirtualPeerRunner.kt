@@ -89,6 +89,7 @@ internal class VirtualPeerRunner(
     private val speech = ByteArrayOutputStream()
     private var quiet = 0
     private var tone = false
+    @Volatile private var speaking = false
     private var item = 0
     private val history = mutableListOf<TranscriptEntry>()
 
@@ -96,14 +97,20 @@ internal class VirtualPeerRunner(
     fun accept(frame: ByteArray) {
         for (digit in detector.feed(frame)) {
             inputs.trySend(Input(digit))
+            if (speaking) sink.cut(InterruptReason.BARGE_IN)
             tone = true
             speech.reset()
+        }
+        if (speaking) {
+            speech.reset()
+            quiet = 0
+            return
         }
         if (frame.rms() > .012f) {
             quiet = 0
         } else if (++quiet >= 2) tone = false
         if (!tone && (quiet == 0 || speech.size() > 0)) speech.write(frame)
-        if (quiet >= 20 || speech.size() >= 32 * 20000) {
+        if (quiet >= 22 || speech.size() >= 32 * 20000) {
             if (speech.size() >= 32 * 540 && line.spec != VirtualPeerSpec.ApexIvr) {
                 inputs.trySend(Input(pcm = speech.toByteArray()))
             }
@@ -112,16 +119,30 @@ internal class VirtualPeerRunner(
     }
 
     private suspend fun say(text: String) {
-        delay(80)
-        val generation = sink.generation
-        check(synth.speakToSink(text, generation, "peer-${item++}", sink))
-        sink.awaitDrained(generation)
+        speaking = true
+        try {
+            delay(80)
+            val generation = sink.generation
+            check(synth.speakToSink(text, generation, "peer-${item++}", sink))
+            sink.awaitDrained(generation)
+        } finally {
+            speech.reset()
+            quiet = 0
+            speaking = false
+        }
     }
 
     private suspend fun play(bytes: ByteArray) {
-        val generation = sink.generation
-        sink.offer(AudioChunk(generation, "peer-${item++}", pcm16k = bytes))
-        sink.awaitDrained(generation)
+        speaking = true
+        try {
+            val generation = sink.generation
+            sink.offer(AudioChunk(generation, "peer-${item++}", pcm16k = bytes))
+            sink.awaitDrained(generation)
+        } finally {
+            speech.reset()
+            quiet = 0
+            speaking = false
+        }
     }
 
     private suspend fun hold(seconds: Int) {
@@ -194,7 +215,7 @@ internal class VirtualPeerRunner(
         fun remember(speaker: TranscriptSpeaker, text: String) {
             history += TranscriptEntry(history.size.toString(), 0, speaker, text, TranscriptStatus.FINAL, System.currentTimeMillis())
         }
-        delay(600)
+        delay(250)
         var gated = persona.ivrPrompt != null
         if (gated) say(checkNotNull(persona.ivrPrompt))
         else say(persona.openingLine)

@@ -76,6 +76,8 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
         value = true
     }
     val scheme = MaterialTheme.colorScheme
+    val models by agent.models.collectAsState()
+    val defaultFastLabel = remember(models) { selectCallModel(models)?.label }
     Card(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 6.dp)) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -99,11 +101,14 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for ((name, config) in drivers) {
                     val label = if (config is DriverConfig.Cascade && config.modelSelector !in setOf("", "fast", "fast-local"))
-                        "Cascade (${config.modelSelector})" else name
+                        "Fast Voice (${config.modelSelector})" else name
                     FilterChip(selected == config, { selected = config }, { Text(label) })
                 }
             }
-            Text(driverRoleSummary(selected), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            val roleText = if (selected is DriverConfig.Cascade && defaultFastLabel != null) {
+                "Using $defaultFastLabel. ${driverRoleSummary(selected)}"
+            } else driverRoleSummary(selected)
+            Text(roleText, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             val available = selected is DriverConfig.Cascade || selected == DriverConfig.Script
             if (!available) Text("Cloud voice provider isn't wired yet — pick Cascade or Direct (Script).",
                 style = MaterialTheme.typography.bodySmall, color = scheme.error)

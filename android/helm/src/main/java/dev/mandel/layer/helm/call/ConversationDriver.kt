@@ -25,7 +25,15 @@ fun interface LiveSpeechSource {
 
 class LayerLiveSpeechSource(private val inference: LayerInference) : LiveSpeechSource {
     override fun listen(pcm16kFd: ParcelFileDescriptor) =
-        inference.liveTranscribe(LiveAsrRequest(pcm16kFd))
+        inference.liveTranscribe(
+            LiveAsrRequest(
+                pcm16kFd = pcm16kFd,
+                speculativeSilenceMs = 250L,
+                fastCommitSilenceMs = 550L,
+                commitSilenceMs = 700L,
+                extendedSilenceMs = 950L,
+            ),
+        )
 }
 
 data class CallLlmRequest(

@@ -182,11 +182,30 @@ internal fun ModelChoice.selector(): String =
     if (accountId != null && modelId != null) "$accountId/$modelId" else "auto"
 
 internal fun selectCallModel(models: List<ModelChoice>): ModelChoice? {
-    val cloud = models.filter { !it.onPhone && it.accountId != null && it.modelId != null }
-    val fast = listOf("flash", "mini", "haiku", "deepseek")
-    return cloud.firstOrNull { model ->
-        fast.any { model.modelId.orEmpty().contains(it, ignoreCase = true) || model.label.contains(it, ignoreCase = true) }
-    } ?: cloud.firstOrNull()
+    val cloud = models.filter {
+        !it.onPhone && it.accountId != null && it.modelId != null &&
+            !it.modelId.contains("anthropic", ignoreCase = true) &&
+            !it.modelId.contains("claude", ignoreCase = true) &&
+            !it.label.contains("anthropic", ignoreCase = true) &&
+            !it.label.contains("claude", ignoreCase = true)
+    }
+    fun pickFast(pool: List<ModelChoice>, preferred: List<String>): ModelChoice? {
+        for (needle in preferred) {
+            pool.firstOrNull { model ->
+                model.modelId.orEmpty().contains(needle, ignoreCase = true) ||
+                    model.label.contains(needle, ignoreCase = true)
+            }?.let { return it }
+        }
+        return pool.firstOrNull()
+    }
+    val chatgpt = cloud.filter {
+        it.accountId.orEmpty().contains("chatgpt", ignoreCase = true) ||
+            it.label.contains("chatgpt", ignoreCase = true)
+    }
+    if (chatgpt.isNotEmpty()) {
+        return pickFast(chatgpt, listOf("mini", "nano", "flash", "fast"))
+    }
+    return pickFast(cloud, listOf("deepseek", "flash", "mini"))
 }
 
 internal fun resolveModelChoice(models: List<ModelChoice>, query: String): ModelChoice {

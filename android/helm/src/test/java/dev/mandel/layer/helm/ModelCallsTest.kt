@@ -24,14 +24,23 @@ class ModelCallsTest {
         val local = listOf(ModelChoice(), ModelChoice("Mini", ModelChoice.ON_PHONE, "gemma"),
             ModelChoice("Incomplete", "api", null))
         assertNull(selectCallModel(local))
-        val cloud = local + listOf(ModelChoice("First", "api", "one"), ModelChoice("Second", "api", "two"))
-        assertEquals(cloud[3], selectCallModel(cloud))
-        for (name in listOf("Flash", "MINI", "Haiku", "DeepSeek")) {
+        val cloud = local + listOf(
+            ModelChoice("Anthropic: Claude Haiku 5.5", "openrouter", "anthropic/claude-haiku-5.5"),
+            ModelChoice("First", "api", "one"),
+            ModelChoice("Second", "api", "two"),
+        )
+        assertEquals(cloud[4], selectCallModel(cloud))
+        for (name in listOf("DeepSeek", "Flash", "MINI")) {
             val byId = ModelChoice("Fast", "api", "model-$name")
             val byLabel = ModelChoice("Fast $name", "api", "three")
             assertEquals(byId, selectCallModel(cloud + byId))
             assertEquals(byLabel, selectCallModel(cloud + byLabel))
         }
+        val chatgpt = ModelChoice("GPT-6.3-Astra · ChatGPT plan", "chatgpt", "gpt-6.3-astra")
+        val deepseek = ModelChoice("DeepSeek V4.1 Flash", "openrouter", "deepseek/deepseek-flash")
+        assertEquals(chatgpt, selectCallModel(cloud + deepseek + chatgpt))
+        val chatgptMini = ModelChoice("GPT-5 Mini · ChatGPT plan", "chatgpt", "gpt-5-mini")
+        assertEquals(chatgptMini, selectCallModel(cloud + deepseek + chatgpt + chatgptMini))
     }
 
     @Test fun plainAndSystemCalls() = runBlocking {
