@@ -125,15 +125,13 @@ internal fun DetailBar(
     title: String, gutter: Dp, subtitle: String?, back: () -> Unit,
     actions: List<MenuAction> = emptyList(),
     destructive: List<MenuAction> = emptyList(),
-    asCompanion: Boolean = false,
     primary: (@Composable () -> Unit)? = null,
 ) {
-    CutoutTopBar(title, gutter, subtitle, leadingIcon = if (asCompanion) null else LayerIcons.Back,
-        leadingDescription = "Back", onLeadingClick = if (asCompanion) null else back, trailing = {
+    CutoutTopBar(title, gutter, subtitle, leadingIcon = LayerIcons.Back,
+        leadingDescription = "Back", onLeadingClick = back, trailing = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 primary?.invoke()
                 ActionMenu(actions, destructive)
-                if (asCompanion) LayerIconButton(LayerIcons.Close, "Close", back)
             }
         })
     HorizontalDivider()

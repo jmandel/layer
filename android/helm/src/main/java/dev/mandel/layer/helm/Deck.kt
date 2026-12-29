@@ -23,12 +23,12 @@ internal data class ScreenFact(
 internal data class RunFact(
     val chatId: String, val startedAt: Long, val status: String, val rootId: String = chatId,
     val screen: ScreenFact? = null, val ownership: ScreenOwnership = ScreenOwnership.Helm,
-    val model: String? = null, val routineId: String? = null,
+    val model: String? = null, val routineId: String? = null, val claimId: String? = null,
 )
 
 internal fun Run.runFact() = RunFact(chatId, startedAt, ownerStatus, rootId,
     screen?.let { ScreenFact(chatId, it, shape, preview, appLabel, HandoffHint.shouldSuggest(preview, screenErrors)) },
-    ownership, routineModel?.label ?: chatModel, scriptJobId)
+    ownership, routineModel?.label ?: chatModel, routineId, claimId)
 
 internal data class PreviewFact(val id: String, val chatId: String, val port: Int, val title: String, val expiresAt: Long)
 internal fun ExposedPort.previewFact() = PreviewFact(id, chatId, guestPort, title, expiresAt)
@@ -54,53 +54,58 @@ internal data class DeckInput(
     val runs: List<RunFact> = emptyList(), val workers: List<WorkerFact> = emptyList(),
     val previews: List<PreviewFact> = emptyList(), val watches: List<WatchFact> = emptyList(),
     val health: Health = Health(), val now: Long = 0,
+    val activity: ActivitySnapshot = ActivitySnapshot(),
+    val routines: RoutineActivitySnapshot = RoutineActivitySnapshot(),
 )
 
 internal data class WorkUnit(
     val id: String, val title: String, val runs: List<RunFact>, val workers: List<WorkerFact>,
     val previews: List<PreviewFact>, val watches: List<WatchFact>,
+    val routine: Plan? = null, val claimId: String? = null, val claimedAt: Long? = null,
 ) {
     val coordinator = runs.find { it.chatId == id }
-    val startedAt = runs.minOfOrNull { it.startedAt }
+    val startedAt = claimedAt ?: runs.minOfOrNull { it.startedAt }
     val queued = workers.count { it.queued }
     val slots = workers.count { it.state == MemberState.Working && !it.queued }
-    val running = runs.isNotEmpty() || slots + queued > 0
-    val routineId = coordinator?.routineId
+    val running = claimId != null || runs.isNotEmpty() || slots + queued > 0
+    val routineId = routine?.id ?: coordinator?.routineId
 }
 
 internal enum class NeedTarget { Chat, Job, Routines, Phone, Model, Settings }
-internal data class Need(val key: String, val title: String, val detail: String, val target: NeedTarget, val id: String = "")
+internal data class Need(val key: String, val title: String, val detail: String, val target: NeedTarget, val id: String = "", val trigger: RoutineDetail.Trigger? = null)
 internal data class PastRun(val at: Long, val failed: Boolean)
-internal data class RecentResult(val job: String?, val title: String, val text: String, val at: Long)
 internal data class HorizonTick(val fraction: Float, val failed: Boolean)
 
 internal data class Deck(
     val ready: Boolean = false, val firstRun: Boolean = false, val units: List<WorkUnit> = emptyList(),
     val needs: List<Need> = emptyList(), val wakes: List<Wake> = emptyList(), val listening: Int = 0,
-    val past: List<PastRun> = emptyList(), val recent: RecentResult? = null, val health: Health = Health(),
+    val health: Health = Health(), val activity: ActivitySnapshot = ActivitySnapshot(),
+    val routines: RoutineActivitySnapshot = RoutineActivitySnapshot(),
+    val lanes: List<Plan> = emptyList(), val active: Int = 0, val paused: Int = 0,
 ) {
     data class Wake(val job: String, val title: String, val at: Long)
 
     val running = units.filter { it.running }
-    val quiet = ready && !firstRun && running.isEmpty() && needs.isEmpty()
+    val busy = running.isNotEmpty() || needs.isNotEmpty()
+    val quiet = ready && !firstRun && !busy
     val title = when {
         !ready -> ""
         running.isNotEmpty() -> "${running.size} running"
-        quiet -> "Quiet"
+        !busy -> "Overview"
         else -> "Now"
     }
 }
 
 private fun DeckInput.attention(data: Dashboard): List<Need> {
     val needs = linkedMapOf<String, Need>()
-    fun add(key: String, title: String, detail: String, target: NeedTarget, id: String = "") {
-        needs.putIfAbsent(key, Need(key, title, detail, target, id))
+    fun add(key: String, title: String, detail: String, target: NeedTarget, id: String = "", trigger: RoutineDetail.Trigger? = null) {
+        needs.putIfAbsent(key, Need(key, title, detail, target, id, trigger))
     }
     fun chat(id: String, detail: String) =
         add("chat/$id", data.titles[id] ?: "Chat", detail, NeedTarget.Chat, id)
     fun trigger(t: Occurrence) = add(t.chat?.let { "chat/$it" } ?: "trigger/${t.id}", t.name,
         t.summary.ifBlank { if (t.state == TriggerState.NeedsOwner) "Needs your decision" else "Routine needs review" },
-        NeedTarget.Job, "trigger/${t.id}")
+        NeedTarget.Job, t.job, RoutineDetail.Trigger(t.id))
 
     data.handoffs.forEach { chat(it, "Return control or retry") }
     for (head in inventory.orEmpty()) if (head.hasPendingQuestion) {
@@ -145,34 +150,52 @@ internal fun deck(input: DeckInput): Deck = with(input) {
     val watching = watches.filter {
         !it.view.expired && (it.view.status == WatchStatus.Watching || it.view.status == WatchStatus.Installing)
     }.groupBy { it.view.chatId }
-    val units = (byRoot.keys + groups.keys + ports.keys + watching.keys).map { id ->
+    val plans = jobs.plans.associateBy { it.id }
+    // The claim exists before admission and between script and chat execution.
+    val attached = runs.mapNotNullTo(mutableSetOf()) { it.routineId }
+    val pending = data.running.filter { it.id !in attached }.associateBy { "routine/${it.id}" }
+    val units = (pending.keys + byRoot.keys + groups.keys + ports.keys + watching.keys).map { id ->
         val live = byRoot[id].orEmpty()
         val root = live.find { it.chatId == id }
-        val title = data.titles[id] ?: jobs.plans.find { it.id == root?.routineId }?.spec?.name ?: root?.status ?: "Chat"
-        WorkUnit(id, title, live, groups[id].orEmpty(), ports[id].orEmpty(), watching[id].orEmpty())
+        val plan = pending[id] ?: plans[root?.routineId]
+        val title = plan?.spec?.name ?: data.titles[id] ?: root?.status ?: "Chat"
+        val claim = root?.claimId ?: plan?.let { jobs.running[it.id] }
+        WorkUnit(id, title, live, groups[id].orEmpty(), ports[id].orEmpty(), watching[id].orEmpty(),
+            plan, claim, claim?.let { key -> jobs.history.find { it.id == key }?.at })
     }.sortedWith(compareBy<WorkUnit> { it.startedAt ?: Long.MAX_VALUE }.thenBy { it.id })
 
-    val armed = data.active.filter { it.wakeable }
+    val armed = (data.active + data.running).filter { it.wakeable }
     val wakes = armed.mapNotNull { p ->
         p.alarmDue?.takeIf { it > 0 }?.let { Deck.Wake(p.id, p.spec.name, it) }
     }.sortedBy { it.at }
-    val history = jobs.history.filter { it.result.kind != ResultKind.Running }
-    val recent = history.filter { !it.quiet && !it.result.quiet && it.result.text.isNotBlank() }.maxByOrNull { it.at }
+    val needs = attention(data)
+    val recent = routines.runs24h
+    val lanes = (recent.keys.mapNotNull(plans::get) + wakes.mapNotNull { plans[it.job] } + armed)
+        .distinctBy { it.id }.take(4)
     Deck(ready = true, firstRun = heads.isEmpty() && jobs.plans.isEmpty() && jobs.pending.isEmpty() &&
-        history.isEmpty() && jobs.triggers.isEmpty() && units.isEmpty(),
-        units = units, needs = attention(data), wakes = wakes, listening = armed.count { it.notification != null },
-        past = history.map { PastRun(it.at, it.result.kind == ResultKind.Failed || it.result.kind == ResultKind.Missed) },
-        recent = recent?.let { r -> RecentResult(r.job.takeIf { jobs.plans.any { p -> p.id == r.job } },
-            r.name, r.result.text, r.at) }, health = health)
+        jobs.history.isEmpty() && jobs.triggers.isEmpty() && units.isEmpty() && needs.isEmpty() &&
+        !activity.hasHistory && routines.counts7d.total == 0,
+        units = units, needs = needs, wakes = wakes, listening = armed.count { it.notification != null },
+        health = health, activity = activity, routines = routines, lanes = lanes,
+        active = jobs.plans.count { it.active }, paused = jobs.plans.count { it.state == JobState.Paused })
 }
 
-private const val HALF_WINDOW = 12 * 60 * 60 * 1000L
+private const val HALF_WINDOW = 12 * HOUR
 
-internal fun horizon(deck: Deck, now: Long): List<HorizonTick> = buildList {
+internal fun horizon(deck: Deck, now: Long, job: String? = null): List<HorizonTick> = buildList {
     fun position(at: Long) = (at - now + HALF_WINDOW).toFloat() / (2 * HALF_WINDOW)
-    for (run in deck.past) if (run.at in now - HALF_WINDOW..now) add(HorizonTick(position(run.at), run.failed))
-    for (wake in deck.wakes) if (wake.at > now && wake.at <= now + HALF_WINDOW) add(HorizonTick(position(wake.at), false))
+    for ((id, runs) in deck.routines.runs24h) {
+        if (job != null && id != job) continue
+        for (run in runs) if (run.at in now - HALF_WINDOW..now) add(HorizonTick(position(run.at), run.failed))
+    }
+    for (wake in deck.wakes) {
+        if (job != null && wake.job != job) continue
+        if (wake.at > now && wake.at <= now + HALF_WINDOW) add(HorizonTick(position(wake.at), false))
+    }
 }.sortedBy { it.fraction }
+
+internal fun currentHour(now: Long) = Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault())
+    .truncatedTo(java.time.temporal.ChronoUnit.HOURS).toInstant().toEpochMilli()
 
 internal fun nextBoundaryMs(deck: Deck, now: Long): Long? {
     if (!deck.ready) return null
@@ -187,13 +210,10 @@ internal fun nextBoundaryMs(deck: Deck, now: Long): Long? {
     }
     for (wake in deck.wakes) {
         consider(wake.at)
-        if (deck.running.isEmpty()) consider(wake.at - HALF_WINDOW)
+        consider(wake.at - HALF_WINDOW)
     }
-    if (deck.running.isEmpty()) deck.past.forEach { consider(it.at + HALF_WINDOW + 1) }
-    if (deck.wakes.isNotEmpty() || deck.recent != null || deck.units.any { it.watches.any { w -> w.view.due != null } }) {
-        val local = Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault())
-        consider(local.toLocalDate().plusDays(1).atStartOfDay(local.zone).toInstant().toEpochMilli())
-    }
+    deck.routines.runs24h.values.forEach { runs -> runs.forEach { consider(it.at + HALF_WINDOW + 1) } }
+    if (!deck.firstRun) consider(currentHour(now) + HOUR)
     return next
 }
 

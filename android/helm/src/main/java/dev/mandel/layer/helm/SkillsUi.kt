@@ -103,7 +103,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
 /** Focused reader/editor screen for one skill, or for creating a new one ([initial] == ""). */
 @Composable
 internal fun SkillDetailScreen(
-    initial: String,
+    initial: String?,
     gutter: Dp,
     modifier: Modifier,
     prefillName: String = "",
@@ -115,7 +115,7 @@ internal fun SkillDetailScreen(
     val agent = LocalContext.current.agent
     val revision by agent.skills.revision.collectAsState()
     val scope = rememberCoroutineScope()
-    val name = initial.takeIf { it.isNotEmpty() }
+    val name = initial
     var editing by rememberSaveable { mutableStateOf(name == null) }
     var detail by remember { mutableStateOf<SkillDetail?>(null) }
     var names by remember { mutableStateOf<List<String>?>(null) }
@@ -139,6 +139,7 @@ internal fun SkillDetailScreen(
             loadFailed = true
         }
     }
+    val navigation = LocalNavigation.current
     fun change(block: () -> String?) {
         if (busy) return
         busy = true
@@ -146,6 +147,7 @@ internal fun SkillDetailScreen(
             try {
                 runCatching { withContext(Dispatchers.IO) { block() } }
                     .onSuccess { next ->
+                        navigation.dirty = false
                         when (next) {
                             null -> onBack()
                             name -> { editing = false; reload++ }
@@ -285,17 +287,14 @@ private fun SkillEditor(
     var name by rememberSaveable { mutableStateOf(base ?: prefillName) }
     var body by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(if (item != null) original else prefillBody)) }
     var allowAgent by rememberSaveable { mutableStateOf(initialEditable) }
-    var discard by rememberSaveable { mutableStateOf(false) }
     val from = base.takeUnless { fork }
     val stale = from != null && (item == null || revision != item.revision)
     val canAgentUpdate = fork || toggleAllowed
     val dirty = body.text != original || name != base.orEmpty() || (canAgentUpdate && allowAgent != initialEditable)
     val problem = Skills.problem(name, body.text, from, names)
-    fun leave() { if (!busy) { if (dirty) discard = true else back() } }
+    val navigation = trackEditor(dirty)
+    fun leave() { if (!busy) navigation.guard { back() } }
     BackHandler { leave() }
-    if (discard) AlertDialog(onDismissRequest = { discard = false }, title = { Text("Discard changes?") },
-        confirmButton = { TextButton(back) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
-        dismissButton = { TextButton({ discard = false }) { Text("Keep editing") } })
     Column(modifier) {
         DetailBar(if (from == null) "New skill" else "Edit skill", gutter, from?.let(::skillTitle), ::leave,
             actions = if (from == null || busy) emptyList() else listOf("Save as new" to { fork = true; name = "" }),

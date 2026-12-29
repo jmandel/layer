@@ -162,16 +162,34 @@ abstract class HelmActivity : ComponentActivity() {
 
 class MainActivity : HelmActivity() {
     private val boardDrafts by lazy { androidx.lifecycle.ViewModelProvider(this)[BoardDrafts::class.java] }
-    private var workspace by mutableStateOf<Workspace?>(null)
-    private val chat get() = workspace?.chatId
-    private var scheduled by mutableStateOf<String?>(null)
+    private lateinit var navigation: OwnerNavigation
+    private val chat get() = (navigation.nav.open?.active as? ActiveDest.Chat)?.rootId
     private var posture by mutableStateOf<Posture?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        scheduled = savedInstanceState?.getString("scheduled")
-        workspace = savedInstanceState?.getSerializable("workspace", Workspace::class.java)
+        val saved = savedInstanceState?.getSerializable("nav", Nav::class.java)
+        navigation = OwnerNavigation(saved ?: Nav()) { next ->
+            agent.handBack()
+            val active = next.open?.active as? ActiveDest.Chat
+            val previous = showing
+            showing = active?.rootId
+            active?.let {
+                RunService.clear(this, it.rootId)
+                it.detail?.source(it.rootId)?.takeUnless { id -> id == it.rootId }?.let { source -> RunService.clear(this, source) }
+            }
+            if (previous != showing) agent.prewarm(agent.open.value[chat]?.model ?: agent.model.value)
+        }
+        lifecycleScope.launch {
+            Phone.openedByOwner.collect { display ->
+                if (display != null && Phone.openedByOwner.compareAndSet(display, null)) {
+                    agent.runs.value.values.firstOrNull { it.screen == display }?.let { run ->
+                        navigation.dispatch(navigation.nav.open(run.screenDestination()))
+                    }
+                }
+            }
+        }
         if (savedInstanceState == null) take(intent)
         session = LayerSession(this, listOf(Sync.CHAT, Sync.NOTE, Sync.SKILL)) { agent.syncNow() }
         lifecycle.addObserver(session)
@@ -194,7 +212,7 @@ class MainActivity : HelmActivity() {
             LayerTheme {
                 androidx.compose.runtime.CompositionLocalProvider(LocalFullScreen provides fullScreen) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                        HelmUi(host, boardDrafts, posture, workspace, ::navigate, scheduled) { scheduled = it }
+                        HelmUi(host, boardDrafts, posture, navigation)
                     }
                 }
             }
@@ -242,44 +260,42 @@ class MainActivity : HelmActivity() {
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean = super.dispatchTouchEvent(ev).also { session.active() }
 
-    private fun navigate(next: Workspace?) {
-        val id = next?.chatId
-        val changed = chat != id
-        workspace = next
-        if (!changed) return
-        showing = id
-        if (id != null) RunService.clear(this, id)
-        agent.prewarm(id?.let { agent.chat(it)?.model } ?: agent.model.value)
-    }
-
     private fun take(i: Intent) {
-        if (i.getBooleanExtra("reclaim", false)) {
-            i.removeExtra("reclaim")
-            if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
-            val id = i.getStringExtra("chatId") ?: return
-            val token = i.getStringExtra("handoffToken") ?: return
-            if (agent.runs.value[id]?.ownership?.requestReturn(token) == null) return
-            agent.reclaimFromOwner(id, token)
-            scheduled = null
-            navigate(Workspace(id).openStage())
-            return
-        }
-        i.getStringExtra(RunService.JOB)?.let { navigate(null); scheduled = it }
-        i.getStringExtra(CHAT)?.let {
-            scheduled = null
-            navigate(if (i.getBooleanExtra(OPEN_BOARD, false)) Workspace(it).openBoard() else Workspace(it))
-        }
-        if (i.hasExtra("screen")) Phone.openedByOwner.value = i.getIntExtra("screen", -1)
-        // Reopened from recents with the share that first started it, which was taken then.
         if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
-        if (i.action == Intent.ACTION_SEND) {
-            navigate(null)
-            agent.drafts.add(null, listOfNotNull(i.getStringExtra(Intent.EXTRA_SUBJECT), i.getStringExtra(Intent.EXTRA_TEXT)).joinToString("\n"))
-            IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, listOf(it)) }
-        }
-        if (i.action == Intent.ACTION_SEND_MULTIPLE) {
-            navigate(null)
-            IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, it) }
+        val nav = navigation.nav
+        when {
+            i.getBooleanExtra("reclaim", false) -> {
+                i.removeExtra("reclaim")
+                val id = i.getStringExtra("chatId") ?: return
+                val token = i.getStringExtra("handoffToken") ?: return
+                val run = agent.runs.value[id] ?: return
+                if (run.ownership.requestReturn(token) == null) return
+                navigation.dispatch(nav.open(run.screenDestination())) { agent.reclaimFromOwner(id, token) }
+            }
+            i.hasExtra(RunService.JOB) -> {
+                val job = i.getStringExtra(RunService.JOB) ?: return
+                val trigger = i.getStringExtra(RunService.TRIGGER)?.let { RoutineDetail.Trigger(it) }
+                val home = Nav(HomeTab.ROUTINES)
+                navigation.dispatch(if (job.isEmpty()) home else home.open(ActiveDest.Routine(job, trigger)))
+            }
+            i.hasExtra("screen") -> Phone.openedByOwner.value = i.getIntExtra("screen", -1)
+            i.action == Intent.ACTION_SEND || i.action == Intent.ACTION_SEND_MULTIPLE -> navigation.dispatch(Nav()) {
+                if (i.action == Intent.ACTION_SEND) {
+                    agent.drafts.add(null, listOfNotNull(i.getStringExtra(Intent.EXTRA_SUBJECT),
+                        i.getStringExtra(Intent.EXTRA_TEXT)).joinToString("\n"))
+                    IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, listOf(it)) }
+                } else IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, it) }
+            }
+            else -> {
+                val id = i.getStringExtra(CHAT) ?: return
+                val root = i.getStringExtra(ROOT) ?: agent.rootFor(id)
+                val detail = when {
+                    i.getBooleanExtra(OPEN_BOARD, false) -> ChatDetail.Board
+                    root != id -> ChatDetail.Worker(id)
+                    else -> null
+                }
+                navigation.dispatch(Nav().open(ActiveDest.Chat(root, detail)))
+            }
         }
     }
 
@@ -291,8 +307,7 @@ class MainActivity : HelmActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putSerializable("workspace", workspace)
-        outState.putString("scheduled", scheduled)
+        outState.putSerializable("nav", navigation.nav)
     }
 
     override fun onResume() {
@@ -301,7 +316,7 @@ class MainActivity : HelmActivity() {
         agent.foreground(true)
         jobs.repair()
         agent.refreshModels()
-        agent.prewarm(chat?.let { agent.chat(it)?.model } ?: agent.model.value)
+        agent.prewarm(agent.open.value[chat]?.model ?: agent.model.value)
         agent.syncNow()
         lifecycleScope.launch { Phone.connect(this@MainActivity) }
         lifecycleScope.launch { agent.linux.refresh() }
@@ -320,6 +335,7 @@ class MainActivity : HelmActivity() {
 
     companion object {
         internal const val OPEN_BOARD = "open-board"
+        internal const val ROOT = "chat-root"
         private const val CHAT = "chat"
         /** The chat on screen now, which needs no notification. */
         @Volatile var showing: String? = null

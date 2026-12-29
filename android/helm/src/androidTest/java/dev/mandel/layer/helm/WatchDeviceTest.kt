@@ -59,6 +59,7 @@ class WatchComposerTest {
                     listOfNotNull(watch.takeIf { ActivityKind.Watch in kinds.value }),
                     GroupSummary(members = listOfNotNull(member.takeIf { ActivityKind.Board in kinds.value })),
                     16.dp, {}, {}, checklist = plan.takeIf { ActivityKind.Plan in kinds.value },
+                    screenLive = ActivityKind.Screen in kinds.value,
                     previewPorts = if (ActivityKind.Preview in kinds.value) listOf(8080) else emptyList())
             }
         }
@@ -70,12 +71,13 @@ class WatchComposerTest {
                     ActivityKind.Plan -> "Plan,"
                     ActivityKind.Watch -> "Watch,"
                     ActivityKind.Board -> "Subagent board,"
+                    ActivityKind.Screen -> "Screen live"
                     ActivityKind.Preview -> "Open or stop previews,"
                 }
                 compose.onNodeWithContentDescription(prefix, substring = true).assertIsDisplayed()
                     .fetchSemanticsNode().boundsInRoot
             }
-            assertTrue(bounds.zipWithNext().all { (a, b) -> a.right <= b.left })
+            assertTrue(bounds.zipWithNext().all { (a, b) -> a.right <= b.left || a.bottom <= b.top })
         }
     }
 
@@ -92,7 +94,7 @@ class WatchComposerTest {
         for (size in listOf(360, 220)) {
             compose.runOnIdle { width.value = size.dp }
             val footer = compose.onNodeWithContentDescription("1 agent", substring = true)
-            footer.assertIsDisplayed().assertHeightIsEqualTo(36.dp).assertIsNotSelected()
+            footer.assertIsDisplayed().assertHeightIsEqualTo(48.dp).assertIsNotSelected()
             footer.performTouchInput { click() }
             footer.assertIsSelected().performTouchInput { click() }
             footer.assertIsNotSelected()

@@ -102,6 +102,7 @@ class TriggerLifecycleTest {
         val next = db.continueTrigger(selected, reply)
         assertEquals(first.claimId, next.lease!!.id)
         assertNotEquals(first.claimId, next.id)
+        assertEquals(next.id, db.snapshot().running[plan.id])
         assertEquals("source", next.target)
         assertTrue(next.input!!.contains("Which day?"))
         val resumed = next.execution()
@@ -142,14 +143,11 @@ class TriggerLifecycleTest {
 
     @Test
     fun unresolvedSurvivesLogTrimAndOnlyFailuresPause() {
-        val stopped = working()
-        db.finish(stopped.claimId, Outcome(ResultKind.Stopped, "Owner stopped"))
-        assertEquals("Owner stopped", state(stopped).summary)
         repeat(34) {
             val run = working()
             db.finish(run.claimId, Outcome(ResultKind.Success, "finished"))
         }
-        assertEquals(35, db.snapshot().triggers.count { it.state == TriggerState.Unresolved })
+        assertEquals(34, db.snapshot().triggers.count { it.state == TriggerState.Unresolved })
         assertEquals(30, db.history(plan.id).size)
         assertEquals(0, db.get(plan.id)!!.failures)
         repeat(3) {
@@ -163,7 +161,7 @@ class TriggerLifecycleTest {
     @Test
     fun closedRetentionNeverEvictsOpenWork() {
         val open = claim()
-        db.finish(open.claimId, Outcome(ResultKind.Stopped, "Stopped"))
+        db.finish(open.claimId, Outcome(ResultKind.Success, "No disposition"))
         val first = claim()
         fun resolve(run: Execution) {
             db.transition(run, TriggerAction.Triage)
@@ -239,6 +237,51 @@ class TriggerLifecycleTest {
         db.transition(run, TriggerAction.Escalate)
         db.admit(run, "origin")
         return run
+    }
+
+    @Test fun liveClaimSurvivesDispositionAndHistoryPagination() {
+        val run = working()
+        db.transition(run, TriggerAction.Resolve, "{}")
+        // A committed disposition closes the trigger before the worker finishes.
+        repeat(4) {
+            val other = db.change(db.propose("source", "add", null, spec, time), time)!!
+            repeat(25) {
+                val later = time.copy(now = time.now + 1000)
+                val task = db.claim(other.id, other.revision, other.next, later, manual = true)!!
+                db.finish(task.id, Outcome(ResultKind.Success, "Finished"))
+            }
+        }
+        val list = db.snapshot()
+        assertFalse(list.history.any { it.id == run.claimId })
+        assertEquals(run.claimId, list.running[plan.id])
+        db.finish(run.claimId, Outcome(ResultKind.Success, "Done"))
+        assertTrue(db.snapshot().running.isEmpty())
+    }
+
+    @Test fun ownerStopDismissesWorkAndPreservesTheSchedule() {
+        val run = working()
+        assertEquals(run.claimId, db.snapshot().running[plan.id])
+        assertEquals(plan, db.finish(run.claimId, Outcome(ResultKind.Stopped, "Stopped")))
+        assertEquals(TriggerState.Dismissed, state(run).state)
+        val list = db.snapshot()
+        assertTrue(list.running.isEmpty())
+        assertFalse(dashboard(list, emptyList(), emptyMap(), true, "", time.now).needsAttention)
+    }
+
+    @Test fun stopDuringTriageDismissesAndRearmsTheCurrentPhase() {
+        val first = phasedRun()
+        db.transition(first, TriggerAction.Resolve, "{}", requestedPhase = "check")
+        val check = db.complete(first.claimId, Outcome(ResultKind.Success, ""), time)!!.first
+        val run = db.claim(check.id, check.revision, 0, time, true, check.armGeneration)!!.execution()
+        db.transition(run, TriggerAction.Triage)
+        val next = db.complete(run.claimId, Outcome(ResultKind.Stopped, "Stopped"), time)!!.first
+        assertEquals(TriggerState.Dismissed, state(run).state)
+        assertEquals("check", next.activePhase)
+        assertTrue(next.wakeable)
+        assertNull(next.phaseTriggerId)
+        assertTrue(next.armGeneration > check.armGeneration)
+        assertNotNull(next.timeoutAt)
+        assertFalse(next.id in db.snapshot().running)
     }
 
     @Test fun phasedResolutionIsDurableIdempotentAndAppliedOnce() {

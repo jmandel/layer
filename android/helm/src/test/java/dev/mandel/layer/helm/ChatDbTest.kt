@@ -57,6 +57,58 @@ internal object Made {
 
 @RunWith(RobolectricTestRunner::class)
 class ChatDbTest {
+    @Test fun versionTwelveAddsCrossChatRangeIndex() {
+        val root = folder()
+        val old = db(root)
+        old.db {
+            execSQL("DROP INDEX turn_traces_started")
+            version = 12
+        }
+        old.close()
+        db(root).db {
+            assertEquals(13, version)
+            val plan = all("EXPLAIN QUERY PLAN $ACTIVITY_SQL", "1", "2") { getString(3) }
+            assertTrue(plan.toString(), plan.any { "SEARCH" in it && "turn_traces_started" in it })
+        }
+    }
+
+    @Test fun activityUsesDistinctChatTurnsAndLocalDaysWithoutDoubleCountingCache() {
+        val db = db()
+        val noon = java.time.LocalDate.of(2026, 3, 10).atTime(12, 0).atZone(java.time.ZoneId.systemDefault())
+        val now = noon.toInstant().toEpochMilli()
+        val firstDay = noon.minusDays(6).toLocalDate().atStartOfDay(noon.zone).toInstant().toEpochMilli()
+        val model = TurnTrace("a", "same", 1, "model", startedAt = now - 2 * HOUR,
+            durationMs = 5, outcome = "ok", modelId = "A", inputTokens = 80, outputTokens = 20, cachedTokens = 40)
+        val revision = db.traceRevision.value
+        db.recordTraces(listOf(model, model.copy(attempt = 2, startedAt = now),
+            model.copy(kind = "tool", startedAt = now),
+            model.copy(chatId = "b", modelId = "B", kind = "direct_model", cachedTokens = null),
+            model.copy(turnId = "old", modelId = "C", startedAt = firstDay, inputTokens = 10, cachedTokens = null),
+            model.copy(turnId = "outside", startedAt = firstDay - 1),
+            model.copy(turnId = "future", startedAt = now + 1)))
+        assertEquals(revision + 1, db.traceRevision.value)
+        val a = db.activitySnapshot(now)
+        assertEquals(24, a.hourly.size)
+        assertEquals(2, a.turns24h)
+        assertEquals(2, a.activeChats24h)
+        assertEquals(1, a.tools24h)
+        assertEquals(2, a.hourly[22].turns)
+        assertEquals(HourlyActivity(now - HOUR, 0, 1, 1), a.hourly.last())
+        assertEquals(7, a.dailyTokens7d.size)
+        assertEquals(listOf(0L, 0L, 30L), a.dailyTokens7d.first().tokens)
+        assertEquals(listOf(200L, 100L, 0L), a.dailyTokens7d.last().tokens)
+        assertEquals(listOf("A", "B", "Other"), a.topModels7d.map { it.label })
+        assertEquals(listOf(61, 30, 9), a.topModels7d.map { it.percent })
+        assertEquals(330L, a.tokens7dTotal)
+        assertEquals(250L, a.inputTokens7d)
+        assertEquals(80L, a.cachedInputTokens7d)
+        assertEquals(50, a.cachePercent)
+        db.delete("a")
+        assertEquals(1, db.activitySnapshot(now).turns24h)
+        db.import {}
+        assertEquals(revision + 3, db.traceRevision.value)
+    }
+
     @Test fun v9AddsNullableClaimWithoutReplacingExistingGroup() {
         val root = folder()
         val original = db(root)
@@ -70,7 +122,7 @@ class ChatDbTest {
         original.close()
         val upgraded = db(root)
         val swarm = SwarmStore(upgraded)
-        assertEquals(12, upgraded.db { version })
+        assertEquals(13, upgraded.db { version })
         assertTrue(swarm.assignments().isEmpty())
         swarm.beginAssignment("root", "claim")
         assertEquals(listOf("root" to "claim"), swarm.assignments())
@@ -171,7 +223,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(12, it.version)
+            assertEquals(13, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'agent_%'"))
             assertEquals(back, it.chat("test", true))
         }
@@ -554,13 +606,14 @@ class ChatDbTest {
     @Test fun onlyAFewStayOpen() {
         val db = db().apply { import {} }
         val store = Store(db)
-        store.add(Chat("shown", "")); store.shown = "shown"; store.save("shown")
+        store.shown = setOf("shown", "worker")
+        store.shown.forEach { store.add(Chat(it, "")); store.save(it) }
         store.add(Chat("works", "")); store.begin(Run("works", 0, "")); store.save("works")
         repeat(300) { store.add(Chat("c$it", "$it")); store.save("c$it") }
         db.on {}
-        assertTrue("${store.open.value.size}", store.open.value.size <= 10)
-        assertTrue(store.open.value.keys.containsAll(listOf("shown", "works", "c299")))
-        assertEquals(302, store.list.value!!.size)
+        assertTrue("${store.open.value.size}", store.open.value.size <= 11)
+        assertTrue(store.open.value.keys.containsAll(listOf("shown", "worker", "works", "c299")))
+        assertEquals(303, store.list.value!!.size)
         // Let go again and again while they're changed, nothing goes missing.
         val threads = List(4) { t -> thread { repeat(200) { n -> store.edit("c${(n * 7 + t) % 40}") { c -> c.with(Entry("$t-$n", c.leaf, Entry.Kind.SAY, "x")) } } } }
         threads.forEach { it.join() }; db.on {}

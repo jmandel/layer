@@ -3,7 +3,6 @@
 package dev.mandel.layer.helm
 
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,7 +12,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,50 +33,35 @@ import java.util.Locale
 
 @Composable
 internal fun SideChatDestination(
-    host: Host, drafts: BoardDrafts, slots: SaveableStateHolder, chat: Chat, routineModel: ModelChoice?, manager: SideChatManager,
-    selected: String?, pane: Modifier?, focus: Int, covered: Boolean = false, onSelect: (String?, Boolean) -> Unit,
-    onClose: () -> Unit, onReveal: (String) -> Unit, onScreen: (() -> Unit)?,
+    host: Host, drafts: BoardDrafts, chat: Chat, routineModel: ModelChoice?, manager: SideChatManager,
+    selected: String?, focus: Int, onSelect: (String?, Boolean) -> Unit,
+    back: () -> Unit, onClose: () -> Unit, onReveal: (String) -> Unit, onScreen: (() -> Unit)?,
 ) {
     val threads by manager.threads.collectAsState()
     val active = threads?.find { it.sideId == selected }
-    var openedFromList by rememberSaveable(chat.id) { mutableStateOf(false) }
-    LaunchedEffect(active == null) { if (active == null) openedFromList = false }
-    val body: @Composable () -> Unit = {
-        BackHandler(enabled = !covered) {
-            if (active != null && openedFromList) onSelect(null, false) else onClose()
-        }
-        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-            DetailBar(if (active == null) "Side chats" else "Side chat", 16.dp, active?.title,
-                back = { if (active != null && openedFromList) onSelect(null, false) else onClose() },
-            ) {
-                if (active != null) {
-                    TextButton({ onSelect(manager.freshFrom(active.sideId), true) }) { Text("New") }
-                    SideMenu(active, manager, { onSelect(null, false) }, (routineModel?.takeUnless { chat.model.onPhone } ?: chat.model).label, onScreen)
-                } else {
-                    LayerIconButton(LayerIcons.Add, "New side chat", {
-                        openedFromList = true
-                        onSelect(manager.create(), true)
-                    })
-                    if (onScreen != null) ActionMenu(listOf("Live screen" to onScreen))
-                }
+    Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+        DetailBar(if (active == null) "Side chats" else "Side chat", 16.dp, active?.title,
+            back = back,
+        ) {
+            if (active != null) {
+                TextButton({ onSelect(manager.freshFrom(active.sideId), true) }) { Text("New") }
+                SideMenu(active, manager, { onSelect(null, false) }, (routineModel?.takeUnless { chat.model.onPhone } ?: chat.model).label, onScreen)
+            } else {
+                LayerIconButton(LayerIcons.Add, "New side chat", {
+                    onSelect(manager.create(), true)
+                })
+                if (onScreen != null) ActionMenu(listOf("Live screen" to onScreen))
             }
-            Box(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                when {
-                    threads == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                    active == null -> slots.SaveableStateProvider("sides/${chat.id}") {
-                        SideList(threads.orEmpty(), manager) { id, focusEditor ->
-                            openedFromList = true
-                            onSelect(id, focusEditor)
-                        }
-                    }
-                    else -> slots.SaveableStateProvider("side/${chat.id}/${active.sideId}") {
-                        SideDialogue(host, drafts, chat, manager, active, focus, onClose, onReveal)
-                    }
-                }
+        }
+        Box(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            when {
+                threads == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                active == null && selected != null -> Text("No longer available")
+                active == null -> SideList(threads.orEmpty(), manager, onSelect)
+                else -> SideDialogue(host, drafts, chat, manager, active, focus, onClose, onReveal)
             }
         }
     }
-    Surface(pane ?: Modifier.fillMaxSize(), content = body)
 }
 
 @Composable
@@ -236,12 +219,10 @@ private fun SideComposer(thread: SideThread, manager: SideChatManager, focus: In
         end = value.selection.end
     }
     LaunchedEffect(focus) {
-        if (focus != 0) {
+        if (focus != 0 && focus != focused) {
             requester.requestFocus()
-            if (focus != focused) {
-                focused = focus
-                thread.draftAnchor?.let { typed = value.copy(selection = TextRange(it.quote.length.coerceAtMost(value.text.length))) }
-            }
+            focused = focus
+            thread.draftAnchor?.let { typed = value.copy(selection = TextRange(it.quote.length.coerceAtMost(value.text.length))) }
         }
     }
     Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {

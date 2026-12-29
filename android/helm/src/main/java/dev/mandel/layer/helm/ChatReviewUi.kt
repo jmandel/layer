@@ -1,6 +1,5 @@
 package dev.mandel.layer.helm
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
@@ -38,8 +37,6 @@ import java.util.Date
 import java.util.Locale
 
 private enum class ChatDialog { Rename, Clear, Delete, Purge }
-
-internal enum class ChatReview { Workspace, Details }
 
 @Composable
 internal fun ChatMenu(
@@ -126,8 +123,8 @@ private fun ClearConfirmation(dismiss: () -> Unit, confirm: () -> Unit) =
 internal fun Chat.branchFiles() = path.flatMap { it.files }.filter { it.purpose != FilePurpose.CHART_DATA }.distinctBy { it.id }
 
 @Composable
-internal fun ChatReviewActions(
-    chat: Chat, onOpenReview: (ChatReview) -> Unit,
+internal fun ChatActions(
+    chat: Chat, show: (ChatDetail) -> Unit,
     onLeaveChat: () -> Unit, onBoard: (() -> Unit)?,
 ) {
     val agent = LocalContext.current.agent
@@ -139,7 +136,7 @@ internal fun ChatReviewActions(
                 Modifier
                     .sizeIn(minHeight = 48.dp, minWidth = 48.dp)
                     .clip(RoundedCornerShape(20.dp))
-                    .clickable(onClickLabel = "Files & workspace") { onOpenReview(ChatReview.Workspace) }
+                    .clickable(onClickLabel = "Files & workspace") { show(ChatDetail.Files()) }
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -157,13 +154,13 @@ internal fun ChatReviewActions(
                 )
             }
         } else {
-            LayerIconButton(LayerIcons.Archive, "Files & workspace", onClick = { onOpenReview(ChatReview.Workspace) })
+            LayerIconButton(LayerIcons.Archive, "Files & workspace", onClick = { show(ChatDetail.Files()) })
         }
         ChatMenu(
             agent, chat.head, onLeaveChat,
-            onWorkspace = { onOpenReview(ChatReview.Workspace) },
+            onWorkspace = { show(ChatDetail.Files()) },
             onBoard = onBoard,
-            onDetails = { onOpenReview(ChatReview.Details) },
+            onDetails = { show(ChatDetail.Info) },
             onClear = clear,
         )
     }
@@ -175,7 +172,7 @@ private fun bytes(n: Long) = String.format(Locale.getDefault(), "%,d bytes", n)
 @Composable
 private fun ReviewRow(title: String, detail: String, open: (() -> Unit)? = null) {
     val action = if (open == null) Modifier else Modifier.clickable(onClick = open)
-    Row(Modifier.fillMaxWidth().then(action).padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().then(action).heightIn(min = 48.dp).padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -201,35 +198,30 @@ internal fun android.content.Context.openLivePreview(id: String) {
     }
 }
 
-/**
- * Full-pane Files & workspace screen mounted underneath ArtifactViewer and Viewer so returning
- * from any opened file is instant with zero slide-up animation and preserved scroll position.
- */
 @Composable
-internal fun ChatWorkspaceOverlay(
+internal fun ChatFiles(
     agent: Agent,
     chat: Chat,
     plans: List<Plan>,
     gutter: Dp,
-    covered: Boolean,
-    asCompanion: Boolean,
+    filesDetail: ChatDetail.Files,
+    show: (ChatDetail) -> Unit,
     modifier: Modifier,
     onView: (Viewing) -> Unit,
     onOpenArtifact: (ArtifactTarget) -> Unit,
     onOpenJob: (String) -> Unit,
     dismiss: () -> Unit,
 ) {
-    var folder by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
+    val folder = filesDetail.folder
     val listState = rememberLazyListState()
     if (folder != null) {
-        LinuxBrowser(agent.linux, chat.id, requireNotNull(folder), gutter, covered, modifier,
-            navigate = { folder = it }, onOpenArtifact = onOpenArtifact)
+        LinuxBrowser(agent.linux, chat.id, folder, gutter, modifier, dismiss,
+            openFolder = { show(ChatDetail.Files(it)) }, onOpenArtifact = onOpenArtifact)
         return
     }
     var revision by remember(chat.id) { mutableIntStateOf(0) }
     val active by agent.linuxPreviews.active.collectAsState()
     val previews = active.filter { it.chatId == chat.id }
-    val context = LocalContext.current
     val linked = remember(plans, chat.id) { plans.filter { it.source == chat.id } }
     val files = remember(chat.path) { chat.branchFiles() }
     val pictures = chat.path.flatMap { it.tool?.pictures.orEmpty() }.distinct()
@@ -245,30 +237,17 @@ internal fun ChatWorkspaceOverlay(
     var clearing by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<String?>(null) }
 
-    BackHandler(enabled = !covered, onBack = dismiss)
-
     Surface(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-            DetailBar("Files & workspace", gutter, chat.head.title, dismiss, asCompanion = asCompanion,
+            DetailBar("Files & workspace", gutter, chat.head.title, dismiss,
                 destructive = if (scratch.isEmpty()) emptyList() else listOf("Clear working data" to { clearing = true }))
             LazyColumn(
                 Modifier.fillMaxSize(), state = listState,
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 12.dp),
             ) {
-                if (previews.isNotEmpty()) item { SectionHeader("Active live previews") }
-                items(previews, key = { "preview-${it.id}" }) { preview ->
-                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(preview.title.ifBlank { "Live preview" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleSmall)
-                            val time = android.text.format.DateFormat.getTimeFormat(context).format(Date(preview.expiresAt))
-                            Text(":${preview.guestPort} · Expires $time", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        FilledTonalButton({ context.openLivePreview(preview.id) }) { Text("Open") }
-                        TextButton({ agent.linuxPreviews.close(preview.id) }) {
-                            Text("Stop", color = MaterialTheme.colorScheme.error)
-                        }
+                if (previews.isNotEmpty()) item {
+                    ReviewRow("Live previews", previews.size.toString()) {
+                        show(ChatDetail.Previews(chat.id, previews.singleOrNull()?.id, filesDetail))
                     }
                 }
                 for ((purpose, label) in listOf(FilePurpose.DELIVERABLE to "Results", FilePurpose.ATTACHMENT to "Your attachments")) {
@@ -295,7 +274,7 @@ internal fun ChatWorkspaceOverlay(
                 }
                 item {
                     HorizontalDivider(Modifier.padding(top = 12.dp))
-                    ReviewRow("Linux folder", "/work/${chat.id}") { folder = "" }
+                    ReviewRow("Linux folder", "/work/${chat.id}") { show(ChatDetail.Files("")) }
                     HorizontalDivider()
                     SectionHeader("Working data", scratch.size.toString())
                 }
@@ -328,14 +307,12 @@ internal fun ChatWorkspaceOverlay(
 
 @Composable
 private fun LinuxBrowser(
-    linux: Linux, chatId: String, folder: String, gutter: Dp, covered: Boolean, modifier: Modifier,
-    navigate: (String?) -> Unit, onOpenArtifact: (ArtifactTarget) -> Unit,
+    linux: Linux, chatId: String, folder: String, gutter: Dp, modifier: Modifier, up: () -> Unit,
+    openFolder: (String) -> Unit, onOpenArtifact: (ArtifactTarget) -> Unit,
 ) {
     var hidden by rememberSaveable(chatId) { mutableStateOf(false) }
     val state by linux.state.collectAsState()
     var refresh by remember { mutableIntStateOf(0) }
-    val up = { navigate(if (folder.isEmpty()) null else folder.substringBeforeLast('/', "")) }
-    BackHandler(enabled = !covered, onBack = up)
     Surface(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().navigationBarsPadding()) {
             DetailBar(folder.substringAfterLast('/').ifEmpty { "Linux folder" }, gutter,
@@ -366,7 +343,7 @@ private fun LinuxBrowser(
                         item { SectionHeader(if (directory) "Folders" else "Files", entries.size.toString()) }
                         items(entries, key = { it.path }) { entry ->
                             ReviewRow(entry.name, if (directory) "Folder" else "${bytes(entry.size)} · ${dateTime(entry.mtimeMs)}") {
-                                if (directory) navigate(entry.path)
+                                if (directory) openFolder(entry.path)
                                 else onOpenArtifact(ArtifactTarget.File(chatId, ArtifactFileSource.Linux(entry.path)))
                             }
                         }
@@ -381,9 +358,8 @@ private fun LinuxBrowser(
 @Composable
 internal fun ChatDetails(
     host: Host, agent: Agent, chat: Chat, gutter: Dp, modifier: Modifier,
-    asCompanion: Boolean, covered: Boolean, dismiss: () -> Unit,
+    dismiss: () -> Unit,
 ) {
-    BackHandler(enabled = !covered, onBack = dismiss)
     val usage by remember(chat.id) { agent.boardUsageFlow(chat.id) }.collectAsState(chat.boardUsage)
     val path = chat.path
     val models = path.map { it.model }.filter { it.isNotBlank() }.distinct()
@@ -397,7 +373,7 @@ internal fun ChatDetails(
     }
     Surface(modifier.fillMaxSize()) {
         Column(Modifier.navigationBarsPadding()) {
-            DetailBar("Chat details & export", gutter, chat.head.title, dismiss, asCompanion = asCompanion, actions = listOf(
+            DetailBar("Chat details & export", gutter, chat.head.title, dismiss, actions = listOf(
                 "Copy answers only" to { copy(true) },
                 "Copy full transcript (with steps)" to { copy(false) },
             ))
@@ -431,5 +407,32 @@ internal fun WorkerSideMenu(chatId: String) {
     Box {
         LayerIconButton(LayerIcons.More, "More options", { menu = true })
         DropdownMenu(menu, { menu = false }) { SideMenuItem(chatId) { menu = false } }
+    }
+}
+
+@Composable
+internal fun PreviewPane(agent: Agent, detail: ChatDetail.Previews, gutter: Dp, back: () -> Unit) {
+    val active by agent.linuxPreviews.active.collectAsState()
+    val previews = active.filter { it.chatId == detail.sourceChatId }
+        .sortedByDescending { it.id == detail.focusedPreviewId }
+    val context = LocalContext.current
+    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+        DetailBar("Live previews", gutter, previews.size.toString(), back)
+        LazyColumn(contentPadding = PaddingValues(gutter)) {
+            if (previews.isEmpty() || (detail.focusedPreviewId != null && previews.none { it.id == detail.focusedPreviewId })) {
+                item { Text("No longer available") }
+            }
+            items(previews, key = { it.id }) { preview ->
+                Text(preview.title.ifBlank { "Live preview" }, style = MaterialTheme.typography.titleSmall)
+                val time = android.text.format.DateFormat.getTimeFormat(context).format(Date(preview.expiresAt))
+                Text(":${preview.guestPort} · Expires $time", style = MaterialTheme.typography.bodySmall)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    FilledTonalButton({ context.openLivePreview(preview.id) }) { Text("Open in browser") }
+                    TextButton({ agent.linuxPreviews.close(preview.id) }) {
+                        Text("Stop", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        }
     }
 }

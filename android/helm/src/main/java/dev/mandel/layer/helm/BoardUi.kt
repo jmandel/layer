@@ -2,7 +2,6 @@ package dev.mandel.layer.helm
 
 import android.widget.Toast
 import androidx.compose.foundation.background
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -64,19 +63,13 @@ private fun boardAction(): (() -> Unit) -> Unit {
     }
 }
 
-internal sealed interface BoardMode {
-    data class Standalone(val back: () -> Unit) : BoardMode
-    data class Companion(
-        val selected: String, val close: () -> Unit,
-    ) : BoardMode
-}
-
 @Composable
 internal fun BoardPane(
     host: Host, agent: Agent, drafts: BoardDrafts, rootId: String, summary: GroupSummary,
-    mode: BoardMode, gutter: Dp, screen: (() -> Unit)?, coordinatorScreen: Boolean,
+    back: () -> Unit, gutter: Dp, onScreen: (Run) -> Unit,
     onSelect: (String) -> Unit,
 ) {
+    val runs by agent.runs.collectAsState()
     val messages by boardState<List<AgentMessage>?>(rootId, null, agent::observeBoard)
     val open by agent.open.collectAsState()
     val heads by agent.list.collectAsState()
@@ -86,8 +79,6 @@ internal fun BoardPane(
         value = withContext(Dispatchers.IO) { agent.memberDetails(rootId) }
     }
     val members = summary.members
-    val companion = mode as? BoardMode.Companion
-    val standalone = mode as? BoardMode.Standalone
     val title = summary.boardTitle(open[rootId]?.title ?: heads?.find { it.id == rootId }?.title)
     val act = boardAction()
     var selection by rememberSaveable(rootId) { mutableStateOf<BoardTab?>(null) }
@@ -99,11 +90,12 @@ internal fun BoardPane(
 
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
         CutoutTopBar(title, gutter, subtitle = usage.label.takeIf { tab == BoardTab.Messages },
-            leadingIcon = standalone?.let { LayerIcons.Back }, leadingDescription = "Back", onLeadingClick = standalone?.back,
+            leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = back,
             trailing = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (screen != null) LayerIconButton(LayerIcons.Devices,
-                        if (coordinatorScreen) "Coordinator screen" else "Screen", screen)
+                    runs[rootId]?.takeIf { it.screen != null }?.let { run ->
+                        LayerIconButton(LayerIcons.Devices, "Coordinator screen", { onScreen(run) })
+                    }
                     if (summary.allocated.isNotEmpty()) Box {
                         var menu by remember { mutableStateOf(false) }
                         LayerIconButton(LayerIcons.More, "Board actions", { menu = true })
@@ -114,7 +106,6 @@ internal fun BoardPane(
                             )
                         }
                     }
-                    if (companion != null) LayerIconButton(LayerIcons.Close, "Close board", companion.close)
                 }
             })
         HorizontalDivider()
@@ -127,9 +118,8 @@ internal fun BoardPane(
         tabs.SaveableStateProvider(tab.name) {
             when (tab) {
                 BoardTab.Agents -> {
-                    val runs by agent.runs.collectAsState()
                     val queued by agent.queuedAgents.collectAsState()
-                    AgentRoster(rootId, summary, companion, gutter, usage, runs, queued, onSelect) { id ->
+                    AgentRoster(rootId, summary, gutter, usage, runs, queued, onScreen, onSelect) { id ->
                         open[id]?.let { it.model.label to it.boardUsage } ?: details[id] ?: ("" to BoardUsage())
                     }
                 }
@@ -152,9 +142,9 @@ internal fun BoardPane(
 
 @Composable
 private fun AgentRoster(
-    root: String, summary: GroupSummary, companion: BoardMode.Companion?, gutter: Dp,
+    root: String, summary: GroupSummary, gutter: Dp,
     usage: BoardUsage, runs: Map<String, Run>, queued: Set<String>,
-    onSelect: (String) -> Unit, details: (String) -> Pair<String, BoardUsage>,
+    onScreen: (Run) -> Unit, onSelect: (String) -> Unit, details: (String) -> Pair<String, BoardUsage>,
 ) {
     var activeOnly by rememberSaveable { mutableStateOf(false) }
     var history by rememberSaveable { mutableStateOf(false) }
@@ -177,9 +167,9 @@ private fun AgentRoster(
             }
         }
         LazyColumn(Modifier.fillMaxSize()) {
-            if (companion != null && summary.members.isNotEmpty()) {
+            if (summary.members.isNotEmpty()) {
                 item(root) {
-                    RosterRow(null, "", gutter, companion.selected == root) { onSelect(root) }
+                    RosterRow(null, "", gutter) { onSelect(root) }
                 }
             }
             if (activeOnly && visible.isEmpty()) item {
@@ -191,14 +181,14 @@ private fun AgentRoster(
             items(visible, key = { it.chatId }) { member ->
                 val id = member.chatId
                 val (model, charges) = details(id)
-                RosterRow(member, model, gutter, companion?.selected?.let { it == id },
-                    charges, runs[id], id in queued) { onSelect(id) }
+                RosterRow(member, model, gutter,
+                    charges, runs[id], id in queued, onScreen = onScreen) { onSelect(id) }
             }
             if (retired.isNotEmpty()) {
                 item { DisclosureRow("History (${retired.size})", history, { history = !history }) }
                 if (history) items(retired.asReversed(), key = { it.chatId }) { member ->
                     val id = member.chatId
-                    RosterRow(member, details(id).first, gutter, companion?.selected?.let { it == id },
+                    RosterRow(member, details(id).first, gutter,
                         retired = true) { onSelect(id) }
                 }
             }
@@ -207,15 +197,14 @@ private fun AgentRoster(
 }
 
 @Composable
-private fun RosterRow(member: AgentMember?, model: String, gutter: Dp, selected: Boolean?,
-    usage: BoardUsage? = null, run: Run? = null, queued: Boolean = false, retired: Boolean = false, onClick: () -> Unit,
+private fun RosterRow(member: AgentMember?, model: String, gutter: Dp,
+    usage: BoardUsage? = null, run: Run? = null, queued: Boolean = false, retired: Boolean = false,
+    onScreen: ((Run) -> Unit)? = null, onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val action = if (selected == null) Modifier.clickable(onClick = onClick) else Modifier.selectable(selected, onClick = onClick)
-    val highlight = if (selected == true) Modifier.background(colors.secondaryContainer) else Modifier
-    Row(Modifier.fillMaxWidth().then(highlight).then(action).heightIn(min = TouchMin).padding(horizontal = gutter, vertical = 8.dp),
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = TouchMin).padding(horizontal = gutter, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        val ink = if (selected == true) colors.onSecondaryContainer else colors.onSurface
+        val ink = colors.onSurface
         if (member == null) {
             Text("Coordinator", Modifier.weight(1f), color = ink, style = MaterialTheme.typography.titleSmall)
         } else {
@@ -237,6 +226,9 @@ private fun RosterRow(member: AgentMember?, model: String, gutter: Dp, selected:
                     Text(listOfNotNull(run.status, elapsed).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = tint)
                 }
                 if (usage != null) Text(usage.label, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            if (run?.screen != null && onScreen != null) {
+                LayerIconButton(LayerIcons.Devices, "Screen for @${member.name}", { onScreen(run) })
             }
             Text(if (retired) "retired" else if (queued) "queued" else member.state.label, maxLines = 1, style = MaterialTheme.typography.labelMedium, color = tint)
         }

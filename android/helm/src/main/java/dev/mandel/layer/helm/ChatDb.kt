@@ -13,6 +13,7 @@ import android.database.sqlite.SQLiteFullException
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -137,8 +138,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..12) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 12 }
+            check(d.version in 0..13) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 13 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -217,6 +218,10 @@ class ChatDb(val file: File, private val old: File) {
                     execSQL(LIVE_NAME)
                 }
                 version = 12
+            }
+            if (d.version < 13) d.transact {
+                TRACE_SCHEMA.forEach(::execSQL)
+                version = 13
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -315,6 +320,11 @@ class ChatDb(val file: File, private val old: File) {
     /** Local-only diagnostic traces for [id], oldest first. */
     fun traces(id: String): List<TurnTrace> = db { traces(id) }
 
+    private val revision = MutableStateFlow(0L)
+    internal val traceRevision = revision.asStateFlow()
+
+    internal fun activitySnapshot(now: Long) = db { readActivity(now) }
+
     /** Idempotently writes one or more diagnostic traces if the chat still exists or is being created. */
     fun recordTraces(traces: List<TurnTrace>) {
         if (traces.isEmpty()) return
@@ -323,6 +333,7 @@ class ChatDb(val file: File, private val old: File) {
                 for (t in traces) recordTrace(t)
             }
         }
+        revision.update { it + 1 }
     }
 
     internal fun originChats(): Map<String,String> = db {
@@ -377,6 +388,7 @@ class ChatDb(val file: File, private val old: File) {
         }
         unread -= f.name
         lost.update { it - id }
+        revision.update { it + 1 }
     }
 
     /** Rebuilds the FTS index from remaining rows, zeroes freed pages, truncates the WAL, and compacts the file. */
@@ -439,6 +451,7 @@ class ChatDb(val file: File, private val old: File) {
     fun import(came: (Head) -> Unit) {
         for (f in old.listFiles { f -> f.extension == "json" }.orEmpty().sortedByDescending { it.lastModified() }) bring(f, came)
         on { imported = true }
+        revision.update { it + 1 }
         tidy()
     }
 
@@ -573,6 +586,7 @@ class ChatDb(val file: File, private val old: File) {
                 primary key(chat_id, turn_id, attempt, kind, entry_id)
             ) without rowid""",
             "create index if not exists turn_traces_time on turn_traces(chat_id, started_at)",
+            "create index if not exists turn_traces_started on turn_traces(started_at)",
         )
 
         /** The files each chat uses, from [Chat.uses]; and those that chats came from, as each was then, with the days since and when one was last counted. */

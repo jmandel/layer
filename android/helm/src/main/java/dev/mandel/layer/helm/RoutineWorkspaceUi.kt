@@ -1,7 +1,6 @@
 package dev.mandel.layer.helm
 
 import android.text.format.DateFormat
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -267,21 +266,11 @@ internal fun RoutinePlaybookEditor(
     }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var discard by remember { mutableStateOf(false) }
     val bytes = remember(body.text) { utf8ByteLength(body.text, trimEnd = true) }
     val dirty = body.text != original
     val stale = baseRevision != initial.revision
     val valid = bytes <= RoutineWorkspace.MAX_PLAYBOOK_BYTES && '\u0000' !in body.text
-    fun leave() { if (!busy) { if (dirty) discard = true else onBack() } }
-    BackHandler { leave() }
-    if (discard) {
-        AlertDialog(
-            onDismissRequest = { discard = false },
-            title = { Text("Discard changes?") },
-            confirmButton = { TextButton(onBack) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
-            dismissButton = { TextButton({ discard = false }) { Text("Keep editing") } },
-        )
-    }
+    val navigation = trackEditor(dirty)
     error?.let { msg ->
         AlertDialog(
             onDismissRequest = { error = null },
@@ -291,7 +280,7 @@ internal fun RoutinePlaybookEditor(
         )
     }
     Column(modifier.navigationBarsPadding().imePadding()) {
-        DetailBar("Playbook", gutter, "Routine workspace", ::leave) {
+        DetailBar("Playbook", gutter, "Routine workspace", onBack) {
             FilledTonalButton(
                 onClick = {
                     busy = true
@@ -300,7 +289,7 @@ internal fun RoutinePlaybookEditor(
                             withContext(Dispatchers.IO) {
                                 jobs.setWorkspacePlaybook(jobId, body.text, "Owner", expectedRevision = baseRevision)
                             }
-                        }.onSuccess { onBack() }
+                        }.onSuccess { navigation.dirty = false; onBack() }
                             .onFailure { error = it.message ?: "Could not save playbook" }
                         busy = false
                     }
@@ -361,22 +350,12 @@ internal fun RoutineFileEditor(
     }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var discard by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     val pathProblem = remember(path) { runCatching { RoutineWorkspace.normalizePath(path); null }.getOrElse { it.message } }
     val bytes = remember(body.text) { utf8ByteLength(body.text) }
     val dirty = body.text != original || (creating && path.isNotBlank())
     val canSave = pathProblem == null && bytes <= RoutineWorkspace.MAX_FILE_BYTES && '\u0000' !in body.text && (creating || body.text != original)
-    fun leave() { if (!busy) { if (dirty) discard = true else onBack() } }
-    BackHandler { leave() }
-    if (discard) {
-        AlertDialog(
-            onDismissRequest = { discard = false },
-            title = { Text("Discard changes?") },
-            confirmButton = { TextButton(onBack) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
-            dismissButton = { TextButton({ discard = false }) { Text("Keep editing") } },
-        )
-    }
+    val navigation = trackEditor(dirty)
     if (deleting && existing != null && !stale) {
         val disablesTriage = activeTriage == existing.path
         AlertDialog(
@@ -394,7 +373,7 @@ internal fun RoutineFileEditor(
                     busy = true
                     scope.launch {
                         runCatching { withContext(Dispatchers.IO) { jobs.removeWorkspaceFile(jobId, existing.path, "Owner") } }
-                            .onSuccess { onBack() }
+                            .onSuccess { navigation.dirty = false; onBack() }
                             .onFailure { error = it.message ?: "Could not delete file" }
                         busy = false
                     }
@@ -412,7 +391,7 @@ internal fun RoutineFileEditor(
         )
     }
     Column(modifier.navigationBarsPadding().imePadding()) {
-        DetailBar(filePath ?: "New file", gutter, "Routine workspace", ::leave,
+        DetailBar(filePath ?: "New file", gutter, "Routine workspace", onBack,
             destructive = if (creating || busy || stale) emptyList() else listOf("Delete file" to { deleting = true }),
         ) {
             FilledTonalButton(
@@ -429,7 +408,7 @@ internal fun RoutineFileEditor(
                                     expectedRevision = baseRevision,
                                 )
                             }
-                        }.onSuccess { onBack() }
+                        }.onSuccess { navigation.dirty = false; onBack() }
                             .onFailure { error = it.message ?: "Could not save file" }
                         busy = false
                     }

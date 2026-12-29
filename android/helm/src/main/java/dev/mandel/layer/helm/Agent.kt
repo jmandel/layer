@@ -148,10 +148,12 @@ data class Run(
     val attempt: Int? = null,
     val routineModel: ModelChoice? = null,
     val rootId: String = chatId,
-    /** A script has a transient run ID instead of a chat destination. */
-    val scriptJobId: String? = null,
+    /** Owning routine for scheduled chats and scripts. */
+    val routineId: String? = null,
     val claimId: String? = null,
     val chatModel: String? = null,
+    /** A display can outlive a run or be replaced within one. Shared holders inherit this ID. */
+    val displaySession: Long = System.nanoTime(),
 )
 
 internal val Run.transfer get() = ownership as? ScreenOwnership.Transfer
@@ -262,6 +264,7 @@ internal fun outputTokensFor(model: ModelChoice, limit: Int?, estimatedInput: In
 /** Runs chats: streams the model's answer, does what it calls for, and goes on until it's done talking. */
 class Agent(private val app: Context) {
     val chats = Chats(app)
+    @Volatile internal var lastDeck = Deck()
     val skills = Skills(app)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inference = LayerInference(app)
@@ -586,10 +589,11 @@ class Agent(private val app: Context) {
         }.toMap()
     }
 
-    /** Has the chat on screen read from disk, for [open]. */
-    fun load(id: String?) {
-        store.shown = id
-        if (id != null) scope.launch { store.chat(id) }
+    internal fun rootFor(id: String) = runs.value[id]?.rootId ?: worker.child(id)?.rootId ?: id
+
+    internal fun pinVisible(ids: Set<String>) {
+        store.shown = ids
+        ids.forEach { id -> scope.launch { store.chat(id) } }
     }
 
     /** Chats that can't be read. */
@@ -899,7 +903,6 @@ class Agent(private val app: Context) {
         worker.foreground = active
         if (!active) scope.launch { questionDrafts.save() }
         if (active) {
-            store.shown?.let(watches::ownerOpened)
             scope.launch { if (worker.foreground) worker.resumeQueued() }
         }
     }
@@ -1233,7 +1236,7 @@ class Agent(private val app: Context) {
         val world = OnPhone()
         scripts[id] = run to effects
         scriptJobs[id] = currentCoroutineContext()[kotlinx.coroutines.Job]!!
-        store.begin(Run(id, System.currentTimeMillis(), spec.name, scriptJobId = run.jobId, claimId = run.claimId))
+        store.begin(Run(id, System.currentTimeMillis(), spec.name, routineId = run.jobId, claimId = run.claimId))
         val kill = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { withContext(NonCancellable + Dispatchers.IO) { world.kill(id) } }
         }
@@ -2738,7 +2741,7 @@ class Agent(private val app: Context) {
     }
 
     private fun screen(id: String, server: IHelmServer): Int = runState(id)?.screen ?: (stage ?: Shape.PHONE).let { shape ->
-        server.createScreen(shape.width, shape.height, Shape.DPI).also { s -> changeRun(id) { it.copy(screen = s, shape = shape, preview = PreviewAvailability.Unknown, screenErrors = 0, screenApp = null) } }
+        server.createScreen(shape.width, shape.height, Shape.DPI).also { s -> changeRun(id) { it.copy(screen = s, displaySession = System.nanoTime(), shape = shape, preview = PreviewAvailability.Unknown, screenErrors = 0, screenApp = null) } }
     }
 
     /** After an answer the app went to the owner's recents. If this goes on from there, take it back as it was. */
@@ -2749,7 +2752,7 @@ class Agent(private val app: Context) {
         val s = server.createScreen(shape.width, shape.height, Shape.DPI)
         if (runCatching { server.takeBack(s, last) }.getOrDefault(false)) {
             val preview = server.availability(s)
-            changeRun(id) { it.copy(screen = s, shape = shape, preview = preview, screenErrors = 0, screenApp = last) }
+            changeRun(id) { it.copy(screen = s, displaySession = System.nanoTime(), shape = shape, preview = preview, screenErrors = 0, screenApp = last) }
             s
         } else { server.releaseScreen(s); null }
     }
@@ -3106,3 +3109,7 @@ internal fun AgentRuntime.boardPost(id: String, args: JSONObject): JSONObject {
     })
     return JSONObject().put("seq", posted.seq).put("recipients", JSONArray(posted.recipientNames))
 }
+
+
+internal fun Run.screenDestination() =
+    ActiveDest.Chat(rootId, ChatDetail.Screen(chatId, displaySession))

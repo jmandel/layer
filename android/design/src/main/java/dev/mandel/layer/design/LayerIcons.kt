@@ -28,6 +28,7 @@ object LayerIcons {
     @DrawableRes val Archive = R.drawable.pl_archive
     @DrawableRes val Filter = R.drawable.pl_filter
     @DrawableRes val Close = R.drawable.pl_close
+    @DrawableRes val ExpandContext = R.drawable.pl_expand_context
     @DrawableRes val Back = R.drawable.pl_back
     @DrawableRes val Add = R.drawable.pl_add
     @DrawableRes val More = R.drawable.pl_more

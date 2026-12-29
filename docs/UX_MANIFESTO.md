@@ -467,6 +467,22 @@ thumb.
       conversation or folder. Count unique results and attachments in the
       header and read Linux directories only when the owner opens them.
 
+---
+
+## 15. Spatial navigation discipline
+
+Three semantic columns — **Context → Active → Detail** — are seen through one or two panes ([helm-navigation.md](helm-navigation.md)). Navigation state says where the owner is; layout only decides how much of it fits.
+
+- [ ] **Only the owner navigates:** Taps, Back, notification taps, and explicit app opens count. Runs, swarms, screens, previews, background tasks, sync, and timers never open, close, replace, or move a pane; they update indicators and the contents of panes already open.
+- [ ] **One state, no posture:** One serializable value holds the location. Navigation functions never take fold, width, or tabletop as input. Folding and unfolding change nothing in navigation state.
+- [ ] **Detail belongs to its Active:** Detail open shows `[Active | Detail]` (collapsing Context, with a one-tap `◧` affordance on Active to re-expand Context). Detail closed shows `[Context | Active]` (with an Overview/Dashboard filling Active at rest). Re-expanding Context closes Detail; nothing hibernates off screen.
+- [ ] **Drill right, stay right:** Going deeper inside Detail (`Files → Artifact`, `Board → Worker`) replaces only the Detail column. Active changes only when the owner opens a different entity.
+- [ ] **Distinguish Up (`<`), Collapse (`⇥` / `◧`), and Back:** `<` pops one Detail level; `⇥` (on Detail) and `◧` (on Active) clear the entire Detail chain and re-expand Context; system Back dismisses transient UI and otherwise unwinds one navigation level (`detail.up` → return slot → rest → Home filters → exit).
+- [ ] **Geometry is presentation state:** Opening Detail preserves Active's width by default (50/50 at the hinge). On a continuous display, the owner may resize the split smoothly within readable minimums (e.g. 35/65 for wide artifacts); a separating hinge fixes the split. Resizing never changes navigation.
+- [ ] **Bottom context expandables:** Live chat context (agents/Board, live screen, live previews, background tasks) surfaces as bottom expandable pills above the composer (48 dp targets). Unfolded, tapping opens Detail (collapsing Context) and highlights the active pill; folded, tapping pushes full-screen Detail.
+- [ ] **Deterministic folding & enduring endings:** Folded always renders the deepest destination (`Detail ?: Active ?: Context`), never last-touched pane. When an open screen, preview, worker, or artifact ends or vanishes, its pane stays put showing an ended/unavailable state until the owner leaves.
+- [ ] **Leaving never loses work:** Every exit from a dirty editor — including Home taps, bottom pills, Collapse, Back, and notifications — passes through one navigation guard.
+
 ## Red flags reviewers can grep for
 
 | Pattern | Usually means |
@@ -503,3 +519,7 @@ thumb.
 | `ScrollAwayScaffold` on a reader or destructive `InlineAction` below a document | Back or removal actions move with the content (§14) |
 | File contents in `AlertDialog` or a separate Back step for source and data | the reader loses its place or needs extra navigation (§14) |
 | Directory scans or scratch reads in a chat header | opening a chat does unrelated work and can inflate the file badge (§14) |
+| Parallel boolean screen flags (`settingsOpen`, `skillScreen`, `review`) alongside a pane state | competing navigation systems replacing the left pane behind a stale right pane (§15) |
+| Automatic companion opening (`CompanionPreference.Auto`) triggered by live run or swarm flows | background events teleporting the active conversation across the hinge without a tap (§15) |
+| `split` or `posture` passed into a navigation reducer, or `navigate(...)` in a `LaunchedEffect` keyed on runtime state | layout-dependent or background-driven pane movement (§15) |
+| Unscoped `BackHandler` inside a pane or route encoded as a string prefix (`"trigger/..."`) | wrong pane stealing Back or brittle multi-screen routing (§15) |

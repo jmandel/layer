@@ -7,7 +7,7 @@ internal sealed interface ActivityDetail {
     data object Watches : ActivityDetail
 }
 
-internal enum class ActivityKind { Plan, Watch, Board, Preview }
+internal enum class ActivityKind { Plan, Watch, Board, Screen, Preview }
 
 internal data class ActivitySegment(
     val kind: ActivityKind,
@@ -75,6 +75,7 @@ internal fun activitySegments(
     is24Hour: Boolean = false, zone: ZoneId = ZoneId.systemDefault(),
     boardSelected: Boolean = false, checklist: Checklist? = null, idle: Boolean = false,
     previewPorts: List<Int> = emptyList(),
+    screenLive: Boolean = false, screenSelected: Boolean = false, previewSelected: Boolean = false,
 ): List<ActivitySegment> = buildList {
     checklist?.current?.let { step ->
         val label = "${checklist.progress} · ${step.text}"
@@ -87,8 +88,13 @@ internal fun activitySegments(
             label, watches.size.toString(), ready = watches.any { it.pending > 0 }))
     }
     if (group.members.isNotEmpty()) add(group.boardSegment(boardSelected))
-    if (previewPorts.isNotEmpty()) {
-        val label = previewPorts.singleOrNull()?.let { "Live :$it" } ?: "${previewPorts.size} live previews"
-        add(ActivitySegment(ActivityKind.Preview, "Open or stop previews, $label", label, "Live", ready = true))
+    else if (boardSelected) add(ActivitySegment(ActivityKind.Board, "Board", "Board", "Board", selected = true))
+    if (screenLive || screenSelected) {
+        val label = if (screenLive) "Screen live" else "Screen ended"
+        add(ActivitySegment(ActivityKind.Screen, label, label, "Screen", selected = screenSelected))
+    }
+    if (previewPorts.isNotEmpty() || previewSelected) {
+        val label = if (previewPorts.isEmpty()) "Previews" else previewPorts.singleOrNull()?.let { "Live :$it" } ?: "${previewPorts.size} previews"
+        add(ActivitySegment(ActivityKind.Preview, "Open or stop previews, $label", label, "Previews", selected = previewSelected))
     }
 }

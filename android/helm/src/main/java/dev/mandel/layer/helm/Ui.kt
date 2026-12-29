@@ -79,10 +79,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.requiredWidthIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.ui.platform.LocalDensity
@@ -200,415 +197,254 @@ class Host(
 
 enum class Pick { CAMERA, PHOTOS, FILES }
 
-private data class Grown(val chatId: String, val from: Rect)
-
 @Composable
-internal fun HelmUi(
-    host: Host, drafts: BoardDrafts, posture: Posture?, workspace: Workspace?, navigate: (Workspace?) -> Unit,
-    scheduled: String?, onScheduled: (String?) -> Unit,
-) {
-    val chatId = workspace?.chatId
-    val onChat: (String?) -> Unit = { navigate(it?.let { id -> Workspace(id) }) }
-    val agent = LocalContext.current.agent
-    val runs by agent.runs.collectAsState()
-    val list by agent.list.collectAsState()
-    val open by agent.open.collectAsState()
-    val lost by agent.lost.collectAsState()
-    var grown by remember(chatId) { mutableStateOf<Grown?>(null) }
-    val jobs = LocalContext.current.jobs
-    val problem by jobs.problem.collectAsState()
+internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigation: OwnerNavigation) {
     val ctx = LocalContext.current
+    val agent = ctx.agent
+    val jobs = ctx.jobs
+    val problem by jobs.problem.collectAsState()
     LaunchedEffect(problem) {
-        problem?.let { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show(); jobs.problem.value = null }
-    }
-    var tab by rememberSaveable(stateSaver=androidx.compose.runtime.saveable.Saver<HomeTab,Any>(
-        save={it.name},restore={saved->restoredTab(saved.toString())})){mutableStateOf(HomeTab.CHATS)}
-    var homeQuery by rememberSaveable { mutableStateOf("") }
-    var skillScreen by rememberSaveable { mutableStateOf<String?>(null) }
-    var skillPrefillName by rememberSaveable { mutableStateOf("") }
-    var skillPrefillBody by rememberSaveable { mutableStateOf("") }
-    var returnToChat by rememberSaveable { mutableStateOf<Workspace?>(null) }
-    var review by rememberSaveable(chatId) { mutableStateOf<ChatReview?>(null) }
-    var settingsOpen by rememberSaveable { mutableStateOf(false) }
-    var viewing by remember(chatId) { mutableStateOf<Viewing?>(null) }
-    val opened by Phone.openedByOwner.collectAsState()
-
-    // Deep link to Scheduled list switches directly to the Scheduled tab.
-    LaunchedEffect(scheduled) {
-        if (scheduled == "") {
-            tab = HomeTab.ROUTINES
-            onScheduled(null)
+        problem?.let {
+            android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show()
+            jobs.problem.value = null
         }
     }
-
-    // Coming back shouldn't bring the keyboard, or a cursor nobody is typing at.
+    val nav = navigation.nav
+    val active = nav.open?.active
+    val detail = active?.detail
+    val list by agent.list.collectAsState()
+    val runs by agent.runs.collectAsState()
     val focus = LocalFocusManager.current
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { focus.clearFocus() }
-
+    var viewing by remember(nav.open) { mutableStateOf<Viewing?>(null) }
+    var homeQuery by rememberSaveable { mutableStateOf("") }
+    var fraction by rememberSaveable { mutableStateOf<Float?>(null) }
+    val slots = rememberSaveableStateHolder()
+    val retained = remember { mutableSetOf<String>() }
+    val ids = remember(nav) { nav.chatIds() }
+    LaunchedEffect(agent, ids, list == null) { agent.pinVisible(ids) }
+    DisposableEffect(agent) { onDispose { agent.pinVisible(emptySet()); agent.stage = null } }
+    val keys = remember(nav) {
+        nav.destinations.flatMap { owner ->
+            listOf(owner.entityKey) + owner.chain.map { it.entityKey(owner) }
+        }.toSet()
+    }
+    SideEffect {
+        (retained - keys).forEach(slots::removeState)
+        retained.clear()
+        retained.addAll(keys.filterNot { it.startsWith("chat/") })
+    }
+    fun go(next: Nav) = navigation.dispatch(next) { focus.clearFocus() }
+    fun open(dest: ActiveDest) = go(nav.open(dest))
+    fun follow(dest: ActiveDest) = go(nav.follow(dest))
+    fun show(dest: DetailDest) = go(nav.showDetail(dest))
+    fun close() = go(nav.closeDetail())
+    fun back() { nav.back()?.let(::go) }
+    fun openChat(id: String) {
+        val root = agent.rootFor(id)
+        open(ActiveDest.Chat(root, if (root == id) null else ChatDetail.Worker(id)))
+    }
+    fun openScreen(id: String) {
+        runs[id]?.takeIf { it.screen != null }?.let { open(it.screenDestination()) }
+    }
+    BackHandler(active != null, onBack = ::back)
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val slots = rememberSaveableStateHolder()
-        fun selectSkill(next: String?) {
-            skillScreen?.let { slots.removeState("skill/${it.ifEmpty { "new" }}") }
-            skillScreen = next
-            skillPrefillName = ""
-            skillPrefillBody = ""
+        val screen = detail as? ChatDetail.Screen
+        val live = screen?.let { runs[it.sourceChatId] }?.takeIf {
+            it.screen != null && it.transfer == null && (screen.sessionId == null || it.displaySession == screen.sessionId)
         }
-        val chat = chatId?.let { open[it] }
-        // A notification can enter a worker directly, before its agent link is loaded.
-        val rootId = chat?.agent?.rootId ?: workspace?.rootId
-        val current = if (workspace != null && rootId != null) workspace.copy(rootId = rootId) else null
-        val summary = rootId?.let { boardState<GroupSummary?>(it, null, agent::observeSwarm).value }
-        val group = summary ?: GroupSummary()
-        val live = runs[chatId]?.screen != null
-        var boardWasVisible by rememberSaveable(rootId) { mutableStateOf(false) }
-        // A review temporarily occupies the companion lane, preserving the underlying destination.
-        val reviewing = review != null && chat != null
-        val pane = current?.resolveCompanion(group.active, live, boardWasVisible)
-            ?.takeIf { !reviewing || it is CompanionPane.Artifact }
-        val lanes = when {
-            current == null -> Lanes.Home
-            pane == null && !reviewing -> Lanes.Threads
-            else -> Lanes.Companion
-        }
-        val threads = rememberSplitPosition(Lanes.Threads)
-        val companion = rememberSplitPosition(Lanes.Companion)
-        val aside = rememberSplitPosition(Lanes.Companion)
-        val wall = rememberSplitPosition(Lanes.Home)
-        val overlay = reviewing || pane is CompanionPane.SideChat || pane is CompanionPane.Artifact
-        val position = when (lanes) {
-            Lanes.Threads -> threads
-            Lanes.Companion -> if (overlay) aside else companion
-            Lanes.Home -> wall
-        }
-        val sideMounted = !reviewing && current?.sideOpen == true
-        val layout = workspaceLayout(posture, lanes, position, overlay)
-        val sideManager = if (sideMounted && chat != null) agent.sideChats(chat.id) else null
-        val sideScope = key(chatId) { rememberCoroutineScope() }
-        var focusSide by rememberSaveable(chatId) { mutableIntStateOf(0) }
-        var reveal by remember(chatId) { mutableStateOf<String?>(null) }
-        val latest by rememberUpdatedState(current)
-        val openSide: (SideAnchor?) -> Unit = { anchor ->
-            if (chat != null) sideScope.launch {
-                val manager = agent.sideChats(chat.id)
-                if (anchor == null) focusSide = 0
-                val id = anchor?.let {
-                    manager.threads.first { threads -> threads != null }
-                    focusSide++
-                    manager.quote(it)
-                }
-                focus.clearFocus()
-                review = null
-                navigate(latest?.openSide(id))
-            }
-        }
-        val split = layout.split
+        var expanded by remember(screen, live?.displaySession) { mutableStateOf(false) }
+        val stage = workspaceLayout(posture, false, fraction)
+        val layout = if (detail != null) stage else workspaceLayout(posture, active != null, null)
         val density = LocalDensity.current
-        var primaryFocused by remember(chatId) { mutableStateOf(false) }
-        val raised = !overlay && layout.tabletop && layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, primaryFocused)
-        val compact = if (split || reviewing) null else current?.compactDestination(live)
-        val boardVisible = if (split) !raised && pane == CompanionPane.Board else compact == Foreground.Board
-        val stageVisible = split && !raised && pane is CompanionPane.Screen
-        val screen = runs[chatId]?.screen
-        val screenUse = remember(screen) { androidx.compose.runtime.mutableLongStateOf(0L) }
-        if ((stageVisible || overlay && screenUse.longValue != 0L) && screen != null && runs[chatId]?.transfer == null)
-            PreviewLifetime(screen, screenUse)
-        val gutter = if (split) 16.dp else screenGutter(layout.primary.width.dp)
-        val (spineLeft, spineRight) = layout.primaryScreenEdges(maxWidth.value)
-        val back = { navigate(current?.navigateBack(split, live)) }
-        BackHandler(current != null, onBack = back)
-        fun closeCompanion(collapse: Boolean = false) {
-            if (overlay) {
-                if (aside.target == 0f) aside.target = BALANCED
-                if (reviewing && pane !is CompanionPane.Artifact) review = null
-                else navigate(current?.closeCompanion())
-                return
-            }
-            agent.handBack()
-            if (collapse) {
-                threads.animate = false
-                threads.target = 0f
-            } else if (threads.target == 0f) {
-                threads.animate = false
-                threads.target = SIDEBAR
-            }
-            if (companion.target == 0f) companion.target = BALANCED
-            navigate(current?.closeCompanion())
-        }
-        fun openBoard() {
-            focus.clearFocus()
-            agent.handBack()
-            review = null
-            navigate(current?.openBoard(replacingScreen = stageVisible))
-        }
-        fun toggleBoard() {
-            if (split && boardVisible) closeCompanion() else openBoard()
-        }
-        fun openScreen(id: String) {
-            review = null
-            navigate(if (current != null && (current.chatId == id || current.rootId == id))
-                current.openStage(fromBoard = boardVisible, id = id) else Workspace(id).openStage())
-        }
-
-        // Reserve the virtual display before launch, including while Board or Threads is visible.
-        val nav = WindowInsets.navigationBars.getBottom(density) / density.density
-        val stage = if (lanes == Lanes.Threads || overlay) workspaceLayout(posture, Lanes.Companion, companion).secondary
-            else layout.secondary
-        val room = stage?.let {
-            val bars = if (layout.tabletop) 0f else nav
-            val header = if (current == null) 0f else 56f
-            Shape.filling((it.width - 32).coerceAtLeast(1f),
-                (it.height - bars - header - 16 - CAPTION.value - 48).coerceAtLeast(48f))
-        }
-        DisposableEffect(agent) { onDispose { agent.stage = null } }
-        SideEffect {
-            if (!overlay) boardWasVisible = split && pane == CompanionPane.Board
-            agent.stage = room
-        }
-
-        // Do not dismiss a screen intent before the first run projection has arrived.
-        var hadScreen by remember(chatId) { mutableStateOf(false) }
-        LaunchedEffect(current, summary, live) {
-            if (current == null) return@LaunchedEffect
-            val next = if (hadScreen && !live) current.screenEnded() else current
-            hadScreen = live
-            val resolved = next.reconcile(summary)
-            if (resolved != workspace) navigate(resolved)
-        }
-        LaunchedEffect(chatId, list == null) { agent.load(chatId) }
-        LaunchedEffect(chatId) { chatId?.let(agent.watches::ownerOpened) }
-
-        LaunchedEffect(opened, runs) {
-            val run = runs.values.firstOrNull { it.screen != null && it.screen == opened } ?: return@LaunchedEffect
-            Phone.openedByOwner.value = null
-            selectSkill(null)
-            settingsOpen = false
-            openScreen(run.chatId)
-        }
-        LaunchedEffect(split, chatId) {
-            val preview = grown
-            if (split && preview != null && current == null) openScreen(preview.chatId)
-            if (split) grown = null
-        }
-
-        val deckVisible = lanes == Lanes.Home && split && !raised && (layout.secondary?.width ?: 0f) > 0f
-        fun leaveHomeDetail() {
-            focus.clearFocus()
-            selectSkill(null)
-            settingsOpen = false
-            returnToChat = null
-            onScheduled(null)
-        }
-
-        val talk: @Composable (Modifier) -> Unit = { m ->
-            val transient = runs[chatId]?.takeIf { chat == null && it.screen != null && it.transfer != null && list?.none { c -> c.id == chatId } == true }
-            when {
-                transient != null -> OwnershipRow(transient, m.padding(horizontal = gutter))
-                chat != null -> slots.SaveableStateProvider("chat/${chat.id}") {
-                    ChatPane(host, drafts, reveal, { reveal = null }, chat, runs[chat.id], group, boardVisible, gutter, m, !stageVisible,
-                        spineLeft, spineRight,
-                        scheduled?.takeIf { it.startsWith("trigger/") }?.substringAfter('/')?.substringBefore('/'),
-                        back, { review = null; navigate(null) }, { toggleBoard() }, { onChat(it) },
-                        { next ->
-                            focus.clearFocus()
-                            review = if (review == next) null else next
-                        },
-                        { viewing = it }) {
-                        if (!split) grown = Grown(chat.id, it)
-                        openScreen(chat.id)
-                    }
-                }
-                chatId != null -> Unread(chatId in lost, gutter, m, back)
-                skillScreen != null -> {
-                    val slug = requireNotNull(skillScreen)
-                    slots.SaveableStateProvider("skill/${slug.ifEmpty { "new" }}") {
-                        // The valid slug "new" can share the creation route's saveable key.
-                        key(slug) {
-                            SkillDetailScreen(slug, gutter, m, skillPrefillName, skillPrefillBody,
-                                copy = host.copy, onSaved = ::selectSkill, onBack = { selectSkill(null) })
-                        }
-                    }
-                }
-                !scheduled.isNullOrEmpty() -> slots.SaveableStateProvider("scheduled/$scheduled") {
-                    Scheduled(
-                        scheduled, gutter, m,
-                        navigate = { next ->
-                            if (next.isNullOrEmpty()) {
-                                slots.removeState("scheduled/$scheduled")
-                                val backTo = returnToChat
-                                returnToChat = null
-                                onScheduled(null)
-                                if (backTo != null) navigate(backTo) else tab = HomeTab.ROUTINES
-                            } else {
-                                if (!next.startsWith("trigger/") || !next.endsWith("/$scheduled")) slots.removeState("scheduled/$scheduled")
-                                onScheduled(next)
-                            }
-                        },
-                        openChat = { id -> slots.removeState("scheduled/$scheduled"); returnToChat = null; onChat(id) },
-                        onPromoteSkill = { name, body ->
-                            skillPrefillName = name
-                            skillPrefillBody = body
-                            skillScreen = ""
-                        },
-                    )
-                }
-                settingsOpen -> slots.SaveableStateProvider("settings") {
-                    BackHandler { settingsOpen = false }
-                    SettingsScreen(host, gutter, m) { settingsOpen = false }
-                }
-                else -> slots.SaveableStateProvider("home") {
-                    Home(
-                        host, list, runs, tab, { tab = it }, gutter, m, live = !deckVisible,
-                        query = homeQuery, onQuery = { homeQuery = it },
-                        onChat = onChat,
-                        onGrow = { id, r -> grown = Grown(id, r) },
-                        onOpenJob = { onScheduled(it) },
-                        onOpenSkill = { skillScreen = it },
-                        onOpenSettings = { settingsOpen = true },
-                    )
-                }
-            }
-        }
-        // Each destination has a single call site through every posture and lane change.
-        Box(Modifier.fillMaxSize().statusBarsPadding().then(if (viewing == null) Modifier else Modifier.clearAndSetSemantics {})) {
-            val side = layout.secondary
-            // Clip the last few dp of a collapsing lane instead of reflowing fields into zero width.
-            val secondary = side?.let {
-                val bottom = (layout.primary.y + layout.primary.height - it.height).coerceAtLeast(0f)
-                it.modifier().requiredWidthIn(min = 168.dp).consumeWindowInsets(PaddingValues(bottom = bottom.dp))
-            }
-            if (compact != Foreground.Board) {
-                val touch = onPaneTouch(protectSelection = stageVisible) {
-                    if (split && !overlay) agent.handBack()
-                    if (!overlay && current != null && current.foreground != Foreground.Conversation)
-                        navigate(current.copy(foreground = Foreground.Conversation))
-                }
-                val bounds = if (raised) requireNotNull(secondary) else layout.primary.modifier()
-                CompositionLocalProvider(LocalSideChat provides openSide, LocalOpenArtifact provides { target ->
-                    focus.clearFocus()
-                    navigate(latest?.openArtifact(target))
-                }) {
-                    talk(bounds.then(touch).onFocusChanged { primaryFocused = it.hasFocus }.focusGroup())
-                }
-            }
-            if (boardVisible && current != null) {
-                val root = current.rootId
-                val screenId = when {
-                    live -> current.chatId
-                    runs[root]?.screen != null -> root
-                    else -> null
-                }
-                val mode = if (split) BoardMode.Companion(current.chatId, { closeCompanion() })
-                else BoardMode.Standalone(back)
-                val touch = onPaneTouch {
-                    agent.handBack()
-                    if (current.foreground != Foreground.Board) navigate(current.openBoard())
-                }
-                Box((secondary ?: layout.primary.modifier()).then(touch)) {
-                    slots.SaveableStateProvider("board/$root") {
-                        BoardPane(host, agent, drafts, root, group, mode, gutter,
-                            screen = screenId?.let { id -> { openScreen(id) } },
-                            coordinatorScreen = screenId == root && current.chatId != root,
-                        ) { id ->
-                            navigate(current.selectMember(id))
-                        }
-                    }
-                }
-            }
-            if (!raised && side != null && secondary != null && side.width > 0f) {
-                when (lanes) {
-                    Lanes.Threads -> Box(secondary) {
-                        slots.SaveableStateProvider("threads") {
-                            ThreadList(list.orEmpty(), requireNotNull(chatId), onChat)
-                        }
-                    }
-                    Lanes.Home -> if (deckVisible) HelmDeck(
-                        host, jobs, secondary, onChat = { onChat(it) }, openScreen = ::openScreen,
-                        onOpenBoard = { navigate(Workspace(it).openBoard()) },
-                        onOpenJob = { leaveHomeDetail(); onScheduled(it) },
-                        onOpenTab = { leaveHomeDetail(); homeQuery = ""; tab = it },
-                        onOpenSettings = { leaveHomeDetail(); settingsOpen = true },
-                    )
-                    Lanes.Companion -> if (pane is CompanionPane.Screen) {
-                        val touch = onPaneTouch {
-                            if (current.foreground != Foreground.Screen) navigate(current.copy(foreground = Foreground.Screen))
-                        }
-                        Column(secondary.then(touch).navigationBarsPadding().imePadding()) {
-                            CutoutTopBar("Live screen", gutter, height = 56.dp, trailing = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (group.members.isNotEmpty()) TextButton({ openBoard() }) { Text("Agents") }
-                                    LayerIconButton(LayerIcons.Close, "Close screen", { closeCompanion() })
+        val bars = if (stage.tabletop) 0f else WindowInsets.navigationBars.getBottom(density) / density.density
+        val bounds = stage.secondary ?: stage.primary
+        val room = Shape.filling((bounds.width - 32).coerceAtLeast(1f),
+            (bounds.height - bars - 56 - 16 - CAPTION.value - 48).coerceAtLeast(48f))
+        SideEffect { agent.stage = room }
+        var focused by remember { mutableStateOf(false) }
+        val raised = layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, focused)
+        val width = maxWidth.value
+        val gutter = if (layout.split) 16.dp else screenGutter(layout.primary.width.dp)
+        val reveals = remember(active?.entityKey) { mutableStateMapOf<String, String>() }
+        Box(Modifier.fillMaxSize().statusBarsPadding().then(if (viewing == null && !expanded) Modifier else Modifier.clearAndSetSemantics {})) {
+            CompositionLocalProvider(LocalNavigation provides navigation) {
+                WorkspacePanes(nav, layout, slots, raised, { focused = it }, ::close) { pane, rect ->
+                    val fill = Modifier.fillMaxSize()
+                    when (pane) {
+                        Pane.Home -> Home(host, list, runs, nav.home, { go(nav.selectHome(it)) },
+                            gutter, fill, live = !layout.split, query = homeQuery, onQuery = { homeQuery = it },
+                            onChat = ::openChat, onGrow = { id, _ -> openScreen(id) },
+                            onOpenJob = ::open, onOpenSkill = ::open, onOpenSettings = { open(ActiveDest.Settings) })
+                        Pane.Dashboard -> HelmDeck(host, jobs, fill, ::openChat, ::openScreen,
+                            onOpenBoard = { open(ActiveDest.Chat(it, ChatDetail.Board)) },
+                            onRoutine = ::open, onOpenTab = { homeQuery = ""; go(nav.selectHome(it)) },
+                            onOpenSettings = { open(ActiveDest.Settings) })
+                        Pane.Active, Pane.Detail -> when (active) {
+                            is ActiveDest.Chat -> ChatColumn(host, drafts, active, pane == Pane.Detail,
+                                gutter, rect, width, reveals, { viewing = it }, expanded, { expanded = true })
+                            is ActiveDest.Routine -> if (pane == Pane.Detail) {
+                                val inspector = requireNotNull(active.detail)
+                                RoutineInspector(active.id, inspector, gutter, fill, ::back,
+                                    { follow(ActiveDest.Chat(it, replyToTriggerId = (inspector as? RoutineDetail.Trigger)?.id)) },
+                                    ::show)
+                            } else RoutinePane(active.id, gutter, fill, ::back, ::show,
+                                { follow(ActiveDest.Chat(it)) }) { name, body ->
+                                if (navigation.nav == nav) {
+                                    val draft = newId()
+                                    navigation.prefills[draft] = name to body
+                                    follow(ActiveDest.NewSkill(draft))
                                 }
-                            })
-                            Box(Modifier.weight(1f).padding(horizontal = gutter, vertical = 8.dp)) {
-                                runs[pane.chatId]?.let { StageScreen(it, screenUse) }
                             }
+                            is ActiveDest.Skill, is ActiveDest.NewSkill -> {
+                                val prefill = (active as? ActiveDest.NewSkill)?.let { navigation.prefills[it.draftId] }
+                                SkillDetailScreen((active as? ActiveDest.Skill)?.slug, gutter, fill,
+                                    prefill?.first.orEmpty(), prefill?.second.orEmpty(), host.copy,
+                                    onSaved = { go(nav.copy(open = Open(ActiveDest.Skill(it), nav.open.cameFrom))) },
+                                    onBack = ::back)
+                            }
+                            ActiveDest.Settings -> SettingsScreen(host, gutter, fill, ::back)
+                            null -> Unit
                         }
                     }
                 }
             }
-            val artifactCovered = viewing != null || pane is CompanionPane.Artifact
-            val reviewCompanion = split && pane !is CompanionPane.Artifact
-            val reviewBounds = when {
-                !split -> Modifier.fillMaxSize()
-                reviewCompanion -> requireNotNull(secondary)
-                else -> layout.primary.modifier()
-            }
-            if (review == ChatReview.Workspace && chat != null) {
-                val jobList by jobs.list.collectAsState()
-                ChatWorkspaceOverlay(
-                    agent = agent,
-                    chat = chat,
-                    plans = jobList.plans,
-                    gutter = gutter,
-                    covered = artifactCovered,
-                    asCompanion = reviewCompanion,
-                    modifier = reviewBounds,
-                    onView = { viewing = it },
-                    onOpenArtifact = { target -> focus.clearFocus(); navigate(latest?.openArtifact(target)) },
-                    onOpenJob = { jobId -> returnToChat = current; navigate(null); onScheduled(jobId) },
-                    dismiss = { review = null },
-                )
-            }
-            if (review == ChatReview.Details && chat != null) {
-                ChatDetails(host, agent, chat, gutter, reviewBounds, reviewCompanion, artifactCovered) { review = null }
-            }
-            if (sideMounted && sideManager != null && chat != null) {
-                SideChatDestination(host, drafts, slots, chat, runs[chat.id]?.routineModel, sideManager, current.sideId, secondary, focusSide,
-                    covered = artifactCovered,
-                    onSelect = { id, focusEditor ->
-                        if (focusEditor) focusSide++ else focusSide = 0
-                        navigate(current.openSide(id))
-                    },
-                    onClose = { focusSide = 0; closeCompanion() },
-                    onReveal = { reveal = it; closeCompanion() },
-                    onScreen = if (live) ({ openScreen(chat.id) }) else null)
-            }
-            if (pane is CompanionPane.Artifact) {
-                val asCompanion = split && secondary != null
-                ArtifactDestination(agent, host, chat, pane.target, gutter,
-                    onView = { closeCompanion(); viewing = it },
-                    modifier = if (asCompanion) requireNotNull(secondary) else Modifier.fillMaxSize(),
-                    onClose = { closeCompanion() })
-            }
-            if (!raised) WorkspaceDivider(layout, lanes, position) {
-                if (lanes == Lanes.Companion) closeCompanion(collapse = true)
-            }
+            if (!raised) WorkspaceDivider(layout, detail != null) { fraction = it }
         }
-        val preview = if (current == null) grown else if (compact == Foreground.Screen)
-            Grown(current.chatId, grown?.from ?: Rect.Zero) else null
-        if (!split && preview != null) {
-            val run = runs[preview.chatId]
-            if (run?.screen == null || run.transfer != null) LaunchedEffect(preview) { grown = null }
-            else Expanded(run, preview.from) {
-                grown = null
-                if (current != null) back()
-            }
-        }
+        if (expanded && live != null) Expanded(live, Rect.Zero) { expanded = false }
         viewing?.let { v -> Viewer(v) { viewing = null } }
+    }
+    if (navigation.pending != null) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { navigation.confirm(false) },
+        title = { Text("Discard changes?") },
+        confirmButton = {
+            TextButton({
+                navigation.confirm(true)
+                // A cross-entity link can retain the editor in cameFrom. Discard its saved draft too.
+                if (active != null && navigation.nav.open?.active != active) {
+                    slots.removeState(detail?.entityKey(active) ?: active.entityKey)
+                }
+            }) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { TextButton({ navigation.confirm(false) }) { Text("Keep editing") } },
+    )
+}
+
+@Composable
+private fun ChatColumn(
+    host: Host, drafts: BoardDrafts, owner: ActiveDest.Chat, inspector: Boolean, gutter: Dp,
+    rect: PaneRect, width: Float, reveals: MutableMap<String, String>, view: (Viewing) -> Unit,
+    expanded: Boolean, expand: () -> Unit,
+) {
+    val navigation = LocalNavigation.current
+    val nav = navigation.nav
+    val agent = LocalContext.current.agent
+    val runs by agent.runs.collectAsState()
+    val open by agent.open.collectAsState()
+    val lost by agent.lost.collectAsState()
+    val root = owner.rootId
+    val detail = owner.detail.takeIf { inspector }
+    val source = detail?.source(root) ?: root
+    val chat = open[source]
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { agent.watches.ownerOpened(source) }
+    val run = runs[source]
+    val summary by boardState<GroupSummary?>(root, null, agent::observeSwarm)
+    val group = summary ?: GroupSummary()
+    val focus = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
+    fun go(next: Nav) = navigation.dispatch(next) { focus.clearFocus() }
+    fun back() { nav.back()?.let(::go) }
+    fun show(next: ChatDetail?) = go(nav.showDetail(next))
+    fun revealSource() = show(if (source == root) null else ChatDetail.Worker(source))
+    fun artifact(target: ArtifactTarget) {
+        if (target.chatId == source) show(ChatDetail.Artifact(target, detail as? ChatDetail.OpensArtifact))
+    }
+    fun side(anchor: SideAnchor?) {
+        val worker = detail as? ChatDetail.Worker
+        if (anchor == null) show(ChatDetail.SideChats(source, worker))
+        else scope.launch {
+            val manager = agent.sideChats(source)
+            manager.threads.first { it != null }
+            if (navigation.nav == nav) {
+                val id = manager.quote(anchor)
+                navigation.focusThread = id
+                show(ChatDetail.SideThread(source, id, worker))
+            }
+        }
+    }
+    fun screen(target: Run) = show(ChatDetail.Screen(target.chatId, target.displaySession, detail as? ChatDetail.OpensScreen))
+    val fill = Modifier.fillMaxSize()
+    CompositionLocalProvider(LocalSideChat provides ::side, LocalOpenArtifact provides ::artifact) {
+        when {
+            detail == ChatDetail.Board -> BoardPane(host, agent, drafts, root, group, ::back, gutter, ::screen) { id ->
+                show(if (id == root) null else ChatDetail.Worker(id))
+            }
+            detail is ChatDetail.Screen -> if (!expanded) {
+                ScreenPane(detail, run, gutter, ::back, expand) { show(detail.copy(sessionId = it.displaySession)) }
+            }
+            detail is ChatDetail.Previews -> PreviewPane(agent, detail, gutter, ::back)
+            source != root && summary != null && group.members.none { it.chatId == source } ->
+                Column { DetailBar("Agent", gutter, "No longer available", ::back) }
+            chat == null -> Unread(source in lost, gutter, fill, ::back)
+            detail is ChatDetail.Artifact -> ArtifactDestination(agent, host, chat, detail.target, gutter, fill, view, ::back)
+            detail is ChatDetail.Files -> {
+                val jobs by LocalContext.current.jobs.list.collectAsState()
+                ChatFiles(agent, chat, jobs.plans, gutter, detail, ::show, fill, view, ::artifact,
+                    { go(nav.follow(ActiveDest.Routine(it))) }, ::back)
+            }
+            detail == ChatDetail.Info -> ChatDetails(host, agent, chat, gutter, fill, ::back)
+            detail is ChatDetail.SideChats || detail is ChatDetail.SideThread -> {
+                val thread = detail as? ChatDetail.SideThread
+                val worker = if (source == root) null else ChatDetail.Worker(source)
+                val list = ChatDetail.SideChats(source, worker)
+                val manager = agent.sideChats(source)
+                CompositionLocalProvider(LocalChatFileOpener provides { id ->
+                    chat.path.visibleFile(chat.path.lastIndex, id)?.let { openChatFile(source, it, view, ::artifact) }
+                }) {
+                    SideChatDestination(host, drafts, chat, run?.routineModel, manager, thread?.threadId,
+                        focus = if (thread != null && navigation.focusThread == thread.threadId) 1 else 0,
+                        onSelect = { id, focusEditor ->
+                            navigation.focusThread = id.takeIf { focusEditor }
+                            show(if (id == null) list else ChatDetail.SideThread(source, id, if (thread == null) list else thread.up))
+                        },
+                        back = ::back, onClose = ::revealSource,
+                        onReveal = { reveals[source] = it; revealSource() },
+                        onScreen = run?.takeIf { it.screen != null }?.let { { screen(it) } })
+                }
+            }
+            else -> {
+                val selected = owner.chain.lastOrNull()
+                val screens = runs.values.filter { it.rootId == root && it.screen != null }
+                val (left, right) = rect.screenEdges(width)
+                ChatPane(host, drafts, reveals[source], { reveals.remove(source) }, chat, run, group, selected,
+                    screens, gutter, fill.then(onPaneTouch(owner.detail is ChatDetail.Screen) { agent.handBack() }),
+                    (owner.detail as? ChatDetail.Screen)?.sourceChatId != source, left, right,
+                    owner.replyToTriggerId.takeUnless { inspector }, ::back, { go(nav.copy(open = null)) },
+                    { show(ChatDetail.Board) }, { go(nav.follow(ActiveDest.Chat(it))) }, ::show, view,
+                    { run?.let(::screen) })
+            }
+        }
     }
 }
 
-// ---- the other half of an open Fold ----
+@Composable
+private fun ScreenPane(
+    detail: ChatDetail.Screen, run: Run?, gutter: Dp, back: () -> Unit, expand: () -> Unit, replace: (Run) -> Unit,
+) {
+    val display = run?.screen
+    val live = display != null && (detail.sessionId == null || detail.sessionId == run.displaySession)
+    Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+        DetailBar(if (live) "Live screen" else "Screen ended", gutter, null, back,
+            actions = if (live && run.transfer == null) listOf("Full screen" to expand) else emptyList())
+        if (live) {
+            val use = remember(display) { androidx.compose.runtime.mutableLongStateOf(0L) }
+            if (run.transfer == null) PreviewLifetime(display, use)
+            Box(Modifier.weight(1f).padding(horizontal = gutter, vertical = 8.dp)) { StageScreen(run, use) }
+        } else if (display != null) {
+            TextButton({ replace(run) }) { Text("Open new screen") }
+        }
+    }
+}
 
 /** Room for the line above a live screen. */
 private val CAPTION = 48.dp
@@ -730,12 +566,6 @@ private fun rememberPicture(chat: Chat): ImageBitmap? {
 
 // ---- home ----
 
-internal enum class HomeTab(val title: String, val searchHint: String) {
-    CHATS("Chats", "Search chats"),
-    ROUTINES("Routines", "Search routines"),
-    SKILLS("Skills", "Search skills"),
-}
-
 internal fun restoredTab(name:String)=if(name=="SCHEDULED")HomeTab.ROUTINES else HomeTab.entries.find{it.name==name}?:HomeTab.CHATS
 
 internal val CHAT_BUCKETS = listOf("Today", "Yesterday", "This week", "Earlier")
@@ -754,8 +584,8 @@ internal fun chatBucket(updatedAt: Long, today: LocalDate = LocalDate.now(), zon
 private fun Home(
     host: Host, inventory: List<Head>?, runs: Map<String, Run>, tab: HomeTab, onTab: (HomeTab) -> Unit,
     gutter: Dp, modifier: Modifier, live: Boolean, query: String, onQuery: (String) -> Unit,
-    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onOpenJob: (String) -> Unit,
-    onOpenSkill: (String) -> Unit, onOpenSettings: () -> Unit,
+    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onOpenJob: (ActiveDest.Routine) -> Unit,
+    onOpenSkill: (ActiveDest) -> Unit, onOpenSettings: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val agent = ctx.agent
@@ -799,7 +629,8 @@ private fun Home(
     var focused by remember { mutableStateOf(false) }
     var chatFilter by rememberSaveable { mutableStateOf(ChatFilter.All) }
     val focus = LocalFocusManager.current
-    BackHandler(focused || query.isNotEmpty() || chatFilter != ChatFilter.All || tab != HomeTab.CHATS) {
+    BackHandler(LocalNavigation.current.nav.open == null &&
+        (focused || query.isNotEmpty() || chatFilter != ChatFilter.All || tab != HomeTab.CHATS)) {
         if (focused || query.isNotEmpty()) {
             focus.clearFocus()
             onQuery("")
@@ -852,21 +683,22 @@ private fun Home(
     val undo by jobs.undo.collectAsState()
     var limit by rememberSaveable(term){ mutableIntStateOf(60) }
     var runsOpen by rememberSaveable(term){mutableStateOf(term.isNotEmpty())}
+    var endedOpen by rememberSaveable(term) { mutableStateOf(false) }
     val page = remember(term, jobList) { mutableStateOf(emptyList<Record>()) }
     val ownership = runs.mapValues { it.value.ownership }
-    val projection by produceState<Dashboard?>(null,tab,jobList,inventory,ownership,alarmAccess,term,limit,watching){
-        if(tab==HomeTab.ROUTINES && jobList.loaded && inventory!=null){
+    LaunchedEffect(tab, page, limit) {
+        if (tab == HomeTab.ROUTINES && jobList.loaded) {
             val prior = page.value
-            val feed = if (prior.size >= limit) prior else withContext(Dispatchers.IO) {
-                prior + jobs.feed(term, limit - prior.size, prior.lastOrNull())
+            if (prior.size < limit) page.value = prior + withContext(Dispatchers.IO) {
+                jobs.feed(term, limit - prior.size, prior.lastOrNull())
             }
-            page.value = feed
-                val now = System.currentTimeMillis()
-                val result = withContext(Dispatchers.Default) { dashboard(jobList, inventory, ownership, alarmAccess, term, now, feed, watching.values.flatten()) }
-                if(scheduledState.isScrollInProgress)androidx.compose.runtime.snapshotFlow{scheduledState.isScrollInProgress}.first{!it}
-                value=result
         }
     }
+    val projection = if (tab == HomeTab.ROUTINES && jobList.loaded && inventory != null) {
+        remember(jobList, inventory, ownership, alarmAccess, term, page.value, watching) {
+            dashboard(jobList, inventory, ownership, alarmAccess, term, System.currentTimeMillis(), page.value, watching.values.flatten())
+        }
+    } else null
 
     Column(modifier.navigationBarsPadding().imePadding()) {
         ScrollAwayScaffold(state, Modifier.weight(1f), pinned = focused || query.isNotEmpty(), header = {
@@ -917,7 +749,7 @@ private fun Home(
                         }
                     }
                     if (tab == HomeTab.SKILLS) {
-                        LayerIconButton(LayerIcons.Add, "New skill", onClick = { onOpenSkill("") })
+                        LayerIconButton(LayerIcons.Add, "New skill", onClick = { onOpenSkill(ActiveDest.NewSkill(newId())) })
                     }
                     LayerIconButton(LayerIcons.Settings, "Settings", onClick = onOpenSettings)
                 }
@@ -1053,7 +885,8 @@ private fun Home(
                         }
                     }
                     HomeTab.ROUTINES -> {
-                        routineItems(projection,jobList,term,runsOpen,{runsOpen=!runsOpen},onOpenJob,onChat,{onTab(HomeTab.CHATS)},
+                        routineItems(projection, jobList, term, runsOpen, { runsOpen = !runsOpen },
+                            endedOpen, { endedOpen = !endedOpen }, onOpenJob, onChat, { onTab(HomeTab.CHATS) },
                             if((projection?.runs?.sumOf{it.size}?:0)>=limit)({limit+=60})else null)
                     }
                     HomeTab.SKILLS -> {
@@ -1061,7 +894,7 @@ private fun Home(
                         if (data != null) {
                             skillsListItems(
                                 data, query,
-                                onSelect = onOpenSkill,
+                                onSelect = { onOpenSkill(ActiveDest.Skill(it)) },
                                 onForgetNote = { note -> mutateSkills { agent.forgetNote(note) } },
                                 onResolveConflict = { conflict, keep -> mutateSkills { agent.resolveSkill(conflict, keep) } },
                             )
@@ -1422,17 +1255,18 @@ private fun DoneRow(c: Head, timestamp: String, segments: List<MetaSegment>, ind
 /** In place of a chat that isn't open. */
 @Composable
 private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> Unit) = Column(modifier) {
+    DetailBar("Chat", gutter, if (lost) "No longer available" else "Loading…", onBack)
     if (!lost) return@Column
-    CutoutTopBar("", gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack)
     Text("This chat can't be read. Its part of Helm's file may be damaged. Your other chats still work.", Modifier.padding(horizontal = gutter), style = MaterialTheme.typography.bodyLarge)
 }
 
 @Composable
 private fun ChatPane(
-    host: Host, drafts: BoardDrafts, reveal: String?, revealed: () -> Unit, chat: Chat, run: Run?, summary: GroupSummary, boardSelected: Boolean,
+    host: Host, drafts: BoardDrafts, reveal: String?, revealed: () -> Unit, chat: Chat, run: Run?, summary: GroupSummary, selected: DetailDest?,
+    screens: List<Run>,
     gutter: Dp, modifier: Modifier, showLive: Boolean, spineLeft: Boolean, spineRight: Boolean, triggerId: String?,
     onBack: () -> Unit, onLeaveChat: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit,
-    onOpenReview: (ChatReview) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
+    onDetail: (ChatDetail?) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
 ) {
     val agent = LocalContext.current.agent
     val link = chat.agent
@@ -1495,7 +1329,7 @@ private fun ChatPane(
             t.chat == chat.id && jobs.plans.any { it.canContinue(t) }
         }.associateBy { it.id }
     }
-    var attached by rememberSaveable(chat.id, triggerId) { mutableStateOf(triggerId) }
+    var attached by key(triggerId) { rememberSaveable(chat.id) { mutableStateOf(triggerId) } }
     val target = linked[attached]
     LaunchedEffect(attached, linked.keys) {
         val anchor = target?.let { chat.triggerAnchor(it.id) } ?: return@LaunchedEffect
@@ -1531,7 +1365,7 @@ private fun ChatPane(
             val room = waitingRoom(maxHeight)
             Column(Modifier.fillMaxSize()) {
                 SpineHeader(spine, spineIndex, is24Hour, gutter) {
-                    if (link == null) ChatHeader(chat, gutter, onBack, onLeaveChat, summary, onOpenBoard, onOpenReview)
+                    if (link == null) ChatHeader(chat, gutter, onBack, onLeaveChat, summary, onOpenBoard, onDetail)
                     else CutoutTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
                         leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
                         trailing = { WorkerSideMenu(chat.id) })
@@ -1742,9 +1576,24 @@ private fun ChatPane(
             val watch = watches[chat.id].orEmpty()
             val checklist by remember(agent, chat.id, chat.leaf) { agent.observeChecklist(chat) }.collectAsState(null)
             val previews by agent.linuxPreviews.active.collectAsState()
-            ChatActivityStripe(watch, summary, gutter, { detail = it }, onOpenBoard, boardSelected, checklist, idle,
-                previewPorts = previews.filter { it.chatId == chat.id }.map { it.guestPort },
-                onPreviews = { onOpenReview(ChatReview.Workspace) })
+            val live = previews.filter { it.chatId == chat.id }
+            val board = selected == ChatDetail.Board
+            val screen = selected is ChatDetail.Screen
+            val preview = selected is ChatDetail.Previews
+            ChatActivityStripe(watch, summary, gutter, { detail = it },
+                onOpenBoard = { onDetail(if (board) null else ChatDetail.Board) },
+                boardSelected = board, checklist = checklist, idle = idle,
+                previewPorts = live.map { it.guestPort },
+                onPreviews = { onDetail(if (preview) null else ChatDetail.Previews(chat.id, live.singleOrNull()?.id)) },
+                onScreen = {
+                    val only = screens.singleOrNull()
+                    onDetail(when {
+                        screen -> null
+                        only == null -> ChatDetail.Board
+                        else -> ChatDetail.Screen(only.chatId, only.displaySession)
+                    })
+                },
+                screenLive = screens.isNotEmpty(), screenSelected = screen, previewSelected = preview)
             ActivitySheets(detail, agent, watch, checklist, idle, { agent.clearPlan(chat.id) }) { detail = null }
         }
         if (link != null) {
@@ -1783,12 +1632,12 @@ private fun ChatPane(
 @Composable
 private fun ChatHeader(
     chat: Chat, gutter: Dp, onBack: () -> Unit, onLeaveChat: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit,
-    onOpenReview: (ChatReview) -> Unit,
+    onDetail: (ChatDetail?) -> Unit,
 ) {
     CutoutTopBar(
         chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
         trailing = {
-            ChatReviewActions(chat, onOpenReview, onLeaveChat, onOpenBoard.takeIf { summary.members.isNotEmpty() })
+            ChatActions(chat, onDetail, onLeaveChat, onOpenBoard.takeIf { summary.members.isNotEmpty() })
         },
     )
 }

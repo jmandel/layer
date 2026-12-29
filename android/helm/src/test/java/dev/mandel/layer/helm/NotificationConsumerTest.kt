@@ -97,6 +97,17 @@ class NotificationConsumerTest {
         assertNull(db.nextBatch())
     }
 
+    @Test fun stopPreservesNewNotificationsButEndDropsThem() {
+        val p = arm()
+        val run = runBatch(p)!!
+        send(event(p))
+        db.finish(run.id, Outcome(ResultKind.Stopped, "Stopped"))
+        assertEquals(p.id, db.nextBatch()!!.first)
+        db.change(Proposal("", "end", p), t)
+        assertFalse(db.hasBatch(p))
+        assertNull(db.nextBatch())
+    }
+
     @Test
     fun revocationDuringRunDropsPendingAndFencesCompletion() {
         val p = arm()

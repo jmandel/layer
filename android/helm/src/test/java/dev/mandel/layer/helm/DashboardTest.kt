@@ -63,6 +63,16 @@ class DashboardTest {
         assertTrue(plan in alarm.attention)
     }
 
+    @Test fun liveWorkTakesPriorityOverAlarmAndPlanIssues() {
+        val trigger = Occurrence("claim", plan.id, 1, "slot", 0, 1, TriggerState.Triaging, null, 1, "Check")
+        val list = JobList(plans = listOf(plan), triggers = listOf(trigger), issues = listOf(Attention(plan.id, plan.source, "Review")))
+        assertEquals("claim", list.running[plan.id])
+        val result = dashboard(list, emptyList(), emptyMap(), false, "", 0)
+        assertEquals(listOf(plan), result.running)
+        assertTrue(result.active.isEmpty())
+        assertFalse(result.needsAttention)
+    }
+
     @Test
     fun outcomesAreGroupedByRoutineAndLocalDay() {
         fun occurrence(id: String, state: TriggerState, job: String = "routine", day: Long = 0) =

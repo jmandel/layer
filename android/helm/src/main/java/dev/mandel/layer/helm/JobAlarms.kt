@@ -17,6 +17,7 @@ import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -34,6 +35,7 @@ import org.json.JSONObject
 internal class JobAlarms(private val app: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val list = MutableStateFlow(JobList())
+    fun activitySnapshot(now: Long) = db.activitySnapshot(now)
 
     fun timeline(id: String) = db.timeline(id)
 
@@ -41,13 +43,13 @@ internal class JobAlarms(private val app: Context) {
     fun transition(run: Execution, action: TriggerAction, json: String?, done: Boolean = false, requestedPhase: String? = null) {
         check(stops[run.claimId]?.isActive == true)
         db.transition(run, action, json, done, requestedPhase)
-        list.value = db.snapshot()
+        list.value = db.snapshot(claims.values)
     }
 
     @Synchronized
     fun closeTrigger(t: Occurrence, state: TriggerState) {
         db.closeTrigger(t, state, clock())
-        claims.values.filter { it.lease?.id == t.id }.forEach { stops[it.id]?.cancel() }
+        claims.values.filter { it.lease?.id == t.id }.forEach { stopClaim(it.id) }
         refresh()
     }
 
@@ -57,7 +59,7 @@ internal class JobAlarms(private val app: Context) {
         if (p.spec.threadMode == ConversationMode.THIS_CHAT && app is HelmApp) {
             check(app.agent.chat(p.source) != null) { "Linked chat is no longer available" }
         }
-        val task = db.continueTrigger(t, reply)
+        val task = db.continueTrigger(t, reply).also(::register)
         check(start(task)) { "Couldn’t start the reply" }
         refresh()
     }
@@ -201,13 +203,13 @@ internal class JobAlarms(private val app: Context) {
                 }
             for (r in store.abandoned()) {
                 val outcome = Outcome(ResultKind.Failed, "Interrupted. Check the result before trying again.")
-                store.complete(r.id, outcome, clock())?.let { (plan, recorded) -> RunService.report(app, plan, recorded) }
+                store.complete(r.id, outcome, clock())?.let { (plan, recorded) -> RunService.report(app, plan, recorded, store.triggerForRun(r.id)) }
             }
         }
     }
 
     val notifications = dev.mandel.layer.client.notifications.LayerNotifications(app)
-    private val consumer by lazy { NotificationConsumer(notifications, db, ::stop) }
+    private val consumer by lazy { NotificationConsumer(notifications, db, ::stopRoutine) }
     val checked = MutableStateFlow(0L)
 
     val watchStore get() = db.watches
@@ -274,7 +276,7 @@ internal class JobAlarms(private val app: Context) {
                 synchronized(this) {
                     val stopped = mutableListOf<String>()
                     val page = db.receive(result.getJSONArray("events"), stopped)
-                    stopped.forEach(::stop)
+                    stopped.forEach(::stopRoutine)
                     refresh(strict = true)
                     page
                 }
@@ -387,7 +389,7 @@ internal class JobAlarms(private val app: Context) {
     fun chatDeleted(source: String) {
         val (linked, routines) = db.forget(source)
         routines.forEach { r ->
-            stop(r.id)
+            stopRoutine(r.id)
             runCatching { disarm(r) }.onFailure(::failed)
         }
         for ((_, task) in claims) {
@@ -400,7 +402,7 @@ internal class JobAlarms(private val app: Context) {
     fun purgeChat(source: String) {
         val (linked, routines) = db.purgeChat(source)
         routines.forEach { r ->
-            stop(r.id)
+            stopRoutine(r.id)
             runCatching { disarm(r) }.onFailure(::failed)
             runCatching { RunService.clearJob(app, r.id) }
             if (app is HelmApp) app.agent.clearRoutine(r.id)
@@ -690,16 +692,16 @@ internal class JobAlarms(private val app: Context) {
                 workspaceRevision.value++
             }
         }
-        if (request.action == "pause") stop(request.plan.id)
+        if (request.action in setOf("pause", "end", "remove")) stopRoutine(request.plan.id)
         try {
             if (request.action == "runNow") {
                 val p = requireNotNull(next)
                 val task = db.claim(p.id, p.revision, p.next, now, manual = true, armGeneration = p.armGeneration) ?: error("Already running or finished")
+                register(task)
                 if (p.spec.time is Schedule.Once) runCatching { disarm(p) }.onFailure(::failed)
                 start(task)
-            } else {
-                if (old != null && !(old.spec.time is Schedule.Interval && next?.spec?.time is Schedule.Interval)) disarm(old)
-                if (next == null) stop(request.plan.id)
+            } else if (old != null) {
+                disarm(old)
             }
         } finally {
             refresh()
@@ -709,7 +711,7 @@ internal class JobAlarms(private val app: Context) {
     /** A miss consumes the slot too. Arm its successor even if the foreground start fails. */
     private fun claim(p: Plan, now: ClockReading): Claim? {
         val task = db.claim(p.id, p.revision, p.next, now, armGeneration = p.armGeneration,
-            wake = if (p.timeoutAt != null && p.next <= now.now) WakeKind.Timeout else WakeKind.Notification)
+            wake = if (p.timeoutAt != null && p.next <= now.now) WakeKind.Timeout else WakeKind.Notification)?.also(::register)
         val next =
             db.get(p.id)
                 ?: run {
@@ -743,11 +745,10 @@ internal class JobAlarms(private val app: Context) {
     fun interval(id: String, revision: Int): Claim? {
         val p = db.get(id) ?: return null
         if (!p.active || p.spec.time !is Schedule.Interval || p.revision != revision) return null
-        return claim(p, clock())?.also { register(it) }
+        return claim(p, clock())
     }
 
     private fun start(task: Claim, key: String? = null): Boolean {
-        register(task)
         foreground.update { it + (task.id to task) }
         return try {
             RunService.startJob(app, task.id, key)
@@ -767,25 +768,22 @@ internal class JobAlarms(private val app: Context) {
         claims[task.id] = task
     }
 
-    @Synchronized
-    fun stopRoutine(job: String) {
-        stop(job)
-        db.dropBatch(job)
-        refresh()
+    fun stopCurrentRun(job: String, claimId: String) {
+        if (claims[claimId]?.plan?.id == job) stopClaim(claimId)
     }
 
     fun stopClaim(id: String) {
         stops[id]?.cancel()
     }
 
-    fun stop(job: String) {
-        claims.values.filter { it.plan.id == job }.forEach { stops[it.id]?.cancel() }
+    fun stopRoutine(job: String) {
+        claims.values.filter { it.plan.id == job }.forEach { stopClaim(it.id) }
     }
 
     @Synchronized
     fun pauseAll(): List<Plan> {
         val paused = db.pauseAll()
-        claims.values.forEach { stop(it.plan.id) }
+        claims.keys.forEach(::stopClaim)
         if (paused.isNotEmpty()) offer(Undo("Routines paused", paused, false))
         paused.forEach(::disarm)
         refresh()
@@ -970,9 +968,10 @@ internal class JobAlarms(private val app: Context) {
     private fun complete(task: Claim, result: Outcome) {
         try {
             claims.remove(task.id)
-            stops.remove(task.id)
+            val cancelled = stops.remove(task.id)?.isCancelled == true
+            val outcome = if (cancelled) Outcome(ResultKind.Stopped, OWNER_STOPPED) else result
             val (p, recorded) =
-                db.complete(task.id, result, clock())
+                db.complete(task.id, outcome, clock())
                     ?: run {
                         // Owner dismissal may have rearmed while this run was still unwinding.
                         db.get(task.plan.id)?.takeIf { it.timeoutAt != null }?.let { installedPhases.remove(it.alarmUri) }
@@ -981,7 +980,7 @@ internal class JobAlarms(private val app: Context) {
                     }
             if (!p.active) runCatching { disarm(task.plan) }.onFailure(::failed)
             refresh()
-            RunService.report(app, p, recorded)
+            RunService.report(app, p, recorded, db.triggerForRun(task.id))
         } finally {
             foreground.update { it - task.id }
         }
@@ -1020,7 +1019,7 @@ internal class JobAlarms(private val app: Context) {
         for (p in db.plans().filter { it.spec.phased && it.wakeable }) {
             runCatching {
                 if (p.requiresExactAlarm && !alarms.canScheduleExactAlarms()) {
-                    if (db.revoke(p)) stop(p.id)
+                    if (db.revoke(p)) stopRoutine(p.id)
                 } else if (p.timeoutAt != null && p.alarmUri !in installedPhases) {
                     arm(p, true)
                     installedPhases += p.alarmUri
@@ -1037,7 +1036,7 @@ internal class JobAlarms(private val app: Context) {
     private fun refresh(strict: Boolean = false) {
         val registration = runCatching { consumer.sync() }.onFailure(::retryRegistration)
         runCatching { reconcilePhases() }.onFailure(::retryRegistration)
-        list.value = db.snapshot()
+        list.value = db.snapshot(claims.values)
         runCatching { reconcileTimers() }.onFailure {
             if (strict) throw it
             retryRegistration(it)
@@ -1086,9 +1085,10 @@ internal class JobAlarms(private val app: Context) {
                         val batch = db.nextBatch()?.takeIf { it.second <= now.now }
                         val p = batch?.let { db.get(it.first) } ?: return@synchronized null
                         consumer.verify(p)
-                        claim(p, now)?.also(::register)
+                        claim(p, now)
                     } ?: break
-                    execute(task)
+                    // Give execute its own cancellation target while preserving serial batch delivery.
+                    launch(start = CoroutineStart.UNDISPATCHED) { execute(task) }.join()
                 }
             }
         } finally {

@@ -107,7 +107,21 @@ class ActivityPresentationTest {
             assertEquals(normal.last().copy(selected = true), selected.last())
             assertEquals(!state.active, selected.last().historical)
         }
-        assertEquals(segments(listOf(watch)), activitySegments(listOf(watch), group(), now, true, zone, boardSelected = true))
+        val empty = activitySegments(listOf(watch), group(), now, true, zone, boardSelected = true)
+        assertEquals(ActivityKind.Board, empty.last().kind)
+        assertTrue(empty.last().selected)
+    }
+
+    @Test fun selectedContextRemainsAvailableAfterTheRuntimeEnds() {
+        val live = activitySegments(emptyList(), group(), previewPorts = listOf(8137), screenLive = true)
+        assertEquals(listOf("Screen live", "Live :8137"), live.map { it.full })
+        assertTrue(live.none { it.selected })
+        val ended = activitySegments(emptyList(), group(), screenSelected = true).single()
+        assertEquals("Screen ended", ended.full)
+        assertTrue(ended.selected)
+        val expired = activitySegments(emptyList(), group(), previewSelected = true).single()
+        assertEquals(ActivityKind.Preview, expired.kind)
+        assertTrue(expired.selected)
     }
 
     @Test fun watchModesAndActions() {

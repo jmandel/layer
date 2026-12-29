@@ -10,6 +10,7 @@ import kotlinx.coroutines.sync.withLock
 internal class ScreenSession(run: Run, val server: IHelmServer) {
     val id = newId()
     val chat = run.chatId
+    private val displaySession = run.displaySession
     val display = requireNotNull(run.screen)
     val shape = run.shape
     val operations = run.operations
@@ -23,7 +24,7 @@ internal class ScreenSession(run: Run, val server: IHelmServer) {
     fun attach(run: Run, app: String, label: String, preview: PreviewAvailability): Run {
         check(chat == run.chatId)
         retain(run.runToken)
-        return run.copy(sessionId = id, screen = display, shape = shape, operations = operations,
+        return run.copy(sessionId = id, screen = display, displaySession = displaySession, shape = shape, operations = operations,
             screenApp = app, appLabel = label, preview = preview)
     }
 

@@ -34,7 +34,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -53,6 +52,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.notifications.LayerNotifications.Scope
+import dev.mandel.layer.design.LayerIconButton
 import java.time.ZoneId
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -60,6 +60,9 @@ import kotlinx.coroutines.launch
 private fun JobAlarms.change(block: () -> Unit) {
     scope.launch { runCatching(block).onFailure(::failed) }
 }
+
+internal fun JobAlarms.changeRoutine(plan: Plan, action: String) =
+    change { approve(Proposal("", action, plan)) }
 
 @Composable
 private fun AlarmAccess() {
@@ -210,9 +213,11 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
         when (request.action) {
             "add" -> if (p.revision == 0) "Create routine" else "Update routine"
             "remove" -> "Delete routine"
+            "end" -> "End routine"
             "runNow" -> "Run now"
             "resume" -> "Resume"
-            else -> "Pause"
+            "pause" -> if (p.id in jobs.list.collectAsState().value.running) "Stop & pause" else "Pause"
+            else -> error("Unknown routine action")
         }
     val now by
         produceState(System.currentTimeMillis(), request.token) {
@@ -239,7 +244,7 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
             if (busy) Detail("Applying…")
             else if (schedule && p.requiresExactAlarm && !access) AlarmAccess()
             else
-                AccessButton(p.takeUnless { request.action in setOf("remove", "pause") }) {
+                AccessButton(p.takeUnless { request.action in setOf("remove", "end", "pause") }) {
                     val colors = if (request.action == "remove") {
                         ButtonDefaults.filledTonalButtonColors(
                             containerColor = MaterialTheme.colorScheme.errorContainer,
@@ -295,7 +300,7 @@ internal fun planStatus(
         val reason = p.reason ?: issue?.reason ?: "Grant alarm access".takeIf { blocked && p.active && p.requiresExactAlarm }
         return if (reason != null) "[${p.activePhase}] ${friendlyRoutineReason(reason)}" else p.phaseStatus(now, is24Hour)
     }
-    if (p.state == JobState.Claimed || last?.result?.kind == ResultKind.Running) return "Running"
+    if (p.state == JobState.Claimed) return "Running"
     if (p.state == JobState.Failed) return listOfNotNull("Failed", p.reason).joinToString(" · ")
     if (p.outcome == "Cancelled") return "Stopped by owner"
     p.reason?.let { return friendlyRoutineReason(it) }
@@ -320,7 +325,9 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
     query: String,
     runsOpen: Boolean,
     toggleRuns: () -> Unit,
-    onOpen: (String) -> Unit,
+    endedOpen: Boolean,
+    toggleEnded: () -> Unit,
+    onOpen: (ActiveDest.Routine) -> Unit,
     chat: (String) -> Unit,
     newChat: () -> Unit,
     more: (() -> Unit)?
@@ -347,11 +354,24 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
             val ctx = LocalContext.current
             val is24Hour = DateFormat.is24HourFormat(ctx)
             val last = list.history.firstOrNull { it.job == p.id }
-            val status = planStatus(p, last, issuesById[p.id], p.id in attentionIds, is24Hour = is24Hour)
+            val claim = list.running[p.id]
+            val status = if (claim != null) "Running" else planStatus(p, last, issuesById[p.id], p.id in attentionIds, is24Hour = is24Hour)
             val dest = p.chatDestination(knownChats)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                WorkRow(p.spec.name, status, Modifier.weight(1f)) { onOpen(p.id) }
-                if (dest != null) {
+                WorkRow(p.spec.name, status, Modifier.weight(1f)) { onOpen(ActiveDest.Routine(p.id)) }
+                if (claim != null) {
+                    val jobs = ctx.jobs
+                    var deleting by remember { mutableStateOf(false) }
+                    LayerIconButton(R.drawable.ic_helm_stop, "Stop run for ${p.spec.name}", { jobs.stopCurrentRun(p.id, claim) })
+                    ActionMenu(
+                        actions = buildList {
+                            if (p.canPause) add("Stop & pause" to { jobs.changeRoutine(p, "pause") })
+                            if (!p.state.terminal) add("End routine" to { jobs.changeRoutine(p, "end") })
+                        },
+                        destructive = listOf("Delete routine" to { deleting = true }),
+                    )
+                    if (deleting) ConfirmDeleteRoutine(p, { deleting = false }) {}
+                } else if (dest != null) {
                     TextButton(
                         { chat(dest.id) },
                         Modifier.semantics { contentDescription = "${dest.actionLabel} for ${p.spec.name}" },
@@ -371,6 +391,10 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
                 } else Detail("No matching routines, chats or runs")
             }
         }
+    if (data.running.isNotEmpty()) {
+        section("Running", data.running.size.toString())
+        plans(data.running)
+    }
     if (data.needsAttention) {
         val count = data.needsOwner.size + data.proposals.size + data.issues.size + data.handoffs.size + data.attention.size
         section("Needs attention", count.toString())
@@ -457,7 +481,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
                                 Detail(r.result.text.ifBlank { "No output" })
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                     r.result.chat?.takeIf { it in knownChats }?.let { id -> InlineAction("Open chat") { chat(id) } }
-                                    if (list.plans.any { it.id == r.job }) InlineAction("Open routine") { onOpen(r.job) }
+                                    if (list.plans.any { it.id == r.job }) InlineAction("Open routine") { onOpen(ActiveDest.Routine(r.job)) }
                                 }
                             }
                         }
@@ -465,6 +489,12 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
             }
             if (more != null) item("more") { InlineAction("Load older runs", onClick = more) }
         }
+    }
+    if (data.ended.isNotEmpty()) {
+        item("endedToggle") {
+            DisclosureRow("Ended", endedOpen, toggleEnded, summary = data.ended.size.toString())
+        }
+        if (endedOpen) plans(data.ended)
     }
 }
 
@@ -515,11 +545,12 @@ private fun AccessButton(p: Plan?, approve: @Composable () -> Unit) {
 }
 
 @Composable
-internal fun Scheduled(
+internal fun RoutinePane(
     selected: String,
     gutter: Dp,
     modifier: Modifier,
-    navigate: (String?) -> Unit,
+    back: () -> Unit,
+    show: (RoutineDetail) -> Unit,
     openChat: (String) -> Unit,
     onPromoteSkill: (String, String) -> Unit = { _, _ -> },
 ) {
@@ -527,26 +558,6 @@ internal fun Scheduled(
     val jobs = ctx.jobs
     val list by jobs.list.collectAsState()
     val wsRevision by jobs.workspaceRevision.collectAsState()
-    if (selected.startsWith("trigger/")) {
-        val id = selected.substringAfter('/').substringBefore('/')
-        val backTarget = selected.substringAfter(id).removePrefix("/")
-        val back = { navigate(backTarget) }
-        key(id) {
-            TriggerDetail(
-                list = list,
-                id = id,
-                gutter = gutter,
-                modifier = modifier,
-                back = back,
-                openChat = openChat,
-                openRoutine = if (backTarget.isEmpty()) { jobId -> navigate(jobId) } else null,
-                openTrigger = { tid ->
-                    navigate(if (backTarget.isNotEmpty()) "trigger/$tid/$backTarget" else "trigger/$tid")
-                },
-            )
-        }
-        return
-    }
     val access by jobs.access.collectAsState()
     val heads by ctx.agent.list.collectAsState()
     val knownChats = remember(heads) { heads?.mapTo(mutableSetOf()) { it.id } }
@@ -566,45 +577,14 @@ internal fun Scheduled(
             }
         }
     val p = list.plans.find { it.id == selected }
+    val claim = list.running[selected]
     val triggers = remember(list.triggers, p?.id) { if (p == null) emptyList() else list.triggers.filter { it.job == p.id } }
     var runLogOpen by rememberSaveable(selected) { mutableStateOf(false) }
-    var runLogAutoOpened by rememberSaveable(selected) { mutableStateOf(false) }
     var workspaceOpen by rememberSaveable(selected) { mutableStateOf(false) }
     var scratchOpen by rememberSaveable(selected) { mutableStateOf(false) }
-    var editingPlaybook by rememberSaveable(selected) { mutableStateOf(false) }
-    var editingFilePath by rememberSaveable(selected) { mutableStateOf<String?>(null) }
-    var creatingFile by rememberSaveable(selected) { mutableStateOf(false) }
     var pickingTriage by remember(selected) { mutableStateOf(false) }
     var clearingScratch by remember(selected) { mutableStateOf(false) }
     var resettingWorkspace by remember(selected) { mutableStateOf(false) }
-    LaunchedEffect(p?.id, triggers.isEmpty(), records) {
-        if (!runLogAutoOpened && triggers.isEmpty() && records.any { it.result.kind == ResultKind.Failed }) {
-            runLogOpen = true
-            runLogAutoOpened = true
-        }
-    }
-    if (p != null && (editingPlaybook || creatingFile || editingFilePath != null)) {
-        val path = editingFilePath
-        val close = {
-            editingPlaybook = false
-            creatingFile = false
-            editingFilePath = null
-        }
-        var loaded by remember(path) { mutableStateOf(false) }
-        val file by produceState<RoutineFile?>(null, path, wsRevision) {
-            value = path?.let { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.workspaceFile(p.id, it) } }
-            loaded = true
-        }
-        when {
-            snapshot == null || (path != null && !loaded) -> {
-                BackHandler(onBack = close)
-                Column(modifier) { DetailBar(path ?: if (editingPlaybook) "Playbook" else "New file", gutter, "Loading…", close) }
-            }
-            editingPlaybook -> RoutinePlaybookEditor(p.id, workspace, gutter, modifier, close)
-            else -> RoutineFileEditor(p.id, path, file, workspace.triage, gutter, modifier, close)
-        }
-        return
-    }
     if (p != null && pickingTriage) {
         RoutineTriagePickerDialog(workspace, onDismiss = { pickingTriage = false }) { chosen ->
             pickingTriage = false
@@ -643,8 +623,6 @@ internal fun Scheduled(
         )
     }
     val state = rememberLazyListState()
-    val back = { navigate(if (p != null) "" else null) }
-    BackHandler(onBack = back)
     var deleting by remember(selected) { mutableStateOf(false) }
     if (deleting && p != null) ConfirmDeleteRoutine(p, { deleting = false }, back)
     Column(modifier.navigationBarsPadding()) {
@@ -653,7 +631,8 @@ internal fun Scheduled(
                 if (p != null) {
                     if (p.spec.recurring && scratchEntries.isNotEmpty()) add("Clear working data" to { clearingScratch = true })
                     if (p.spec.recurring && (!workspace.isEmpty || scratchEntries.isNotEmpty())) add("Reset workspace" to { resettingWorkspace = true })
-                    add("Delete routine" to { deleting = true })
+                    if (p.canPause) add("End routine" to { jobs.changeRoutine(p, "end") })
+                    if (p.state != JobState.Finished) add("Delete routine" to { deleting = true })
                 }
             })
         LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, 8.dp, gutter, 24.dp)) {
@@ -662,24 +641,39 @@ internal fun Scheduled(
             } else {
                 val destination = p.chatDestination(knownChats)
                 val is24Hour = DateFormat.is24HourFormat(ctx)
+                val stopped = p.active && claim == null &&
+                    list.history.firstOrNull { it.job == p.id && it.revision == p.revision }?.result?.kind == ResultKind.Stopped
                 item("definition:${p.id}") {
                     HelmCard {
+                        val status = when {
+                            claim != null -> p.activePhase?.let { "[$it] Running" } ?: "Running"
+                            p.spec.phased -> p.phaseStatus(System.currentTimeMillis(), is24Hour)
+                            stopped && p.notification != null -> "Listening for notifications"
+                            stopped -> {
+                                val prefix = if (p.spec.time is Schedule.Interval) "Next ~" else "Next "
+                                prefix + formatHumanTime(p.next, is24Hour = is24Hour)
+                            }
+                            else -> null
+                        }
+                        if (status != null) {
+                            Text(if (stopped) "Stopped · $status" else status, style = MaterialTheme.typography.titleMedium)
+                        }
+                        Actions(p, claim, access, p.spec.chatId != null && destination == null) { deleting = true }
                         Definition(
                             p.spec,
-                            p.next.takeIf { p.active && it > 0 },
-                            state = p.state,
+                            p.next.takeIf { p.active && !stopped && it > 0 },
+                            state = p.state.takeUnless { claim != null },
                             destination = destination,
                             openChat = openChat,
                         )
                         if (p.spec.phased) {
-                            Text(p.phaseStatus(System.currentTimeMillis(), is24Hour), style = MaterialTheme.typography.titleMedium)
                             val recent = list.transitions.filter { it.job == p.id }.take(5)
                             if (recent.isNotEmpty()) Detail("Recent transitions")
                             recent.forEach {
                                 Detail(formatHumanTime(it.at, is24Hour = is24Hour) + " · " + it.description())
                             }
                         }
-                        if (triggers.isEmpty() && records.isEmpty()) {
+                        if (claim == null && triggers.isEmpty() && records.isEmpty()) {
                             Detail("No runs yet")
                         }
                         if (p.spec.code == null && workspace.triage != null) {
@@ -689,7 +683,6 @@ internal fun Scheduled(
                         if (p.notification != null) Detail("${pluralize(p.matches, "match", "matches")} · ${p.suppressed} suppressed")
                         if (p.failures >= 3 && p.reason == null) Detail("Paused after ${p.failures} failed runs.")
                     }
-                    Actions(p, records.any { it.result.kind == ResultKind.Running }, access, p.spec.chatId != null && destination == null)
                 }
                 routineWorkspaceItems(
                     plan = p,
@@ -699,16 +692,8 @@ internal fun Scheduled(
                     onToggleWorkspace = { workspaceOpen = !workspaceOpen },
                     scratchOpen = scratchOpen,
                     onToggleScratch = { scratchOpen = !scratchOpen },
-                    onEditPlaybook = { editingPlaybook = true },
-                    onOpenFile = { path ->
-                        if (path == null) {
-                            creatingFile = true
-                            editingFilePath = null
-                        } else {
-                            creatingFile = false
-                            editingFilePath = path
-                        }
-                    },
+                    onEditPlaybook = { show(RoutineDetail.Playbook) },
+                    onOpenFile = { path -> show(if (path == null) RoutineDetail.NewFile else RoutineDetail.File(path)) },
                     onSelectTriage = { pickingTriage = true },
                     onPromoteSkill = {
                         jobs.scope.launch {
@@ -723,7 +708,7 @@ internal fun Scheduled(
                 if (triggers.isNotEmpty()) {
                     item("triggers-header") { SectionHeader("Results", triggers.size.toString(), topPad = 24.dp) }
                     items(triggers, key = { "trigger:${it.id}" }) { t ->
-                        TriggerRow(t, showName = false) { navigate("$it/${p.id}") }
+                        TriggerRow(t, showName = false) { show(RoutineDetail.Trigger(t.id)) }
                     }
                 }
                 if (records.isNotEmpty()) {
@@ -777,7 +762,7 @@ private fun ConfirmDeleteRoutine(plan: Plan, dismiss: () -> Unit, back: () -> Un
         confirmButton = {
             TextButton({
                 dismiss()
-                jobs.change { jobs.approve(Proposal("", "remove", plan)) }
+                jobs.changeRoutine(plan, "remove")
                 back()
             }) {
                 Text("Delete routine", color = MaterialTheme.colorScheme.error)
@@ -788,35 +773,45 @@ private fun ConfirmDeleteRoutine(plan: Plan, dismiss: () -> Unit, back: () -> Un
 }
 
 @Composable
-private fun Actions(plan: Plan, running: Boolean, access: Boolean, missingChat: Boolean) {
+private fun Actions(plan: Plan, claim: String?, access: Boolean, missingChat: Boolean, delete: () -> Unit) {
     val jobs = LocalContext.current.jobs
-    fun change(action: String) = jobs.change { jobs.approve(Proposal("", action, plan)) }
-    Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (plan.requiresExactAlarm && !access && plan.state.canRun) AlarmAccess()
+    val paused = plan.state == JobState.Paused
+    val ended = plan.state == JobState.Finished
+    val restart = ended && plan.spec.recurring
+    val blocked = plan.requiresExactAlarm && !access
+    val linked = !missingChat && plan.reason != "Linked chat deleted"
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (blocked && (plan.state.canRun || restart)) AlarmAccess()
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (running) {
-                FilledTonalButton({ jobs.change { jobs.stopRoutine(plan.id) } }, Modifier.weight(1f)) { Text("Stop") }
-            } else if ((!plan.spec.phased || plan.wakeable) && plan.state.canRun && plan.reason != "Review access" && !missingChat && plan.reason != "Linked chat deleted") {
-                FilledTonalButton({ change("runNow") }, Modifier.weight(1f)) { Text("Run now") }
-            }
-            if (plan.active) {
-                OutlinedButton({ change("pause") }, Modifier.weight(1f)) { Text("Pause") }
-            }
-            if (plan.state == JobState.Paused && !missingChat && plan.reason != "Linked chat deleted" && (access || !plan.requiresExactAlarm)) {
-                Box(Modifier.weight(1f)) {
+            when {
+                claim != null -> FilledTonalButton({ jobs.stopCurrentRun(plan.id, claim) }, Modifier.weight(1f)) { Text("Stop run") }
+                (paused || restart) && linked && !blocked -> Box(Modifier.weight(1f)) {
                     AccessButton(plan) {
-                        FilledTonalButton({ change("resume") }, Modifier.fillMaxWidth()) {
-                            Text(if (plan.reason == "Review access") "Approve & resume" else "Resume")
+                        FilledTonalButton({ jobs.changeRoutine(plan, if (restart) "add" else "resume") }, Modifier.fillMaxWidth()) {
+                            Text(when {
+                                restart -> "Restart"
+                                plan.reason == "Review access" -> "Approve & resume"
+                                else -> "Resume"
+                            })
                         }
                     }
                 }
+                plan.wakeable && linked && plan.reason != "Review access" ->
+                    FilledTonalButton({ jobs.changeRoutine(plan, "runNow") }, Modifier.weight(1f)) { Text("Run now") }
+            }
+            when {
+                plan.canPause -> OutlinedButton({ jobs.changeRoutine(plan, "pause") }, Modifier.weight(1f)) {
+                    Text(if (claim != null) "Stop & pause" else "Pause")
+                }
+                paused -> OutlinedButton({ jobs.changeRoutine(plan, "end") }, Modifier.weight(1f)) { Text("End routine") }
+                ended -> OutlinedButton(delete, Modifier.weight(1f)) { Text("Delete", color = MaterialTheme.colorScheme.error) }
             }
         }
     }
 }
 
 @Composable
-private fun TriggerRow(t: Occurrence, showName: Boolean, open: (String) -> Unit) {
+private fun TriggerRow(t: Occurrence, showName: Boolean, open: (ActiveDest.Routine) -> Unit) {
     val ctx = LocalContext.current
     val is24Hour = DateFormat.is24HourFormat(ctx)
     val scheme = MaterialTheme.colorScheme
@@ -836,7 +831,7 @@ private fun TriggerRow(t: Occurrence, showName: Boolean, open: (String) -> Unit)
             t.phase?.let { add(it) }
         }.joinToString(" · ")
         Column(
-            Modifier.fillMaxWidth().clickable { open("trigger/${t.id}") }.heightIn(min = 48.dp).padding(vertical = 8.dp),
+            Modifier.fillMaxWidth().clickable { open(ActiveDest.Routine(t.job, RoutineDetail.Trigger(t.id))) }.heightIn(min = 48.dp).padding(vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -869,7 +864,7 @@ private fun TriggerRow(t: Occurrence, showName: Boolean, open: (String) -> Unit)
         return
     }
     Column(
-        Modifier.fillMaxWidth().clickable { open("trigger/${t.id}") }.heightIn(min = 56.dp).padding(vertical = 10.dp),
+        Modifier.fillMaxWidth().clickable { open(ActiveDest.Routine(t.job, RoutineDetail.Trigger(t.id))) }.heightIn(min = 56.dp).padding(vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -910,7 +905,6 @@ private fun TriggerDetail(
     modifier: Modifier,
     back: () -> Unit,
     openChat: (String) -> Unit,
-    openRoutine: ((String) -> Unit)? = null,
     openTrigger: (String) -> Unit = {},
 ) {
     val ctx = LocalContext.current
@@ -950,13 +944,7 @@ private fun TriggerDetail(
     }
     var reply by rememberSaveable { mutableStateOf("") }
     var composing by rememberSaveable { mutableStateOf(false) }
-    androidx.compose.runtime.LaunchedEffect(t?.chat) {
-        if (composing && t?.chat != null) {
-            composing = false
-            openChat(t.chat)
-        }
-    }
-    BackHandler(onBack = back)
+    BackHandler(composing && t?.chat == null) { composing = false }
     Column(modifier.navigationBarsPadding()) {
         DetailBar(t?.name ?: "Result", gutter, t?.let { triggerStateLabel(it.state) }, back)
         LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, 8.dp, gutter, 24.dp)) {
@@ -964,7 +952,6 @@ private fun TriggerDetail(
                 if (list.loaded) item { Detail("Result no longer available") }
                 return@LazyColumn
             }
-            val hasPlan = list.plans.any { it.id == t.job }
             val extraRecordText = runRecord?.result?.text?.trim()
                 ?.takeIf { it.isNotBlank() && it != fullSummary && it != t.summary }
             item("summary") {
@@ -990,13 +977,15 @@ private fun TriggerDetail(
                                 Text("Undo")
                             }
                     } else {
-                        val canReply = list.plans.any { it.canContinue(t) }
-                        if (canReply && !composing) FilledTonalButton({ t.chat?.let(openChat) ?: run { composing = true } }) { Text("Reply in chat") }
-                        else if (!canReply) t.chat?.let { OutlinedButton({ openChat(it) }) { Text("Open chat") } }
-                        if (openRoutine != null && hasPlan) {
-                            OutlinedButton({ openRoutine(t.job) }) { Text("Open routine") }
+                        val working = t.state.executing
+                        val claim = list.running[t.job]
+                        if (working && claim != null) {
+                            FilledTonalButton({ jobs.stopCurrentRun(t.job, claim) }) { Text("Stop run") }
                         }
-                        if (!t.state.closed) {
+                        val canReply = claim == null && list.plans.any { it.canContinue(t) }
+                        if (canReply && (!composing || t.chat != null)) FilledTonalButton({ t.chat?.let(openChat) ?: run { composing = true } }) { Text("Reply in chat") }
+                        else if (!canReply) t.chat?.let { OutlinedButton({ openChat(it) }) { Text("Open chat") } }
+                        if (!working && !t.state.closed) {
                             OutlinedButton({ close(t, TriggerState.Resolved) }) { Text("Resolve") }
                             TextButton({ close(t, TriggerState.Dismissed) }) { Text("Dismiss") }
                         }
@@ -1072,5 +1061,33 @@ private fun TriggerDetail(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun RoutineInspector(
+    job: String, detail: RoutineDetail, gutter: Dp, modifier: Modifier, back: () -> Unit,
+    openChat: (String) -> Unit, show: (RoutineDetail) -> Unit,
+) {
+    val jobs = LocalContext.current.jobs
+    val list by jobs.list.collectAsState()
+    if (detail is RoutineDetail.Trigger) {
+        TriggerDetail(list, detail.id, gutter, modifier, back, openChat) { show(RoutineDetail.Trigger(it)) }
+        return
+    }
+    val path = (detail as? RoutineDetail.File)?.path
+    val revision by jobs.workspaceRevision.collectAsState()
+    val data by produceState<Pair<WorkspaceSnapshot, RoutineFile?>?>(null, revision, list) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            jobs.workspace(job) to path?.let { jobs.workspaceFile(job, it) }
+        }
+    }
+    val snapshot = data
+    when {
+        snapshot == null -> Column(modifier) {
+            DetailBar(path ?: if (detail == RoutineDetail.Playbook) "Playbook" else "New file", gutter, "Loading…", back)
+        }
+        detail == RoutineDetail.Playbook -> RoutinePlaybookEditor(job, snapshot.first, gutter, modifier, back)
+        else -> RoutineFileEditor(job, path, snapshot.second, snapshot.first.triage, gutter, modifier, back)
     }
 }

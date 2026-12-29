@@ -4,7 +4,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
@@ -64,7 +63,6 @@ internal fun ArtifactDestination(
     agent: Agent, host: Host, chat: Chat?, target: ArtifactTarget, gutter: Dp,
     modifier: Modifier, onView: (Viewing) -> Unit, onClose: () -> Unit,
 ) = key(target) {
-    BackHandler(onBack = onClose)
     Surface(modifier) {
         Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
             val branch = chat?.takeIf { it.id == target.chatId }
@@ -84,7 +82,7 @@ internal fun ArtifactDestination(
                     val code = block?.getOrNull()
                     if (branch != null && entry != null && code != null)
                         ExpandedChart(agent, host, branch, entry, code.text, gutter, onClose)
-                    else DetailBar("Chart", gutter, if (branch == null || block == null) "Loading…" else "Chart unavailable", onClose)
+                    else DetailBar("Chart", gutter, if (branch == null || block == null) "Loading…" else "No longer available", onClose)
                 }
             }
         }
@@ -126,16 +124,16 @@ private fun FileDestination(
     val content = result?.getOrNull()
     val file = content?.file
     if (file == null || (source is ArtifactFileSource.Stored && stored == null)) {
-        DetailBar(name, gutter, if (result == null) "Loading…" else "File unavailable", close)
+        DetailBar(name, gutter, if (result == null) "Loading…" else "No longer available", close)
         return
     }
     if (content.pages > 0 || isRasterImageMime(file.mime)) {
-        DetailBar(name, gutter, "Opening…", close)
-        LaunchedEffect(content) {
+        DetailBar(name, gutter, null, close)
+        TextButton({
             val shots = if (content.pages == 0) listOf(Shot(name, content.disk) { Rect.Zero })
                 else List(content.pages) { i -> Shot("$name, page ${i + 1}", content.disk, i) { Rect.Zero } }
             onView(Viewing(shots, 0))
-        }
+        }) { Text("Open viewer") }
         return
     }
     FileReader(agent, host, target, content, gutter, close)

@@ -1,0 +1,184 @@
+package dev.mandel.layer.helm
+
+import java.io.Serializable
+
+internal sealed interface ArtifactFileSource : Serializable {
+    data class Stored(val fileId: String) : ArtifactFileSource
+    data class Linux(val relativePath: String) : ArtifactFileSource
+}
+
+internal sealed interface ArtifactTarget : Serializable {
+    val chatId: String
+    data class File(override val chatId: String, val source: ArtifactFileSource) : ArtifactTarget
+    data class Chart(override val chatId: String, val entryId: String, val blockIndex: Int) : ArtifactTarget
+}
+
+internal enum class HomeTab(val title: String, val searchHint: String) {
+    CHATS("Chats", "Search chats"),
+    ROUTINES("Routines", "Search routines"),
+    SKILLS("Skills", "Search skills"),
+}
+
+internal data class Nav(
+    val home: HomeTab = HomeTab.CHATS,
+    val open: Open? = null, // null = at rest (Dashboard on unfolded Fold)
+) : Serializable
+
+/** Bounded single return target for cross-Active links (never an unbounded history). */
+internal data class Open(
+    val active: ActiveDest,
+    val cameFrom: ActiveDest? = null,
+) : Serializable
+
+internal sealed interface ActiveDest : Serializable {
+    val detail: DetailDest?
+
+    data class Chat(
+        val rootId: String,
+        override val detail: ChatDetail? = null,
+        val replyToTriggerId: String? = null, // explicit trigger continuation target
+    ) : ActiveDest
+
+    data class Routine(val id: String, override val detail: RoutineDetail? = null) : ActiveDest
+    data class Skill(val slug: String) : ActiveDest { override val detail get() = null }
+    data class NewSkill(val draftId: String) : ActiveDest { override val detail get() = null }
+    data object Settings : ActiveDest { override val detail get() = null }
+}
+
+internal sealed interface DetailDest : Serializable { val up: DetailDest? }
+
+internal sealed interface ChatDetail : DetailDest {
+    override val up: ChatDetail?
+
+    sealed interface OpensArtifact : ChatDetail
+    sealed interface OpensScreen : ChatDetail
+    sealed interface OpensSide : ChatDetail
+
+    data object Board : OpensScreen { override val up: ChatDetail? get() = null }
+    data class Worker(val chatId: String) : OpensArtifact, OpensScreen, OpensSide {
+        override val up: ChatDetail get() = Board
+    }
+    /** folder == null is Files overview; "" is /work/<rootId>; otherwise relative subfolder. */
+    data class Files(val folder: String? = null) : OpensArtifact {
+        override val up: Files? get() = when {
+            folder == null -> null
+            folder.isEmpty() -> Files()
+            else -> Files(folder.substringBeforeLast('/', ""))
+        }
+    }
+    data class Previews(
+        val sourceChatId: String,
+        val focusedPreviewId: String? = null,
+        override val up: Files? = null,
+    ) : ChatDetail
+    data object Info : ChatDetail { override val up: ChatDetail? get() = null }
+    data class SideChats(val sourceChatId: String, override val up: Worker? = null) : OpensSide
+    data class SideThread(
+        val sourceChatId: String,
+        val threadId: String,
+        override val up: OpensSide? = null,
+    ) : OpensArtifact, OpensScreen
+    data class Screen(
+        val sourceChatId: String,
+        val sessionId: Long? = null,
+        override val up: OpensScreen? = null,
+    ) : ChatDetail
+    data class Artifact(
+        val target: ArtifactTarget,
+        override val up: OpensArtifact? = null,
+    ) : ChatDetail
+}
+
+internal sealed interface RoutineDetail : DetailDest {
+    override val up: RoutineDetail? get() = null
+    data class Trigger(val id: String) : RoutineDetail
+    data object Playbook : RoutineDetail
+    data class File(val path: String) : RoutineDetail
+    data object NewFile : RoutineDetail
+}
+
+internal fun Nav.selectHome(tab: HomeTab) = copy(home = tab)
+internal fun Nav.open(dest: ActiveDest) = copy(open = Open(dest))
+
+internal fun Nav.follow(dest: ActiveDest): Nav {
+    val current = open ?: return open(dest)
+    return when (dest.entityKey) {
+        current.cameFrom?.entityKey -> open(dest)
+        current.active.entityKey -> copy(open = current.copy(active = dest))
+        else -> copy(open = Open(dest, current.active))
+    }
+}
+
+internal fun Nav.showDetail(detail: DetailDest?): Nav {
+    val current = open ?: return this
+    val next = when (val a = current.active) {
+        is ActiveDest.Chat -> {
+            require(detail == null || detail is ChatDetail)
+            a.copy(detail = detail)
+        }
+        is ActiveDest.Routine -> {
+            require(detail == null || detail is RoutineDetail)
+            a.copy(detail = detail)
+        }
+        else -> {
+            require(detail == null)
+            return this
+        }
+    }
+    return copy(open = current.copy(active = next))
+}
+
+internal fun Nav.closeDetail() = showDetail(null)
+
+internal fun Nav.back(): Nav? {
+    val current = open ?: return null
+    val detail = current.active.detail
+    return if (detail != null) showDetail(detail.up)
+    else copy(open = current.cameFrom?.let { Open(it) })
+}
+
+internal val ActiveDest.entityKey: String get() = when (this) {
+    is ActiveDest.Chat -> "chat/$rootId"
+    is ActiveDest.Routine -> "routine/$id"
+    is ActiveDest.Skill -> "skill/$slug"
+    is ActiveDest.NewSkill -> "new-skill/$draftId"
+    ActiveDest.Settings -> "settings"
+}
+
+internal fun ChatDetail.source(root: String) = when (this) {
+    ChatDetail.Board, ChatDetail.Info, is ChatDetail.Files -> root
+    is ChatDetail.Worker -> chatId
+    is ChatDetail.SideChats -> sourceChatId
+    is ChatDetail.SideThread -> sourceChatId
+    is ChatDetail.Previews -> sourceChatId
+    is ChatDetail.Screen -> sourceChatId
+    is ChatDetail.Artifact -> target.chatId
+}
+
+internal fun DetailDest.entityKey(owner: ActiveDest): String {
+    val root = (owner as? ActiveDest.Chat)?.rootId
+    return when (this) {
+        ChatDetail.Board -> "board/$root"
+        ChatDetail.Info -> "info/$root"
+        is ChatDetail.Worker -> "worker/$root/$chatId"
+        is ChatDetail.Files -> "files/$root/" + (folder?.let { "folder/$it" } ?: "overview")
+        is ChatDetail.SideChats -> "sides/$sourceChatId"
+        is ChatDetail.SideThread -> "side/$sourceChatId/$threadId"
+        is ChatDetail.Previews -> "previews/$sourceChatId/$focusedPreviewId"
+        is ChatDetail.Screen -> "screen/$sourceChatId/$sessionId"
+        is ChatDetail.Artifact -> "artifact/${target.chatId}/$target"
+        is RoutineDetail.Trigger -> "${owner.entityKey}/trigger/$id"
+        RoutineDetail.Playbook -> "${owner.entityKey}/playbook"
+        is RoutineDetail.File -> "${owner.entityKey}/file/$path"
+        RoutineDetail.NewFile -> "${owner.entityKey}/new-file"
+    }
+}
+
+internal val ActiveDest.chain get() = generateSequence(detail) { it.up }
+internal val Nav.destinations get() = listOfNotNull(open?.active, open?.cameFrom)
+internal fun Nav.chatIds() = buildSet {
+    for (chat in destinations.filterIsInstance<ActiveDest.Chat>()) {
+        add(chat.rootId)
+        chat.chain.filterIsInstance<ChatDetail>().forEach { add(it.source(chat.rootId)) }
+    }
+}

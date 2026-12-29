@@ -1,6 +1,10 @@
 package dev.mandel.layer.helm
 
-internal val JobState.label get() = if (this == JobState.Claimed) "Running" else name
+internal val JobState.label get() = when (this) {
+    JobState.Claimed -> "Running"
+    JobState.Finished -> "Ended"
+    else -> name
+}
 
 internal enum class ChatLinkKind { Bound, Source }
 

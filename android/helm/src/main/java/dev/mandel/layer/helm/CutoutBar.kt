@@ -35,6 +35,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerTopBar
+import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerIconButton
 import kotlin.math.roundToInt
 
 internal val LocalFullScreen = compositionLocalOf { false }
@@ -115,6 +117,22 @@ internal fun CutoutTopBar(
     height: Dp = 56.dp,
     trailing: (@Composable () -> Unit)? = null,
 ) {
+    val chrome = LocalPaneChrome.current?.takeIf { leadingIcon == LayerIcons.Back }
+    val replace = chrome != null && (chrome.active || !chrome.hasUp)
+    val icon = when {
+        !replace -> leadingIcon
+        chrome.active -> LayerIcons.ExpandContext
+        else -> LayerIcons.Close
+    }
+    val description = when {
+        !replace -> leadingDescription
+        chrome.active -> "Expand context"
+        else -> "Collapse detail"
+    }
+    val click = if (replace) chrome.collapse else onLeadingClick
+    val extra: (@Composable () -> Unit)? = if (chrome != null && !replace) {
+        { LayerIconButton(LayerIcons.Close, "Collapse detail", chrome.collapse) }
+    } else null
     val (measure, cutout) = rememberBarCutout()
     Box(measure.fillMaxWidth()) {
         when (cutout) {
@@ -122,10 +140,11 @@ internal fun CutoutTopBar(
                 title = title,
                 gutter = gutter,
                 subtitle = subtitle,
-                leadingIcon = leadingIcon,
-                leadingDescription = leadingDescription,
-                onLeadingClick = onLeadingClick,
+                leadingIcon = icon,
+                leadingDescription = description,
+                onLeadingClick = click,
                 leadingTint = leadingTint,
+                afterLeading = extra,
                 height = height,
                 trailing = trailing,
             )
@@ -134,10 +153,11 @@ internal fun CutoutTopBar(
                     title = title,
                     gutter = gutter,
                     subtitle = subtitle,
-                    leadingIcon = leadingIcon,
-                    leadingDescription = leadingDescription,
-                    onLeadingClick = onLeadingClick,
+                    leadingIcon = icon,
+                    leadingDescription = description,
+                    onLeadingClick = click,
                     leadingTint = leadingTint,
+                    afterLeading = extra,
                     height = maxOf(height, cutout.heightDp.dp),
                     trailing = trailing,
                 )
@@ -147,10 +167,11 @@ internal fun CutoutTopBar(
                     title = title,
                     gutter = gutter,
                     subtitle = subtitle,
-                    leadingIcon = leadingIcon,
-                    leadingDescription = leadingDescription,
-                    onLeadingClick = onLeadingClick,
+                    leadingIcon = icon,
+                    leadingDescription = description,
+                    onLeadingClick = click,
                     leadingTint = leadingTint,
+                    afterLeading = extra,
                     height = maxOf(height, cutout.heightDp.dp),
                     trailing = trailing,
                 )
@@ -170,16 +191,17 @@ internal fun CutoutTopBar(
                         Modifier.width((cutout.leftWidthDp - startPad.value - 6f).coerceAtLeast(48f).dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (leadingIcon != null && onLeadingClick != null) {
-                            IconButton(onClick = onLeadingClick, modifier = Modifier.size(48.dp)) {
+                        if (icon != null && click != null) {
+                            IconButton(onClick = click, modifier = Modifier.size(48.dp)) {
                                 Icon(
-                                    painterResource(leadingIcon),
-                                    contentDescription = leadingDescription,
+                                    painterResource(icon),
+                                    contentDescription = description,
                                     tint = leadingTint,
                                     modifier = Modifier.size(22.dp),
                                 )
                             }
                         }
+                        extra?.invoke()
                         Column(Modifier.weight(1f).padding(start = if (leadingIcon != null) 2.dp else 0.dp)) {
                             Text(
                                 title,

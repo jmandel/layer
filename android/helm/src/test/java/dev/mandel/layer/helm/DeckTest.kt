@@ -25,8 +25,20 @@ class DeckTest {
             assertNull(nextBoundaryMs(result, 0))
         }
         assertTrue(deck(base.copy(inventory = emptyList())).firstRun)
-        assertEquals("Quiet", deck(base).title)
-        assertNull(nextBoundaryMs(deck(base), 0))
+        assertEquals("Overview", deck(base).title)
+        assertEquals(currentHour(0) + HOUR, nextBoundaryMs(deck(base), 0))
+    }
+
+    @Test fun routineClaimIsVisibleBeforeChatAdmissionAndAppearsOnlyOnce() {
+        val active = Record("claim", plan.id, 10, Outcome(ResultKind.Running, ""))
+        val input = base.copy(jobs = jobs.copy(plans = listOf(plan), history = listOf(active)))
+        assertEquals(plan.id, deck(input).running.single().routineId)
+        assertEquals(10L, deck(input).running.single().startedAt)
+        val chat = run.copy(routineId = plan.id, claimId = active.id)
+        val unit = deck(input.copy(runs = listOf(chat))).running.single()
+        assertEquals(head.id, unit.id)
+        assertEquals(plan.id, unit.routineId)
+        assertEquals(active.id, unit.claimId)
     }
 
     @Test fun tiersUseEffectiveWidth() {
@@ -71,7 +83,7 @@ class DeckTest {
         assertNotEquals(result, project(port, live.copy(liveUntil = null)))
         assertNotEquals(result, project(port, live.copy(pending = 1)))
         assertEquals(5000L, nextBoundaryMs(result, 100))
-        assertNull(nextBoundaryMs(result, 5000))
+        assertEquals(currentHour(5000) + HOUR, nextBoundaryMs(result, 5000))
     }
 
     @Test fun needsAreOrderedAndDeduplicatedByChat() {
@@ -83,7 +95,7 @@ class DeckTest {
         assertEquals("Return control or retry", deck(input).needs.single().detail)
         assertEquals("Which airport?", deck(input.copy(runs = emptyList())).needs.single().title)
         val noQuestion = input.copy(runs = emptyList(), inventory = listOf(head))
-        assertEquals("trigger/t", deck(noQuestion).needs.single().id)
+        assertEquals(RoutineDetail.Trigger("t"), deck(noQuestion).needs.single().trigger)
         assertEquals(NeedTarget.Routines, deck(noQuestion.copy(jobs = input.jobs.copy(triggers = emptyList()))).needs.single().target)
         val expired = watch.copy(status = WatchStatus.Expired, repeat = true)
         val pending = base.copy(watches = listOf(expired.copy(pending = 1).watchFact()),
@@ -118,22 +130,33 @@ class DeckTest {
         assertTrue(project(phase.copy(state = JobState.Paused)).wakes.isEmpty())
     }
 
-    @Test fun horizonClipsBothEdgesAndPreservesFailuresAndMeaningfulResults() {
+    @Test fun quietUsesRetainedActivityAndBusyCompactsForEitherKindOfWork() {
+        val plans = List(6) { plan.copy(id = "job$it", next = 3000L + it) }
+        val activity = ActivitySnapshot(turns24h = 3, hasHistory = true)
+        val input = base.copy(inventory = emptyList(), activity = activity)
+        assertTrue(deck(input).quiet)
+        val loaded = input.copy(jobs = jobs.copy(plans = plans))
+        val quiet = deck(loaded)
+        assertEquals(3, quiet.activity.turns24h)
+        assertEquals(6, quiet.active)
+        assertEquals(4, quiet.lanes.size)
+        assertTrue(deck(loaded.copy(runs = listOf(run))).busy)
+        assertTrue(deck(loaded.copy(health = Health(needsModel = true))).busy)
+        assertFalse(deck(input.copy(activity = ActivitySnapshot(), routines =
+            RoutineActivitySnapshot(counts7d = RoutineCounts(missed = 1)))).firstRun)
+    }
+
+    @Test fun horizonClipsBothEdgesAndPreservesFailures() {
         val half = 43_200_000L
-        val history = listOf(
-            Record("1", "job", 0, Outcome(ResultKind.Failed, "Failed")),
-            Record("2", "job", half / 2, Outcome(ResultKind.Success, "Found 3 receipts")),
-            Record("3", "job", half, Outcome(ResultKind.Success, "Nothing"), quiet = true),
-            Record("4", "job", -1, Outcome(ResultKind.Success, "Older")))
-        val result = deck(base.copy(jobs = jobs.copy(history = history,
-            plans = listOf(plan.copy(next = half * 2), plan.copy(id = "later", next = half * 2 + 1)))))
-        assertEquals("Found 3 receipts", result.recent?.text)
+        val history = listOf(PastRun(0, true), PastRun(half / 2, false), PastRun(half, false), PastRun(-1, false))
+        val result = deck(base.copy(routines = RoutineActivitySnapshot(mapOf("job" to history)),
+            jobs = jobs.copy(plans = listOf(plan.copy(next = half * 2), plan.copy(id = "later", next = half * 2 + 1)))))
         assertEquals(listOf(HorizonTick(0f, true), HorizonTick(.25f, false),
             HorizonTick(.5f, false), HorizonTick(1f, false)), horizon(result, half))
         assertEquals(half + 1, nextBoundaryMs(result, half))
     }
 
-    @Test fun boundariesSkipPastEventsAndStopWhenIdle() {
+    @Test fun boundariesRespectMinutesHoursAndWakes() {
         val start = LocalDate.of(2026, 3, 8).atStartOfDay(ZoneId.systemDefault())
         val now = start.toInstant().toEpochMilli()
         val result = deck(base.copy(runs = listOf(run.copy(startedAt = now - 61_000)),
@@ -141,7 +164,11 @@ class DeckTest {
         assertEquals(now + 59_000, nextBoundaryMs(result, now))
         val tomorrow = start.plusDays(1).toInstant().toEpochMilli()
         val future = deck(base.copy(jobs = jobs.copy(plans = listOf(plan.copy(next = tomorrow + 86_400_000)))))
-        assertEquals(tomorrow, nextBoundaryMs(future, now))
+        assertEquals(now + HOUR, nextBoundaryMs(future, now))
+        val wake = now + 12 * HOUR + 1000
+        val soon = future.copy(wakes = listOf(Deck.Wake("job", "Wake", wake)))
+        assertEquals(now + 1000, nextBoundaryMs(soon, now))
+        assertEquals(wake, nextBoundaryMs(soon, wake - 1))
     }
 
     @Test fun chatLiveStatesAndFiltersTrackRunningResourcesAndQuestions() {

@@ -1,8 +1,10 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package dev.mandel.layer.helm
 
+import android.database.sqlite.SQLiteException
 import android.text.format.DateFormat
+import android.util.Log
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -18,7 +20,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -39,7 +40,25 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
-private fun Agent.deckFlow(jobs: JobAlarms): Flow<Deck> {
+@OptIn(kotlinx.coroutines.FlowPreview::class)
+private fun <R> historyFlow(changes: Flow<Long>, hour: StateFlow<Long>, cached: R, read: (Long) -> R): Flow<R> = flow {
+    var initial = true
+    combine(changes, hour) { revision, bucket -> revision to bucket }
+        .debounce { if (initial) 0L else 650L }
+        .collect {
+            val snapshot = try {
+                read(System.currentTimeMillis())
+            } catch (e: SQLiteException) {
+                Log.w("Helm", "Could not refresh dashboard history", e)
+                if (!initial) return@collect
+                cached
+            }
+            initial = false
+            emit(snapshot)
+        }
+}.flowOn(Dispatchers.IO)
+
+private fun Agent.deckFlow(jobs: JobAlarms, hour: StateFlow<Long>): Flow<Deck> {
     val phone = combine(Phone.server.map { it != null }.distinctUntilChanged(), LayerShell.state,
         needsModelAccess, needsLayerUpdate) { connected, shell, model, update ->
         val issue = if (connected) null else when (shell) {
@@ -67,7 +86,13 @@ private fun Agent.deckFlow(jobs: JobAlarms): Flow<Deck> {
     val live = runs.map { it.values.map(Run::runFact) }.distinctUntilChanged()
     val previews = linuxPreviews.active.map { ports -> ports.map(ExposedPort::previewFact) }.distinctUntilChanged()
     val watches = watchViews.map { views -> views.values.flatten().map(WatchView::watchFact) }.distinctUntilChanged()
-    return combine(base, live, workers, previews, watches) { input, runs, agents, ports, views ->
+    val activity = historyFlow(chats.db.traceRevision, hour, lastDeck.activity, chats.db::activitySnapshot)
+    val revisions = jobs.list.filter { it.loaded }.map { it.activityRevision }.distinctUntilChanged()
+    val routines = historyFlow(revisions, hour, lastDeck.routines, jobs::activitySnapshot)
+    val inputWithHistory = combine(base, activity, routines) { input, chat, routine ->
+        input.copy(activity = chat, routines = routine)
+    }
+    return combine(inputWithHistory, live, workers, previews, watches) { input, runs, agents, ports, views ->
         input.copy(runs = runs, workers = agents, previews = ports, watches = views, now = System.currentTimeMillis())
     }.map(::deck).distinctUntilChanged().flowOn(Dispatchers.Default)
 }
@@ -75,7 +100,7 @@ private fun Agent.deckFlow(jobs: JobAlarms): Flow<Deck> {
 @Composable
 private fun rememberDeck(agent: Agent, jobs: JobAlarms): Pair<Deck, Long> {
     val owner = LocalLifecycleOwner.current
-    val state by produceState(Deck() to 0L, agent, jobs, owner) {
+    val state by produceState(agent.lastDeck to System.currentTimeMillis(), agent, jobs, owner) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             launch(Dispatchers.IO) {
                 var previous: Set<String>? = null
@@ -85,10 +110,13 @@ private fun rememberDeck(agent: Agent, jobs: JobAlarms): Pair<Deck, Long> {
                         previous = tokens
                     }
             }
-            agent.deckFlow(jobs).collectLatest { deck ->
+            val hour = MutableStateFlow(currentHour(System.currentTimeMillis()))
+            agent.deckFlow(jobs, hour).collectLatest { deck ->
+                if (deck.ready) agent.lastDeck = deck
                 while (true) {
                     val now = System.currentTimeMillis()
-                    value = deck to now
+                    hour.value = currentHour(now)
+                    if (deck.ready) value = deck to now
                     val next = nextBoundaryMs(deck, now) ?: break
                     delay(next - now)
                 }
@@ -101,7 +129,7 @@ private fun rememberDeck(agent: Agent, jobs: JobAlarms): Pair<Deck, Long> {
 @Composable
 internal fun HelmDeck(
     host: Host, jobs: JobAlarms, modifier: Modifier, onChat: (String) -> Unit, openScreen: (String) -> Unit,
-    onOpenBoard: (String) -> Unit, onOpenJob: (String) -> Unit, onOpenTab: (HomeTab) -> Unit,
+    onOpenBoard: (String) -> Unit, onRoutine: (ActiveDest.Routine) -> Unit, onOpenTab: (HomeTab) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -111,27 +139,39 @@ internal fun HelmDeck(
     val clock = DateFormat.is24HourFormat(context)
     var runtime by rememberSaveable { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
+    val onOpenJob: (String) -> Unit = { onRoutine(ActiveDest.Routine(it)) }
     val routines = { onOpenTab(HomeTab.ROUTINES) }
-    val stop = { agent.stopAllRunning(deck.running.map { it.id }) }
+    val stop = {
+        deck.running.filter { it.routineId != null }.forEach { jobs.stopUnit(it) }
+        agent.stopAllRunning(deck.running.filter { it.routineId == null }.map { it.id })
+    }
     BoxWithConstraints(modifier.navigationBarsPadding().imePadding()) {
         val tier = DeckWidthTier.at(maxWidth.value / LocalDensity.current.fontScale)
         val narrow = tier == DeckWidthTier.Narrow
+        val stack = maxWidth < 340.dp || LocalDensity.current.fontScale > 1.25f
         val gutter = if (narrow) 8.dp else 16.dp
         Column(Modifier.fillMaxSize()) {
             CutoutTopBar(deck.title, gutter, trailing = {
-                if (deck.running.isNotEmpty()) {
-                    if (narrow) LayerIconButton(R.drawable.ic_helm_stop, "Stop all", stop)
-                    else TextButton(stop) { Text("Stop all") }
+                if (!deck.busy) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val color = MaterialTheme.colorScheme.tertiary
+                        Canvas(Modifier.size(8.dp)) { drawCircle(color) }
+                        Text(if (deck.firstRun) "First run" else "All clear", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else if (deck.running.isNotEmpty()) {
+                    if (narrow) LayerIconButton(R.drawable.ic_helm_stop, "Stop all runs", stop)
+                    else TextButton(stop) { Text("Stop all runs") }
                 }
             })
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = gutter)) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = gutter, vertical = 8.dp)) {
                 if (deck.needs.isNotEmpty()) {
-                    item("attention") { SectionHeader("Needs you", deck.needs.size.toString()) }
+                    item("attention") { SectionHeader("NEEDS YOU", deck.needs.size.toString()) }
                     items(if (expanded) deck.needs else deck.needs.take(3), key = { "need/${it.key}" }) { need ->
                         DeckLink(need.title, need.detail) {
                             when (need.target) {
                                 NeedTarget.Chat -> onChat(need.id)
-                                NeedTarget.Job -> onOpenJob(need.id)
+                                NeedTarget.Job -> onRoutine(ActiveDest.Routine(need.id, need.trigger))
                                 NeedTarget.Routines -> routines()
                                 NeedTarget.Phone -> host.startControl()
                                 NeedTarget.Model -> host.allowModels()
@@ -144,9 +184,11 @@ internal fun HelmDeck(
                             { expanded = !expanded })
                     }
                 }
-                if (deck.units.isNotEmpty()) item("now") { SectionHeader("Now") }
-                items(deck.units, key = { "unit/${it.id}" }) { unit ->
-                    UnitRow(unit, tier, now, clock, onChat, openScreen, onOpenBoard, onOpenJob)
+                if (deck.running.isNotEmpty()) item("now") { SectionHeader("RUNNING") }
+                items(deck.running, key = { "unit/${it.id}" }) { unit ->
+                    Surface(shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainer) {
+                        UnitRow(unit, tier, now, clock, onChat, openScreen, onOpenBoard, onOpenJob)
+                    }
                 }
                 if (deck.firstRun) item("ready") {
                     SectionHeader("Ready")
@@ -155,38 +197,33 @@ internal fun HelmDeck(
                     DeckLink("Set up a routine", open = routines)
                     DeckLink("Explore skills") { onOpenTab(HomeTab.SKILLS) }
                 } else {
-                    deck.wakes.firstOrNull { it.at > now }?.let { wake ->
+                    if (deck.quiet) {
+                        item("activity") { ActivityCard(deck.activity, clock, compact = false) }
                         item("next") {
-                            SectionHeader("Next")
-                            val time = formatClockTime(wake.at, is24Hour = clock)
-                            val day = formatHumanTime(wake.at, now, is24Hour = clock).substringBeforeLast(" · ", "Today")
-                            Column(Modifier.fillMaxWidth().clickable { onOpenJob(wake.job) }.heightIn(min = TouchMin)) {
-                                Text(time, style = if (deck.running.isEmpty()) MaterialTheme.typography.displaySmall.tabular
-                                    else MaterialTheme.typography.titleMedium.tabular)
-                                Text("${wake.title} · $day ›", style = MaterialTheme.typography.bodyLarge)
+                            if (stack) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                NextUp(deck, now, clock, onOpenJob, routines)
+                                TokensCard(deck.activity)
+                            } else Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                NextUp(deck, now, clock, onOpenJob, routines, Modifier.weight(1f).fillMaxHeight())
+                                TokensCard(deck.activity, Modifier.weight(1f).fillMaxHeight())
                             }
                         }
                     }
-                    if (deck.running.isEmpty()) {
-                        item("horizon") { Horizon(horizon(deck, now), narrow, routines) }
-                        deck.recent?.let { result ->
-                            item("recent") {
-                                SectionHeader("Last result")
-                                DeckLink(result.text, "${result.title} · ${formatHumanTime(result.at, now, is24Hour = clock)}") {
-                                    result.job?.let(onOpenJob) ?: routines()
-                                }
-                            }
-                        }
-                        if (deck.listening > 0) item("listening") {
-                            DeckLink("${pluralize(deck.listening, "routine")} listening for notifications", open = routines)
-                        }
+                    item("horizon") { RoutineCard(deck, now, onOpenJob, routines) }
+                    if (deck.busy) item("today") { ActivityCard(deck.activity, clock, compact = true) }
+                    items(deck.units.filterNot { it.running }, key = { "unit/${it.id}" }) { unit ->
+                        UnitRow(unit, tier, now, clock, onChat, openScreen, onOpenBoard, onOpenJob)
                     }
                 }
             }
             HorizontalDivider()
-            Box(Modifier.padding(horizontal = gutter)) {
-                DeckLink("${deck.health.phoneLabel} · ${deck.health.linuxLabel}") { runtime = true }
-            }
+            val watches = deck.units.sumOf { it.watches.size }
+            val previews = deck.units.sumOf { it.previews.size }
+            Text("${deck.health.phoneLabel} · ${deck.health.linuxLabel} · " +
+                "${pluralize(watches, "watch", "watches")} · ${pluralize(previews, "preview")}",
+                Modifier.fillMaxWidth().clickable { runtime = true }.heightIn(min = TouchMin)
+                    .wrapContentHeight().padding(horizontal = gutter),
+                style = MaterialTheme.typography.labelMedium.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
     if (runtime) RuntimeSheet(deck, agent, { runtime = false }, onOpenSettings)
@@ -210,6 +247,11 @@ private fun DeckDetail(text: String) {
         maxLines = 2, overflow = TextOverflow.Ellipsis)
 }
 
+private fun JobAlarms.stopUnit(unit: WorkUnit) {
+    val id = unit.routineId ?: return
+    if (unit.claimId != null) stopCurrentRun(id, unit.claimId) else stopRoutine(id)
+}
+
 @Composable
 private fun UnitRow(
     unit: WorkUnit, tier: DeckWidthTier, now: Long, clock: Boolean,
@@ -219,25 +261,40 @@ private fun UnitRow(
     val agent = context.agent
     val narrow = tier == DeckWidthTier.Narrow
     val board = { onOpenBoard(unit.id) }
-    val stop = { agent.stopAllRunning(listOf(unit.id)) }
-    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+    val jobs = context.jobs
+    val routineId = unit.routineId
+    val stop = {
+        if (routineId != null) jobs.stopUnit(unit) else agent.stopAllRunning(listOf(unit.id))
+    }
+    Column(Modifier.fillMaxWidth().padding(if (unit.running) 12.dp else 0.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).clickable { unit.routineId?.let(onOpenJob) ?: onChat(unit.id) }
                 .heightIn(min = TouchMin), verticalArrangement = Arrangement.Center) {
                 Text(unit.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val status = unit.coordinator?.status?.takeUnless { it == unit.title }
-                val elapsed = unit.startedAt?.let { compactElapsed(it, now) }
+                val elapsed = unit.startedAt?.let { compactElapsed(it, now) ?: "<1m" }
                 val detail = listOfNotNull(status, elapsed).joinToString(" · ")
                 if (detail.isNotEmpty()) DeckDetail(detail)
             }
-            if (unit.running && !narrow) LayerIconButton(R.drawable.ic_helm_stop, "Stop ${unit.title}", stop)
             ActionMenu(
                 actions = buildList {
                     if (unit.workers.isNotEmpty()) add("Open board" to board)
-                    if (unit.running && narrow) add("Stop" to stop)
                 },
-                destructive = listOf("Stop agents & servers" to { agent.shutDownAllActive(listOf(unit.id)) }),
+                destructive = if (routineId != null) emptyList() else listOf("Stop agents & servers" to { agent.shutDownAllActive(listOf(unit.id)) }),
             )
+        }
+        if (unit.running) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(stop) {
+                    Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_helm_stop), null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Stop run")
+                }
+                unit.routine?.takeIf { it.canPause }?.let { plan ->
+                    TextButton({ jobs.changeRoutine(plan, "pause") }) { Text("Stop & pause") }
+                }
+                TextButton({ routineId?.let(onOpenJob) ?: onChat(unit.id) }) { Text("Open") }
+            }
         }
         val screens = unit.runs.filter { it.screen != null }
         if (screens.isNotEmpty()) BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -323,14 +380,15 @@ private fun SwarmRow(unit: WorkUnit, tier: DeckWidthTier, open: () -> Unit) {
     Column(Modifier.fillMaxWidth().clickable(onClickLabel = "Open board", onClick = open)) {
         Row(Modifier.heightIn(min = TouchMin), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (tier != DeckWidthTier.Narrow) Canvas(Modifier.size(44.dp, 12.dp)) {
+            Canvas(Modifier.size(44.dp, 12.dp).semantics { contentDescription = "$count agent slots occupied" }) {
                 val step = size.width / limit
                 repeat(limit) { i ->
-                    drawRect(if (i < unit.slots) scheme.primary else scheme.surfaceContainerHighest,
-                        Offset(step * i, 0f), Size(step - 2.dp.toPx(), size.height))
+                    val at = Offset(step * (i + .5f), center.y)
+                    drawCircle(if (i < unit.slots) scheme.primary else scheme.outline, 4.dp.toPx(), at)
+                    if (i >= unit.slots) drawCircle(scheme.surfaceContainer, 3.dp.toPx(), at)
                 }
             }
-            Text(if (tier == DeckWidthTier.Narrow) count else "$count running$queued",
+            Text("$count running$queued",
                 Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium.tabular)
             Text("›")
         }
@@ -341,30 +399,7 @@ private fun SwarmRow(unit: WorkUnit, tier: DeckWidthTier, open: () -> Unit) {
     }
 }
 
-@Composable
-private fun Horizon(ticks: List<HorizonTick>, narrow: Boolean, open: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().clickable(onClick = open).heightIn(min = TouchMin)
-        .semantics { contentDescription = "24-hour routine horizon, ${ticks.count { it.failed }} failures. Open routines" },
-        verticalArrangement = Arrangement.Center) {
-        Canvas(Modifier.fillMaxWidth().height(32.dp)) {
-            val mid = size.height / 2
-            drawLine(scheme.outlineVariant, Offset(0f, mid), Offset(size.width, mid), 1.dp.toPx())
-            for (tick in ticks) {
-                val x = size.width * tick.fraction
-                drawLine(if (tick.failed) scheme.error else scheme.primary, Offset(x, mid - 6.dp.toPx()),
-                    Offset(x, mid + 6.dp.toPx()), 2.dp.toPx())
-            }
-            drawLine(scheme.onSurface, Offset(center.x, mid - 11.dp.toPx()), Offset(center.x, mid + 11.dp.toPx()), 3.dp.toPx())
-        }
-        if (!narrow) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            for (text in listOf("−12h", "now", "+12h")) Text(text, style = MaterialTheme.typography.labelSmall.tabular,
-                color = scheme.onSurfaceVariant)
-        }
-    }
-}
-
-private val Health.phoneLabel get() = if (connected) "Phone connected" else "Phone disconnected"
+private val Health.phoneLabel get() = if (connected) "Phone on" else "Phone off"
 private val Health.linuxLabel get() = "Linux ${vm.name.lowercase()}"
 
 @Composable

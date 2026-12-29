@@ -17,8 +17,8 @@ class Store(private val db: ChatDb) {
     val runs = MutableStateFlow<Map<String, Run>>(emptyMap())
     /** Why some change isn't on disk yet. It's tried again until it is. */
     val problem = MutableStateFlow<String?>(null)
-    /** The chat on screen. It stays open, as do those being worked in. Of the rest, only the last few do. */
-    @Volatile var shown: String? = null
+    /** Pin the whole destination chain before loading any of its chats. */
+    @Volatile var shown: Set<String> = emptySet()
     @Volatile internal var screenOwner: String? = null
     internal val admitting = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** Told of a chat as it now is on disk. */
@@ -35,8 +35,6 @@ class Store(private val db: ChatDb) {
     private val gone = HashSet<String>()
     /** What's to be written of a chat, by its id, besides itself and along with it. */
     private val also = HashMap<String, List<SQLiteDatabase.(String) -> Unit>>()
-    /** Local-only diagnostic traces queued for persistence. Never copied by [branch]. */
-    private val pendingTraces = HashMap<String, MutableList<TurnTrace>>()
 
     init {
         db.replaced = {
@@ -130,14 +128,7 @@ class Store(private val db: ChatDb) {
     fun trace(t: TurnTrace) = db.later {
         if (t.chatId in gone) return@later
         if (t.chatId !in open.value && t.chatId !in saved && !runCatching { db.has(t.chatId) }.getOrDefault(false)) return@later
-        pendingTraces.getOrPut(t.chatId) { ArrayList() }.add(t)
-        flushTraces(t.chatId)
-    }
-
-    private fun flushTraces(id: String) {
-        val batch = pendingTraces.remove(id) ?: return
-        if (id in gone || batch.isEmpty()) return
-        runCatching { db.recordTraces(batch) }
+        runCatching { db.recordTraces(listOf(t)) }
     }
 
     /** Adds [to], a branch of the chat [from], with all that was printed there. */
@@ -161,11 +152,9 @@ class Store(private val db: ChatDb) {
 
     /** What's written is the newest there is, and what it's compared with is what was written last. */
     private fun write(id: String) {
-        if (id in gone) { also -= id; pendingTraces -= id; db.delete(id); gone -= id; return }
-        val c = (if (id in also) chat(id) else open.value[id]) ?: run { also -= id; pendingTraces -= id; return }
-        val traces = pendingTraces.remove(id).orEmpty()
-        val extras = also[id].orEmpty().map { f -> { db: SQLiteDatabase -> db.f(id) } } +
-            traces.map { t -> { db: SQLiteDatabase -> runCatching { db.recordTrace(t) }; Unit } }
+        if (id in gone) { also -= id; db.delete(id); gone -= id; return }
+        val c = (if (id in also) chat(id) else open.value[id]) ?: run { also -= id; return }
+        val extras = also[id].orEmpty().map { f -> { db: SQLiteDatabase -> db.f(id) } }
         if (c !== saved[id] || extras.isNotEmpty()) db.write(saved[id], c, extras)
         also -= id
         keep(id, c)
@@ -176,7 +165,7 @@ class Store(private val db: ChatDb) {
     private fun keep(id: String, c: Chat) {
         saved.remove(id)
         saved[id] = c
-        for ((k, old) in saved.entries.take(maxOf(0, saved.size - OPEN)).map { it.toPair() }) if (k != shown && k != screenOwner && k !in admitting && run(k) == null) {
+        for ((k, old) in saved.entries.take(maxOf(0, saved.size - OPEN)).map { it.toPair() }) if (k !in shown && k != screenOwner && k !in admitting && run(k) == null) {
             open.update { m -> if (m[k] === old) m - k else m }
             if (k !in open.value) saved.remove(k)
         }
@@ -206,7 +195,6 @@ class Store(private val db: ChatDb) {
             forget()
             for (key in ids) {
                 saved.remove(key)
-                pendingTraces.remove(key)
                 also.remove(key)
                 failed.remove(key)
             }

@@ -7,6 +7,8 @@ internal data class Dashboard(
     val handoffs: List<String>,
     val attention: List<Plan>,
     val watching: List<WatchView>,
+    val running: List<Plan>,
+    val ended: List<Plan>,
     val active: List<Plan>,
     val paused: List<Plan>,
     val needsOwner: List<Occurrence>,
@@ -23,6 +25,8 @@ internal data class Dashboard(
                 recent.isEmpty() &&
                 !needsAttention &&
                 watching.isEmpty() &&
+                running.isEmpty() &&
+                ended.isEmpty() &&
                 active.isEmpty() &&
                 paused.isEmpty() &&
                 runs.isEmpty()
@@ -48,14 +52,15 @@ internal fun dashboard(
             (matchesPlan(it) || matches(it.reason))
         }
     val planIds = plans.mapTo(mutableSetOf()) { it.id }
-    val (attention, others) =
-        plans.partition {
+    val (running, idle) = plans.partition { it.id in list.running }
+    val (ended, remaining) = idle.partition { it.state == JobState.Finished }
+    val (attention, routines) =
+        remaining.partition {
             it.id in issues ||
                 it.reason != null ||
                 it.active && it.requiresExactAlarm && !access ||
                 it.state == JobState.Paused && it.failures >= 3
         }
-    val routines = others
     val occurrences = list.triggers.filter { matches(it.name) || matches(it.summary) || matches(it.state.name) || it.job in planIds }
     val zone = java.time.ZoneId.systemDefault()
     val recent =
@@ -83,6 +88,8 @@ internal fun dashboard(
             .toList(),
         attention,
         watches.filter { matches(it.purpose) || matchesChat(it.chatId) || matches(it.chatId) },
+        running,
+        ended,
         routines
             .filter { it.active || it.state == JobState.Claimed }
             .sortedWith(

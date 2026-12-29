@@ -37,7 +37,7 @@ class SwarmStoreTest {
         }
         val before = db.read("root")!!
         assertNull(before.agent)
-        assertEquals(12, db.db { version })
+        assertEquals(13, db.db { version })
         val after = before.copy(pinnedAt = 3, archivedAt = 6)
         db.write(before, after)
         assertEquals(after.head, db.heads().single())
@@ -62,7 +62,7 @@ class SwarmStoreTest {
             old.version = 6
         }
         db.db {
-            assertEquals(12, version)
+            assertEquals(13, version)
             assertEquals(0L, count("select root_unreported from agent_messages"))
             assertEquals(1L, count("select count(*) from sqlite_master where name='unreported_board'"))
         }
@@ -89,7 +89,7 @@ class SwarmStoreTest {
         assertEquals(AgentMember("root", "other", "root", "blue", AgentKind.SWARM, "check",
             MemberState.Waiting, 2, 7, false), summary.allocated.single())
         db.db {
-            assertEquals(12, version)
+            assertEquals(13, version)
             assertEquals(listOf("chat_id"), all("pragma table_info(agent_members)") { getString(1) to getInt(5) }
                 .filter { it.second == 1 }.map { it.first })
             fun insert(id: String) = execSQL("""insert into agent_members values
@@ -109,7 +109,7 @@ class SwarmStoreTest {
             old.version = 10
         }
         db.db {
-            assertEquals(12, version)
+            assertEquals(13, version)
             assertEquals(1L, count("select addressed from agent_deliveries where delivered_entry_id='entry'"))
         }
     }

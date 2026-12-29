@@ -721,7 +721,7 @@ class Worker(
         b.notified = notified
         busy[id] = b
         val run = Run(id, startedAt, "Starting", statusAt = clock(), queued = queued, routineModel = spec?.spec?.model,
-            rootId = child?.rootId ?: id, claimId = spec?.claimId, chatModel = chat?.model?.label)
+            rootId = child?.rootId ?: id, claimId = spec?.claimId, routineId = spec?.jobId, chatModel = chat?.model?.label)
         store.begin(if (spec == null && child == null) attachScreen(run) else run)
         if (wake != null && ready(wake)) delivered(wake)
         if (b.resumable) active?.mark(id, startedAt, appUpdateTime, resumeCount)

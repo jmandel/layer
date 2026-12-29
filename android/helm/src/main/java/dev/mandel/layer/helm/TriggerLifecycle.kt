@@ -13,6 +13,9 @@ internal enum class TriggerState {
     Dismissed,
     Failed;
 
+    val executing
+        get() = this == Triggered || this == Triaging || this == Working
+
     val closed
         get() = this == Resolved || this == Dismissed
 

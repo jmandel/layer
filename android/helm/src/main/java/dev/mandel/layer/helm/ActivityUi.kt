@@ -41,11 +41,14 @@ internal fun ChatActivityStripe(
     idle: Boolean = false,
     previewPorts: List<Int> = emptyList(),
     onPreviews: () -> Unit = {},
+    onScreen: () -> Unit = {},
+    screenLive: Boolean = false, screenSelected: Boolean = false, previewSelected: Boolean = false,
 ) {
     val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
-    val segments = remember(watches, group, is24Hour, boardSelected, checklist, idle, previewPorts) {
+    val segments = remember(watches, group, is24Hour, boardSelected, checklist, idle, previewPorts, screenLive, screenSelected, previewSelected) {
         activitySegments(watches, group, System.currentTimeMillis(), is24Hour, boardSelected = boardSelected,
-            checklist = checklist, idle = idle, previewPorts = previewPorts)
+            checklist = checklist, idle = idle, previewPorts = previewPorts,
+            screenLive = screenLive, screenSelected = screenSelected, previewSelected = previewSelected)
     }
     AnimatedVisibility(
         visible = segments.isNotEmpty(),
@@ -59,17 +62,19 @@ internal fun ChatActivityStripe(
         val line = MaterialTheme.colorScheme.outlineVariant
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val inset = minOf(gutter, ((maxWidth - TouchMin * items.size) / 2).coerceAtLeast(0.dp))
-            Row(Modifier.padding(horizontal = inset).fillMaxWidth().drawBehind {
+            val perRow = (maxWidth / TouchMin).toInt().coerceAtLeast(1)
+            Column(Modifier.fillMaxWidth().padding(horizontal = inset).drawBehind {
                 drawLine(line, Offset(0f, 0.5f), Offset(size.width, 0.5f))
             }) {
-                items.forEach { item ->
-                    key(item.kind) {
+                for (row in items.chunked(perRow)) Row(Modifier.fillMaxWidth()) {
+                    for (item in row) key(item.kind) {
                         ActivityButton(item, Modifier.weight(1f), segments.isNotEmpty()) {
                             when (item.kind) {
                                 ActivityKind.Plan -> onDetail(ActivityDetail.Plan)
                                 ActivityKind.Watch -> onDetail(ActivityDetail.Watches)
                                 ActivityKind.Board -> onOpenBoard()
                                 ActivityKind.Preview -> onPreviews()
+                                ActivityKind.Screen -> onScreen()
                             }
                         }
                     }
@@ -96,17 +101,17 @@ private fun ActivityButton(
         ActivityKind.Watch -> LayerIcons.Visibility
         ActivityKind.Board -> LayerIcons.Board
         ActivityKind.Preview -> LayerIcons.Play
+        ActivityKind.Screen -> LayerIcons.Devices
     }
     val pill = RoundedCornerShape(10.dp)
     BoxWithConstraints(
-        modifier.height(36.dp)
-            .padding(horizontal = 4.dp)
+        modifier.height(TouchMin)
             .clip(pill)
             .then(if (item.selected) Modifier.background(scheme.secondaryContainer, pill) else Modifier)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .clearAndSetSemantics {
                 contentDescription = item.description
-                if (item.kind == ActivityKind.Board) selected = item.selected
+                selected = item.selected
                 if (item.ready) liveRegion = LiveRegionMode.Polite
             },
         contentAlignment = Alignment.Center,
@@ -114,8 +119,7 @@ private fun ActivityButton(
         val label = with(LocalDensity.current) {
             val gap = 6.dp.roundToPx()
             val dot = if (item.ready) 4.dp.roundToPx() + 6.dp.roundToPx() else 0
-            val breathingRoom = if (item.kind == ActivityKind.Board) 0.dp else 16.dp
-            val available = constraints.maxWidth - 16.dp.roundToPx() - dot - breathingRoom.roundToPx()
+            val available = constraints.maxWidth - 32.dp.roundToPx() - dot
             item.label { text ->
                 val size = measurer.measure(text, style, softWrap = false).size
                 val width = if (text.isEmpty()) 0 else gap + size.width
@@ -123,7 +127,7 @@ private fun ActivityButton(
                     !text.contains('\n')
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(painterResource(icon), null, Modifier.size(16.dp), tint = tint)
             if (!label.isNullOrEmpty()) {
                 Spacer(Modifier.width(6.dp))

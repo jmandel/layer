@@ -69,7 +69,7 @@ class RunService : Service() {
         }
         if (intent?.action == STOP) {
             intent.getStringExtra(CHAT)?.let(agent::stop)
-            intent.getStringExtra(JOB)?.let(jobs::stop)
+            intent.getStringExtra(JOB)?.let { job -> intent.identifier?.let { jobs.stopCurrentRun(job, it) } }
         }
         if (token != null) jobs.foreground.value[token]?.let { task ->
             scope.launch(Dispatchers.IO) { jobs.execute(task) }
@@ -220,12 +220,12 @@ class RunService : Service() {
             val p = task.plan
             b.setContentTitle(if (tasks.size == 1) p.spec.name else "Working on ${tasks.size} routines")
                 .setContentText(one?.status ?: "Routine running")
-                .setContentIntent(openJob(this, p.id))
+                .setContentIntent(openJob(this, p.id, task.lease?.id))
             if (tasks.size == 1) {
                 val stop = PendingIntent.getService(this, task.id.hashCode(),
-                    Intent(this, RunService::class.java).setAction(STOP).putExtra(JOB, p.id),
+                    Intent(this, RunService::class.java).setAction(STOP).setIdentifier(task.id).putExtra(JOB, p.id),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-                b.addAction(Notification.Action.Builder(null, "Stop", stop).build())
+                b.addAction(Notification.Action.Builder(null, "Stop run", stop).build())
             }
         } else if (one == null) {
             if (runs.isNotEmpty()) b.setStyle(Notification.BigTextStyle().bigText(summary(runs)))
@@ -287,8 +287,11 @@ class RunService : Service() {
                 .putExtra(TOKEN, token).putExtra(HANDOFF, key))) { "Run service unavailable" }
         }
 
-        private fun openJob(ctx: Context, id: String) = PendingIntent.getActivity(
-            ctx, id.hashCode(), MainActivity.intent(ctx, null).setAction("open-job").putExtra(JOB, id),
+        internal const val TRIGGER = "trigger-id"
+
+        private fun openJob(ctx: Context, id: String, trigger: String? = null) = PendingIntent.getActivity(
+            ctx, id.hashCode(), MainActivity.intent(ctx, null).setAction("open-job").setIdentifier("$id/$trigger")
+                .putExtra(JOB, id).putExtra(TRIGGER, trigger),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
@@ -319,7 +322,7 @@ class RunService : Service() {
             }.onFailure(ctx.jobs::failed)
         }
 
-        internal fun report(ctx: Context, p: Plan, outcome: Outcome) {
+        internal fun report(ctx: Context, p: Plan, outcome: Outcome, trigger: String? = null) {
             if (outcome.quiet || outcome.kind == ResultKind.Stopped) return
             if (outcome.kind == ResultKind.Success && outcome.notice == null && outcome.chat == null) return
             val paused = p.failures >= 3 && p.state == JobState.Paused
@@ -334,7 +337,11 @@ class RunService : Service() {
                 manager(ctx).notify(p.id, 3, Notification.Builder(ctx, DONE)
                     .setSmallIcon(R.drawable.ic_helm_status).setContentTitle(title).setContentText(text)
                     .setStyle(Notification.BigTextStyle().bigText(text)).setVisibility(Notification.VISIBILITY_PRIVATE)
-                    .setAutoCancel(true).setContentIntent(outcome.chat?.let { open(ctx, it) } ?: openJob(ctx, p.id)).build())
+                    .setAutoCancel(true).setContentIntent(when {
+                        trigger != null -> openJob(ctx, p.id, trigger)
+                        outcome.chat != null -> open(ctx, outcome.chat)
+                        else -> openJob(ctx, p.id)
+                    }).build())
             }.onFailure(ctx.jobs::failed)
         }
 
@@ -348,7 +355,8 @@ class RunService : Service() {
         }
 
         private fun open(ctx: Context, chat: String?) = PendingIntent.getActivity(
-            ctx, chat.hashCode(), MainActivity.intent(ctx, chat), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            ctx, chat.hashCode(), MainActivity.intent(ctx, chat)
+                .putExtra(MainActivity.ROOT, chat?.let { (ctx.applicationContext as? HelmApp)?.agent?.rootFor(it) }), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
         private fun NotificationManager.acceptsNotices() = areNotificationsEnabled() &&

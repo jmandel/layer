@@ -31,6 +31,52 @@ class JobStoreTest {
 
     @After fun done() { db.close(); root.deleteRecursively() }
 
+    @Test fun retainedRunsOutliveDetailedHistoryAndPurgeWithTheRoutine() {
+        db.close()
+        var now = t.now
+        db = JobStore(file) { now }
+        val p = arm(interval)
+        repeat(40) {
+            now += 900_000
+            val run = claim(p, now, manual = true)!!
+            db.finish(run.id, Outcome(ResultKind.Success, ""))
+        }
+        assertEquals(30, db.history(p.id).size)
+        db.close()
+        db = JobStore(file) { now }
+        val snapshot = db.activitySnapshot()
+        assertEquals(40, snapshot.runs24h.getValue(p.id).size)
+        val revision = db.snapshot().activityRevision
+        assertEquals(RoutineCounts(ok = 40), snapshot.counts24h)
+        assertEquals(snapshot.counts24h, snapshot.counts7d)
+        db.change(Proposal("", "remove", p), t)
+        db.clearOrphanHistory(p.id)
+        assertTrue(db.snapshot().activityRevision > revision)
+        assertEquals(RoutineActivitySnapshot(), db.activitySnapshot())
+    }
+
+    @Test fun backfillIsIdempotentExcludesStoppedAndPrunesExpiredMetadata() {
+        db.close()
+        var now = t.now
+        db = JobStore(file) { now }
+        val p = arm(interval)
+        db.finish(claim(p, now, manual = true)!!.id, Outcome(ResultKind.Failed, "failed"))
+        db.finish(claim(p, now, manual = true)!!.id, Outcome(ResultKind.Stopped, "stopped"))
+        claim(p, now, manual = true)!!
+        db.close()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use {
+            it.execSQL("DROP TABLE routine_activity")
+        }
+        repeat(2) {
+            db = JobStore(file) { now }
+            assertEquals(RoutineCounts(failed = 1), db.activitySnapshot().counts24h)
+            db.close()
+        }
+        now += 9 * 24 * HOUR
+        db = JobStore(file) { now }
+        assertEquals(RoutineActivitySnapshot(), db.activitySnapshot(t.now))
+    }
+
     @Test fun persistsProposalsButOnlyTheApprovedRevisionRuns() {
         val first = pending()
         reopen()
@@ -86,6 +132,33 @@ class JobStoreTest {
             }
             assertNull(claim(p, manual = true))
         }
+    }
+
+    @Test fun stoppingOneShotEndsItWithoutAttention() {
+        val p = arm()
+        val run = claim(p)!!
+        val ended = db.finish(run.id, Outcome(ResultKind.Stopped, "Stopped"))!!
+        assertEquals(TriggerState.Dismissed, db.trigger(run.id)!!.state)
+        val dashboard = dashboard(db.snapshot(), emptyList(), emptyMap(), true, "", t.now)
+        assertEquals(listOf(ended), dashboard.ended)
+        assertFalse(dashboard.needsAttention)
+    }
+
+    @Test fun ownerEndFencesCompletionAndRestartArmsANewRevision() {
+        val p = arm(interval)
+        val run = claim(p)!!
+        val ended = db.change(Proposal("", "end", p), t)!!
+        assertEquals(JobState.Finished, ended.state)
+        assertEquals("Stopped by owner", ended.reason)
+        assertNull(db.finish(run.id, Outcome(ResultKind.Stopped, "Stopped")))
+        val dashboard = dashboard(db.snapshot(), emptyList(), emptyMap(), true, "", t.now)
+        assertEquals(listOf(ended), dashboard.ended)
+        assertFalse(dashboard.needsAttention)
+        val next = db.install(Proposal("", "add", ended), t.copy(now = p.next)) { assertTrue(it.wakeable) }
+        assertNull(next.reason)
+        assertTrue(next.revision > ended.revision)
+        assertTrue(next.next > p.next)
+        assertNotNull(claim(next))
     }
 
     @Test fun missingRunCannotStrandClaimedOneShot() {
@@ -754,6 +827,13 @@ class JobStoreTest {
         assertEquals(1, alarms.scheduledAlarms.size)
         val detail = JSONObject(jobs.bridge("origin", "get", JSONObject().put("id", p.id), emptySet(), ModelChoice(), TurnAuthority.Interactive))
         assertEquals(3, detail.getJSONArray("transitions").length())
+        jobs.approve(Proposal("", "end", jobs.list.value.plans.single()))
+        assertTrue(alarms.scheduledAlarms.isEmpty())
+        val ended = jobs.list.value.plans.single()
+        assertEquals(JobState.Finished, ended.state)
+        assertEquals(ArmState.Inactive, ended.armState)
+        jobs.approve(Proposal("", "add", ended))
+        assertEquals(1, alarms.scheduledAlarms.size)
         jobs.approve(Proposal("", "remove", jobs.list.value.plans.single()))
         assertTrue(alarms.scheduledAlarms.isEmpty())
     }
