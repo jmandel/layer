@@ -517,7 +517,7 @@ class Agent(private val app: Context) {
                 LayerCallLlmClient(app, inference, resolveModel(selector))
             }
         },
-        peerModelProvider = { defaultCallModel(calls.activeChatId()) },
+        liveVoiceProviders = { liveVoiceProviders.value },
         onWakeCoordinator = worker::wakeCall,
         onApproved = { RunService.start(app) },
         prepareCellular = { check(Phone.connect(app)) { "Phone bridge unavailable" } },

@@ -21,7 +21,7 @@ class CallManager internal constructor(
         }
         LayerCallLlmClient(ctx, inference, model)
     },
-    peerModelProvider: () -> ModelChoice? = { null },
+    liveVoiceProviders: () -> Set<String> = { emptySet() },
     private val onWakeCoordinator: (String, String) -> Unit = { _, _ -> },
     private val onApproved: () -> Unit = {},
     private val prepareCellular: suspend () -> Unit = {},
@@ -31,7 +31,7 @@ class CallManager internal constructor(
     private val synthFactory: (Float) -> SpeechSynthesizer = { AndroidTtsSynthesizer(ctx, it) },
 ) {
     val exchange = VirtualExchange({ synthFactory(1f) }, LayerPeerSpeechRecognizer(speech),
-        LayerCallLlmClient(ctx, inference, peerModelProvider, peer = true),
+        liveVoice, liveVoiceProviders,
         ctx.externalCacheDir?.let { File(it, "call-recordings") })
     private val sessions = ConcurrentHashMap<String, VoiceSession>()
     private val details = ConcurrentHashMap<String, MutableStateFlow<CallDetailState?>>()

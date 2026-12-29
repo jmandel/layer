@@ -13,6 +13,15 @@ import kotlinx.coroutines.flow.*
 const val TEST_PREFIX = "+999"
 
 sealed interface VirtualPeerSpec {
+    sealed interface TimelineStep {
+        data class PlayPcm(val pcm16k: ByteArray, val allowBargeIn: Boolean = false) : TimelineStep
+        data class PlayTone(val hz: Int, val durationMs: Int) : TimelineStep
+        data class Pause(val durationMs: Int) : TimelineStep
+        data class WaitDtmf(val digit: Char, val timeoutMs: Long = 10_000L) : TimelineStep
+        data class WaitSpeech(val minSpeechMs: Int = 200, val timeoutMs: Long = 10_000L) : TimelineStep
+        data object Hangup : TimelineStep
+    }
+    data class Timeline(val steps: List<TimelineStep>) : VirtualPeerSpec
     data object Echo : VirtualPeerSpec
     data object ApexIvr : VirtualPeerSpec
     data object CedarDental : VirtualPeerSpec
@@ -32,10 +41,11 @@ sealed interface VirtualPeerSpec {
 
 data class VirtualLineInfo(val number: String, val label: String, val spec: VirtualPeerSpec, val builtIn: Boolean)
 
-class VirtualExchange(
+class VirtualExchange internal constructor(
     private val synthFactory: () -> SpeechSynthesizer = { error("Speech synthesis unavailable") },
     private val recognizer: PeerSpeechRecognizer? = null,
-    private val llm: CallLlmClient? = null,
+    private val liveVoice: LiveVoiceTransport? = null,
+    private val liveVoiceProviders: () -> Set<String> = { emptySet() },
     private val recordingDir: File? = null,
 ) {
     private val lines = listOf(
@@ -61,13 +71,14 @@ class VirtualExchange(
 
     @Synchronized fun openLine(number: String): CallLine {
         val line = requireNotNull(lines[DialPolicy.normalize(number)]) { "Unknown virtual line" }
-        return VirtualLine(line, synthFactory, recognizer, llm, recordingDir)
+        return VirtualLine(line, synthFactory, recognizer, liveVoice, liveVoiceProviders, recordingDir)
     }
 }
 
 internal class VirtualLine(
     private val line: VirtualLineInfo, private val synthFactory: () -> SpeechSynthesizer,
-    private val recognizer: PeerSpeechRecognizer?, private val llm: CallLlmClient?,
+    private val recognizer: PeerSpeechRecognizer?,
+    private val liveVoice: LiveVoiceTransport?, private val liveVoiceProviders: () -> Set<String>,
     private val recordingDir: File?,
 ) : CallLine {
     private val status = MutableStateFlow(CallState.PREPARING)
@@ -119,15 +130,15 @@ internal class VirtualLine(
                     if (socket != null) {
                         bridge(socket, port)
                     } else {
-                        synthFactory().use { synth ->
-                            val runner = VirtualPeerRunner(callId, line, synth, peer, recognizer, llm)
-                            val clock = launch { clock(port, runner::accept) }
-                            try {
-                                runner.run()
-                                delay(600)
-                            } finally {
-                                clock.cancelAndJoin()
-                            }
+                        val synth = lazy(synthFactory)
+                        val runner = VirtualPeerRunner(callId, line, synth, peer, recognizer, liveVoice, liveVoiceProviders)
+                        val clock = launch { clock(port, runner::accept) }
+                        try {
+                            runner.run()
+                            if (spec !is VirtualPeerSpec.Timeline) delay(600)
+                        } finally {
+                            clock.cancel()
+                            if (synth.isInitialized()) synth.value.close()
                         }
                     }
                     coroutineContext.cancelChildren()

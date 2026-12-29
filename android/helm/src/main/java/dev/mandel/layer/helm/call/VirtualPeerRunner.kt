@@ -3,6 +3,7 @@ package dev.mandel.layer.helm.call
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import dev.mandel.layer.client.inference.LiveAsrEvent
+import dev.mandel.layer.helm.call.VirtualPeerSpec.TimelineStep
 import java.io.ByteArrayOutputStream
 import kotlin.math.PI
 import kotlin.math.sin
@@ -80,22 +81,28 @@ internal class ApexIvr {
 
 internal class VirtualPeerRunner(
     private val callId: String, private val line: VirtualLineInfo,
-    private val synth: SpeechSynthesizer, private val sink: InterruptibleAudioSink,
-    private val recognizer: PeerSpeechRecognizer?, private val llm: CallLlmClient?,
+    private val synth: Lazy<SpeechSynthesizer>, private val sink: InterruptibleAudioSink,
+    private val recognizer: PeerSpeechRecognizer?, private val liveVoice: LiveVoiceTransport?,
+    private val liveVoiceProviders: () -> Set<String>,
 ) {
     private data class Input(val digit: Char? = null, val pcm: ByteArray? = null)
     private val inputs = Channel<Input>(128)
     private val detector = DtmfDetector()
     private val speech = ByteArrayOutputStream()
+    private val quietFrames = if (line.spec is VirtualPeerSpec.Persona || line.spec == VirtualPeerSpec.CedarDental) 35 else 22
     private var quiet = 0
     private var tone = false
     @Volatile private var speaking = false
     private var item = 0
-    private val history = mutableListOf<TranscriptEntry>()
+    @Volatile private var livePeer: LayerLiveVoiceDriver? = null
+    private val timeline = (line.spec as? VirtualPeerSpec.Timeline)?.let { TimelinePlayer(it.steps, sink) }
 
     /** Called by the 20 ms input clock, independently of speech synthesis and inference. */
     fun accept(frame: ByteArray) {
-        for (digit in detector.feed(frame)) {
+        livePeer?.let { return it.onRemoteAudio(frame) }
+        val digits = detector.feed(frame)
+        timeline?.let { return it.tick(frame, digits) }
+        for (digit in digits) {
             inputs.trySend(Input(digit))
             if (speaking) sink.cut(InterruptReason.BARGE_IN)
             tone = true
@@ -110,8 +117,8 @@ internal class VirtualPeerRunner(
             quiet = 0
         } else if (++quiet >= 2) tone = false
         if (!tone && (quiet == 0 || speech.size() > 0)) speech.write(frame)
-        if (quiet >= 22 || speech.size() >= 32 * 20000) {
-            if (speech.size() >= 32 * 540 && line.spec != VirtualPeerSpec.ApexIvr) {
+        if (quiet >= quietFrames || speech.size() >= 32 * 20000) {
+            if (speech.size() >= (quietFrames + 5) * FRAME * 2 && line.spec != VirtualPeerSpec.ApexIvr) {
                 inputs.trySend(Input(pcm = speech.toByteArray()))
             }
             speech.reset()
@@ -123,7 +130,7 @@ internal class VirtualPeerRunner(
         try {
             delay(80)
             val generation = sink.generation
-            check(synth.speakToSink(text, generation, "peer-${item++}", sink) || generation != sink.generation)
+            check(synth.value.speakToSink(text, generation, "peer-${item++}", sink) || generation != sink.generation)
             sink.awaitDrained(generation)
         } finally {
             speech.reset()
@@ -159,6 +166,7 @@ internal class VirtualPeerRunner(
 
     suspend fun run() {
         when (val spec = line.spec) {
+            is VirtualPeerSpec.Timeline -> checkNotNull(timeline).done.await()
             VirtualPeerSpec.Echo -> {
                 say("Echo and DTMF test line. Speak or press a key.")
                 for (input in inputs) {
@@ -202,54 +210,156 @@ internal class VirtualPeerRunner(
         }
     }
 
-    private suspend fun attempt(timeoutMs: Long = 15_000L, block: suspend () -> String?): String? = try {
-        withTimeoutOrNull(timeoutMs) { block()?.trim()?.takeIf(String::isNotEmpty) }
-    } catch (e: Exception) {
-        currentCoroutineContext().ensureActive()
-        Log.w("HelmCall", "peer attempt failed: ${e.message}")
-        null
+    private suspend fun recognize(input: Input): String {
+        val pcm = input.pcm ?: return ""
+        return try {
+            withTimeoutOrNull(6_000L) { recognizer?.recognize(pcm) }.orEmpty().trim()
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Log.w("HelmCall", "peer recognition failed: ${e.message}")
+            ""
+        }
+    }
+
+    private fun pickLiveProvider(): String? {
+        val available = liveVoiceProviders()
+        return when {
+            "gemini_live" in available -> "gemini_live"
+            "gpt_live" in available -> "gpt_live"
+            else -> null
+        }
     }
 
     private suspend fun converse(persona: VirtualPeerSpec.Persona, desk: CedarDesk?) {
-        val brief = CallBrief(callId, line.number, "Play the role of ${persona.name}", emptyList(), persona.systemPrompt)
-        fun remember(speaker: TranscriptSpeaker, text: String) {
-            history += TranscriptEntry(history.size.toString(), 0, speaker, text, TranscriptStatus.FINAL, System.currentTimeMillis())
-        }
-        delay(250)
-        var gated = persona.ivrPrompt != null
-        if (gated) say(checkNotNull(persona.ivrPrompt))
-        else say(persona.openingLine)
-        remember(TranscriptSpeaker.AGENT, persona.openingLine)
-        for (input in inputs) {
-            val text = input.pcm?.let { attempt(6_000L) { recognizer?.recognize(it) } }.orEmpty()
-            Log.i("HelmCall", "peer rx digit=${input.digit} text=${text.take(80)} gated=$gated")
-            if (input.pcm != null && isEmptyOrHoldFiller(text)) continue
-            if (gated) {
-                val accepted = input.digit?.toString() == persona.ivrAcceptDigit && input.digit != null ||
-                    input.pcm != null && (persona.ivrAcceptDigit == null || desk != null &&
-                        ("appointment" in text.lowercase() || "schedul" in text.lowercase()))
-                if (!accepted) {
-                    say(checkNotNull(persona.ivrPrompt))
-                    continue
+        if (persona.ivrPrompt != null) {
+            delay(250)
+            say(persona.ivrPrompt)
+            for (input in inputs) {
+                if (input.digit != null && input.digit.toString() == persona.ivrAcceptDigit) break
+                if (input.pcm != null) {
+                    val text = recognize(input).lowercase()
+                    if (isEmptyOrHoldFiller(text)) continue
+                    if (persona.ivrAcceptDigit == null || "appointment" in text || "schedul" in text) break
                 }
-                gated = false
-                say(persona.openingLine)
-                continue
+                say(persona.ivrPrompt)
             }
-            if (input.pcm == null) continue
-            val fallback = desk?.reply(text) ?: "Could you tell me a little more?"
-            val reply = if (llm == null) null else attempt(15_000L) {
-                val request = CallLlmRequest(brief, history.toList(), CallPhase.HUMAN, text, false)
-                val result = StringBuilder()
-                llm.stream(request).collect { result.append(it) }
-                result.toString().replace(Regex("\\[[^]]*]"), "")
-            }
-            Log.i("HelmCall", "peer reply source=${if (reply != null) "llm" else "fallback"} text=${(reply ?: fallback).take(80)}")
-            remember(TranscriptSpeaker.REMOTE, text)
-            val answer = reply ?: fallback
-            say(answer)
-            remember(TranscriptSpeaker.AGENT, answer)
-            if (CedarDesk.SPOKEN_CODE in answer || "CSD-4829" in answer) return
         }
+        val provider = pickLiveProvider()
+        if (provider != null && liveVoice != null) {
+            return converseLive(persona, provider, liveVoice)
+        }
+
+        say(persona.openingLine)
+        for (input in inputs) {
+            val text = recognize(input)
+            if (isEmptyOrHoldFiller(text)) continue
+            val answer = desk?.reply(text) ?: "Could you tell me a little more?"
+            say(answer)
+            if (CedarDesk.SPOKEN_CODE in answer) return
+        }
+    }
+
+    private suspend fun converseLive(persona: VirtualPeerSpec.Persona, provider: String, transport: LiveVoiceTransport) {
+        val voice = if (provider == "gemini_live") "Kore" else "cedar"
+        val prompt = persona.systemPrompt + "\n\n" + """
+            Speak naturally on the phone in short turns. Listen and yield immediately if interrupted.
+            Handle questions yourself using office policy. Never ask Helm for help.
+            Call end_call only after stating any confirmation code clearly and saying goodbye.
+        """.trimIndent()
+        val driver = LayerLiveVoiceDriver(provider, "", voice, "{}", sink, transport, rawInstructions = true)
+        try {
+            driver.start(CallBrief("peer-$callId", line.number, persona.name, emptyList(), prompt))
+            val events = driver.events.onEach { event ->
+                when (event) {
+                    is DriverEvent.TranscriptDelta -> {
+                        val entry = event.entry
+                        if (entry.speaker == TranscriptSpeaker.REMOTE || entry.speaker == TranscriptSpeaker.AGENT)
+                            Log.i("HelmCall", "peer[${callId.take(8)}] ${entry.speaker} ${entry.text}")
+                    }
+                    is DriverEvent.DelegationRequested -> driver.resolve(event.requestId,
+                        "Handle it yourself using your office policy.", Urgency.SILENT)
+                    else -> Unit
+                }
+            }
+            fun ended(event: DriverEvent) = event is DriverEvent.CallEndRequested ||
+                event is DriverEvent.Error && event.fatal
+            val ready = withTimeoutOrNull(15_000L) {
+                events.first { ended(it) || it is DriverEvent.DriverStateChanged && it.state == DriverState.READY }
+            }
+            if (ready !is DriverEvent.DriverStateChanged) return
+            livePeer = driver
+            driver.note("The caller just connected to reception. Greet them now: ${persona.openingLine}", Urgency.INTERRUPT)
+            events.first(::ended)
+        } finally {
+            livePeer = null
+            driver.close()
+        }
+    }
+}
+
+/** Advance only on the line clock. Queue at most one frame for the next pull. */
+private class TimelinePlayer(
+    private val steps: List<TimelineStep>, private val sink: InterruptibleAudioSink,
+) {
+    val done = CompletableDeferred<Unit>()
+    private var index = 0
+    private var elapsedMs = 0
+    private var speechMs = 0
+
+    fun tick(frame: ByteArray, digits: String) {
+        if (done.isCompleted) return
+        var consumed = false
+        while (index < steps.size) {
+            val step = steps[index]
+            when (step) {
+                is TimelineStep.PlayPcm -> {
+                    val offset = elapsedMs * 32
+                    val interrupted = step.allowBargeIn && !consumed && (digits.isNotEmpty() || frame.rms() > .012f)
+                    if (offset < step.pcm16k.size && !interrupted) {
+                        play(step.pcm16k.copyOfRange(offset, minOf(offset + FRAME * 2, step.pcm16k.size)))
+                        return
+                    }
+                }
+                is TimelineStep.PlayTone -> if (elapsedMs < step.durationMs) {
+                    val pcm = ByteArray(minOf(20, step.durationMs - elapsedMs) * 32)
+                    repeat(pcm.size / 2) { i ->
+                        val angle = 2 * PI * step.hz * (elapsedMs * 16 + i) / 16000
+                        pcm.putSample(i, (6000 * sin(angle)).toInt())
+                    }
+                    play(pcm)
+                    return
+                }
+                is TimelineStep.Pause -> if (elapsedMs < step.durationMs) {
+                    elapsedMs += 20
+                    return
+                }
+                is TimelineStep.WaitDtmf -> {
+                    if (consumed) return
+                    if (step.digit !in digits) return waitFrame(step.timeoutMs)
+                    consumed = true
+                }
+                is TimelineStep.WaitSpeech -> {
+                    if (consumed) return
+                    speechMs = if (digits.isEmpty() && frame.rms() > .012f) speechMs + 20 else 0
+                    if (speechMs < step.minSpeechMs) return waitFrame(step.timeoutMs)
+                    consumed = true
+                }
+                TimelineStep.Hangup -> break
+            }
+            index++
+            elapsedMs = 0
+            speechMs = 0
+        }
+        done.complete(Unit)
+    }
+
+    private fun play(pcm: ByteArray) {
+        sink.offer(AudioChunk(sink.generation, "step-$index", pcm16k = pcm, endOfTurn = true))
+        elapsedMs += 20
+    }
+
+    private fun waitFrame(timeoutMs: Long) {
+        elapsedMs += 20
+        if (elapsedMs >= timeoutMs) done.complete(Unit)
     }
 }

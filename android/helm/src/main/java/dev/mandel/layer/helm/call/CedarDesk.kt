@@ -13,13 +13,18 @@ internal class CedarDesk {
             "Dr. Lin Thursday 3:30 PM" to setOf(60),
         )
         val persona = VirtualPeerSpec.Persona(
-            "Maya", """You are Maya at Cedar Street Dental. Speak only as the receptionist, no directives.
-                $FILE Ask what is needed before choosing duration. A quick checkup needs 30 minutes,
-                routine cleaning with bitewing X-rays 60, crown prep or new patient comprehensive exam 90.
-                Only offer matching slots: ${slots.joinToString { (slot, lengths) -> "$slot (${lengths.joinToString(" or ")} minutes)" }}.
-                Confirm Delta Dental on file. For an update ask one at a time for new carrier, member ID,
-                group number (ask to check, optional if unknown) and subscriber date of birth.
-                Confirm final day, time, duration, provider and updated insurance. Give code $SPOKEN_CODE. $PREP
+            "Maya", """
+                You are Maya, the receptionist at Cedar Street Dental. Use natural one or two sentence
+                turns. Ask one question at a time and skip details the caller already gave you.
+                $FILE Ask what is needed. A quick checkup needs 30 minutes, a routine cleaning with
+                bitewing X-rays 60, crown prep or a new patient comprehensive exam 90.
+                Offer only matching slots: ${slots.joinToString { (slot, lengths) -> "$slot (${lengths.joinToString(" or ")} minutes)" }}.
+                For a cleaning with Dr. Patel, offer Thursday, December 31 at 10:30 AM for 60 minutes.
+                Confirm the selected appointment with the caller. Delta Dental is on file. For an
+                insurance change, ask for the new carrier, then the member ID and group number for
+                that plan (e.g. MetLife). Proceed without the group number if unavailable.
+                Ask for the subscriber's date of birth. Confirm day, time, duration, provider and
+                updated insurance. $PREP Spell the code slowly as $SPOKEN_CODE, say goodbye, then call end_call.
             """.trimIndent(),
             "Hi, this is Maya. $FILE What kind of visit do you need?",
             "Thank you for calling Cedar Street Dental. For appointments and scheduling, press 1. For billing, press 2.",

@@ -3,6 +3,9 @@ package dev.mandel.layer.helm.call
 import android.os.ParcelFileDescriptor
 import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.client.inference.LiveVoiceEvent
+import dev.mandel.layer.client.inference.LiveVoicePacket
+import dev.mandel.layer.client.inference.TYPE_AUDIO_IN
+import dev.mandel.layer.client.inference.TYPE_AUDIO_OUT
 import dev.mandel.layer.client.inference.TYPE_AUDIO_IN_EOF
 import dev.mandel.layer.client.inference.LiveVoiceWire
 import dev.mandel.layer.client.inference.LiveAsrEvent
@@ -11,6 +14,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import org.junit.After
 import org.junit.Assert.*
@@ -90,6 +94,53 @@ class CallManagerTest {
             assertEquals(CallState.ACTIVE, detail.summary.state)
             assertTrue(wake.isEmpty())
         } finally { manager.hangup(id) }
+    }
+
+    @Test fun cedarHandsOffToDuplexReceptionAfterIvr() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val spoken = Channel<String>(Channel.UNLIMITED)
+        val peer = VoicePeer()
+        val opened = CompletableDeferred<LiveVoiceWire.WireRequest>()
+        val providers = MutableStateFlow(emptySet<String>())
+        val manager = CallManager(ctx, db, LayerInference(ctx),
+            liveVoice = LiveVoiceTransport { request -> peer.open(request).also { opened.complete(request) } },
+            liveVoiceProviders = { providers.value }, synthFactory = { TestSynth(spoken) })
+        val line = manager.exchange.openLine("+9995550102")
+        val caller = InterruptibleAudioSink()
+        try {
+            withTimeout(6_000) {
+                line.setControl(AudioControl(monitor = false))
+                line.open("test", "+9995550102") { _, rx, tx ->
+                    // Only transmit this marker while Maya's provider audio is actually playing.
+                    if (rx[0].toInt() == 0x1111) tx.fill(0x2222) else caller.pull(tx)
+                }
+                assertTrue(spoken.receive().contains("scheduling"))
+                assertFalse(opened.isCompleted)
+                providers.value = setOf("gpt_live", "gemini_live")
+                caller.offer(AudioChunk(0, "ivr", pcm16k = DtmfGenerator.generate("1"), endOfTurn = true))
+                val request = opened.await()
+                assertEquals("gemini_live", request.providerKind)
+                assertEquals("Kore", request.voice)
+                assertTrue(request.instructions.startsWith(CedarDesk.persona.systemPrompt))
+                assertFalse("owner's phone assistant" in request.instructions)
+                peer.send(LiveVoiceEvent.Ready("session", request.model, request.voice))
+                assertEquals(LiveVoiceWire.encodeNote(
+                    "The caller just connected to reception. Greet them now: ${CedarDesk.persona.openingLine}",
+                    "INTERRUPT"), peer.control())
+                peer.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 1, ByteArray(FRAME * 20) { 0x11 }))
+                while (true) {
+                    val packet = peer.read()
+                    if (packet.type == TYPE_AUDIO_IN && packet.payload.sample(0) == 0x2222) break
+                }
+                peer.send(LiveVoiceEvent.DelegationRequested("ask", "ask_helm", "Policy?", "{}"))
+                assertEquals(LiveVoiceWire.encodeResolve("ask", "ask_helm",
+                    "Handle it yourself using your office policy.", "SILENT"), peer.control())
+                peer.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Goodbye", "{}"))
+                assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Ending call", "SILENT"), peer.control())
+                line.state.first { it == CallState.ENDED }
+                assertTrue(spoken.tryReceive().isFailure)
+            }
+        } finally { line.hangup() }
     }
 
     @Test fun watchdogEndsUnattendedCall() = runBlocking {
