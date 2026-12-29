@@ -21,6 +21,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class RecognitionOutput(
@@ -92,6 +93,7 @@ class ParakeetRecognizer internal constructor(
     )
 
     private val lock = Mutex()
+    private val liveLeases = AtomicInteger()
     private val pool = ArrayList<AsrWorkerSession>(MAX_WORKERS)
 
     @Volatile
@@ -245,16 +247,30 @@ class ParakeetRecognizer internal constructor(
         }
     }
 
+    fun acquireLease(): AutoCloseable {
+        // Serialize acquisition with the final idle check and native teardown.
+        synchronized(liveLeases) { liveLeases.incrementAndGet() }
+        val closed = AtomicBoolean(false)
+        return AutoCloseable {
+            if (closed.compareAndSet(false, true)) releaseLease()
+        }
+    }
+
+    private fun releaseLease() {
+        liveLeases.decrementAndGet()
+    }
+
     suspend fun unloadIfIdle(idleMs: Long = 90_000L): Boolean {
-        if (loadedModelId == null) return false
-        val now = clockMs()
-        if (now - lastUsedAtMs < idleMs) return false
+        if (liveLeases.get() != 0 || loadedModelId == null) return false
+        if (clockMs() - lastUsedAtMs < idleMs) return false
         return lock.withLock {
-            if (loadedModelId != null && clockMs() - lastUsedAtMs >= idleMs) {
-                unloadLocked()
-                true
-            } else {
-                false
+            synchronized(liveLeases) {
+                if (liveLeases.get() == 0 && loadedModelId != null && clockMs() - lastUsedAtMs >= idleMs) {
+                    unloadLocked()
+                    true
+                } else {
+                    false
+                }
             }
         }
     }

@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import dev.mandel.layer.helm.call.CallSummary
+import dev.mandel.layer.helm.call.ongoing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +56,13 @@ class RunService : Service() {
             return START_NOT_STICKY
         } finally {
             JobReceiver.release(intent?.getStringExtra(HANDOFF))
+        }
+        if (intent?.action == HANGUP_CALL || intent?.action == TAKEOVER_CALL) {
+            val id = intent.identifier
+            if (id != null && agent.calls.allCalls.value.any { it.id == id && it.ongoing }) {
+                if (intent.action == HANGUP_CALL) agent.callAction { hangup(id) }
+                else agent.callAction { takeOver(id) }
+            }
         }
         if (intent?.action == STOP_TASK) {
             val chat = intent.getStringExtra(CHAT)
@@ -101,7 +110,7 @@ class RunService : Service() {
                 }
                 while (true) {
                     manager(this@RunService).notify(ID, working())
-                    val boards = combine(agent.activeGroups, usage, agent.list, agent.linuxTasks.all) { _, _, _, _ -> Unit }
+                    val boards = combine(agent.activeGroups, usage, agent.list, agent.linuxTasks.all, agent.calls.allCalls) { _, _, _, _, _ -> Unit }
                     combine(agent.runs, jobs.foreground, resuming, agent.watches.foreground, boards) { _, _, _, _, _ ->
                         idle() || shown != text()
                     }.first { it }
@@ -119,7 +128,8 @@ class RunService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun idle() = agent.linuxTasks.all.value.none { it.active } && !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty() && (agent.watches.foreground.value == null)
+    private fun idle() = agent.calls.allCalls.value.none { it.ongoing } &&
+        agent.linuxTasks.all.value.none { it.active } && !resuming.value && jobs.foreground.value.isEmpty() && agent.runs.value.isEmpty() && (agent.watches.foreground.value == null)
 
     override fun onDestroy() {
         if (running) agent.watches.serviceEnded()
@@ -145,6 +155,7 @@ class RunService : Service() {
         for ((root, group) in agent.activeGroups.value) {
             append(root).append(groupTitle(root)).append(groupStatus(root, group))
         }
+        for (call in agent.calls.allCalls.value) if (call.ongoing) append(call.id).append(call.state).append(call.control)
         for (task in agent.linuxTasks.all.value) if (task.active) append(task.id).append(task.title)
         append(agent.watches.foreground.value?.id)
     }
@@ -195,6 +206,21 @@ class RunService : Service() {
 
     private fun title(r: Run) = agent.list.value?.firstOrNull { it.id == r.chatId }?.title ?: "Helm"
 
+    private fun callNotification(call: CallSummary): Notification {
+        fun action(name: String, label: String): Notification.Action {
+            val intent = Intent(this, RunService::class.java).setAction(name).setIdentifier(call.id)
+            val pending = PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+            return Notification.Action.Builder(null, label, pending).build()
+        }
+        return Notification.Builder(this, WORKING)
+            .setSmallIcon(R.drawable.ic_helm_status).setOnlyAlertOnce(true).setOngoing(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE).setCategory(Notification.CATEGORY_CALL)
+            .setContentTitle(call.displayLabel).setContentText("Voice call · ${call.state.name.lowercase()}")
+            .setUsesChronometer(true).setWhen(call.startedAt).setContentIntent(open(this, call.chatId))
+            .addAction(action(HANGUP_CALL, "Hang up"))
+            .addAction(action(TAKEOVER_CALL, "Take over")).build()
+    }
+
     private fun taskNotification(task: LinuxTask): Notification {
         val stop = PendingIntent.getService(this, 0, Intent(this, RunService::class.java)
             .setAction(STOP_TASK).setIdentifier(task.id).putExtra(CHAT, task.chatId), PendingIntent.FLAG_IMMUTABLE)
@@ -219,12 +245,18 @@ class RunService : Service() {
         val primaryTask = scripts.firstOrNull()?.takeIf { runs.isEmpty() && groups.isEmpty() &&
             jobs.foreground.value.isEmpty() && agent.watches.foreground.value == null }
         val otherTasks = scripts.filter { it != primaryTask }.associateBy { "task/${it.id}" }
-        val tags = extra.keys + boards.keys + otherTasks.keys
+        val calls = agent.calls.allCalls.value.filter { it.ongoing }
+        val primaryCall = calls.firstOrNull()?.takeIf { runs.isEmpty() && groups.isEmpty() && scripts.isEmpty() &&
+            jobs.foreground.value.isEmpty() && agent.watches.foreground.value == null }
+        val otherCalls = calls.filter { it != primaryCall }.associateBy { "call/${it.id}" }
+        val tags = extra.keys + boards.keys + otherTasks.keys + otherCalls.keys
         (additional - tags).forEach { manager(this).cancel(it, WAITING) }
         extra.forEach { (id, run) -> manager(this).notify(id, WAITING, waiting(run)) }
         boards.forEach { (tag, group) -> manager(this).notify(tag, WAITING, board(tag.removePrefix("board/"), group)) }
         otherTasks.forEach { (tag, task) -> manager(this).notify(tag, WAITING, taskNotification(task)) }
+        otherCalls.forEach { (tag, call) -> manager(this).notify(tag, WAITING, callNotification(call)) }
         additional = tags
+        if (primaryCall != null) return callNotification(primaryCall)
         if (primaryTask != null) return taskNotification(primaryTask)
         if (primaryBoard != null) return board(primaryBoard, groups.getValue(primaryBoard))
         if (primary != null) return waiting(primary)
@@ -284,6 +316,8 @@ class RunService : Service() {
     companion object {
         @Volatile internal var running = false
             private set
+        private const val HANGUP_CALL = "hangup_call"
+        private const val TAKEOVER_CALL = "takeover_call"
         private const val STOP_TASK = "stop_task"
         private const val STOP_WATCH = "stop_watch"
         private const val WATCH_TOKEN = "watch_token"

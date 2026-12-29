@@ -11,10 +11,12 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
 import dev.mandel.layer.client.LayerClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
@@ -238,6 +240,97 @@ class LayerInference(context: Context) {
             closeInputFdsOnce()
         }
     }.buffer(Channel.UNLIMITED)
+
+    /** Single-consumer PCM stream. Cancelling collection stops the remote session. */
+    fun liveTranscribe(
+        request: LiveAsrRequest,
+        closeInputFdAfterSubmit: Boolean = true,
+    ): Flow<LiveAsrEvent> {
+        val consumed = AtomicBoolean(false)
+        return callbackFlow<LiveAsrEvent> {
+            val terminal = AtomicBoolean(false)
+            fun finish(event: LiveAsrEvent? = null) {
+                if (terminal.compareAndSet(false, true)) {
+                    if (event != null) trySend(event)
+                    close()
+                }
+            }
+
+            fun fail(code: InferenceErrorCode, message: String) =
+                finish(LiveAsrEvent.Failed(InferenceError(code, message)))
+
+            if (!consumed.compareAndSet(false, true)) {
+                fail(InferenceErrorCode.BUSY, "Live ASR is single-consumer.")
+                return@callbackFlow
+            }
+
+            val requestId = UUID.randomUUID().toString()
+            var fdClosed = false
+            fun closeInputOnce() {
+                if (closeInputFdAfterSubmit && !fdClosed) {
+                    fdClosed = true
+                    runCatching { request.pcm16kFd.close() }
+                }
+            }
+
+            try {
+                val svc = if (isAvailable(appContext)) bindOrNull(6_000L) else null
+                if (svc == null) {
+                    fail(InferenceErrorCode.LAYER_UNAVAILABLE, "Couldn't connect to Layer inference service.")
+                    return@callbackFlow
+                }
+                val (bundle, fds) = try {
+                    LiveAsrWire.encodeRequest(request)
+                } catch (t: Throwable) {
+                    fail(InferenceErrorCode.UNSUPPORTED_INPUT, t.message ?: "Invalid live ASR request.")
+                    return@callbackFlow
+                }
+                val binder = svc.asBinder()
+                val deathRecipient = IBinder.DeathRecipient {
+                    clearDeadService(svc)
+                    fail(InferenceErrorCode.INTERRUPTED, "Layer inference process restarted.")
+                }
+                val cb = object : IInferenceCallback.Stub() {
+                    override fun onEvent(event: Bundle) {
+                        if (event.getString(InferenceWire.KEY_TYPE) == LiveAsrWire.TYPE_EOF) {
+                            finish()
+                            return
+                        }
+                        val decoded = runCatching { LiveAsrWire.decodeEvent(event) }.getOrNull() ?: return
+                        if (decoded is LiveAsrEvent.Failed || decoded is LiveAsrEvent.Cancelled) {
+                            finish(decoded)
+                        } else if (!terminal.get()) {
+                            trySend(decoded)
+                        }
+                    }
+                }
+
+                var submitted = false
+                try {
+                    if (svc.protocolVersion < InferenceWire.TRANSCRIPTION_PROTOCOL_VERSION) {
+                        fail(InferenceErrorCode.VERSION_UNSUPPORTED, "Update Layer to support live ASR.")
+                        return@callbackFlow
+                    }
+                    binder.linkToDeath(deathRecipient, 0)
+                    ensureActive()
+                    svc.submit(requestId, bundle, fds, cb)
+                    submitted = true
+                    closeInputOnce()
+                    awaitClose()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    if (t is DeadObjectException) clearDeadService(svc)
+                    fail(InferenceErrorCode.INTERRUPTED, "Couldn't submit live ASR request.")
+                } finally {
+                    runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+                    if (submitted && !terminal.get()) runCatching { svc.cancel(requestId) }
+                }
+            } finally {
+                closeInputOnce()
+            }
+        }.buffer(Channel.UNLIMITED)
+    }
 
     /**
      * Opens a Protocol v2 shared on-device transcription session backed by a read-only seekable

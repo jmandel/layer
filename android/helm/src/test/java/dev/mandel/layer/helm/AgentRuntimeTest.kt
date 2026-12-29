@@ -70,6 +70,20 @@ class AgentRuntimeTest : World {
         dir.deleteRecursively()
     }
 
+    @Test fun callWakeKeepsThreadAndUsesUntrustedMessages() = runBlocking {
+        val seen = CompletableDeferred<TurnAuthority>()
+        onCoordinator = { seen.complete(worker.authority(root)) }
+        worker.wakeCall(root, "Call 123 remote (untrusted): Hello")
+        assertEquals(TurnAuthority.Resumption, withTimeout(5000) { seen.await() })
+        worker.join(root)
+        val path = store.chat(root)!!.path
+        assertEquals("delegate", path.first().text)
+        val message = path.single { it.kind == Entry.Kind.MESSAGE }
+        assertEquals("call", message.channel)
+        assertTrue(message.text.endsWith("Hello"))
+        assertEquals("received", path.last().text)
+    }
+
     @Test fun idleIsStrictAndOnlyAppliesToSingleSwarmRoles() {
         fun args() = JSONObject("""{"name":"reader","brief":"read","task":"read"}""")
         assertFalse(args().swarmSpec(null).idle)
@@ -353,7 +367,7 @@ class AgentRuntimeTest : World {
         try {
             val parent = reopened.read(root)!!
             assertTrue(parent.off.isEmpty())
-            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY), reopened.read(member.chatId)!!.off)
+            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.CALLS), reopened.read(member.chatId)!!.off)
             for (agent in listOf(limited, inherited))
                 assertEquals(Tools.Group.entries.toSet(), reopened.read(agent.chatId)!!.off)
         } finally { reopened.close() }

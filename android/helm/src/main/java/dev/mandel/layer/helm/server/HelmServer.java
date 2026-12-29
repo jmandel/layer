@@ -57,7 +57,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 23;
+    public static final int VERSION = 24;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -113,7 +113,10 @@ public final class HelmServer extends IHelmServer.Stub {
         synchronized AccessibilityNodeInfo kept(int ref) { return kept.get(ref); }
     }
 
-    private HelmServer(Context ctx) throws Exception {
+    private final CallBridge callBridge;
+
+    private HelmServer(Context ctx, Context shellPkgCtx) throws Exception {
+        callBridge = new CallBridge(shellPkgCtx, () -> listener);
         this.ctx = ctx;
         Constructor<DisplayManager> c = DisplayManager.class.getDeclaredConstructor(Context.class);
         c.setAccessible(true);
@@ -133,7 +136,7 @@ public final class HelmServer extends IHelmServer.Stub {
         power = service("power", "android.os.IPowerManager");
     }
 
-    private static Object service(String name, String type) throws Exception {
+    static Object service(String name, String type) throws Exception {
         Object binder = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, name);
         return Class.forName(type + "$Stub").getMethod("asInterface", IBinder.class).invoke(null, binder);
     }
@@ -141,7 +144,25 @@ public final class HelmServer extends IHelmServer.Stub {
     public static void main(String[] args) throws Exception {
         Looper.prepareMainLooper();
         Class<?> at = Class.forName("android.app.ActivityThread");
-        Context system = (Context) at.getMethod("getSystemContext").invoke(at.getMethod("systemMain").invoke(null));
+        Object activityThread = at.getMethod("systemMain").invoke(null);
+        Context system = (Context) at.getMethod("getSystemContext").invoke(activityThread);
+        Context shellPkgCtx = system.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY);
+        AttributionSource source = new AttributionSource.Builder(android.os.Process.myUid())
+                .setPackageName("com.android.shell").build();
+        // Android 17 audio services also consult the initial application's ContextImpl.
+        java.lang.reflect.Field initial = at.getDeclaredField("mInitialApplication");
+        initial.setAccessible(true);
+        ContextWrapper app = (ContextWrapper) initial.get(activityThread);
+        for (Context base : new Context[]{system, app == null ? null : app.getBaseContext(), shellPkgCtx}) {
+            if (base == null) continue;
+            for (String name : new String[]{"mOpPackageName", "mBasePackageName", "mAttributionSource"}) {
+                try {
+                    java.lang.reflect.Field field = base.getClass().getDeclaredField(name);
+                    field.setAccessible(true);
+                    field.set(base, name.equals("mAttributionSource") ? source : "com.android.shell");
+                } catch (NoSuchFieldException ignored) { /* Older ContextImpl */ }
+            }
+        }
         Context shell = new ContextWrapper(system) {
             @Override public String getPackageName() { return "com.android.shell"; }
             @Override public String getOpPackageName() { return "com.android.shell"; }
@@ -162,7 +183,7 @@ public final class HelmServer extends IHelmServer.Stub {
         }
         guard();
         reader(false); // left on, if the last one was killed
-        HelmServer server = new HelmServer(shell);
+        HelmServer server = new HelmServer(shell, shellPkgCtx);
         server.introduce();
         Thread t = new Thread(() -> {
             while (true) {
@@ -441,7 +462,34 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
+    @Override public ParcelFileDescriptor[] callOpen(String id, String number) {
+        checkCaller();
+        long token = Binder.clearCallingIdentity();
+        try { return callBridge.open(id, number); }
+        finally { Binder.restoreCallingIdentity(token); }
+    }
+
+    @Override public String callSetControl(String id, boolean output, boolean listen, boolean mic) {
+        checkCaller();
+        long token = Binder.clearCallingIdentity();
+        try { return callBridge.control(id, output, listen, mic); }
+        finally { Binder.restoreCallingIdentity(token); }
+    }
+
+    @Override public String callHangup(String id) {
+        checkCaller();
+        long token = Binder.clearCallingIdentity();
+        try { return callBridge.hangup(id); }
+        finally { Binder.restoreCallingIdentity(token); }
+    }
+
+    @Override public String callState(String id) {
+        checkCaller();
+        return callBridge.state(id);
+    }
+
     private void releaseAll() {
+        callBridge.onHelmDied();
         synchronized (ownership) {
             List<Screen> all = new ArrayList<>();
             synchronized (screens) {

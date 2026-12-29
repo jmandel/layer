@@ -42,6 +42,7 @@ internal fun ChatActivityStripe(
     previewPorts: List<Int> = emptyList(),
     tasks: List<LinuxTask> = emptyList(),
     onTasks: () -> Unit = {},
+    call: ActivitySegment? = null, onCall: () -> Unit = {},
     onScreen: () -> Unit = {},
     screenLive: Boolean = false, screenSelected: Boolean = false, tasksSelected: Boolean = false,
 ) {
@@ -52,7 +53,7 @@ internal fun ChatActivityStripe(
             kotlinx.coroutines.delay(30_000)
         }
     }
-    val segments = remember(tasks, now, watches, group, is24Hour, boardSelected, checklist, idle, previewPorts, screenLive, screenSelected, tasksSelected) {
+    val segments = listOfNotNull(call) + remember(tasks, now, watches, group, is24Hour, boardSelected, checklist, idle, previewPorts, screenLive, screenSelected, tasksSelected) {
         activitySegments(watches, group, now, is24Hour, tasks = tasks, boardSelected = boardSelected,
             checklist = checklist, idle = idle, previewPorts = previewPorts,
             screenLive = screenLive, screenSelected = screenSelected, tasksSelected = tasksSelected)
@@ -77,6 +78,7 @@ internal fun ChatActivityStripe(
                     for (item in row) key(item.kind) {
                         ActivityButton(item, Modifier.weight(1f), segments.isNotEmpty()) {
                             when (item.kind) {
+                                ActivityKind.Call -> onCall()
                                 ActivityKind.Plan -> onDetail(ActivityDetail.Plan)
                                 ActivityKind.Watch -> onDetail(ActivityDetail.Watches)
                                 ActivityKind.Board -> onOpenBoard()
@@ -104,6 +106,7 @@ private fun ActivityButton(
     val style = MaterialTheme.typography.labelMedium.tabular
     val measurer = rememberTextMeasurer()
     val icon = when (item.kind) {
+        ActivityKind.Call -> R.drawable.ic_helm_mic
         ActivityKind.Plan -> R.drawable.ic_helm_checklist
         ActivityKind.Watch -> LayerIcons.Visibility
         ActivityKind.Board -> LayerIcons.Board

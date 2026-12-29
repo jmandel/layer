@@ -32,6 +32,23 @@ const _fixtures = opts => {
 const _role = typeof _agentRole === 'undefined' ? 'coordinator' : _agentRole;
 const _interactive = _role === 'coordinator';
 const _coordinator = _interactive || _role === 'resumption';
+const _dial = spec => JSON.parse(_op('callDial', spec));
+const call = !_coordinator ? undefined : Object.freeze({
+  dial: _dial, start: _dial,
+  list: () => JSON.parse(_op('callList')),
+  status: id => JSON.parse(_op('callStatus', {id})),
+  transcript: (id, {sinceRev} = {}) => JSON.parse(_op('callTranscript', {id, sinceRev})),
+  note: (id, text, {urgency} = {}) => JSON.parse(_op('callNote', {id, text, urgency})),
+  answer: (id, requestId, text, {urgency} = {}) => JSON.parse(_op('callAnswer', {id, requestId, text, urgency})),
+  setPhase: (id, phase) => JSON.parse(_op('callSetPhase', {id, phase})),
+  hangup: id => JSON.parse(_op('callHangup', {id})),
+  listen: (id, {timeoutMs} = {}) => JSON.parse(_op('callListen', {id, timeoutMs})),
+  say: (id, text) => JSON.parse(_op('callSay', {id, text})),
+  dtmf: (id, digits) => JSON.parse(_op('callDtmf', {id, digits})),
+  testDirectory: () => JSON.parse(_op('callTestDirectory')),
+  allocateTestLine: spec => JSON.parse(_op('callAllocateTestLine', spec)),
+  releaseTestLine: number => JSON.parse(_op('callReleaseTestLine', {number})),
+});
 const _agentTarget = target => {
   if (typeof target === 'string') return target;
   if (target && typeof target.chatId === 'string') return target.chatId;

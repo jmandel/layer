@@ -33,9 +33,13 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import kotlin.concurrent.thread
 
+data class CallServerEvent(val callId: String, val state: String, val detail: String)
+
 /** The connection to [HelmServer], which does the things only the shell user may. */
 object Phone {
     private val _server = MutableStateFlow<IHelmServer?>(null)
+    private val calls = kotlinx.coroutines.flow.MutableSharedFlow<CallServerEvent>(extraBufferCapacity = 32)
+    val callEvents: kotlinx.coroutines.flow.SharedFlow<CallServerEvent> = calls
     val server: StateFlow<IHelmServer?> = _server.asStateFlow()
 
     /** Screens the owner opened themselves; the UI shows them expanded. */
@@ -60,6 +64,10 @@ object Phone {
     }
 
     private fun listenerFor(binder: IBinder) = object : IHelmListener.Stub() {
+        override fun onCallState(callId: String, state: String, detail: String) {
+            if (_server.value?.asBinder() === binder) calls.tryEmit(CallServerEvent(callId, state, detail))
+        }
+
         override fun onScreenDirty(screen: Int, token: String) { screenDirty.tryEmit(screen to token) }
         override fun onWatchTaken(screen: Int, token: String) { watches?.taken(screen, token) }
         override fun onOpenedByOwner(screen: Int) {

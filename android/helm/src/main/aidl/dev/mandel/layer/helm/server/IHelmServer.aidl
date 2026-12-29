@@ -84,4 +84,8 @@ interface IHelmServer {
     void stopScreenWatch(int screen, String token);
     String snapshotScreenText(int screen);
     void resetScreenReading(int screen);
+    @nullable ParcelFileDescriptor[] callOpen(String callId, String number);
+    String callSetControl(String callId, boolean agentOutput, boolean agentListen, boolean localMic);
+    String callHangup(String callId);
+    String callState(String callId);
 }

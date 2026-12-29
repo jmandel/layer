@@ -1,0 +1,107 @@
+package dev.mandel.layer.helm.call
+
+import dev.mandel.layer.client.inference.LayerInference
+import dev.mandel.layer.client.inference.LiveAsrEvent
+import dev.mandel.layer.helm.*
+import java.io.File
+import java.nio.file.Files
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+
+@RunWith(RobolectricTestRunner::class)
+class CallToolsTest {
+    private val dir = Files.createTempDirectory("call-tools").toFile()
+    private val db = ChatDb(File(dir, "chats.db"), File(dir, "old"))
+    private val context = RuntimeEnvironment.getApplication()
+    private val speech = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+    private val wakes = Channel<Pair<String, String>>(Channel.UNLIMITED)
+    private val manager = CallManager(context, db, LayerInference(context),
+        onWakeCoordinator = { chat, message -> wakes.trySend(chat to message) },
+        speech = LiveSpeechSource { speech.receiveAsFlow() }, synthFactory = { TestSynth() })
+
+    @After fun close() {
+        runBlocking { manager.hangupAllForChat("chat") }
+        db.close()
+        dir.deleteRecursively()
+    }
+
+    private suspend fun runJs(code: String, role: TurnAuthority = TurnAuthority.Interactive): String {
+        val js = JsSession({ AgentPolicy.prelude(role, null) + File("src/main/assets/prelude.js").readText() }) { op, args ->
+            manager.dispatchCall("chat", role, emptySet(), op, args)
+        }
+        return try { js.run(code, 5000) {} } finally { js.close() }
+    }
+
+    @Test fun directoryAndApprovalThroughPrelude() = runBlocking {
+        assertEquals("object true true", runJs("print(typeof call, Object.isFrozen(call), call.start === call.dial)"))
+        assertEquals("+9995550100,+9995550101,+9995550102,+9995550103",
+            runJs("print(call.testDirectory().map(x => x.number).join(','))"))
+        assertEquals("true 5 true 4", runJs("""
+            const line = call.allocateTestLine({label:"Desk", greeting:"Hello"});
+            print(line.number.startsWith("+999"), call.testDirectory().length,
+                call.releaseTestLine(line.number), call.testDirectory().length);
+        """))
+        val result = JSONObject(runJs("""print(call.dial({number:"+999-555-0100", goal:"Test"}))"""))
+        val row = manager.allCalls.value.single()
+        assertEquals(row.id, result.getString("id"))
+        assertEquals("AWAITING_OWNER", result.getString("state"))
+        assertEquals(CallState.AWAITING_OWNER, db.getCall(row.id)!!.state)
+        assertTrue(row.driver is DriverConfig.Cascade)
+        assertFalse(manager.detail(row.id).value!!.grant!!.consumed)
+        assertTrue(runCatching {
+            manager.dispatchCall("other", TurnAuthority.Interactive, emptySet(), "callHangup", JSONObject().put("id", row.id))
+        }.isFailure)
+    }
+
+    @Test fun callsRequireAnEnabledCoordinator() = runBlocking {
+        assertEquals(Tools.Group.CALLS, Tools.Group.fromName("CALLS"))
+        assertEquals(14, Tools.Group.CALLS.calls.size)
+        assertEquals("undefined", runJs("print(typeof call)", TurnAuthority.Guest))
+        for (role in TurnAuthority.entries) for (off in listOf(emptySet(), setOf(Tools.Group.CALLS))) {
+            val enabled = role.coordinator && Tools.Group.CALLS !in off
+            val tools = Tools.capabilities(off, false, Linux.State.NONE, authority = role).getJSONArray("tools")
+            assertEquals(enabled, "call.dial" in tools.toString())
+            assertEquals(enabled, "guide(\"calls\")" in Tools.offered(off, role).single().description)
+            assertEquals(enabled, runCatching {
+                manager.dispatchCall("chat", role, off, "callTestDirectory", JSONObject())
+            }.isSuccess)
+        }
+    }
+
+    @Test fun scriptFinalGoesToExactlyOneConsumer() = runBlocking {
+        val spec = CallSpec("+9995550100", "Test", driver = DriverConfig.Script, control = AudioControl(monitor = false))
+        val id = manager.requestCall("chat", spec).id
+        manager.approveCall(id)
+        withTimeout(5000) {
+            speech.send(LiveAsrEvent.Final(1, 1, "Hello", 0, 250, 10))
+            val (chat, message) = wakes.receive()
+            assertEquals("chat", chat)
+            assertTrue(message.contains(id) && message.contains("Hello"))
+            val listener = async(start = CoroutineStart.UNDISPATCHED) { manager.scriptListen(id, 2000) }
+            speech.send(LiveAsrEvent.Final(2, 1, "Next", 250, 500, 10))
+            assertEquals("Next", listener.await())
+            speech.send(LiveAsrEvent.Final(3, 1, "Last", 500, 750, 10))
+            assertTrue(wakes.receive().second.contains("Last"))
+            assertEquals(3, manager.detail(id).value!!.entries.size)
+        }
+    }
+
+    @Test fun scriptOptOutBuffersUntilListen() = runBlocking {
+        val id = manager.requestCall("chat", CallSpec("+9995550100", "Test", driver = DriverConfig.Script,
+            wakeOnRemoteFinal = false, control = AudioControl(monitor = false))).id
+        manager.approveCall(id)
+        speech.send(LiveAsrEvent.Final(1, 1, "Buffered", 0, 250, 10))
+        withTimeout(5000) { manager.detail(id).first { it?.entries?.isNotEmpty() == true } }
+        assertEquals("Buffered", manager.scriptListen(id, 1000))
+        assertTrue(wakes.tryReceive().isFailure)
+    }
+}

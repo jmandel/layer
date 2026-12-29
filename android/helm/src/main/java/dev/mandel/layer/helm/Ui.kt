@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.call.CallState
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -382,6 +384,7 @@ private fun ChatColumn(
             detail is ChatDetail.Screen -> if (!expanded) {
                 ScreenPane(detail, run, gutter, ::back, expand) { show(detail.copy(sessionId = it.displaySession)) }
             }
+            detail is ChatDetail.Call -> CallPane(agent, detail, gutter, ::back)
             detail is ChatDetail.Tasks -> TasksPane(agent, detail, gutter, ::back)
             source != root && summary != null && group.members.none { it.chatId == source } ->
                 Column { DetailBar("Agent", gutter, "No longer available", ::back) }
@@ -675,8 +678,12 @@ private fun Home(
     val is24Hour = DateFormat.is24HourFormat(ctx)
     val zone = ZoneId.systemDefault()
     val watching by agent.watchViews.collectAsState()
-    val cues = remember(results, jobList, now, zone, is24Hour, watching) {
-        results.orEmpty().associate { it.id to chatStatusCue(it, jobList, now, zone, is24Hour, watching[it.id].orEmpty()) }
+    val calls by agent.calls.allCalls.collectAsState()
+    val cues = remember(results, jobList, now, zone, is24Hour, watching, calls) {
+        val openCalls = calls.filter { it.state != CallState.ENDED }.groupBy { it.chatId }
+        results.orEmpty().associate {
+            it.id to chatStatusCue(it, jobList, now, zone, is24Hour, watching[it.id].orEmpty(), openCalls[it.id]?.firstOrNull())
+        }
     }
     val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active } }
     val skillConflicts = library?.conflicts?.size ?: 0
@@ -1583,7 +1590,19 @@ private fun ChatPane(
             val tasks by agent.linuxTasks.all.collectAsState()
             val mine = tasks.filter { it.chatId == chat.id }
             val ids = live.map { it.id } + mine.filter { it.active }.map { it.id }
+            val calls by agent.calls.allCalls.collectAsState()
+            val history = calls.filter { it.chatId == chat.id }
+            val latest = history.firstOrNull { it.state != CallState.ENDED } ?: history.firstOrNull()
+            val target = latest?.let { ChatDetail.Call(chat.id, it.id) }
+            val pending = history.filter { it.state == CallState.AWAITING_OWNER }
+            if (pending.isNotEmpty()) {
+                Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                    for (row in pending) key(row.id) { CallConsentCard(agent, row, gutter) }
+                }
+            }
             ChatActivityStripe(watch, summary, gutter, { detail = it },
+                call = latest?.let { callSegment(it, selected == target) },
+                onCall = { onDetail(if (selected == target) null else target) },
                 onOpenBoard = { onDetail(if (board) null else ChatDetail.Board) },
                 boardSelected = board, checklist = checklist, idle = idle,
                 previewPorts = live.map { it.guestPort },

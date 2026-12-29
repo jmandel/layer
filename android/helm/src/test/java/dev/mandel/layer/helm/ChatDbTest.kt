@@ -68,7 +68,7 @@ class ChatDbTest {
         }
         old.close()
         val db = db(dir)
-        assertEquals(14, db.db { version })
+        assertEquals(15, db.db { version })
         assertEquals(root, db.read(root.id))
         assertEquals("artifact_comments_target", one(db, "select name from sqlite_master where type='index' and tbl_name='artifact_comments' and name='artifact_comments_target'"))
         db.write(null, Chat("child", "Reader", agent = AgentLink("root", "root", "reader", AgentKind.DIRECT, "read")))
@@ -109,7 +109,7 @@ class ChatDbTest {
         }
         old.close()
         db(root).db {
-            assertEquals(14, version)
+            assertEquals(15, version)
             val plan = all("EXPLAIN QUERY PLAN $ACTIVITY_SQL", "1", "2") { getString(3) }
             assertTrue(plan.toString(), plan.any { "SEARCH" in it && "turn_traces_started" in it })
         }
@@ -165,7 +165,7 @@ class ChatDbTest {
         original.close()
         val upgraded = db(root)
         val swarm = SwarmStore(upgraded)
-        assertEquals(14, upgraded.db { version })
+        assertEquals(15, upgraded.db { version })
         assertTrue(swarm.assignments().isEmpty())
         swarm.beginAssignment("root", "claim")
         assertEquals(listOf("root" to "claim"), swarm.assignments())
@@ -266,7 +266,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(14, it.version)
+            assertEquals(15, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'agent_%'"))
             assertEquals(back, it.chat("test", true))
         }

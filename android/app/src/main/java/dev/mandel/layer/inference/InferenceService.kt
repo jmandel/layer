@@ -20,6 +20,8 @@ import dev.mandel.layer.client.inference.InferenceEvent
 import dev.mandel.layer.client.inference.InferenceRequest
 import dev.mandel.layer.client.inference.InferenceWire
 import dev.mandel.layer.client.inference.InputModality
+import dev.mandel.layer.client.inference.LiveAsrEvent
+import dev.mandel.layer.client.inference.LiveAsrWire
 import dev.mandel.layer.client.inference.ModelInfo
 import dev.mandel.layer.client.inference.Part
 import dev.mandel.layer.client.inference.Privacy
@@ -32,6 +34,7 @@ import dev.mandel.layer.client.inference.TranscriptionCapability
 import dev.mandel.layer.client.inference.TranscriptionEvent
 import dev.mandel.layer.client.inference.TranscriptionWire
 import dev.mandel.layer.inference.asr.ActiveTranscriptionHandle
+import dev.mandel.layer.inference.asr.LiveAsrEngine
 import dev.mandel.layer.inference.asr.ParakeetRecognizer
 import dev.mandel.layer.inference.asr.ThermalGovernor
 import dev.mandel.layer.inference.asr.TranscriptionEngine
@@ -84,6 +87,7 @@ class InferenceService : Service() {
     private lateinit var parakeet: ParakeetRecognizer
     private lateinit var thermalGovernor: ThermalGovernor
     private lateinit var localScheduler: LocalInferenceScheduler
+    private lateinit var liveAsrEngine: LiveAsrEngine
     private lateinit var transcriptionEngine: TranscriptionEngine
     private lateinit var openRouter: OpenRouterEngine
     private lateinit var chatGptAuth: ChatGptAuth
@@ -109,6 +113,7 @@ class InferenceService : Service() {
             unloadAsr = { parakeet.unloadNow() },
             canAdmit = ::hasSafeMemoryHeadroom,
         )
+        liveAsrEngine = LiveAsrEngine(this, localScheduler, parakeet)
         transcriptionEngine = TranscriptionEngine(
             context = this,
             scheduler = localScheduler,
@@ -227,6 +232,10 @@ class InferenceService : Service() {
 
             // Protocol v2: dispatch transcription BEFORE generation decodeRequest() and materializeParts()
             // so multi-hour podcast files stream directly from their seekable read-only FD.
+            if (runCatching { LiveAsrWire.isLiveAsrRequest(request) }.getOrDefault(false)) {
+                submitLiveAsr("$uid:$requestId", callerPkg, request, fds, callback)
+                return
+            }
             if (isTranscribe) {
                 submitTranscription(
                     uid = uid,
@@ -641,6 +650,74 @@ class InferenceService : Service() {
         return res.copy(
             effectiveOptionsJson = CloudModelOptionsCodec.encodeJsonOrNull(effectiveOpts),
         )
+    }
+
+    private fun submitLiveAsr(
+        scopedId: String,
+        callerPkg: String,
+        request: Bundle,
+        fds: Array<ParcelFileDescriptor>?,
+        callback: IInferenceCallback,
+    ) {
+        fun fail(code: InferenceErrorCode, message: String) {
+            val event = LiveAsrEvent.Failed(InferenceError(code, message))
+            runCatching { callback.onEvent(LiveAsrWire.encodeEvent(event)) }
+        }
+
+        val (req, fd) = try {
+            LiveAsrWire.decodeRequest(request, fds)
+        } catch (t: Throwable) {
+            closeAll(fds)
+            fail(InferenceErrorCode.UNSUPPORTED_INPUT, t.message ?: "Invalid live ASR request.")
+            return
+        }
+
+        // The shared job registry handles cancelScoped and service shutdown, including idle pipes.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (!store.getGrant(callerPkg).localAllowed) {
+                    fail(InferenceErrorCode.ACCESS_REQUIRED, "Allow on-device AI access in Layer → AI & Models.")
+                    return@launch
+                }
+                var failed = false
+                liveAsrEngine.transcribe(req, fd) { event ->
+                    failed = event is LiveAsrEvent.Failed
+                    callback.onEvent(LiveAsrWire.encodeEvent(event))
+                }
+                ensureActive()
+                if (!failed) {
+                    callback.onEvent(Bundle().apply { putString(InferenceWire.KEY_TYPE, LiveAsrWire.TYPE_EOF) })
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Live ASR execution failed", t)
+                fail(InferenceErrorCode.ENGINE_FAILED, "On-device live ASR failed.")
+            }
+        }
+        if (activeJobs.putIfAbsent(scopedId, job) != null) {
+            job.cancel()
+            closeAll(fds)
+            fail(InferenceErrorCode.BUSY, "Duplicate active request ID.")
+            return
+        }
+
+        val binder = callback.asBinder()
+        val deathRecipient = IBinder.DeathRecipient { job.cancel() }
+        try {
+            binder.linkToDeath(deathRecipient, 0)
+        } catch (_: RemoteException) {
+            job.cancel()
+        }
+        job.invokeOnCompletion { cause ->
+            closeAll(fds)
+            activeJobs.remove(scopedId, job)
+            runCatching { binder.unlinkToDeath(deathRecipient, 0) }
+            if (cause is CancellationException) {
+                runCatching { callback.onEvent(LiveAsrWire.encodeEvent(LiveAsrEvent.Cancelled)) }
+            }
+        }
+        job.start()
     }
 
     private fun submitTranscription(

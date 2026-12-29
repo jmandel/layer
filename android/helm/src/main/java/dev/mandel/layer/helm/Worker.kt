@@ -23,7 +23,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal sealed class Wake(val chatId: String) {
     class Screen(val event: WatchWake) : Wake(event.chatId)
-    class Messages(chatId: String, val quiescent: Boolean = false) : Wake(chatId)
+    class Messages(chatId: String, val quiescent: Boolean = false, val calls: List<Entry> = emptyList()) : Wake(chatId)
 }
 
 /** What a chat works with: a model, and the tools it calls. */
@@ -145,6 +145,22 @@ class Worker(
         retireWatch(id)
     }
 
+    internal fun wakeCall(id: String, text: String): Unit = synchronized(lock) {
+        val chat = store.chat(id) ?: return@synchronized
+        if (chat.archivedAt != null || Tools.Group.CALLS in chat.off || busy[id]?.stopped == true) return@synchronized
+        val entry = Entry(parent = null, kind = Entry.Kind.MESSAGE, sender = "Helm", channel = "call", text = text)
+        wake(Wake.Messages(id, calls = listOf(entry)))
+        Unit
+    }
+
+    private fun drainMessages(id: String, pending: Wake.Messages): Boolean {
+        val appended = agents.drain(id, pending.quiescent)
+        if (pending.calls.isEmpty()) return appended
+        store.appendMessages(id, pending.calls, emptyList())
+        messages[id] = Wake.Messages(id)
+        return true
+    }
+
     internal fun wake(event: WatchWake) = wake(Wake.Screen(event))
 
     internal fun wake(wake: Wake): Boolean = synchronized(lock) {
@@ -155,7 +171,9 @@ class Worker(
                 screens[id] = wake
             }
             is Wake.Messages -> {
-                if (messages[id]?.quiescent != true) messages[id] = wake
+                val prior = messages[id]
+                messages[id] = if (prior == null) wake else Wake.Messages(id,
+                    prior.quiescent || wake.quiescent, prior.calls + wake.calls)
                 busy[id]?.signal?.trySend(Unit)
             }
         }
@@ -191,7 +209,7 @@ class Worker(
         // alone must never launch a run. Ordinary messages can still ride a watch.
         val pending = messages[id]
         val hasMessages = if (pending?.quiescent == true) {
-            val appended = agents.drain(id, quiescent = true)
+            val appended = drainMessages(id, pending)
             messages.remove(id)
             appended
         } else pending != null
@@ -209,7 +227,7 @@ class Worker(
         if (run.authority == TurnAuthority.Interactive && store.swarm.restricted(id)) return false
         if (!starting && agents.hasRequest(id)) return false
         val pending = messages.getValue(id)
-        val appended = agents.drain(id, pending.quiescent)
+        val appended = drainMessages(id, pending)
         if (!agents.hasRequest(id) || store.swarm.pendingDeliveries(id).isEmpty()) messages.remove(id)
         if (appended && run.scheduled != null && agents.idle(id)) run.delegated = false
         appended

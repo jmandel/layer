@@ -23,6 +23,9 @@ import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.client.inference.Part
 import dev.mandel.layer.client.inference.Tier
 import dev.mandel.layer.client.inference.ToolDef
+import dev.mandel.layer.helm.call.CallManager
+import dev.mandel.layer.helm.call.LayerCallLlmClient
+import dev.mandel.layer.helm.call.dispatchCall
 import dev.mandel.layer.helm.server.IHelmServer
 import dev.mandel.layer.helm.server.Light
 import dev.mandel.layer.helm.server.Publish
@@ -496,6 +499,20 @@ class Agent(private val app: Context) {
     private fun interactiveWatch(id: String) = authority(id).manageAutomation
 
     internal val watches = WatchManager(app, scope, worker, store, ::interactiveWatch, disabled = { chat(it)?.off.orEmpty() }, linux = linux, installationOff = ::without)
+    internal val calls: CallManager = CallManager(app, chats.db, inference,
+        modelCallFactory = { selector ->
+            val model = selector.takeUnless { it.isBlank() || it == "fast" || it == "fast-local" }?.let(::resolveModel)
+            LayerCallLlmClient(app, inference, model)
+        },
+        onWakeCoordinator = worker::wakeCall,
+        onApproved = { RunService.start(app) },
+        prepareCellular = { check(Phone.connect(app)) { "Phone bridge unavailable" } },
+    )
+
+    internal fun callAction(action: suspend CallManager.() -> Unit) {
+        scope.launch { runCatching { calls.action() }.onFailure(app.jobs::failed) }
+    }
+
     internal val linuxTasks = LinuxTasks(app, scope, linux, watches)
     internal fun stopTask(chat: String, id: String) {
         scope.launch { runCatching { linuxTasks.stop(chat, id) }.onFailure(app.jobs::failed) }
@@ -591,7 +608,10 @@ class Agent(private val app: Context) {
     internal fun switchAgentModel(rootId: String, memberId: String, model: ModelChoice) =
         worker.agents.swarmModel(rootId, memberId, model)
     internal fun stopAgent(rootId: String, memberId: String) = worker.agents.stop(rootId, memberId)
-    internal fun stopAllAgents(rootId: String) = worker.agents.stopAll(rootId)
+    internal fun stopAllAgents(rootId: String) {
+        callAction { hangupAllForChat(rootId, notify = false) }
+        worker.agents.stopAll(rootId)
+    }
     internal fun childUsageSummary(rootId: String) = store.childUsageSummary(rootId)
 
     internal fun boardUsageFlow(rootId: String) = open.map { chats ->
@@ -901,6 +921,7 @@ class Agent(private val app: Context) {
         fun Set<Tools.Group>.with() = if (on) this - g else this + g
         if (chatId != null) return synchronized(worker.lock) {
             store.edit(chatId) { it.copy(off = it.off.with()) }
+            if (!on && g == Tools.Group.CALLS) callAction { hangupAllForChat(chatId, notify = false) }
             if (!on && g == Tools.Group.LINUX) {
                 linuxTasks.clear(chatId)
                 linuxPreviews.closeForChat(chatId)
@@ -1012,6 +1033,7 @@ class Agent(private val app: Context) {
         val snapshot = runs.value.values.filter { it.rootId in roots }.groupBy { it.rootId }
         val groups = activeGroups.value.filterKeys { it in roots }
         scope.launch(Dispatchers.IO) {
+            for (root in roots) calls.hangupAllForChat(root, notify = false)
             for (root in roots) synchronized(worker.lock) {
                 val group = groups[root]
                 val stoppedGroup = group != null && activeGroups.value[root]?.generation == group.generation &&
@@ -1065,6 +1087,7 @@ class Agent(private val app: Context) {
         store.list.update { l -> l?.filter { it.id != id } }
         drafts.drop(id)
         scope.launch {
+            calls.hangupAllForChat(id, notify = false)
             remove(id)
             sync.deleted(Sync.CHAT, id)
             syncNow()
@@ -1087,6 +1110,7 @@ class Agent(private val app: Context) {
         store.list.update { l -> l?.filter { it.id != id } }
         drafts.drop(id)
         questionDrafts.drop(id)
+        calls.hangupAllForChat(id, notify = false)
         val files = deleteFamily(id, purge = true)
         store.flush()
         deleteLookupDb(id)
@@ -1121,6 +1145,7 @@ class Agent(private val app: Context) {
             if (linux.used(child)) scope.launch { linux.drop(child) }
         }
         for (chat in children + id) asides.remove(chat)?.dispose()
+        calls.forgetChat(id)
         store.delete(id)
     }
 
@@ -1795,6 +1820,7 @@ class Agent(private val app: Context) {
     private fun system(id: String, phone: Boolean = true, local: Boolean = false): String {
         val hide = buildSet {
             if (Tools.Group.LINUX in without(id)) add("linux")
+            if (!authority(id).coordinator || Tools.Group.CALLS in without(id)) add("calls")
             if (!authority(id).manageAutomation) {
                 add("scheduled-jobs")
                 add("watches")
@@ -2227,6 +2253,7 @@ class Agent(private val app: Context) {
         if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
         if (authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true)
             check(what !in setOf("sh", "shs", "read", "write", "http", "copy") && what !in Tools.LINUX_COMMANDS)
+        if (what in Tools.CALL_CALLS) return calls.dispatchCall(id, authority, without(id), what, a)
         if (what in Tools.TASK_CALLS) {
             check(authority == TurnAuthority.Interactive && worker.working(id)) { "Tasks require an interactive coordinator" }
             return when (what) {

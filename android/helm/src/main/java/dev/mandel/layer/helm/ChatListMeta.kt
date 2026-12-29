@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.call.CallState
+import dev.mandel.layer.helm.call.CallSummary
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -119,6 +121,7 @@ internal fun chatStatusCue(
     zone: ZoneId = ZoneId.systemDefault(),
     is24Hour: Boolean = false,
     watches: List<WatchView> = emptyList(),
+    call: CallSummary? = null,
 ): ChatStatusCue? {
     val plansById = jobList.plans.associateBy { it.id }
     val hasAttentionTrigger =
@@ -131,6 +134,11 @@ internal fun chatStatusCue(
     if (head.hasPendingQuestion) {
         // When summary already starts with "Question · ", Ui accents that prefix so we avoid double emphasis.
         return if (head.summary.startsWith("Question · ")) null else ChatStatusCue("Needs you", urgent = true)
+    }
+    if (call != null && call.chatId == head.id && call.state != CallState.ENDED) {
+        val pending = call.state == CallState.AWAITING_OWNER
+        val label = if (pending) "Approve call" else "On call"
+        return ChatStatusCue("$label · ${call.displayLabel}", urgent = pending)
     }
     val watching = watches.filter { it.chatId == head.id }
     if (watching.isNotEmpty()) {

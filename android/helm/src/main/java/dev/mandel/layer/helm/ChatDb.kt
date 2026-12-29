@@ -1,5 +1,6 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.call.*
 import android.content.ContentValues
 import android.database.AbstractWindowedCursor
 import android.database.Cursor
@@ -138,8 +139,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..14) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 14 }
+            check(d.version in 0..15) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 15 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -226,6 +227,10 @@ class ChatDb(val file: File, private val old: File) {
             if (d.version < 14) d.transact {
                 if (tables !== TABLES) COMMENT_SCHEMA.forEach(::execSQL)
                 version = 14
+            }
+            if (d.version < 15) d.transact {
+                if (tables !== TABLES) VOICE_SCHEMA.forEach(::execSQL)
+                version = 15
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -377,6 +382,55 @@ class ChatDb(val file: File, private val old: File) {
     private fun SQLiteDatabase.childIds(root: String) =
         all("select id from chats where agent_root_id = ?", root) { getString(0) }
 
+    fun upsertCall(call: CallSummary) = db {
+        execSQL("insert or replace into voice_calls values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", with(call) {
+            arrayOf<Any?>(id, chatId, number, normalizedNumber, displayLabel, goal, JSONArray(sharedFacts).toString(),
+                driver.kind, driver.json(), state.name, driverState.name, phase.name, control.json(),
+                startedAt, endedAt, endReason, maxDurationSec)
+        })
+    }
+
+    private fun Cursor.voiceCall(): CallSummary {
+        val facts = JSONArray(getString(6))
+        return CallSummary(getString(0), getString(1), getString(2), getString(3), getString(4), getString(5),
+            List(facts.length()) { facts.getString(it) }, decodeDriver(getString(7), getString(8)),
+            CallState.valueOf(getString(9)), DriverState.valueOf(getString(10)), CallPhase.valueOf(getString(11)),
+            decodeControl(getString(12)), getLong(13), if (isNull(14)) null else getLong(14), getString(15), getInt(16))
+    }
+
+    fun listCalls(chatId: String? = null) = db {
+        if (chatId == null) all("select * from voice_calls order by started_at desc") { voiceCall() }
+        else all("select * from voice_calls where chat_id=? order by started_at desc", chatId) { voiceCall() }
+    }
+
+    fun getCall(callId: String) = db {
+        all("select * from voice_calls where id=?", callId) { voiceCall() }.singleOrNull()
+    }
+
+    fun upsertCallEntry(callId: String, entry: TranscriptEntry) = db {
+        execSQL("""insert into voice_call_entries values(?,?,?,?,?,?,?,?)
+            on conflict(call_id,utterance_id) do update set rev=excluded.rev, speaker=excluded.speaker,
+            text=excluded.text, status=excluded.status, at_ms=excluded.at_ms, meta_json=excluded.meta_json
+            where excluded.rev >= voice_call_entries.rev""", with(entry) {
+            arrayOf<Any?>(callId, utteranceId, rev, speaker.name, text, status.name, atMs, metaJson)
+        })
+    }
+
+    fun listCallEntries(callId: String, sinceRev: Int? = null) = db {
+        all("""select utterance_id,rev,speaker,text,status,at_ms,meta_json from voice_call_entries
+            where call_id=? and rev>? order by at_ms,rowid""", callId, (sinceRev ?: -1).toString()) {
+            TranscriptEntry(getString(0), getInt(1), TranscriptSpeaker.valueOf(getString(2)), getString(3),
+                TranscriptStatus.valueOf(getString(4)), getLong(5), getString(6))
+        }
+    }
+
+    private fun SQLiteDatabase.removeVoiceRows(chatId: String) {
+        delete("voice_call_entries", "call_id in (select id from voice_calls where chat_id=?)", arrayOf(chatId))
+        delete("voice_calls", "chat_id=?", arrayOf(chatId))
+    }
+
+    fun deleteCallsForChat(chatId: String) = db { transact { removeVoiceRows(chatId) } }
+
     /** A chat that's deleted goes from the old files too, and never comes back from there. */
     fun delete(id: String) = on {
         val f = File(old, "$id.json")
@@ -385,6 +439,7 @@ class ChatDb(val file: File, private val old: File) {
             transact {
                 for (chat in childIds(id) + id) {
                     for (t in listOf("artifact_comments", "side_messages", "side_threads", "turn_traces", "entries", "uses")) delete(t, "chat_id = ?", arrayOf(chat))
+                    removeVoiceRows(chat)
                     delete("chats", "id = ?", arrayOf(chat))
                 }
                 for (t in listOf("agent_limits", "agent_deliveries", "agent_messages", "agent_members", "agent_groups"))
@@ -604,12 +659,25 @@ class ChatDb(val file: File, private val old: File) {
             "create index if not exists artifact_comments_target on artifact_comments(chat_id, target, created_at)",
         )
 
+        private val VOICE_SCHEMA = listOf(
+            """create table if not exists voice_calls(id text primary key, chat_id text not null, number text not null,
+                normalized_number text not null, display_label text not null, goal text not null, shared_facts text not null,
+                driver_kind text not null, driver_config text not null, state text not null, driver_state text not null,
+                phase text not null, control_json text not null, started_at integer not null, ended_at integer,
+                end_reason text, max_duration_sec integer not null)""",
+            "create index if not exists voice_calls_chat on voice_calls(chat_id, started_at desc)",
+            """create table if not exists voice_call_entries(call_id text not null, utterance_id text not null,
+                rev integer not null, speaker text not null, text text not null, status text not null, at_ms integer not null,
+                meta_json text, primary key(call_id, utterance_id))""",
+            "create index if not exists voice_entries_time on voice_call_entries(call_id, at_ms asc)",
+        )
+
         /** The files each chat uses, from [Chat.uses]; and those that chats came from, as each was then, with the days since and when one was last counted. */
         private val BESIDE = listOf(
             "create table uses(chat_id text not null, file text not null, primary key(chat_id, file)) without rowid",
             "create index uses_file on uses(file)",
             "create table imports(file text primary key not null, size integer not null, modified integer not null, days integer not null, at integer not null)",
-        ) + TRACE_SCHEMA + COORDINATION + SIDE_SCHEMA + COMMENT_SCHEMA
+        ) + TRACE_SCHEMA + COORDINATION + SIDE_SCHEMA + COMMENT_SCHEMA + VOICE_SCHEMA
     }
 }
 

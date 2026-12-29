@@ -2,6 +2,8 @@
 
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.call.CallState
+
 import android.database.sqlite.SQLiteException
 import android.text.format.DateFormat
 import android.util.Log
@@ -89,8 +91,8 @@ private fun Agent.deckFlow(jobs: JobAlarms, hour: StateFlow<Long>): Flow<Deck> {
     val activity = historyFlow(chats.db.traceRevision, hour, lastDeck.activity, chats.db::activitySnapshot)
     val revisions = jobs.list.filter { it.loaded }.map { it.activityRevision }.distinctUntilChanged()
     val routines = historyFlow(revisions, hour, lastDeck.routines, jobs::activitySnapshot)
-    val inputWithHistory = combine(base, activity, routines, linuxTasks.all) { input, chat, routine, tasks ->
-        input.copy(activity = chat, routines = routine, tasks = tasks)
+    val inputWithHistory = combine(base, activity, routines, linuxTasks.all, calls.allCalls) { input, chat, routine, tasks, calls ->
+        input.copy(activity = chat, routines = routine, tasks = tasks, calls = calls)
     }
     return combine(inputWithHistory, live, workers, previews, watches) { input, runs, agents, ports, views ->
         input.copy(runs = runs, workers = agents, previews = ports, watches = views, now = System.currentTimeMillis())
@@ -311,6 +313,10 @@ private fun UnitRow(
             }
         }
         if (unit.workers.isNotEmpty()) SwarmRow(unit, tier, board)
+        for (call in unit.calls) key(call.id) {
+            val status = if (call.state == CallState.AWAITING_OWNER) "Awaiting approval" else call.state.name.lowercase()
+            DeckDetail("Call · ${call.displayLabel} · $status")
+        }
         for (task in unit.tasks) key(task.id) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -432,7 +438,7 @@ private fun RuntimeSheet(deck: Deck, agent: Agent, dismiss: () -> Unit, settings
             HorizontalDivider()
             Text("${units.sumOf { it.runs.size }} runs · ${units.sumOf { it.workers.size }} agents")
             Text("${units.sumOf { it.runs.count { run -> run.screen != null } }} screens · " +
-                "${units.sumOf { it.tasks.size }} tasks · ${units.sumOf { it.previews.size }} previews · ${units.sumOf { it.watches.size }} watches")
+                "${units.sumOf { it.calls.size }} calls · ${units.sumOf { it.tasks.size }} tasks · ${units.sumOf { it.previews.size }} previews · ${units.sumOf { it.watches.size }} watches")
             TextButton({ confirm = true }, enabled = units.isNotEmpty()) {
                 Text("Shut everything down", color = MaterialTheme.colorScheme.error)
             }
@@ -440,7 +446,7 @@ private fun RuntimeSheet(deck: Deck, agent: Agent, dismiss: () -> Unit, settings
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false },
         title = { Text("Shut everything down?") },
-        text = { Text("Stop runs, agents, tasks, watches, live previews and Linux workspace servers in all active threads. Scheduled routines stay configured.") },
+        text = { Text("Stop runs, agents, calls, tasks, watches, live previews and Linux workspace servers in all active threads. Scheduled routines stay configured.") },
         confirmButton = {
             TextButton({ agent.shutDownAllActive(units.map { it.id }); dismiss() }) {
                 Text("Shut everything down", color = MaterialTheme.colorScheme.error)
@@ -458,17 +464,18 @@ internal fun rememberChatLiveStates(
 ): Map<String, ChatLiveState> {
     val groups by agent.activeGroups.collectAsState()
     val queued by agent.queuedAgents.collectAsState()
+    val calls by agent.calls.allCalls.collectAsState()
     val tasks by agent.linuxTasks.all.collectAsState()
     val previews by agent.linuxPreviews.active.collectAsState()
     val watches by agent.watchViews.collectAsState()
-    return remember(heads, runs, groups, queued, previews, watches, jobs, tasks) {
+    return remember(heads, runs, groups, queued, previews, watches, jobs, tasks, calls) {
         val runFacts = runs.values.map(Run::runFact)
         val workerFacts = groups.values.flatMap { group ->
             group.allocated.map { m -> WorkerFact(m.rootId, m.chatId, m.name, m.state, m.chatId in queued) }
         }
         val previewFacts = previews.map(ExposedPort::previewFact)
         val watchFacts = watches.values.flatten().map(WatchView::watchFact)
-        chatLiveStates(heads, runFacts, workerFacts, previewFacts, watchFacts, jobs, tasks)
+        chatLiveStates(heads, runFacts, workerFacts, previewFacts, watchFacts, jobs, tasks, calls)
     }
 }
 

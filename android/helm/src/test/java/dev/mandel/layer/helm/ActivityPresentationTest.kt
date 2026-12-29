@@ -32,8 +32,9 @@ class ActivityPresentationTest {
 
     @Test fun allSevenCombinationsFallBackToTheWidestFittingLabelOrIcon() {
         val plan = Checklist(listOf(Checklist.Step("Find a free slot")))
+        val tested = listOf(ActivityKind.Plan, ActivityKind.Watch, ActivityKind.Board)
         for (mask in 1..7) {
-            val expected = ActivityKind.entries.filterIndexed { index, _ -> mask and (1 shl index) != 0 }
+            val expected = tested.filterIndexed { index, _ -> mask and (1 shl index) != 0 }
             val items = activitySegments(
                 if (ActivityKind.Watch in expected) listOf(watch) else emptyList(),
                 if (ActivityKind.Board in expected) group(MemberState.Working) else group(),

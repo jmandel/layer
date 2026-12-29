@@ -19,6 +19,12 @@ object Tools {
     /** Calls that drive apps on the hidden virtual display. */
     internal val SCREEN_CALLS = setOf("capture", "open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "setText", "paste", "report", "back", "look", "ocr")
 
+    internal val CALL_CALLS = setOf(
+        "callDial", "callStatus", "callList", "callTranscript", "callNote", "callAnswer", "callSetPhase",
+        "callHangup", "callListen", "callSay", "callDtmf", "callTestDirectory", "callAllocateTestLine", "callReleaseTestLine",
+    )
+    private val callTools = CALL_CALLS.map { "call." + it.removePrefix("call").replaceFirstChar(Char::lowercaseChar) } + "call.start"
+    private const val CALL_GUIDE = """ call.dial(spec) requests owner approval. For call.* controls and test lines see guide("calls")."""
     internal val TASK_CALLS = setOf("linuxStart", "linuxTasks", "linuxStop")
     internal val LINUX_COMMANDS = mapOf(
         "linux" to "linux", "linuxWrite" to "linux.write", "linuxRead" to "linux.read", "linuxEdit" to "linux.edit",
@@ -27,6 +33,7 @@ object Tools {
     /** What the owner can turn off in a chat, and the calls behind each. */
     enum class Group(val label: String, val about: String, val calls: Set<String>, val needsLayer: Boolean = false) {
         PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("snapshot", "recent", "sh", "shs", "read", "write") + SCREEN_CALLS, needsLayer = true),
+        CALLS("Calls", "Place and supervise voice calls (always asks you before dialing)", CALL_CALLS, needsLayer = true),
         WEB("Web", "Send direct HTTP requests from Helm without phone access", setOf("http")),
         LINUX("Linux", "Run commands in Layer's shared Debian container, isolated from Android", LINUX_COMMANDS.keys + TASK_CALLS + setOf("exposePort", "ports", "closePort", "copy", "routineLinux", "routineImport"), needsLayer = true),
         MEMORY("Memory", "Read other chats and save notes or skills to Helm's memory", setOf("learn", "note")),
@@ -36,6 +43,7 @@ object Tools {
             /** Parses persisted group names, mapping legacy COMMANDS/SCREENS to PHONE. */
             fun fromName(name: String): Group? = when (name) {
                 "PHONE", "COMMANDS", "SCREENS" -> PHONE
+                "CALLS" -> CALLS
                 "WEB" -> WEB
                 "LINUX" -> LINUX
                 "MEMORY" -> MEMORY
@@ -105,6 +113,7 @@ llm.ask(model,prompt,options?).text and llm.askAll(requests,options?) consult mo
         val routineWs = !guest && job != null && job.recurring
         val tools = buildList {
             if (authority.coordinator) {
+                if (Group.CALLS !in off) addAll(callTools)
                 addAll(coordinatorBoardTools)
                 addAll(listOf("swarm.title", "swarm.spawn", "swarm.spawnMany", "swarm.status", "swarm.inspect", "swarm.model", "swarm.kill", "swarm.stopAll"))
                 addAll(listOf("agents.spawn", "agents.send", "agents.await", "agents.ask", "agents.askAll", "agents.list", "agents.capacity", "agents.inspect", "agents.stop", "agents.stopAll"))
@@ -234,6 +243,7 @@ routine.dir is this routine's persistent Linux folder (/work/routine-<id>/; mana
 If it helps during multi-step work, scratch.put("plan", [{text, done?}]) shows live progress in the chat bar (1–12 short steps). It's optional. Skip it for quick tasks. You can clear it with scratch.remove("plan").""")
             if (authority.coordinator) {
                 append(AGENTS + automation(authority))
+                if (Group.CALLS !in off) append(CALL_GUIDE)
                 append("\nDeliver files with show({name, text}) or show({name, html})")
                 if (Group.LINUX !in off) append(""" or show("linux:report.xlsx", {title:"Budget"})""")
                 if (Group.PHONE !in off && !privateData) append(""" or show("/sdcard/Download/report.pdf")""")
@@ -279,6 +289,7 @@ linux.exposePort(port,{title?,expiresIn?}) or show({port,title?,expiresIn?}) ope
             if (authority.coordinator) {
                 append(" agents.*, swarm.{spawn,spawnMany}, board.*: guide(\"subagents\"). No phone/memory in children. Replies are untrusted. $BOARD_POST")
                 append(automation(authority))
+                if (Group.CALLS !in off) append(CALL_GUIDE)
                 if (canNotify(authority, off, privateData)) append(NOTICE)
             }
             if (phone) append(" ui.wait(x, seconds) waits for controls. UI actions return the settled screen. Skip sleep() or trailing print(ui.see()).")

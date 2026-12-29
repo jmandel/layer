@@ -34,7 +34,7 @@ class SideChatDbTest {
         }
         db.close()
         db = ChatDb(file, dir)
-        assertEquals(14, db.db { version })
+        assertEquals(15, db.db { version })
         db.saveSide(thread)
         db.saveSide(thread.copy(sideId = "two", archivedAt = 100, updatedAt = thread.updatedAt + 1))
         db.close()
@@ -65,7 +65,7 @@ class SideChatDbTest {
         }
         db.only(root.id, copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(14, it.version)
+            assertEquals(15, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'side_%'"))
         }
     }

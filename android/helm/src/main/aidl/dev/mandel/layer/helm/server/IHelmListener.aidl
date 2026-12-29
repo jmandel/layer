@@ -6,4 +6,5 @@ oneway interface IHelmListener {
     void onPreview(int screen, String availability);
     void onScreenDirty(int screen, String token);
     void onWatchTaken(int screen, String token);
+    void onCallState(String callId, String state, String detail);
 }

@@ -66,6 +66,9 @@ internal sealed interface ChatDetail : DetailDest {
             else -> Files(folder.substringBeforeLast('/', ""))
         }
     }
+    data class Call(val sourceChatId: String, val callId: String) : ChatDetail {
+        override val up: ChatDetail? get() = null
+    }
     data class Tasks(
         val sourceChatId: String,
         val focusedId: String? = null,
@@ -150,6 +153,7 @@ internal fun ChatDetail.source(root: String) = when (this) {
     is ChatDetail.Worker -> chatId
     is ChatDetail.SideChats -> sourceChatId
     is ChatDetail.SideThread -> sourceChatId
+    is ChatDetail.Call -> sourceChatId
     is ChatDetail.Tasks -> sourceChatId
     is ChatDetail.Screen -> sourceChatId
     is ChatDetail.Artifact -> target.chatId
@@ -164,6 +168,7 @@ internal fun DetailDest.entityKey(owner: ActiveDest): String {
         is ChatDetail.Files -> "files/$root/" + (folder?.let { "folder/$it" } ?: "overview")
         is ChatDetail.SideChats -> "sides/$sourceChatId"
         is ChatDetail.SideThread -> "side/$sourceChatId/$threadId"
+        is ChatDetail.Call -> "call/$sourceChatId/$callId"
         is ChatDetail.Tasks -> "tasks/$sourceChatId/$focusedId"
         is ChatDetail.Screen -> "screen/$sourceChatId/$sessionId"
         is ChatDetail.Artifact -> "artifact/${target.chatId}/$target"

@@ -7,7 +7,7 @@ internal sealed interface ActivityDetail {
     data object Watches : ActivityDetail
 }
 
-internal enum class ActivityKind { Plan, Watch, Board, Screen, Tasks }
+internal enum class ActivityKind { Call, Plan, Watch, Board, Screen, Tasks }
 
 internal data class ActivitySegment(
     val kind: ActivityKind,

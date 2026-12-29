@@ -1,0 +1,93 @@
+package dev.mandel.layer.helm.call
+
+/** State is private to a single simulated front desk call. */
+internal class CedarDesk {
+    companion object {
+        private const val FILE = "I have a routine cleaning with Dr. Patel next Tuesday at 2:15 PM."
+        private const val PREP = "Please arrive 10 minutes early with your new insurance card."
+        private val slots = listOf(
+            "Dr. Patel Thursday 10:30 AM" to setOf(60),
+            "Dr. Patel Friday 1:00 PM" to setOf(90),
+            "Dr. Lin Wednesday 9:00 AM" to setOf(30, 60),
+            "Dr. Lin Thursday 3:30 PM" to setOf(60),
+        )
+        val persona = VirtualPeerSpec.Persona(
+            "Maya", """You are Maya at Cedar Street Dental. Speak only as the receptionist, no directives.
+                $FILE Ask what is needed before choosing duration. A quick checkup needs 30 minutes,
+                routine cleaning with bitewing X-rays 60, crown prep or new patient comprehensive exam 90.
+                Only offer matching slots: ${slots.joinToString { (slot, lengths) -> "$slot (${lengths.joinToString(" or ")} minutes)" }}.
+                Confirm Delta Dental on file. For an update ask one at a time for new carrier, member ID,
+                group number (ask to check, optional if unknown) and subscriber date of birth.
+                Confirm final day, time, duration, provider and updated insurance. Give code CSD-4829. $PREP
+            """.trimIndent(),
+            "Hi, this is Maya. $FILE What kind of visit do you need?",
+            "Thank you for calling Cedar Street Dental. For appointments and scheduling, press 1. For billing, press 2.",
+            "1",
+        )
+    }
+
+    private enum class Step { VISIT, SLOT, INSURANCE, CARRIER, MEMBER, GROUP, BIRTH }
+    private var step = Step.VISIT
+    private var duration = 60
+    private var selection = "Dr. Patel next Tuesday at 2:15 PM"
+    private var update = false
+    private var carrier = "Delta Dental"
+
+    fun reply(text: String): String {
+        val words = text.lowercase()
+        fun has(vararg terms: String) = terms.any { it in words }
+        fun ask(next: Step, question: String): String {
+            step = next
+            return question
+        }
+        fun confirm() = "Confirmed for $selection, $duration minutes. " +
+            (if (update) "Insurance updated to $carrier." else "$carrier is on file.") +
+            " Your confirmation code is CSD-4829. $PREP"
+        val options = slots.filter { duration in it.second }.map { it.first }
+        val carrierQuestion = "What's the new insurance carrier?"
+        return when (step) {
+            Step.VISIT -> {
+                update = has("insurance", "coverage", "carrier")
+                duration = when {
+                    has("crown", "new patient", "comprehensive") -> 90
+                    has("check", "quick") -> 30
+                    has("clean", "x-ray", "bitewing", "reschedul", "move") || text.isBlank() -> 60
+                    update -> return ask(Step.CARRIER, carrierQuestion)
+                    else -> return "Is this a quick checkup, cleaning with bitewings, crown prep or new patient exam?"
+                }
+                val choices = slots.filter { duration in it.second }.joinToString(" or ") { it.first }
+                ask(Step.SLOT, "For $duration minutes I can offer $choices. Which works?")
+            }
+            Step.SLOT -> {
+                val scores = options.associateWith { slot ->
+                    val parts = slot.lowercase().split(' ')
+                    listOf(parts[1], parts[2], parts[3]).count { it in words }
+                }
+                val best = scores.values.max()
+                val matches = options.filter { best > 0 && scores[it] == best }
+                selection = when {
+                    text.isBlank() || has("first") -> options.first()
+                    has("earliest") -> options.minBy { slot ->
+                        listOf("Wednesday", "Thursday", "Friday").indexOfFirst { it in slot }
+                    }
+                    has("second") && options.size > 1 -> options[1]
+                    has("third", "last") -> options.last()
+                    matches.size == 1 -> matches.single()
+                    options.size == 1 && has("yes", "works", "okay") -> options.single()
+                    else -> return "Which slot would you like, ${options.joinToString(" or ")}?"
+                }
+                if (update || has("insurance")) ask(Step.CARRIER, carrierQuestion)
+                else ask(Step.INSURANCE, "I have Delta Dental on file. Do you need to update it?")
+            }
+            Step.INSURANCE -> if (has("no", "same", "keep")) confirm() else ask(Step.CARRIER, carrierQuestion)
+            Step.CARRIER -> {
+                update = true
+                carrier = text.ifBlank { "the new carrier" }
+                ask(Step.MEMBER, "What is your new member ID?")
+            }
+            Step.MEMBER -> ask(Step.GROUP, "Could you check your card for the group number? We can skip it if unknown.")
+            Step.GROUP -> ask(Step.BIRTH, "What is the subscriber's date of birth?")
+            Step.BIRTH -> confirm()
+        }
+    }
+}
