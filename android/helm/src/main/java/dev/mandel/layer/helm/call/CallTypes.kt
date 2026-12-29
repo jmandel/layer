@@ -105,6 +105,7 @@ sealed interface DriverEvent {
     data class DelegationsCancelled(val ids: List<String>) : DriverEvent
     data class DriverStateChanged(val state: DriverState, val detail: String = "") : DriverEvent
     data class PhaseChanged(val phase: CallPhase) : DriverEvent
+    data object AgentAudio : DriverEvent
     data object SpeechStarted : DriverEvent
     data class PlaybackFinished(val receipt: PlaybackReceipt) : DriverEvent
     data class CallEndRequested(val reason: String) : DriverEvent

@@ -26,10 +26,21 @@ internal class SpineTurn(val start: Int, val at: Long, val day: LocalDate, val e
     }
 }
 
-internal class ChatSpine(path: List<Entry>, worker: Boolean, val zone: ZoneId = ZoneId.systemDefault()) {
+internal interface SpineIndex {
+    val size: Int
+    val magnets: List<Int>
+    fun entryAt(turn: Int): Int
+    fun turnAt(entry: Int): Int
+    fun contextChange(from: Int, to: Int): Boolean
+}
+
+internal class ChatSpine(path: List<Entry>, worker: Boolean, val zone: ZoneId = ZoneId.systemDefault()) : SpineIndex {
+    override val size get() = turns.size
+    override fun contextChange(from: Int, to: Int) =
+        turns[from].day != turns[to].day || turns[from].era != turns[to].era
     val turns: List<SpineTurn>
     val eras: Int
-    val magnets: List<Int>
+    override val magnets: List<Int>
 
     init {
         val stops = mutableListOf<SpineTurn>()
@@ -49,9 +60,9 @@ internal class ChatSpine(path: List<Entry>, worker: Boolean, val zone: ZoneId = 
         magnets = turns.indices.filter { turns[it].eraStart || turns[it].errors > 0 }
     }
 
-    fun entryAt(turn: Int): Int = if (turn == 0) 0 else turns[turn].start
+    override fun entryAt(turn: Int): Int = if (turn == 0) 0 else turns[turn].start
 
-    fun turnAt(entry: Int): Int {
+    override fun turnAt(entry: Int): Int {
         val i = turns.binarySearchBy(entry) { it.start }
         return if (i >= 0) i else (-i - 2).coerceAtLeast(0)
     }
@@ -107,7 +118,7 @@ internal class SpineBucket(val y: Float) {
     var era = false
 }
 
-internal data class SpineLabel(val y: Float, val text: String, val era: Boolean)
+internal data class SpineLabel(val y: Float, val text: String, val highlighted: Boolean)
 
 internal fun spineX(width: Float, inset: Float, leftEdge: Boolean): Float =
     if (leftEdge) inset else width - inset
@@ -135,7 +146,7 @@ internal enum class SpineGear(val badge: String) {
 
 /** One relative grab. All distances are in dp, including the rail's usable span. */
 internal class SpineDrag(
-    private val index: ChatSpine, val origin: Int, height: Float, y: Float, private val top: Float = 0f,
+    private val index: SpineIndex, val origin: Int, height: Float, y: Float, private val top: Float = 0f,
 ) {
     var turn = origin
         private set
@@ -148,7 +159,7 @@ internal class SpineDrag(
     private var lockY = 0f
     private var anchorY = y
     private var anchorTurn = origin
-    private val last = index.turns.lastIndex
+    private val last = index.size - 1
     private val bottom = top + height.coerceAtLeast(1f)
     private val full = height.coerceAtLeast(1f) / last.coerceAtLeast(1)
     // Advancing reanchors the drag, but a held edge still counts as a deliberate push.

@@ -13,7 +13,7 @@ Set `driver.kind` to one of these names. Use `driver.systemPrompt` for extra ins
 
 ## Supervision
 
-On mid-call wakes from `ask_helm` or `wakeOnRemoteFinal:true`, keep replies brief. Use `call.answer` for requests and `call.note` for guidance only when needed. Skip routine chat updates and save the full summary for the end of the call. `fast-voice` skips remote speech wakes during IVR.
+When supervising, answer `ask_helm` with `call.answer`. On remote wakes, use `call.note` only when guidance is needed. End quietly after intervening or when no action is needed. Summarize when the call ends. `fast-voice` skips remote speech wakes during IVR.
 
 call.list(), call.status(id), call.transcript(id, {sinceRev}) (optional per-utterance revision filter), call.note(id, text, {urgency}), call.answer(id, requestId, text, {urgency}), call.setPhase(id, phase) and call.hangup(id). Options are optional. Urgency is INTERRUPT, WHEN_IDLE or SILENT. Phase is HUMAN, IVR or HOLD.
 

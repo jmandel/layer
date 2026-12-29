@@ -48,6 +48,8 @@ internal class LayerLiveVoiceDriver(
     private var writer: Job? = null
     @Volatile private var finishingInput = false
     @Volatile private var activeEpoch = 0L
+    // Only the first audio packet after remote text can disarm the watchdog.
+    private var awaitingAudio = false
     private var sinkGen = sink.generation
     @Volatile var completedTurn = false
         private set
@@ -150,6 +152,10 @@ internal class LayerLiveVoiceDriver(
                 // Muting or owner takeover can also cut the sink between provider packets.
                 sinkGen = sink.generation
                 val end = packet.type == TYPE_TURN_END
+                if (awaitingAudio && !end && packet.payload.isNotEmpty()) {
+                    awaitingAudio = false
+                    output.trySend(DriverEvent.AgentAudio)
+                }
                 if (end && packet.seq > 0) completedTurn = true
                 sink.offer(AudioChunk(sinkGen, "live-$epoch",
                     pcm16k = if (end) byteArrayOf() else packet.payload, endOfTurn = end))
@@ -161,10 +167,12 @@ internal class LayerLiveVoiceDriver(
         when (event) {
             is LiveVoiceEvent.Ready -> transition(DriverState.READY)
             is LiveVoiceEvent.Reconnecting -> transition(DriverState.RECONNECTING, event.reason)
-            is LiveVoiceEvent.TranscriptDelta -> output.trySend(DriverEvent.TranscriptDelta(TranscriptEntry(
-                event.utteranceId, event.rev, TranscriptSpeaker.valueOf(event.speaker.uppercase()),
-                event.text, TranscriptStatus.valueOf(event.status.uppercase()), event.atMs,
-            )))
+            is LiveVoiceEvent.TranscriptDelta -> {
+                val entry = TranscriptEntry(event.utteranceId, event.rev, TranscriptSpeaker.valueOf(event.speaker.uppercase()),
+                    event.text, TranscriptStatus.valueOf(event.status.uppercase()), event.atMs)
+                if (entry.speaker == TranscriptSpeaker.REMOTE && entry.text.isNotBlank()) awaitingAudio = true
+                output.trySend(DriverEvent.TranscriptDelta(entry))
+            }
             is LiveVoiceEvent.DelegationRequested -> delegate(event)
             is LiveVoiceEvent.ToolCancelled -> output.trySend(DriverEvent.DelegationsCancelled(event.requestIds))
             is LiveVoiceEvent.ResumptionToken -> Unit
@@ -177,7 +185,8 @@ internal class LayerLiveVoiceDriver(
         val id = event.requestId
         fun tool(text: String) {
             output.trySend(DriverEvent.TranscriptDelta(TranscriptEntry("tool-$id", 0,
-                TranscriptSpeaker.TOOL, text, TranscriptStatus.FINAL, System.currentTimeMillis())))
+                TranscriptSpeaker.TOOL, text, TranscriptStatus.FINAL, System.currentTimeMillis(),
+                JSONObject().put("requestId", id).put("kind", event.kind).toString())))
         }
         when (event.kind) {
             "send_dtmf", "dtmf" -> {

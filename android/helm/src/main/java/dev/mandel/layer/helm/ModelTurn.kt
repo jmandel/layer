@@ -75,6 +75,26 @@ internal data class ModelTurnResult(
  * used identically by production [Worker.answer] and [TrialSession].
  */
 internal object ModelTurn {
+    private val callWake = Regex("""^Call \S+ (remote|ask_helm)\b""")
+
+    private fun Chat.canFinishSilently(): Boolean {
+        val lastSay = path.indexOfLast { it.kind == Entry.Kind.SAY }
+        val lastTool = path.indexOfLast { it.kind == Entry.Kind.TOOL }
+        var found = false
+        for (i in path.indices.reversed()) {
+            if (i <= lastSay && found) break
+            val prompt = path[i]
+            if (prompt.kind != Entry.Kind.OWNER && prompt.kind != Entry.Kind.MESSAGE) continue
+            if (prompt.kind != Entry.Kind.MESSAGE || prompt.channel != "call") return false
+            val wake = callWake.find(prompt.text) ?: return false
+            if (wake.groupValues[1] == "ask_helm" && lastTool <= i) return false
+            // With no new prompts after SAY, only the most recent prompt applies.
+            if (i < lastSay) return true
+            found = true
+        }
+        return found
+    }
+
     suspend fun run(
         turnId: String,
         chosen: ModelChoice,
@@ -277,7 +297,7 @@ internal object ModelTurn {
             }
             if (f == null) {
                 val made = sink.currentChat()?.path.orEmpty().filter { it.turn == turnId }
-                if (made.isEmpty()) {
+                if (made.isEmpty() && !(done?.finishReason == FinishReason.STOP && before.canFinishSilently())) {
                     recordModelTrace("empty")
                     throw IllegalStateException("$name sent an empty answer.")
                 }

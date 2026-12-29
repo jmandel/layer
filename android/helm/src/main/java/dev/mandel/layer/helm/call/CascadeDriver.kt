@@ -188,7 +188,8 @@ class CascadeDriver(
             "ASK_HELM" -> {
                 val id = UUID.randomUUID().toString()
                 requests.add(id)
-                transcript(entry("ASK_HELM $value", TranscriptSpeaker.TOOL))
+                transcript(entry("ASK_HELM $value", TranscriptSpeaker.TOOL).copy(
+                    metaJson = JSONObject().put("kind", "ask_helm").put("requestId", id).toString()))
                 publish(DriverEvent.DelegationRequested(id, "ask_helm", value,
                     JSONObject().put("question", value).toString()))
             }

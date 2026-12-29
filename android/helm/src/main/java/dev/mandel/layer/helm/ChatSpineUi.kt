@@ -175,6 +175,17 @@ internal fun SpineOverlay(
     allowLeft: Boolean = true, allowRight: Boolean = true, onArm: () -> Unit,
 ) {
     if ((!allowLeft && !allowRight) || index.turns.size < 4 || !(list.canScrollBackward || list.canScrollForward)) return
+    SpineOverlay(index, list, spine, top, allowLeft, allowRight, onArm,
+        rail = { turn, left -> SpineRail(index, spine, turn, left) },
+        dock = { modifier -> SpineDock(index, spine.turn, spine.gear, modifier) })
+}
+
+@Composable
+internal fun SpineOverlay(
+    index: SpineIndex, list: LazyListState, spine: SpineState, top: Dp,
+    allowLeft: Boolean, allowRight: Boolean, onArm: () -> Unit,
+    rail: @Composable (Int, Boolean) -> Unit, dock: @Composable (Modifier) -> Unit,
+) {
     val railLeft = when {
         !allowRight -> true
         !allowLeft -> false
@@ -198,9 +209,9 @@ internal fun SpineOverlay(
             }
         }
         if (spine.armed && spine.gear != SpineGear.FULL) {
-            SpineDock(index, spine.turn, spine.gear, Modifier.align(Alignment.BottomCenter))
+            dock(Modifier.align(Alignment.BottomCenter))
         }
-        SpineRail(index, spine, current, railLeft)
+        rail(current, railLeft)
 
         fun Modifier.spineGestures(leftEdge: Boolean) = pointerInput(spine, view, leftEdge) {
             val slop = viewConfiguration.touchSlop
@@ -231,9 +242,9 @@ internal fun SpineOverlay(
 
                 // Freeze the map for this grab. Streaming text must not restart pointer input.
                 val map = latestIndex
-                if (spine.armed || map.turns.size < 4) return@awaitEachGesture
+                if (spine.armed || map.size == 0) return@awaitEachGesture
                 val viewport = size.height / scale
-                val origin = if (spine.visible) spine.turn.coerceAtMost(map.turns.lastIndex)
+                val origin = if (spine.visible) spine.turn.coerceAtMost(map.size - 1)
                     else map.turnAt(list.firstVisibleItemIndex)
                 val drag = SpineDrag(map, origin, height = (viewport - 32f).coerceAtLeast(1f), y = pos.y / scale, top = 16f)
                 arm()
@@ -278,9 +289,7 @@ internal fun SpineOverlay(
                             edge = direction
                         }
                         val old = spine.turn
-                        val from = map.turns[old]
-                        val to = map.turns[drag.turn]
-                        if (drag.gear != spine.gear || drag.locked && !wasLocked || from.day != to.day || from.era != to.era) {
+                        if (drag.gear != spine.gear || drag.locked && !wasLocked || map.contextChange(old, drag.turn)) {
                             haptic(HapticFeedbackConstants.CONTEXT_CLICK)
                         } else if (old != drag.turn && now - lastTick >= 28L) {
                             lastTick = now
@@ -309,6 +318,16 @@ internal fun SpineOverlay(
 
 @Composable
 private fun SpineRail(index: ChatSpine, spine: SpineState, turn: Int, leftEdge: Boolean) {
+    SpineRail(spine, turn, leftEdge, MaterialTheme.colorScheme.primary,
+        fractionAt = { it.coerceAtMost(index.turns.lastIndex).toFloat() / index.turns.lastIndex },
+        labels = index::labels) { SpineMap(index, spine.visible, leftEdge) }
+}
+
+@Composable
+internal fun SpineRail(
+    spine: SpineState, turn: Int, leftEdge: Boolean, highlight: Color,
+    fractionAt: (Int) -> Float, labels: (Float, Float) -> List<SpineLabel>, map: @Composable () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val muted = colors.onSurfaceVariant
     val accent = colors.primary
@@ -316,21 +335,21 @@ private fun SpineRail(index: ChatSpine, spine: SpineState, turn: Int, leftEdge: 
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 14.sp)
     val fraction by animateFloatAsState(
-        turn.coerceAtMost(index.turns.lastIndex).toFloat() / index.turns.lastIndex,
+        fractionAt(turn),
         tween(if (spine.armed) 0 else 150), label = "Spine thumb",
     )
     Box(Modifier.fillMaxSize().padding(vertical = 16.dp)) {
-        SpineMap(index, active, leftEdge)
+        map()
         if (active) {
             Box(Modifier.matchParentSize().drawWithCache {
-                val labels = index.labels(size.height / density, maxOf(20f, 16f * fontScale)).map { label ->
-                    val text = measurer.measure(label.text, style.copy(color = if (label.era) accent else muted))
+                val placed = labels(size.height / density, maxOf(20f, 16f * fontScale)).map { label ->
+                    val text = measurer.measure(label.text, style.copy(color = if (label.highlighted) highlight else muted))
                     val x = if (leftEdge) 28.dp.toPx() else size.width - 28.dp.toPx() - text.size.width
                     val point = Offset(x, label.y * density - text.size.height / 2f)
                     text to point
                 }
                 onDrawBehind {
-                    for ((text, point) in labels) {
+                    for ((text, point) in placed) {
                         drawRoundRect(colors.surface.copy(alpha = .94f), point - Offset(3.dp.toPx(), 0f),
                             Size(text.size.width + 6.dp.toPx(), text.size.height.toFloat()), CornerRadius(4.dp.toPx()))
                         drawText(text, topLeft = point)
@@ -345,7 +364,7 @@ private fun SpineRail(index: ChatSpine, spine: SpineState, turn: Int, leftEdge: 
             drawRoundRect(if (active) accent else muted.copy(alpha = .48f),
                 Offset(x - w / 2, fraction * size.height - h / 2), Size(w, h), CornerRadius(w / 2))
             if (active) {
-                val origin = Offset(x, size.height * spine.origin.coerceAtMost(index.turns.lastIndex) / index.turns.lastIndex)
+                val origin = Offset(x, size.height * fractionAt(spine.origin))
                 drawCircle(colors.surface, 4.dp.toPx(), origin)
                 drawCircle(accent, 4.dp.toPx(), origin, style = Stroke(1.5.dp.toPx()))
             }
@@ -382,25 +401,35 @@ private fun SpineMap(index: ChatSpine, active: Boolean, leftEdge: Boolean) {
 @Composable
 private fun SpineDock(index: ChatSpine, turn: Int, gear: SpineGear, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
+    SpineDock(index.size, turn, gear, modifier) { i, step, x ->
+        val t = index.turns[i]
+        val length = when {
+            t.eraStart -> 14.dp
+            step % 5 == 0 -> 10.dp
+            t.tools >= 4 -> 7.dp
+            else -> 4.dp
+        }
+        drawLine(if (step == 0 || t.eraStart) colors.primary else colors.outline,
+            Offset(x, 0f), Offset(x, length.toPx()), 1.5.dp.toPx())
+        if (t.errors > 0 || t.routine != null) {
+            drawCircle(if (t.errors > 0) colors.error else colors.tertiary, 2.5.dp.toPx(), Offset(x, 7.dp.toPx()))
+        }
+    }
+}
+
+@Composable
+internal fun SpineDock(
+    count: Int, turn: Int, gear: SpineGear, modifier: Modifier,
+    tick: androidx.compose.ui.graphics.drawscope.DrawScope.(Int, Int, Float) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
     Column(modifier.fillMaxWidth().height(56.dp).background(colors.surfaceContainerHigh).padding(horizontal = 26.dp),
         verticalArrangement = Arrangement.Center) {
-        Text("${gear.badge}     ${turn + 1} / ${index.turns.size}", color = colors.primary,
+        Text("${gear.badge}     ${turn + 1} / ${count}", color = colors.primary,
             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"))
         Canvas(Modifier.fillMaxWidth().height(26.dp)) {
             for (step in -10..10) {
-                val t = index.turns.getOrNull(turn + step) ?: continue
-                val x = size.width * (step + 10) / 20
-                val length = when {
-                    t.eraStart -> 14.dp
-                    step % 5 == 0 -> 10.dp
-                    t.tools >= 4 -> 7.dp
-                    else -> 4.dp
-                }
-                drawLine(if (step == 0 || t.eraStart) colors.primary else colors.outline,
-                    Offset(x, 0f), Offset(x, length.toPx()), 1.5.dp.toPx())
-                if (t.errors > 0 || t.routine != null) {
-                    drawCircle(if (t.errors > 0) colors.error else colors.tertiary, 2.5.dp.toPx(), Offset(x, 7.dp.toPx()))
-                }
+                if (turn + step in 0 until count) tick(turn + step, step, size.width * (step + 10) / 20)
             }
             val mid = center.x
             val marker = Path().apply {

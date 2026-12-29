@@ -12,6 +12,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
 
 /** One per process. Queue recovery ahead of any call reads or writes. */
 class CallManager internal constructor(
@@ -29,6 +30,7 @@ class CallManager internal constructor(
     private val cellularFactory: () -> CallLine = ::CellularCallTransport,
     private val liveVoice: LiveVoiceTransport = LayerLiveVoiceTransport(inference),
     private val speech: LiveSpeechSource = LayerLiveSpeechSource(inference),
+    private val silenceTimeoutMs: Long = 12_000L,
     private val synthFactory: (Float) -> SpeechSynthesizer = { AndroidTtsSynthesizer(ctx, it) },
 ) {
     val exchange = VirtualExchange({ synthFactory(1f) }, LayerPeerSpeechRecognizer(speech),
@@ -72,6 +74,7 @@ class CallManager internal constructor(
     private fun VoiceSession.save(row: CallSummary) = synchronized(details) {
         if (details[row.id] !== detail) return@synchronized
         detail.value = current.copy(summary = row)
+        if (!canNudge()) silenceTimer?.cancel()
         calls.update { rows ->
             if (rows.none { it.id == row.id }) listOf(row) + rows
             else rows.map { if (it.id == row.id) row else it }.sortedByDescending { it.startedAt }
@@ -209,6 +212,64 @@ class CallManager internal constructor(
 
     private val CallSummary.ownerInControl get() = control.localMic || (!control.agentOutput && !control.agentListen)
 
+    private val CallSummary.liveDriver get() = driver is DriverConfig.GeminiLive || driver is DriverConfig.GptLive
+
+    private fun VoiceSession.canNudge() = with(summary) {
+        state == CallState.ACTIVE && driverState == DriverState.READY &&
+            liveDriver && control.agentOutput && control.agentListen &&
+            phase == CallPhase.HUMAN && !ownerInControl && current.delegations.isEmpty()
+    }
+
+    private fun VoiceSession.agentActivity() {
+        lastAgentActivityMs = System.currentTimeMillis()
+        silenceTimer?.cancel()
+        silenceTimer = null
+    }
+
+    private fun VoiceSession.unanswered() = lastRemoteFinalMs > lastAgentActivityMs &&
+        lastRemoteUtteranceId != null && lastRemoteUtteranceId != nudgedUtteranceId
+
+    private fun VoiceSession.armWatchdog() {
+        silenceTimer?.cancel()
+        if (!canNudge() || !unanswered()) return
+        silenceTimer = scope.launch {
+            var played = false
+            while (true) {
+                delay(silenceTimeoutMs)
+                while (sink.stats.bufferedSamples > 0) {
+                    delay(100)
+                    played = true
+                }
+                // Require a full quiet interval after the last buffered frame.
+                if (played) {
+                    played = false
+                    continue
+                }
+                lock.withLock {
+                    if (!isActive || !canNudge() || !unanswered()) return@launch
+                    if (sink.stats.bufferedSamples > 0) {
+                        played = true
+                        return@withLock
+                    }
+                    nudgedUtteranceId = lastRemoteUtteranceId
+                    recorder?.event("watchdog") {
+                        put("lastRemoteFinalMs", lastRemoteFinalMs).put("utteranceId", lastRemoteUtteranceId)
+                    }
+                    driver?.note("The other party is waiting for your reply. Respond briefly now.", Urgency.INTERRUPT)
+                    return@launch
+                }
+            }
+        }
+    }
+
+    private fun TranscriptEntry.recordedEnd(fallback: Long): Long =
+        metaJson?.let { runCatching { JSONObject(it).optLong("endMs", fallback) }.getOrNull() } ?: fallback
+
+    private fun TranscriptEntry.timed(endMs: Long, fields: JSONObject.() -> Unit = {}): TranscriptEntry {
+        val meta = metaJson?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
+        return copy(metaJson = meta.put("startMs", atMs).put("endMs", endMs).apply(fields).toString())
+    }
+
     private fun VoiceSession.persist(entry: TranscriptEntry) {
         val id = summary.id
         db.later { if (details[id] === detail) db.upsertCallEntry(id, entry) }
@@ -234,11 +295,17 @@ class CallManager internal constructor(
         lock.withLock {
             if (summary.state == CallState.ENDED || driver == null) return
             when (event) {
-                DriverEvent.SpeechStarted -> line?.flush(sink.generation)
+                DriverEvent.AgentAudio -> agentActivity()
+                DriverEvent.SpeechStarted -> {
+                    silenceTimer?.cancel()
+                    line?.flush(sink.generation)
+                }
                 is DriverEvent.DriverStateChanged -> {
                     Log.i("HelmCall", "call[${summary.id.take(8)}] driverState=${event.state} ${event.detail}")
                     recorder?.event("driver") { put("state", event.state.name) }
+                    val reconnected = summary.driverState == DriverState.RECONNECTING && event.state == DriverState.READY
                     save(summary.copy(driverState = event.state))
+                    if (reconnected) armWatchdog()
                 }
                 is DriverEvent.PhaseChanged -> {
                     Log.i("HelmCall", "call[${summary.id.take(8)}] phase=${event.phase}")
@@ -251,7 +318,27 @@ class CallManager internal constructor(
                     val i = entries.indexOfFirst { it.utteranceId == event.entry.utteranceId }
                     val old = entries.getOrNull(i)
                     if (old != null && old.rev > event.entry.rev) return
-                    val entry = if (old == null) event.entry else event.entry.copy(atMs = old.atMs)
+                    val now = System.currentTimeMillis()
+                    val changed = old?.text != event.entry.text
+                    val end = when {
+                        event.entry.speaker == TranscriptSpeaker.REMOTE && !changed -> old.recordedEnd(now)
+                        event.entry.speaker == TranscriptSpeaker.AGENT && summary.liveDriver ->
+                            now + sink.stats.bufferedSamples / 16
+                        else -> now
+                    }
+                    val entry = event.entry.copy(atMs = old?.atMs ?: event.entry.atMs,
+                        metaJson = event.entry.metaJson ?: old?.metaJson).timed(end)
+                    val firstFinal = old == null || old.status == TranscriptStatus.PARTIAL
+                    when (entry.speaker) {
+                        TranscriptSpeaker.AGENT, TranscriptSpeaker.TOOL -> agentActivity()
+                        TranscriptSpeaker.REMOTE -> if (changed && entry.text.isNotBlank() &&
+                            entry.status != TranscriptStatus.INTERRUPTED) {
+                            lastRemoteUtteranceId = entry.utteranceId
+                            lastRemoteFinalMs = now
+                            armWatchdog()
+                        }
+                        else -> Unit
+                    }
                     if (old == null) {
                         entries.add(entry)
                         entries.sortBy { it.atMs }
@@ -265,7 +352,6 @@ class CallManager internal constructor(
                         put("utteranceId", entry.utteranceId).put("rev", entry.rev).put("speaker", entry.speaker.name)
                         put("status", entry.status.name).put("atMs", entry.atMs)
                     }
-                    val firstFinal = old == null || old.status == TranscriptStatus.PARTIAL
                     if (firstFinal && entry.speaker == TranscriptSpeaker.REMOTE && entry.status == TranscriptStatus.FINAL &&
                         entry.text.isNotBlank() && !event.deliveredToListener &&
                         (summary.phase != CallPhase.IVR || summary.driver !is DriverConfig.Cascade) &&
@@ -275,11 +361,21 @@ class CallManager internal constructor(
                 }
                 is DriverEvent.DelegationsCancelled -> {
                     broker.cancel(summary.id, event.ids)
-                    detail.value = current.copy(delegations = current.delegations.filterNot {
-                        broker.get(summary.id, it.requestId)?.state == ToolState.CANCELLED
-                    })
+                    // Detached lookups may still deliver a late result, but the agent has stopped waiting.
+                    val (cancelled, remaining) = current.delegations.partition {
+                        it.requestId in event.ids && when (broker.get(summary.id, it.requestId)?.state) {
+                            ToolState.CANCELLED, ToolState.DETACHED -> true
+                            else -> false
+                        }
+                    }
+                    detail.value = current.copy(delegations = remaining)
+                    for (request in cancelled) if (request.kind == "ask_helm") {
+                        recordSupervision(TranscriptSpeaker.TOOL, "ask_helm cancelled", "lookup_cancelled",
+                            Urgency.SILENT, request.requestId)
+                    }
                 }
                 is DriverEvent.DelegationRequested -> {
+                    agentActivity()
                     broker.submit(summary.id, event.requestId, event.kind)
                     if (!broker.start(summary.id, event.requestId)) return
                     val request = DelegationRequest(event.requestId, event.kind, event.summary, event.argsJson)
@@ -333,7 +429,10 @@ class CallManager internal constructor(
         val ended = System.currentTimeMillis()
         val entries = current.entries.map {
             if (it.status != TranscriptStatus.PARTIAL) it
-            else it.copy(status = TranscriptStatus.FINAL).also { final -> persist(final) }
+            else {
+                val end = if (it.speaker == TranscriptSpeaker.REMOTE) it.recordedEnd(ended) else ended
+                it.copy(status = TranscriptStatus.FINAL).timed(end).also { final -> persist(final) }
+            }
         }
         detail.value = current.copy(entries = entries, delegations = emptyList())
         meters.value = CallMeters(durationSec = ((ended - summary.startedAt) / 1000).coerceAtLeast(0))
@@ -366,8 +465,13 @@ class CallManager internal constructor(
     private fun VoiceSession.recordSupervision(
         speaker: TranscriptSpeaker, text: String, kind: String, urgency: Urgency, requestId: String? = null,
     ) {
+        agentActivity()
+        val now = System.currentTimeMillis()
         val entry = TranscriptEntry(UUID.randomUUID().toString(), 0, speaker, text,
-            TranscriptStatus.FINAL, System.currentTimeMillis())
+            TranscriptStatus.FINAL, now).timed(now) {
+            put("kind", kind).put("urgency", urgency.name)
+            if (requestId != null) put("requestId", requestId)
+        }
         detail.value = current.copy(entries = current.entries + entry)
         persist(entry)
         recorder?.event("supervision") {

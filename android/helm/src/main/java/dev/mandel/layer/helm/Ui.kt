@@ -376,6 +376,7 @@ private fun ChatColumn(
     }
     fun screen(target: Run) = show(ChatDetail.Screen(target.chatId, target.displaySession, detail as? ChatDetail.OpensScreen))
     val fill = Modifier.fillMaxSize()
+    val (left, right) = rect.screenEdges(width)
     CompositionLocalProvider(LocalSideChat provides ::side, LocalOpenArtifact provides ::artifact) {
         when {
             detail == ChatDetail.Board -> BoardPane(host, agent, drafts, root, group, ::back, gutter, ::screen) { id ->
@@ -384,7 +385,7 @@ private fun ChatColumn(
             detail is ChatDetail.Screen -> if (!expanded) {
                 ScreenPane(detail, run, gutter, ::back, expand) { show(detail.copy(sessionId = it.displaySession)) }
             }
-            detail is ChatDetail.Call -> CallPane(agent, detail, gutter, ::back)
+            detail is ChatDetail.Call -> CallPane(agent, detail, gutter, left, right, ::back)
             detail is ChatDetail.Tasks -> TasksPane(agent, detail, gutter, ::back)
             source != root && summary != null && group.members.none { it.chatId == source } ->
                 Column { DetailBar("Agent", gutter, "No longer available", ::back) }
@@ -418,7 +419,6 @@ private fun ChatColumn(
             else -> {
                 val selected = owner.chain.lastOrNull()
                 val screens = runs.values.filter { it.rootId == root && it.screen != null }
-                val (left, right) = rect.screenEdges(width)
                 ChatPane(host, drafts, reveals[source], { reveals.remove(source) }, chat, run, group, selected,
                     screens, gutter, fill.then(onPaneTouch(owner.detail is ChatDetail.Screen) { agent.handBack() }),
                     (owner.detail as? ChatDetail.Screen)?.sourceChatId != source, left, right,

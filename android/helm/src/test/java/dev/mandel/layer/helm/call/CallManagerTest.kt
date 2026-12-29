@@ -71,7 +71,11 @@ class CallManagerTest {
             withTimeout(5000) {
                 detail.first { it?.entries?.singleOrNull()?.status == TranscriptStatus.FINAL }
             }
-            assertEquals(1, db.listCallEntries(first.id).single().rev)
+            val spoken = db.listCallEntries(first.id).single()
+            assertEquals(1, spoken.rev)
+            val meta = JSONObject(spoken.metaJson!!)
+            assertEquals(spoken.atMs, meta.getLong("startMs"))
+            assertTrue(meta.getLong("endMs") >= spoken.atMs)
             manager.hangupAllForChat("chat")
             for (id in listOf(first.id, pending.id)) assertEquals(CallState.ENDED, db.getCall(id)!!.state)
             assertEquals(CallState.AWAITING_OWNER, db.getCall(other.id)!!.state)
@@ -276,6 +280,31 @@ class CallManagerTest {
         override suspend fun hangup() { state.value = CallState.ENDED }
     }
 
+    @Test fun interruptedRunRetainsPlaybackMetadataAlongsideTiming() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        // The test line never pulls audio, so takeover deterministically interrupts playback.
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { TestLine() },
+            speech = LiveSpeechSource { flow { awaitCancellation() } }, synthFactory = { TestSynth() })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100")).id
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                val speaking = launch { manager.scriptSay(id, "Still speaking") }
+                val detail = manager.detail(id).filterNotNull()
+                val partial = detail.first { it.entries.isNotEmpty() }.entries.single()
+                manager.takeOver(id)
+                speaking.join()
+                val final = detail.first { it.entries.single().status == TranscriptStatus.INTERRUPTED }.entries.single()
+                val meta = JSONObject(final.metaJson!!)
+                assertEquals(0L, meta.getLong("playedMs"))
+                assertEquals(0.0, meta.getDouble("spokenFraction"), 0.0)
+                assertEquals(partial.atMs, meta.getLong("startMs"))
+                assertTrue(meta.getLong("endMs") >= JSONObject(partial.metaJson!!).getLong("endMs"))
+                assertEquals(final, db.listCallEntries(id).single())
+            }
+        } finally { manager.hangup(id) }
+    }
+
     @Test fun failedDialClosesPreconnectedVoice() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
         val peer = VoicePeer()
@@ -349,14 +378,21 @@ class CallManagerTest {
         val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
             driver = DriverConfig.GptLive("", ""))).id
         val detail = manager.detail(id)
+        val partialEnd: Long
         try {
             manager.approveCall(id)
             peer.send(LiveVoiceEvent.TranscriptDelta("u", 2, "remote", "Last line", "partial", 123))
             withTimeout(5_000) { detail.first { it?.entries?.singleOrNull()?.status == TranscriptStatus.PARTIAL } }
+            partialEnd = JSONObject(detail.value!!.entries.single().metaJson!!).getLong("endMs")
+            delay(20)
         } finally { manager.hangup(id) }
         val entry = TranscriptEntry("u", 2, TranscriptSpeaker.REMOTE, "Last line", TranscriptStatus.FINAL, 123)
-        assertEquals(listOf(entry), detail.value!!.entries)
-        assertEquals(listOf(entry), db.listCallEntries(id))
+        val final = detail.value!!.entries.single()
+        assertEquals(entry, final.copy(metaJson = null))
+        val meta = JSONObject(final.metaJson!!)
+        assertEquals(123L, meta.getLong("startMs"))
+        assertEquals(partialEnd, meta.getLong("endMs"))
+        assertEquals(listOf(final), db.listCallEntries(id))
     }
 
     @Test fun lateLiveFinalIsPersistedDuringRemoteDrain() = runBlocking {
@@ -521,6 +557,129 @@ class CallManagerTest {
         } finally { live.hangup(lid) }
     }
 
+    @Test fun liveWatchdogOnlyNudgesOncePerUnansweredHumanTurn() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer,
+            silenceTimeoutMs = 100, synthFactory = { TestSynth() })
+        val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.GeminiLive("", ""))).id
+        val detail = manager.detail(id).filterNotNull()
+        suspend fun remote(key: String, status: String = "final", rev: Int = 1, text: String = "Hello?"): TranscriptEntry {
+            peer.send(LiveVoiceEvent.TranscriptDelta(key, rev, "remote", text, status, System.currentTimeMillis()))
+            return detail.first { state -> state.entries.any { it.utteranceId == key && it.rev == rev } }
+                .entries.single { it.utteranceId == key }
+        }
+        val nudge = LiveVoiceWire.encodeNote("The other party is waiting for your reply. Respond briefly now.", "INTERRUPT")
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                val started = System.nanoTime()
+                remote("first", "partial")
+                assertEquals(nudge, peer.control())
+                assertTrue(System.nanoTime() - started >= 100_000_000L)
+                val revised = remote("first", "partial", 2, "Hello again?")
+                delay(150)
+                val final = remote("first", "final", 3, revised.text)
+                assertEquals(JSONObject(revised.metaJson!!).getLong("endMs"), JSONObject(final.metaJson!!).getLong("endMs"))
+                delay(150)
+                manager.toggleMute(id)
+                remote("muted")
+                delay(150)
+                manager.toggleMute(id)
+                delay(150)
+                manager.setPhase(id, CallPhase.HOLD)
+                assertEquals(LiveVoiceWire.encodePhase("HOLD"), peer.control())
+                remote("hold")
+                delay(150)
+                manager.setPhase(id, CallPhase.HUMAN)
+                assertEquals(LiveVoiceWire.encodePhase("HUMAN"), peer.control())
+                manager.takeOver(id)
+                remote("owner")
+                delay(150)
+                manager.toggleTakeOver(id)
+                peer.send(LiveVoiceEvent.DelegationRequested("req", "ask_helm", "When?", "{}"))
+                detail.first { it.delegations.isNotEmpty() }
+                remote("lookup")
+                delay(150)
+                manager.answerDelegation(id, "req", "Friday", Urgency.WHEN_IDLE)
+                assertEquals(LiveVoiceWire.encodeResolve("req", "ask_helm", "Friday", "WHEN_IDLE"), peer.control())
+                delay(5)
+                remote("audio", "partial")
+                peer.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 1, ByteArray(FRAME * 2)))
+                delay(150)
+                remote("transcript")
+                peer.send(LiveVoiceEvent.TranscriptDelta("reply", 1, "agent", "Yes", "partial", System.currentTimeMillis()))
+                delay(150)
+                remote("guidance")
+                manager.whisper(id, "Wait", Urgency.SILENT)
+                assertEquals(LiveVoiceWire.encodeNote("Wait", "SILENT"), peer.control())
+                delay(150)
+                remote("second")
+                assertEquals(nudge, peer.control())
+            }
+        } finally { manager.hangup(id) }
+        val events = File(ctx.externalCacheDir, "call-recordings/$id.jsonl").readLines()
+        val nudges = events.map { JSONObject(it) }.filter { it.getString("type") == "watchdog" }
+        assertEquals(listOf("first", "second"), nudges.map { it.getString("utteranceId") })
+    }
+
+    @Test fun reconnectRestartsSilenceTimeoutForUnansweredPartial() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, silenceTimeoutMs = 100)
+        val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.GeminiLive("", ""))).id
+        val detail = manager.detail(id).filterNotNull()
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                peer.send(LiveVoiceEvent.TranscriptDelta("u", 1, "remote", "Hi", "partial", 100))
+                peer.send(LiveVoiceEvent.Reconnecting("retry"))
+                detail.first { it.summary.driverState == DriverState.RECONNECTING }
+                delay(150)
+                val started = System.nanoTime()
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                assertEquals(LiveVoiceWire.encodeNote("The other party is waiting for your reply. Respond briefly now.",
+                    "INTERRUPT"), peer.control())
+                assertTrue(System.nanoTime() - started >= 100_000_000L)
+            }
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun liveAgentTailExtendsTimingAndWatchdogWaitsForDrain() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer,
+            cellularFactory = { line }, silenceTimeoutMs = 100)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GptLive("", ""))).id
+        val detail = manager.detail(id).filterNotNull()
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                peer.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 1, ByteArray(4 * FRAME * 2)))
+                val now = System.currentTimeMillis()
+                peer.send(LiveVoiceEvent.TranscriptDelta("agent", 1, "agent", "Hello", "final", now))
+                val agent = detail.first { it.entries.isNotEmpty() }.entries.single()
+                assertTrue(JSONObject(agent.metaJson!!).getLong("endMs") >= now + 80)
+                delay(10)
+                peer.send(LiveVoiceEvent.TranscriptDelta("u", 1, "remote", "Hi", "partial", now))
+                detail.first { it.entries.size == 2 }
+                delay(250)
+                assertEquals(4 * FRAME, line.port.playoutStats()!!.bufferedSamples)
+                val drain = System.nanoTime()
+                repeat(4) { line.port.tick(it.toLong(), ShortArray(FRAME), ShortArray(FRAME)) }
+                assertEquals(0, line.port.playoutStats()!!.bufferedSamples)
+                assertEquals(LiveVoiceWire.encodeNote("The other party is waiting for your reply. Respond briefly now.",
+                    "INTERRUPT"), peer.control())
+                assertTrue(System.nanoTime() - drain >= 100_000_000L)
+            }
+        } finally { manager.hangup(id) }
+    }
+
     @Test fun supervisionIsVisiblePersistedAndRecorded() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
         val peer = VoicePeer()
@@ -542,6 +701,14 @@ class CallManagerTest {
                 TranscriptSpeaker.TOOL to "Supervisor answer: Friday",
             ), entries.map { it.speaker to it.text })
             assertTrue(entries.all { it.status == TranscriptStatus.FINAL })
+            val metadata = entries.map { JSONObject(it.metaJson!!) }
+            assertEquals(listOf("owner_whisper", "supervisor_note", "ask_helm", "supervisor_answer"),
+                metadata.map { it.getString("kind") })
+            assertFalse(metadata.first().has("requestId"))
+            assertEquals("INTERRUPT", metadata.first().getString("urgency"))
+            assertEquals(listOf("day", "day"), metadata.takeLast(2).map { it.getString("requestId") })
+            assertEquals(entries.last().atMs, metadata.last().getLong("startMs"))
+            assertEquals(entries.last().atMs, metadata.last().getLong("endMs"))
             assertEquals(entries.toSet(), db.listCallEntries(id).toSet())
             assertTrue(detail.value!!.delegations.isEmpty())
         } finally { manager.hangup(id) }
@@ -564,6 +731,14 @@ class CallManagerTest {
                 peer.send(LiveVoiceEvent.ToolCancelled(listOf("lookup")))
                 peer.send(LiveVoiceEvent.Ready("session", "model", "voice"))
                 manager.detail(id).first { it?.summary?.driverState == DriverState.READY }
+                assertTrue(manager.detail(id).value!!.delegations.isEmpty())
+                val cancelled = manager.detail(id).value!!.entries.single { it.text == "ask_helm cancelled" }
+                assertEquals(TranscriptSpeaker.TOOL, cancelled.speaker)
+                val meta = JSONObject(cancelled.metaJson!!)
+                assertEquals("lookup_cancelled", meta.getString("kind"))
+                assertEquals("lookup", meta.getString("requestId"))
+                assertEquals(cancelled.atMs, meta.getLong("startMs"))
+                assertEquals(cancelled.atMs, meta.getLong("endMs"))
                 manager.answerDelegation(id, "lookup", "Friday", Urgency.INTERRUPT)
                 assertEquals(LiveVoiceWire.encodeResolve("lookup", "ask_helm", "Friday", "WHEN_IDLE"), peer.control())
                 assertTrue(manager.detail(id).value!!.delegations.isEmpty())

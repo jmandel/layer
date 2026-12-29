@@ -278,8 +278,19 @@ class LiveVoiceBridgeTest {
             assertTrue(peer.event() is LiveVoiceEvent.Ready)
             ws.queued = 256 * 1024L + 1
             peer.audio(remote)
-            peer.command(LiveVoiceWire.encodeNote("sync", "SILENT"))
-            assertTrue(ws.sent.receive().has("clientContent"))
+            for (urgency in listOf("SILENT", "WHEN_IDLE")) {
+                peer.command(LiveVoiceWire.encodeNote("sync", urgency))
+                val message = ws.sent.receive()
+                assertFalse(message.has("clientContent"))
+                assertEquals("[Supervisor note] sync", message.getJSONObject("realtimeInput").getString("text"))
+            }
+            peer.command(LiveVoiceWire.encodePhase("HUMAN"))
+            assertEquals("Call phase: HUMAN", ws.sent.receive().getJSONObject("realtimeInput").getString("text"))
+            peer.command(LiveVoiceWire.encodeNote("reply", "INTERRUPT"))
+            val turn = ws.sent.receive().getJSONObject("clientContent")
+            assertTrue(turn.getBoolean("turnComplete"))
+            assertEquals("[Supervisor note] reply", turn.getJSONArray("turns").getJSONObject(0)
+                .getJSONArray("parts").getJSONObject(0).getString("text"))
             ws.queued = 0
             peer.audio(remote.copyOf(318))
             peer.eof()

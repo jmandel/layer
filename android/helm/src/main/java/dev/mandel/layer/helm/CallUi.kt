@@ -7,11 +7,13 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -20,7 +22,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.TouchMin
@@ -140,7 +150,7 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
 }
 
 @Composable
-internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, back: () -> Unit) {
+internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, spineLeft: Boolean, spineRight: Boolean, back: () -> Unit) {
     BackHandler(onBack = back)
     val id = detail.callId
     key(id) {
@@ -158,8 +168,20 @@ internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, back: (
                     DetailBar("Call", gutter, "No longer available", back)
                 } else {
                     val row = state.summary
-                    CallStatusRow(agent.calls, row, gutter, back)
-                    if (!pending) CallTranscript(state.entries, row, gutter, Modifier.weight(1f).heightIn(min = 160.dp))
+                    val list = rememberLazyListState()
+                    val spine = rememberSpineState(list)
+                    val tick by produceState(0, row.ongoing) {
+                        while (row.ongoing) {
+                            delay(500)
+                            value++
+                        }
+                    }
+                    // A growing gap can become a new stop. Freeze the transcript and map together.
+                    val live = remember(state.entries, row, tick) { CallSpine(state.entries, row, System.currentTimeMillis()) }
+                    val index = if (spine.visible) remember { live } else live
+                    CallSpineHeader(spine, index, gutter) { CallStatusRow(agent.calls, row, gutter, back) }
+                    if (!pending) CallTranscript(index, row, list, spine, spineLeft, spineRight,
+                        Modifier.weight(1f).heightIn(min = 160.dp))
                     HorizontalDivider()
                     if (row.ongoing) CallControls(agent, row, gutter)
                     else if (pending) CallConsentCard(agent, row, gutter, expanded = true)
@@ -197,52 +219,144 @@ private fun Level(name: String, level: Float) {
 }
 
 @Composable
-private fun CallTranscript(entries: List<TranscriptEntry>, row: CallSummary, gutter: Dp, modifier: Modifier) {
-    val list = rememberLazyListState()
+private fun CallTranscript(
+    index: CallSpine, row: CallSummary, list: LazyListState, spine: SpineState,
+    left: Boolean, right: Boolean, modifier: Modifier,
+) {
     var follow by remember { mutableStateOf(true) }
-    LaunchedEffect(list) {
-        list.interactionSource.interactions.collect { interaction ->
-            when (interaction) {
-                is DragInteraction.Start -> follow = false
-                is DragInteraction.Stop, is DragInteraction.Cancel -> follow = !list.canScrollBackward
-            }
+    LaunchedEffect(list, spine.visible) {
+        if (spine.visible) return@LaunchedEffect
+        snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (moving, more) ->
+            if (!more) follow = true else if (moving) follow = false
         }
     }
-    LaunchedEffect(list) {
-        snapshotFlow { !list.isScrollInProgress && !list.canScrollBackward }.collect { if (it) follow = true }
+    LaunchedEffect(follow, index.items) {
+        if (follow && index.items.isNotEmpty()) list.scrollToItem(index.items.lastIndex, Int.MAX_VALUE / 2)
     }
-    LaunchedEffect(follow, entries) {
-        if (follow && entries.isNotEmpty()) list.scrollToItem(0)
-    }
-    // Anchor the bottom of even a viewport-sized partial as it grows.
-    LazyColumn(modifier.fillMaxWidth(), state = list, reverseLayout = true, contentPadding = PaddingValues(gutter),
-        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Top)) {
-        if (entries.isEmpty() && row.ongoing) item {
-            Text(when (row.state) {
-                CallState.ACTIVE -> "Listening…"
-                CallState.DRAINING -> "Ending…"
-                else -> "Connecting…"
-            },
-                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-        }
-        items(entries.asReversed(), key = { it.utteranceId }) { entry ->
-            val scheme = MaterialTheme.colorScheme
-            val (label, tint) = when (entry.speaker) {
-                TranscriptSpeaker.REMOTE -> "Remote" to scheme.onSurface
-                TranscriptSpeaker.AGENT -> "Agent" to scheme.primary
-                TranscriptSpeaker.OWNER -> "Owner whisper" to scheme.tertiary
-                TranscriptSpeaker.TOOL -> "Tool" to scheme.secondary
-                TranscriptSpeaker.SYSTEM -> "System" to scheme.onSurfaceVariant
+    Box(modifier.fillMaxWidth()) {
+        LazyColumn(Modifier.fillMaxSize(), state = list,
+            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (index.items.isEmpty() && row.ongoing) item {
+                Text(when (row.state) {
+                    CallState.ACTIVE -> "Listening…"
+                    CallState.DRAINING -> "Ending…"
+                    else -> "Connecting…"
+                }, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             }
-            Column(Modifier.padding(start = if (entry.speaker == TranscriptSpeaker.AGENT) 18.dp else 0.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(label, color = tint, style = MaterialTheme.typography.labelLarge)
-                    if (entry.status != TranscriptStatus.FINAL) CallBadge(entry.status.name)
+            itemsIndexed(index.items, key = { _, item -> item.key }) { i, item ->
+                val colors = MaterialTheme.colorScheme
+                val accent = if (item is CallRow.DeadAir) colors.error else colors.primary
+                Box(Modifier.fillMaxWidth().callSpineAccent(spine, index, i, accent)) {
+                    when (item) {
+                        is CallRow.Entry -> TranscriptRun(item, index.start)
+                        is CallRow.Gap -> GapDivider(item)
+                        is CallRow.DeadAir -> DeadAirBand(item.gap, index.start)
+                    }
                 }
-                Text(entry.text, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        CallSpineOverlay(index, list, spine, left, right) { follow = false }
+        if (!spine.visible && !follow && list.canScrollForward) {
+            Surface(onClick = { follow = true },
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).size(48.dp),
+                shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(painterResource(R.drawable.ic_helm_down), "Newest", Modifier.size(24.dp))
+                }
             }
         }
     }
+}
+
+@Composable
+private fun TranscriptRun(row: CallRow.Entry, start: Long) {
+    val colors = MaterialTheme.colorScheme
+    val tint = when (row.role) {
+        CallRole.REMOTE -> colors.onSurface
+        CallRole.AGENT -> colors.primary
+        CallRole.WHISPER -> colors.tertiary
+        else -> colors.secondary
+    }
+    val mark = when (row.role) {
+        CallRole.ASK, CallRole.NOTE -> "◇ "
+        CallRole.ANSWER -> "◆ "
+        CallRole.WHISPER -> "● "
+        else -> ""
+    }
+    val suffix = when (row.entry.status) {
+        TranscriptStatus.INTERRUPTED -> " ⟋"
+        TranscriptStatus.PARTIAL -> " …"
+        else -> ""
+    }
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(mark + row.label + suffix, style = MaterialTheme.typography.labelLarge, color = tint)
+            if (row.role.audible) {
+                val bar = Modifier.height(6.dp).width((row.endMs - row.startMs).div(180f).coerceIn(5f, 54f).dp)
+                Spacer(when (row.role) {
+                    CallRole.DTMF -> Modifier.size(10.dp).border(1.5.dp, tint)
+                    CallRole.REMOTE -> bar.border(1.dp, tint, CircleShape)
+                    else -> bar.background(tint, CircleShape)
+                })
+            }
+            Spacer(Modifier.weight(1f))
+            val time = elapsed(row.startMs - start)
+            Text(if (row.role.audible) "$time · ${row.duration}" else time, color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"))
+        }
+        val text = when (row.role) {
+            CallRole.ASK -> row.entry.text.removePrefix("ask_helm: ").removePrefix("ASK_HELM ")
+            CallRole.ANSWER -> row.entry.text.removePrefix("Supervisor answer: ")
+            CallRole.NOTE -> row.entry.text.removePrefix("Supervisor note ")
+            else -> row.entry.text
+        }
+        Text(text, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun Modifier.lookupHatch(gap: CallRow.Gap): Modifier {
+    if (!gap.kind.lookup) return this
+    val tint = if (gap.kind.dead) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
+    return clipToBounds().drawBehind {
+        var x = 0f
+        while (x < size.width + size.height) {
+            drawLine(tint.copy(alpha = .12f), Offset(x, 0f), Offset(x - size.height, size.height), 2.dp.toPx())
+            x += 8.dp.toPx()
+        }
+    }
+}
+
+@Composable
+private fun GapDivider(gap: CallRow.Gap) {
+    val colors = MaterialTheme.colorScheme
+    val strong = gap.kind == GapKind.AWKWARD
+    val tint = when {
+        gap.kind.lookup -> colors.secondary
+        strong -> colors.onSurface
+        else -> colors.onSurfaceVariant.copy(alpha = .7f)
+    }
+    Row(Modifier.fillMaxWidth().lookupHatch(gap), verticalAlignment = Alignment.CenterVertically) {
+        val rule = Modifier.weight(1f).height(2.dp).drawBehind {
+            val dash = if (gap.kind.lookup) PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 3.dp.toPx())) else null
+            drawLine(tint.copy(alpha = if (strong) .5f else .25f), Offset.Zero, Offset(size.width, 0f),
+                if (strong) 2.dp.toPx() else 1.dp.toPx(), pathEffect = dash)
+        }
+        Spacer(rule)
+        Text((if (gap.kind.lookup) "◇ Lookup pause · " else "") + gap.duration, Modifier.padding(horizontal = 8.dp),
+            color = tint, style = MaterialTheme.typography.labelMedium, fontWeight = if (strong) FontWeight.Bold else null)
+        Spacer(rule)
+    }
+}
+
+@Composable
+private fun DeadAirBand(gap: CallRow.Gap, start: Long) {
+    val colors = MaterialTheme.colorScheme
+    val label = "${elapsed(gap.startMs - start)} · ${gap.label} · ${gap.waitingFor} · ${gap.duration}"
+    Text(label, Modifier.fillMaxWidth().background(colors.errorContainer).lookupHatch(gap)
+        .semantics { contentDescription = label }.padding(10.dp), color = colors.error,
+        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
 }
 
 @Composable

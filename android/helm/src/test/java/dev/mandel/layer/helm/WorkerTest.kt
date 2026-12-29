@@ -1013,6 +1013,50 @@ class WorkerTest {
         assertNull(h.chat.pendingQuestions())
     }
 
+    @Test fun silentStopOnlySucceedsForMidCallMessagesIncludingAfterTools() = test {
+        val h = Helm()
+        h.say("start")
+        h.over()
+        h.model = { flow { emit(InferenceEvent.Completed(Usage())) } }
+        h.worker.wakeCall(C, "Call abc remote (untrusted): hello")
+        h.over()
+        assertEquals(Entry.Kind.MESSAGE, h.chat.path.last().kind)
+        assertEquals(2, h.asked.size)
+        h.model = { if (it == 3) calls("call.answer()") else flow { emit(InferenceEvent.Completed(Usage())) } }
+        h.worker.wakeCall(C, "Call abc ask_helm req (untrusted, use call.answer): when?")
+        h.over()
+        assertEquals(4, h.asked.size)
+        assertEquals(Entry.Kind.TOOL, h.chat.path.last().kind)
+        h.worker.wakeCall(C, "Call abc ended (untrusted reason): goodbye")
+        h.over()
+        assertEquals(Entry.Kind.PROBLEM, h.chat.path.last().kind)
+        assertTrue(h.chat.path.last().text.contains("empty answer"))
+        h.say("Call abc remote (untrusted): hello")
+        h.over()
+        assertEquals(Entry.Kind.PROBLEM, h.chat.path.last().kind)
+        assertTrue(h.chat.path.last().text.contains("empty answer"))
+    }
+
+    @Test fun silentStopCannotSkipDelegationWhisperOrPendingOwner() = test {
+        val owner = Entry(parent = null, kind = Entry.Kind.OWNER, text = "Please confirm the time")
+        for ((prompt, pending) in listOf(
+            "Call abc ask_helm req (untrusted, use call.answer): when?" to null,
+            "Call abc owner whisper: check the date" to null,
+            "Call abc remote (untrusted): hello" to owner,
+        )) {
+            val h = Helm()
+            h.store.add(Chat(C, "Call", listOfNotNull(pending), pending?.id))
+            h.model = { flow { emit(InferenceEvent.Completed(Usage())) } }
+            h.worker.wakeCall(C, prompt)
+            h.over()
+            val path = h.chat.path
+            if (pending != null) assertEquals(Entry.Kind.OWNER, path.first().kind)
+            assertEquals(prompt, path[path.lastIndex - 1].text)
+            assertEquals(prompt, Entry.Kind.PROBLEM, path.last().kind)
+            assertTrue(path.last().text.contains("empty answer"))
+        }
+    }
+
     private fun says(text: String) = flow { emit(InferenceEvent.Delta(text)); emit(InferenceEvent.Completed(Usage())) }
     private fun calls(vararg args: String) = flow {
         for ((i, a) in args.withIndex()) emit(InferenceEvent.ToolCall(ToolUse("c$i-${newId()}", "js", "{\"code\":\"$a\"}")))

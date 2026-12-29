@@ -90,7 +90,7 @@ class ChatSpineTest {
         val labels = map.labels(30f)
         assertEquals(listOf(10f, 30f), labels.map { it.y })
         assertEquals("Era 2", labels.first().text)
-        assertFalse(labels.last().era)
+        assertFalse(labels.last().highlighted)
     }
 
     @Test fun railAndGearLanesMirrorAcrossTheViewport() {

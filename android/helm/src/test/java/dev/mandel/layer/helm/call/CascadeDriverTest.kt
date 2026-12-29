@@ -4,6 +4,7 @@ import dev.mandel.layer.client.inference.LiveAsrEvent
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -84,8 +85,11 @@ class CascadeDriverTest {
                 driver.setPhase(CallPhase.HUMAN)
                 asr.send(final(3, "question"))
                 assertEquals("question", started.receive().text)
+                val ask = events.receiveAsFlow().filterIsInstance<DriverEvent.TranscriptDelta>()
+                    .first { it.entry.speaker == TranscriptSpeaker.TOOL }.entry
                 val request = events.receiveAsFlow().filterIsInstance<DriverEvent.DelegationRequested>().first()
                 assertEquals("When?", request.summary)
+                assertEquals(request.requestId, JSONObject(ask.metaJson!!).getString("requestId"))
                 driver.resolve(request.requestId, "tomorrow", Urgency.WHEN_IDLE)
                 assertEquals("Tomorrow.", spoken.receive())
             }

@@ -77,6 +77,12 @@ internal fun decodeControl(json: String) = with(JSONObject(json)) {
 internal class VoiceSession(val detail: MutableStateFlow<CallDetailState?>, val wakeOnRemoteFinal: Boolean?) : FramePort {
     val lock = Mutex()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Last non-blank text change, including partials. Keep the recorder's field name.
+    var lastRemoteUtteranceId: String? = null
+    var nudgedUtteranceId: String? = null
+    var lastRemoteFinalMs = 0L
+    var lastAgentActivityMs = 0L
+    var silenceTimer: Job? = null
     val broker = CallToolBroker()
     val current get() = checkNotNull(detail.value)
     val summary get() = current.summary

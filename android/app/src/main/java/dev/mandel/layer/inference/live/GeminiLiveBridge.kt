@@ -133,8 +133,11 @@ internal class GeminiLiveBridge(
         }
     }
 
-    private fun note(text: String, interrupt: Boolean) = send(json("clientContent" to json(
-        "turns" to array(json("role" to "user", "parts" to array(json("text" to text)))),
-        "turnComplete" to interrupt,
-    )))
+    private fun note(text: String, interrupt: Boolean) {
+        // An open clientContent turn prevents VAD from closing the streaming audio turn.
+        if (interrupt) send(json("clientContent" to json(
+            "turns" to array(json("role" to "user", "parts" to array(json("text" to text)))),
+            "turnComplete" to true,
+        ))) else send(json("realtimeInput" to json("text" to text)))
+    }
 }

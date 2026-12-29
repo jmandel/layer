@@ -1,0 +1,127 @@
+package dev.mandel.layer.helm
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+@Composable
+internal fun CallSpineHeader(spine: SpineState, index: CallSpine, gutter: Dp, header: @Composable () -> Unit) {
+    val opacity by animateFloatAsState(if (spine.visible) 1f else 0f,
+        tween(if (spine.visible) 90 else 180), label = "Call masthead")
+    val (measure, cutout) = rememberBarCutout()
+    Box(measure) {
+        Column { header() }
+        if (opacity > 0 && index.size > 0) {
+            val readout = index.masthead(spine.turn.coerceAtMost(index.size - 1))
+            val colors = MaterialTheme.colorScheme
+            val style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
+            val start = if (cutout is CutoutLayout.Leading) gutter + cutout.insetDp.dp else gutter
+            val end = if (cutout is CutoutLayout.Trailing) gutter + cutout.insetDp.dp else gutter
+            Surface(Modifier.matchParentSize().graphicsLayer { alpha = opacity }) {
+                Row(Modifier.padding(start = start, end = end), verticalAlignment = Alignment.CenterVertically) {
+                    val left = if (cutout is CutoutLayout.Center)
+                        Modifier.width((cutout.leftWidthDp - gutter.value - 6f).coerceAtLeast(48f).dp)
+                    else Modifier.weight(1f)
+                    Column(left) {
+                        Text("${readout.position}  ${spine.gear.badge}", style = style, color = colors.primary,
+                            fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1)
+                        Text(readout.active, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (cutout is CutoutLayout.Center) Spacer(Modifier.width((cutout.gapDp + 12f).dp))
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
+                        Text(readout.time, style = style, maxLines = 1)
+                        Text("Supervision · ${readout.supervision}", style = style, color = colors.secondary)
+                        Text("Dead air · ${readout.deadAir}", style = style,
+                            color = if (readout.deadAir > 0) colors.error else colors.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun Modifier.callSpineAccent(spine: SpineState, index: CallSpine, item: Int, color: Color) = drawBehind {
+    if (spine.visible && index.stops.getOrNull(spine.turn)?.itemIndex == item) {
+        drawRect(color, Offset(-6.dp.toPx(), 0f), Size(2.5.dp.toPx(), size.height))
+    }
+}
+
+@Composable
+internal fun CallSpineOverlay(
+    index: CallSpine, list: LazyListState, spine: SpineState, left: Boolean, right: Boolean, onArm: () -> Unit,
+) {
+    if (index.size == 0 || !left && !right) return
+    SpineOverlay(index, list, spine, 0.dp, left, right, onArm,
+        rail = { turn, edge -> CallSpineRail(index, spine, turn, edge) },
+        dock = { modifier -> CallSpineDock(index, spine, modifier) })
+}
+
+@Composable
+private fun CallSpineRail(index: CallSpine, spine: SpineState, turn: Int, left: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    SpineRail(spine, turn, left, colors.error,
+        fractionAt = { index.fraction(index.stops[it.coerceAtMost(index.size - 1)].row.startMs) },
+        labels = index::labels) {
+        Canvas(Modifier.fillMaxSize()) {
+            val x = spineX(size.width, 6.dp.toPx(), left)
+            val inset = if (left) 1 else -1
+            val track = x + inset * 6.dp.toPx()
+            val width = 4.dp.toPx()
+            fun y(ms: Long) = size.height * index.fraction(ms)
+            drawLine(colors.outline.copy(alpha = if (spine.visible) .65f else .25f),
+                Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+            for (gap in index.gaps) {
+                if (!gap.kind.dead && !gap.kind.lookup) continue
+                val dash = if (gap.kind.lookup) PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 2.dp.toPx())) else null
+                drawLine(if (gap.kind.dead) colors.error else colors.secondary,
+                    Offset(track, y(gap.startMs)), Offset(track, y(gap.endMs)), width, pathEffect = dash)
+            }
+            for (row in index.rows) {
+                val top = y(row.startMs)
+                val rect = Offset(track - width / 2, top)
+                val span = Size(width, (y(row.endMs) - top).coerceAtLeast(3.dp.toPx()))
+                when (row.role) {
+                    CallRole.REMOTE -> drawRect(colors.onSurface, rect, span, style = Stroke(1.dp.toPx()))
+                    CallRole.AGENT -> drawRect(colors.primary, rect, span)
+                    CallRole.DTMF -> drawRect(colors.secondary, rect, Size(width, width))
+                    else -> drawCircle(if (row.role == CallRole.WHISPER) colors.tertiary else colors.secondary,
+                        2.5.dp.toPx(), Offset(track + inset * 2.dp.toPx(), top))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallSpineDock(index: CallSpine, spine: SpineState, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    SpineDock(index.size, spine.turn, spine.gear, modifier) { i, step, x ->
+        val stop = index.stops[i]
+        val length = if (step % 5 == 0) 10.dp else 4.dp
+        drawLine(if (step == 0) colors.primary else colors.outline, Offset(x, 0f),
+            Offset(x, length.toPx()), 1.5.dp.toPx())
+        if (stop.dead || stop.supervision) drawCircle(if (stop.dead) colors.error else colors.secondary,
+            2.5.dp.toPx(), Offset(x, 7.dp.toPx()))
+    }
+}
