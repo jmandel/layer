@@ -31,7 +31,8 @@ internal fun interface CdpTransport {
 
 internal data class CdpTarget(val id: String, val url: String, val title: String, val wsPath: String)
 
-private const val LIMIT = 4 * 1024 * 1024
+private const val INBOUND_LIMIT = 16 * 1024 * 1024
+private const val OUTBOUND_LIMIT = 4 * 1024 * 1024
 private fun InputStream.byte() = read().also { if (it < 0) throw EOFException() }
 private fun InputStream.exact(n: Int) = ByteArray(n).also { DataInputStream(this).readFully(it) }
 private fun InputStream.line() = buildString {
@@ -74,14 +75,14 @@ internal object CdpHttp {
                 while (true) {
                     val n = input.line().substringBefore(';').trim().toInt(16)
                     if (n == 0) break
-                    require(n in 1..LIMIT - data.size())
+                    require(n in 1..INBOUND_LIMIT - data.size())
                     data.write(input.exact(n))
                     require(input.line().isEmpty())
                 }
                 data.toString("UTF-8")
             } else {
                 val n = headers["content-length"]?.toInt() ?: error("Missing Content-Length")
-                require(n in 0..LIMIT)
+                require(n in 0..INBOUND_LIMIT)
                 input.exact(n).decodeToString()
             }
         }
@@ -144,15 +145,15 @@ internal class CdpConnection(
         io.launch {
             try {
                 for ((id, bytes) in outgoing) if (pending.containsKey(id)) send(1, bytes)
-            } catch (e: Exception) {
-                finish(e)
+            } catch (e: Throwable) {
+                finish(e as? Exception ?: IOException("CDP writer failed", e))
             }
         }
         io.launch {
             try {
                 readLoop()
-            } catch (e: Exception) {
-                finish(e)
+            } catch (e: Throwable) {
+                finish(e as? Exception ?: IOException("CDP reader failed", e))
             }
         }
     }
@@ -164,7 +165,7 @@ internal class CdpConnection(
         try {
             if (!isOpen) throw IOException("CDP closed")
             val data = json("id" to id, "method" to method, "params" to params).toString().toByteArray()
-            require(data.size <= LIMIT)
+            require(data.size <= OUTBOUND_LIMIT)
             outgoing.send(id to data)
             reply.await()
         } finally {
@@ -174,7 +175,7 @@ internal class CdpConnection(
     }
 
     private fun send(op: Int, data: ByteArray) = writeLock.withLock {
-        require(data.size <= LIMIT)
+        require(data.size <= OUTBOUND_LIMIT)
         val out = DataOutputStream(stream.output)
         out.writeByte(128 or op)
         when {
@@ -197,7 +198,11 @@ internal class CdpConnection(
 
     private fun readLoop() {
         val input = DataInputStream(stream.input.buffered())
+        val chunk = ByteArray(16384)
+        val prefix = ByteArray(256)
+        var prefixSize = 0
         var message: ByteArrayOutputStream? = null
+        var draining = false
         while (isOpen) {
             val first = input.byte()
             val second = input.byte()
@@ -220,12 +225,38 @@ internal class CdpConnection(
                 }
                 continue
             }
-            require(if (message == null) op == 1 else op == 0)
-            val buffer = message ?: ByteArrayOutputStream()
-            if (size !in 0..LIMIT - buffer.size()) throw IOException("CDP message exceeds 4 MiB")
-            buffer.write(input.exact(size.toInt()))
-            message = if (final) null else buffer
+            require(size >= 0)
+            require(if (message == null && !draining) op == 1 else op == 0)
+            if (!draining && size > INBOUND_LIMIT - (message?.size() ?: 0)) {
+                draining = true
+                message = null
+            }
+            if (!draining && message == null) message = ByteArrayOutputStream(size.toInt())
+            var remaining = size
+            while (remaining > 0) {
+                val n = minOf(remaining, chunk.size.toLong()).toInt()
+                input.readFully(chunk, 0, n)
+                if (prefixSize < prefix.size) {
+                    val count = minOf(n, prefix.size - prefixSize)
+                    chunk.copyInto(prefix, prefixSize, 0, count)
+                    prefixSize += count
+                }
+                message?.write(chunk, 0, n)
+                remaining -= n
+            }
             if (!final) continue
+            val buffer = message
+            message = null
+            val length = prefixSize
+            prefixSize = 0
+            if (buffer == null) {
+                draining = false
+                // Chromium puts the response id first. Ignore nested ids in oversized events.
+                val id = Regex("""^\s*\{\s*"id"\s*:\s*(\d+)\s*[,}]""")
+                    .find(prefix.decodeToString(0, length))?.groupValues?.get(1)?.toLongOrNull()
+                if (id != null) pending.remove(id)?.completeExceptionally(CdpError("CDP response exceeds 16 MiB"))
+                continue
+            }
             val packet = JSONObject(buffer.toByteArray().decodeToString(throwOnInvalidSequence = true))
             if (packet.has("id")) {
                 val reply = pending.remove(packet.getLong("id")) ?: continue

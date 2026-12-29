@@ -14,11 +14,13 @@ class WebPageTest {
         val methods get() = calls.map { it.first }
         var ready = "loading"
         var hit = 1
+        var viewport = JSONObject()
         var box = false
         var before: (String) -> Unit = {}
         var role = "button"
         var evaluate: suspend () -> JSONObject = { json("result" to json("value" to "42")) }
         override suspend fun call(method: String, params: JSONObject, timeoutMs: Long): JSONObject {
+            currentCoroutineContext().ensureActive()
             calls += method to params
             before(method)
             val quad = JSONArray("[0,0,40,0,40,20,0,20]")
@@ -31,7 +33,7 @@ class WebPageTest {
                 "Accessibility.getFullAXTree" -> json("nodes" to if (params.getString("frameId") == "main")
                     nodes(ax(1, role, "Go"), ax(2, "Iframe")) else nodes(ax(3, "textbox", "Search")))
                 "Runtime.evaluate" -> json("result" to when (params.getString("expression")) {
-                    "document.readyState" -> json("value" to ready)
+                    "(''+document.readyState).slice(0,32)" -> json("value" to ready)
                     "42" -> json("value" to 42)
                     "while(true){}" -> awaitCancellation()
                     "document.body", "globalThis" -> json("objectId" to "window")
@@ -45,7 +47,7 @@ class WebPageTest {
                 "DOM.getDocument" -> json("root" to json("nodeId" to 11))
                 "DOM.querySelectorAll" -> json("nodeIds" to JSONArray().put(12))
                 "Runtime.callFunctionOn" -> evaluate()
-                "Page.getLayoutMetrics" -> json("cssContentSize" to json("width" to 6000, "height" to 50000, "x" to 0, "y" to 0))
+                "Page.getLayoutMetrics" -> json("cssLayoutViewport" to viewport, "cssContentSize" to json("width" to 6000, "height" to 50000, "x" to 0, "y" to 0))
                 "Page.captureScreenshot" -> json("data" to "/9j/2Q==")
                 else -> JSONObject()
             }
@@ -96,15 +98,40 @@ class WebPageTest {
     @Test fun scrollHitTestAndTrustedClick() = runBlocking {
         page.see()
         fake.calls.clear()
+        fake.viewport = json("pageX" to 23.6, "pageY" to 200.2)
         val result = page.click("@1")
         assertFalse(result.getBoolean("navigated"))
         assertEquals("Example", result.getString("title"))
-        assertEquals(listOf("DOM.scrollIntoViewIfNeeded", "DOM.getContentQuads", "DOM.getNodeForLocation"),
-            fake.methods.take(3))
+        assertEquals(listOf("DOM.scrollIntoViewIfNeeded", "DOM.getContentQuads", "Page.getLayoutMetrics",
+            "DOM.getNodeForLocation"), fake.methods.take(4))
+        val hit = fake.calls.single { it.first == "DOM.getNodeForLocation" }.second
+        assertEquals(44, hit.getInt("x"))
+        assertEquals(210, hit.getInt("y"))
         val events = fake.calls.filter { it.first == "Input.dispatchMouseEvent" }.map { it.second }
         assertEquals(listOf("mouseMoved", "mousePressed", "mouseReleased"), events.map { it.getString("type") })
-        assertEquals(20, events.first().getInt("x"))
-        assertEquals(10, events.first().getInt("y"))
+        assertTrue(events.all { it.getInt("x") == 20 && it.getInt("y") == 10 })
+    }
+
+    @Test fun cancellationAfterPressStillReleases() = runBlocking {
+        val click = launch {
+            fake.before = {
+                if (it == "Input.dispatchMouseEvent" && fake.calls.last().second.getString("type") == "mousePressed")
+                    cancel()
+            }
+            page.click("Go")
+        }
+        click.join()
+        assertTrue(click.isCancelled)
+        assertEquals("mouseReleased", fake.calls.last().second.getString("type"))
+    }
+
+    @Test fun invalidSelectorFailsOnFirstAttempt() = runBlocking {
+        val invalid = CdpError("not a valid selector")
+        fake.before = { if (it == "DOM.querySelectorAll") throw invalid }
+        val error = runCatching { page.wait(json("css" to "["), 1.0) }.exceptionOrNull()
+        assertTrue(error is CdpError)
+        assertEquals(invalid.message, error?.message)
+        assertEquals(1, fake.methods.count { it == "DOM.querySelectorAll" })
     }
 
     @Test fun cssBoxFallbackRejectsOverlay() = runBlocking {
@@ -148,7 +175,8 @@ class WebPageTest {
         fake.evaluate = { awaitCancellation() }
         val timeout = runCatching { page.eval("while(true){}", timeoutMs = 50) }.exceptionOrNull()
         assertTrue(timeout is TimeoutCancellationException)
-        assertTrue("Runtime.terminateExecution" in fake.methods)
+        assertFalse("Runtime.terminateExecution" in fake.methods)
+        assertEquals(50.0, fake.calls.last { it.first == "Runtime.evaluate" }.second.getDouble("timeout"), 0.0)
     }
 
     @Test fun directEvaluationReturnsPrimitivesAndCapsRemoteObjects() = runBlocking {
@@ -223,8 +251,10 @@ class WebPageTest {
         val params = fake.calls.last().second
         assertEquals("jpeg", params.getString("format"))
         assertEquals(75, params.getInt("quality"))
-        assertEquals(4096, params.getJSONObject("clip").getInt("width"))
-        assertEquals(8192, params.getJSONObject("clip").getInt("height"))
+        val clip = params.getJSONObject("clip")
+        assertEquals(6000, clip.getInt("width"))
+        assertEquals(50000, clip.getInt("height"))
+        assertEquals(4096.0 / 50000, clip.getDouble("scale"), 0.0)
     }
 
     @Test fun specialAndPrintableKeysAndWheel() = runBlocking {
@@ -238,5 +268,21 @@ class WebPageTest {
         val wheel = fake.calls.single { it.first == "Input.dispatchMouseEvent" }.second
         assertEquals("mouseWheel", wheel.getString("type"))
         assertEquals(200, wheel.getInt("deltaY"))
+    }
+
+    @Test fun evalEnforcesKotlinSizeDepthAndTerminatesHungFunction() = runBlocking {
+        fake.evaluate = { json("result" to json("value" to "[".repeat(100) + "]".repeat(100))) }
+        val deep = runCatching { page.eval("document.body") }.exceptionOrNull()
+        assertTrue(deep is IllegalStateException && deep.message!!.contains("nesting depth"))
+
+        fake.evaluate = { json("result" to json("value" to "\"" + "a".repeat(70_000) + "\"")) }
+        val big = runCatching { page.eval("document.body") }.exceptionOrNull()
+        assertTrue(big is IllegalStateException && big.message!!.contains("64 KiB"))
+
+        fake.calls.clear()
+        fake.evaluate = { awaitCancellation() }
+        val hung = runCatching { page.eval("() => { while (true) {} }", isFunction = true, timeoutMs = 40) }.exceptionOrNull()
+        assertTrue(hung is TimeoutCancellationException)
+        assertTrue("Runtime.terminateExecution" in fake.methods)
     }
 }

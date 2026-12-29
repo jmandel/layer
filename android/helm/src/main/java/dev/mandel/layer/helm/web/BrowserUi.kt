@@ -1,8 +1,14 @@
 package dev.mandel.layer.helm.web
 
+import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebView
 import android.widget.FrameLayout
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -171,6 +177,34 @@ private fun BrowserViewport(browser: Browser, tab: BrowserTabSummary) {
     val context = LocalContext.current
     val container = remember(context) { FrameLayout(context) }
     val scope = rememberCoroutineScope()
+    var pending by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    fun complete(uris: Array<Uri>?) {
+        val callback = pending
+        pending = null
+        callback?.onReceiveValue(uris)
+    }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        complete(WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data))
+    }
+    val ownerChrome = remember(launcher) {
+        object : WebChromeClient() {
+            override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>,
+                                           params: FileChooserParams): Boolean {
+                if (pending != null) {
+                    callback.onReceiveValue(null)
+                    return true
+                }
+                pending = callback
+                try {
+                    launcher.launch(params.createIntent())
+                } catch (_: Exception) {
+                    complete(null)
+                }
+                return true
+            }
+        }
+    }
+    DisposableEffect(tab.ownerControl) { onDispose { complete(null) } }
     AndroidView(factory = { container }, modifier = Modifier.fillMaxSize()) {
         it.descendantFocusability = if (tab.ownerControl) ViewGroup.FOCUS_AFTER_DESCENDANTS else ViewGroup.FOCUS_BLOCK_DESCENDANTS
         it.importantForAccessibility = if (tab.ownerControl) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -179,7 +213,7 @@ private fun BrowserViewport(browser: Browser, tab: BrowserTabSummary) {
     }
     // Stop also runs when the owner switches to an authenticator. Only move the view.
     LifecycleStartEffect(tab.id, container) {
-        scope.launch(Dispatchers.Main.immediate) { browser.attachToUi(tab.id, context, container) }
+        scope.launch(Dispatchers.Main.immediate) { browser.attachToUi(tab.id, context, container, ownerChrome) }
         onStopOrDispose {
             scope.launch(NonCancellable + Dispatchers.Main.immediate) { browser.detachFromUi(tab.id, container) }
         }

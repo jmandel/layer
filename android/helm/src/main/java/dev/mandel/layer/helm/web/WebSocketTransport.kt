@@ -14,7 +14,11 @@ internal object LocalSocketCdpTransport : CdpTransport {
                 override val input = sock.inputStream
                 override val output = sock.outputStream
                 override fun upgraded() { sock.soTimeout = 0 }
-                override fun close() = sock.close()
+                override fun close() {
+                    runCatching { sock.shutdownInput() }
+                    runCatching { sock.shutdownOutput() }
+                    runCatching { sock.close() }
+                }
             }
         } catch (e: Throwable) {
             sock.close()

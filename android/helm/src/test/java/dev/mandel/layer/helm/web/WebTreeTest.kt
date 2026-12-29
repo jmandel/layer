@@ -13,10 +13,26 @@ internal fun nodes(vararg items: JSONObject) = JSONArray(listOf(ax(10000, "RootW
     *items.map { it.getInt("backendDOMNodeId") }.toIntArray())) + items)
 
 class WebTreeTest {
-    @Test fun regexBudgetSpansAllRows() {
+    @Test fun passwordTitlesDoNotHideDescendants() {
+        val focusable = JSONArray().put(json("name" to "focusable", "value" to json("value" to true)))
+        val nodes = JSONArray().put(ax(1, "RootWebArea", "Reset your password", 2, 3).put("properties", focusable))
+            .put(ax(2, "heading", "Account"))
+            .put(ax(3, "dialog", "Enter your password", 4, 6).put("properties", focusable))
+            .put(ax(4, "textbox", "Password hunter2", 5).put("value", json("value" to "hunter2")))
+            .put(ax(5, "StaticText", "hunter2")).put(ax(6, "button", "Continue"))
+        val output = WebSnapshot(listOf(AxFrame("main", nodes)), 0).render()
+        assertTrue(output.contains("heading Account"))
+        assertTrue(output.contains("dialog Enter your password"))
+        assertTrue(output.contains("button Continue"))
+        assertTrue(output.contains("textbox Password [redacted]"))
+        assertFalse(output.contains("hunter2"))
+    }
+
+    @Test fun regexIsLinearTimeAndCapsPatternLength() {
         val name = "a".repeat(60000) + "!"
         val tree = WebSnapshot(listOf(AxFrame("main", nodes(*Array(5) { ax(it + 1, "button", name) }))), 0)
-        val error = assertThrows(IllegalStateException::class.java) { tree.findAll("/(a+)+$/") }
+        assertEquals(0, tree.findAll("/(a+)+$/").size)
+        val error = assertThrows(IllegalStateException::class.java) { tree.findAll("/" + "a".repeat(4100) + "/") }
         assertEquals("Regex too complex", error.message)
     }
 
@@ -67,5 +83,19 @@ class WebTreeTest {
         assertEquals(WebTarget.Point(4.0, 5.0), tree.resolve(json("x" to 4, "y" to 5)))
         assertEquals("stale ref @1 — call web.see(tab) for fresh refs",
             assertThrows(IllegalStateException::class.java) { tree.resolve("@1", 43) }.message)
+    }
+
+    @Test fun regexSearchHandlesVeryLongPagesWithoutFalseComplexityErrors() {
+        val longChunk = "product specification detail ".repeat(10)
+        val rows = (1..900).map { ax(it, "StaticText", "$longChunk #$it") } + ax(901, "StaticText", "Chair Weight: 7.82 lb")
+        val tree = WebSnapshot(listOf(AxFrame("main", nodes(*rows.toTypedArray()))), 1)
+        val out = tree.render(200, around = "/7\\.82 lb/i")
+        assertTrue(out.contains("7.82 lb"))
+    }
+
+    @Test fun deeplyNestedGenericWrappersDoNotStackOverflow() {
+        val list = (1..2000).map { i -> if (i < 2000) ax(i, "generic", "", i + 1) else ax(i, "generic", "") }
+        val tree = WebSnapshot(listOf(AxFrame("main", JSONArray(list))), 1)
+        assertEquals("", tree.render())
     }
 }

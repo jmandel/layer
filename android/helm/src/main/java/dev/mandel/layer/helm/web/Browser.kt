@@ -25,10 +25,18 @@ internal data class BrowserTabSummary(
     val hostOrTitle: String
         get() = runCatching { URI(url).host }.getOrNull() ?: title.ifBlank { "New tab" }
 
-    fun toJson() = json("tab" to id, "url" to url, "title" to title, "loading" to loading,
+    fun toJson(redactForAgent: Boolean = false) = json("tab" to id, "loading" to loading,
         "ephemeral" to ephemeral, "openerId" to (openerId ?: JSONObject.NULL),
-        "canGoBack" to canGoBack, "canGoForward" to canGoForward,
-        "error" to error, "crashed" to crashed, "ownerControl" to ownerControl, "handoffReason" to handoffReason)
+        "ownerControl" to ownerControl, "handoffReason" to handoffReason).apply {
+        if (!redactForAgent || !ownerControl) {
+            put("url", url)
+            put("title", title)
+            put("canGoBack", canGoBack)
+            put("canGoForward", canGoForward)
+            put("error", error)
+            put("crashed", crashed)
+        }
+    }
 }
 
 internal fun canEvict(ownerControl: Boolean, locked: Boolean, work: Job?, attachedToUi: Boolean) =
@@ -49,6 +57,9 @@ internal suspend fun <T> browserOperation(id: String, ownerControl: () -> Boolea
         else -> "Browser operation cancelled"
     }, e)
 }
+
+internal fun matchesEphemeralLease(chatId: String, key: String, runsOnly: Boolean = false) =
+    key.startsWith("$chatId:") || (!runsOnly && key == chatId)
 
 /** One process-wide host. Tab state and WebViews are confined to Main. */
 internal class Browser private constructor(app: Context) : WebBrowserBackend {
@@ -92,7 +103,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
 
         fun summary(): JSONObject {
             update(view.url, view.title, info.loading)
-            return info.toJson()
+            return info.toJson(redactForAgent = true)
         }
 
         override fun update(url: String?, title: String?, loading: Boolean, error: String?) {
@@ -113,7 +124,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 try {
                     popup.lock.withLock { popup.connect(null) }
                 } catch (_: Exception) {
-                    popup.close(false)
+                    if (!popup.ownerControl) popup.close(false)
                 }
             }
             return popup.view
@@ -259,11 +270,18 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         val batch = mutableListOf<Tab>()
         try {
             lifecycle.withLock {
-                check(live.size + urls.size <= MAX_TABS) { "At most four browser tabs" }
+                val needed = live.size + urls.size - MAX_TABS
+                if (needed > 0) {
+                    val idle = live.values.filter { canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi) }
+                        .sortedBy { it.used }
+                    check(idle.size >= needed) { "At most four browser tabs" }
+                    idle.take(needed).forEach { dispose(it, "Evicted to open a new tab") }
+                }
                 val profile = if (!ephemeral) PERSISTENT_PROFILE else leases[owner.ownerKey] ?: run {
                     val name = EPHEMERAL_PROFILES.firstOrNull { it !in leases.values } ?: error("No free browser profiles")
                     host.clearProfileData(name)
                     currentCoroutineContext().ensureActive()
+                    check(live.size + urls.size <= MAX_TABS) { "At most four browser tabs" }
                     leases[owner.ownerKey] = name
                     name
                 }
@@ -299,18 +317,20 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         check(owner.access != BrowserAccess.NONE && !clearing)
         if (action == WebAction.OPEN) return@withContext open(owner, args)
         if (action == WebAction.TABS) return@withContext JSONArray(
-            live.values.filter { owner.canAccess(it.owner, it.info.ephemeral) }.map { it.info.toJson() }
+            live.values.filter { owner.canAccess(it.owner, it.info.ephemeral) }.map { it.info.toJson(redactForAgent = true) }
         )
         val id = args.getString("tab")
         val tab = live[id]?.takeIf { owner.canAccess(it.owner, it.info.ephemeral) } ?: run {
             val old = history[id]?.takeIf { owner.canAccess(it.first, it.second.ephemeral) }?.second
-            error(if (old == null) "Unknown browser tab" else "${old.error} — reopen ${old.url}")
+            if (old == null) error("Unknown browser tab")
+            if (old.ownerControl) error("Owner-controlled tab closed")
+            error("${old.error} — reopen ${old.url}")
         }
         tab.operate {
             if (action == WebAction.HANDOFF) {
                 tab.work = null
                 control(tab, true, args.optString("reason"))
-                return@operate tab.info.toJson()
+                return@operate tab.info.toJson(redactForAgent = true)
             }
             if (action == WebAction.CLOSE) {
                 tab.work = null
@@ -337,10 +357,14 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     }
 
     private fun control(tab: Tab, enabled: Boolean, reason: String? = null) {
-        val group = ArrayDeque(listOf(tab))
+        val seen = mutableSetOf<String>()
+        var root = tab
+        while (seen.add(root.id)) root = root.info.openerId?.let(live::get) ?: break
+        val group = ArrayDeque(listOf(root))
+        val visited = mutableSetOf(root.id)
         while (group.isNotEmpty()) {
             val member = group.removeFirst()
-            live.values.filterTo(group) { it.info.openerId == member.id }
+            for (child in live.values) if (child.info.openerId == member.id && visited.add(child.id)) group += child
             member.control(enabled, reason)
             if (enabled) member.work?.cancel()
         }
@@ -411,14 +435,15 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         }
     }
 
-    suspend fun releaseEphemeralLease(ownerKey: String) = withContext(main + NonCancellable) {
+    suspend fun releaseEphemeralLeasesForChat(chatId: String, runsOnly: Boolean = false) = withContext(main + NonCancellable) {
         lifecycle.withLock {
-            val profile = leases.remove(ownerKey) ?: return@withLock
-            live.values.filter { it.profile == profile }.forEach { it.close(false) }
-            history.entries.removeAll { it.value.first.ownerKey == ownerKey && it.value.second.ephemeral }
+            fun matches(key: String) = matchesEphemeralLease(chatId, key, runsOnly)
+            val profiles = leases.filterKeys(::matches)
+            live.values.filter { it.info.ephemeral && matches(it.owner.ownerKey) }.forEach { it.close(false) }
+            history.entries.removeAll { matches(it.value.first.ownerKey) && it.value.second.ephemeral }
+            leases.keys.removeAll(profiles.keys)
             publish()
-            runCatching { host.clearProfileData(profile) }
-            Unit
+            for (profile in profiles.values) runCatching { host.clearProfileData(profile) }
         }
     }
 

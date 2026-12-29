@@ -153,15 +153,29 @@ class CdpTest {
         assertTrue(session.call("last").getBoolean("ok"))
     }
 
-    @Test fun rejectsOversizedFramesBeforeReadingPayload() = exchange({
-        receive()
-        out.writeByte(129)
+    @Test fun drainsOversizedResponseAndKeepsOtherRequestsAlive() = exchange({
+        val ids = List(2) { JSONObject(receive()) }.associate { it.getString("method") to it.getLong("id") }
+        val prefix = """{"id":${ids.getValue("large")},"result":{"data":" """
+        out.writeByte(1)
         out.writeByte(127)
-        out.writeLong(4194305)
+        out.writeLong(16L * 1024 * 1024 + prefix.length)
+        out.writeBytes(prefix)
+        val chunk = ByteArray(65536) { 65 }
+        repeat(256) { out.write(chunk) }
+        send(137, "ping")
+        assertEquals("ping", receive(10))
+        send(128, "\"}}")
+        send(129, """{"id":${ids.getValue("other")},"result":{"ok":true}}""")
+        val last = JSONObject(receive()).getLong("id")
+        send(129, """{"id":$last,"result":{"ok":true}}""")
+        receive(8)
     }) { session, _ ->
+        val other = async { session.call("other") }
         val e = runCatching { session.call("large") }.exceptionOrNull()
-        assertTrue(e?.message.orEmpty().contains("4 MiB"))
-        assertFalse(session.isOpen)
+        assertTrue(e is CdpError)
+        assertEquals("CDP response exceeds 16 MiB", e?.message)
+        assertTrue(other.await().getBoolean("ok"))
+        assertTrue(session.call("last").getBoolean("ok"))
     }
 
     @Test fun closeDoesNotWaitForBlockedWriter() {

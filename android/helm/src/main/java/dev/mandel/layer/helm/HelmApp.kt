@@ -8,7 +8,7 @@ import kotlinx.coroutines.async
 
 @Suppress("DEPRECATION")
 internal fun shouldTrimBrowser(level: Int) = level in listOf(
-    TRIM_MEMORY_RUNNING_LOW, TRIM_MEMORY_RUNNING_CRITICAL, TRIM_MEMORY_COMPLETE
+    TRIM_MEMORY_RUNNING_LOW, TRIM_MEMORY_RUNNING_CRITICAL, TRIM_MEMORY_BACKGROUND, TRIM_MEMORY_COMPLETE
 )
 
 class HelmApp : Application() {

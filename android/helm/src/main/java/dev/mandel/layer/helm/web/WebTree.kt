@@ -14,10 +14,14 @@ internal sealed interface WebTarget {
 
 internal fun stale(ref: String): Nothing = error("stale ref $ref — call web.see(tab) for fresh refs")
 
-private val controls = setOf("link", "button", "textbox", "searchbox", "combobox", "checkbox", "radio",
-    "switch", "option", "tab", "menuitem", "slider", "spinbutton", "listbox", "togglebutton")
+private val valueInputs = setOf("textbox", "searchbox", "combobox", "spinbutton")
+private val controls = valueInputs + setOf("link", "button", "checkbox", "radio",
+    "switch", "option", "tab", "menuitem", "slider", "listbox", "togglebutton")
 private val wrappers = setOf("generic", "none", "presentation", "rootwebarea", "webarea", "paragraph",
     "group", "section", "listitem", "inlinetextbox", "linebreak")
+private val containers = setOf("rootwebarea", "webarea", "dialog", "alertdialog", "heading", "region",
+    "main", "form", "paragraph", "group", "section", "listitem",
+    "article", "banner", "navigation", "complementary", "contentinfo", "document", "list", "table")
 private val whitespace = Regex("\\s+")
 private val secret = Regex("password|passcode|passphrase|secret|credit.?card|card number|cvv|cvc|one.time|\\b(pin|otp|ssn)\\b", RegexOption.IGNORE_CASE)
 private fun JSONObject.ax(key: String) = optJSONObject(key)?.optString("value").orEmpty().trim()
@@ -39,11 +43,12 @@ internal class WebSnapshot(
 
     init {
         val children = frames.filter { it.owner != null }.associateBy { it.owner }
-        fun frame(tree: AxFrame, depth: Int) {
-            if (!visited.add(tree.id)) return
+        fun frame(tree: AxFrame, depth: Int, callDepth: Int) {
+            if (callDepth > 256 || !visited.add(tree.id)) return
             val nodes = tree.nodes.objects().associateBy { it.getString("nodeId") }
             val seen = mutableSetOf<String>()
-            fun walk(id: String, level: Int, ancestor: String, hidden: Boolean) {
+            fun walk(id: String, level: Int, ancestor: String, hidden: Boolean, stackDepth: Int) {
+                if (stackDepth > 256) return
                 val raw = nodes[id] ?: return
                 if (!seen.add(id)) return
                 val role = raw.ax("role").lowercase()
@@ -56,10 +61,11 @@ internal class WebSnapshot(
                 val interactive = role in controls || props["focusable"] == "true"
                 val passive = role == "statictext" || role == "text"
                 val value = raw.ax("value")
-                val sensitive = hidden || props["protected"] == "true" || raw.optBoolean("protected") ||
+                val sensitive = role !in containers && (props["protected"] == "true" || raw.optBoolean("protected") ||
                     raw.optBoolean("sensitive") || props["password"] == "true" || props["sensitive"] == "true" ||
-                    secret.containsMatchIn("$labelText $role ${raw.ax("description")} ${props["autocomplete"]} " +
-                        "${props["type"]} ${props["inputType"]} ${raw.optString("inputType")}")
+                    value.isNotEmpty() && secret.containsMatchIn(value) ||
+                    role in valueInputs && secret.containsMatchIn("$labelText $role ${raw.ax("description")} ${props["autocomplete"]} " +
+                        "${props["type"]} ${props["inputType"]} ${raw.optString("inputType")}"))
                 val name = if (sensitive && value.isNotEmpty()) labelText.replace(value, "[redacted]") else labelText
                 val show = !raw.optBoolean("ignored") && !hidden && role !in setOf("inlinetextbox", "linebreak") &&
                     (role !in wrappers || name.isNotBlank() || interactive && role == "generic") &&
@@ -86,28 +92,18 @@ internal class WebSnapshot(
                 val next = if (show) level + 1 else level
                 val ids = raw.optJSONArray("childIds")
                 for (i in 0 until (ids?.length() ?: 0)) walk(ids!!.getString(i), next,
-                    if (show) name else ancestor, hidden || sensitive && (interactive || value.isNotEmpty()))
-                children[backend]?.let { frame(it, next) }
+                    if (show) name else ancestor, hidden || sensitive && role in valueInputs, stackDepth + 1)
+                children[backend]?.let { frame(it, next, stackDepth + 1) }
             }
-            nodes.keys.forEach { walk(it, depth, "", false) }
+            nodes.keys.forEach { walk(it, depth, "", false, callDepth) }
         }
-        frames.forEach { frame(it, 0) }
+        frames.forEach { frame(it, 0, 0) }
     }
 
-    // Android's native Regex can stringify CharSequence, bypassing the shared read budget.
+    // RE2J guarantees linear-time matching with zero catastrophic backtracking.
     private class QueryRegex(private val pattern: Pattern) {
-        private var remaining = 200_000
         fun containsMatchIn(text: String) = find(text) != null
-        fun find(text: String): Int? {
-            val input = object : CharSequence by text {
-                override fun get(index: Int): Char {
-                    check(--remaining >= 0) { "Regex too complex" }
-                    return text[index]
-                }
-                override fun toString() = text
-            }
-            return pattern.matcher(input).run { if (find()) start() else null }
-        }
+        fun find(text: String): Int? = pattern.matcher(text).run { if (find()) start() else null }
     }
 
     private fun queryRegex(text: String): QueryRegex? {

@@ -65,7 +65,7 @@ internal class WebPage(private val session: CdpSession) {
         var ready = false
         while (!ready) {
             ready = !awaitingCommit && try {
-                evaluate("document.readyState") in listOf("interactive", "complete")
+                evaluate("(''+document.readyState).slice(0,32)") in listOf("interactive", "complete")
             } catch (_: CdpError) { false }
             if (!ready) delay(50)
         }
@@ -132,7 +132,12 @@ internal class WebPage(private val session: CdpSession) {
         withTimeoutOrNull((seconds.coerceIn(0.01, 120.0) * 1000).toLong()) {
             suspend fun poll() = try {
                 find(query)
-            } catch (_: CdpError) {
+            } catch (e: CdpError) {
+                val message = e.message.orEmpty()
+                if (message.contains("selector", true) || listOf("Cannot find context", "Execution context",
+                        "context destroyed", "No node with given id", "Could not find node", "Frame", "detached",
+                        "Inspected target navigated", "Page changed during snapshot").none { message.contains(it, true) })
+                    throw e
                 JSONArray()
             } catch (e: IllegalStateException) {
                 if (!e.message.orEmpty().startsWith("Page changed during snapshot")) throw e
@@ -148,8 +153,13 @@ internal class WebPage(private val session: CdpSession) {
             result
         } ?: JSONArray()
 
-    private suspend fun hit(point: WebTarget.Point) = session.call("DOM.getNodeForLocation",
-        json("x" to point.x.roundToInt(), "y" to point.y.roundToInt())).getInt("backendNodeId")
+    private suspend fun hit(point: WebTarget.Point): Int {
+        val viewport = session.call("Page.getLayoutMetrics").optJSONObject("cssLayoutViewport")
+        val x = point.x + (viewport?.optDouble("pageX", 0.0) ?: 0.0)
+        val y = point.y + (viewport?.optDouble("pageY", 0.0) ?: 0.0)
+        return session.call("DOM.getNodeForLocation",
+            json("x" to x.roundToInt(), "y" to y.roundToInt())).getInt("backendNodeId")
+    }
 
     private suspend fun backend(target: WebTarget): Int = when (target) {
         is WebTarget.Node -> target.backendDOMNodeId
@@ -213,7 +223,7 @@ internal class WebPage(private val session: CdpSession) {
         val before = generation
         block()
         delay(120)
-        val info = runCatching { evaluate("({url:location.href,title:document.title})") }
+        val info = runCatching { evaluate("({url:(''+location.href).slice(0,4096),title:(''+document.title).slice(0,512)})") }
             .onFailure { if (it is CancellationException) throw it }.getOrNull() as? JSONObject
             ?: return json("url" to "", "title" to "", "navigated" to true)
         return info.put("navigated", generation != before)
@@ -221,10 +231,20 @@ internal class WebPage(private val session: CdpSession) {
 
     suspend fun click(target: Any) = action {
         val point = center(target, true)
-        for (type in listOf("mouseMoved", "mousePressed", "mouseReleased")) {
+        suspend fun dispatch(type: String) {
             val event = json("type" to type, "x" to point.x, "y" to point.y)
             if (type != "mouseMoved") event.put("button", "left").put("clickCount", 1)
             session.call("Input.dispatchMouseEvent", event)
+        }
+        dispatch("mouseMoved")
+        var pressed = false
+        try {
+            pressed = true
+            dispatch("mousePressed")
+        } finally {
+            if (pressed) withContext(NonCancellable) {
+                withTimeoutOrNull(1000) { runCatching { dispatch("mouseReleased") } }
+            }
         }
     }
 
@@ -266,7 +286,7 @@ internal class WebPage(private val session: CdpSession) {
     suspend fun key(key: String) = action { press(key) }
 
     suspend fun scroll(dy: Int, target: Any? = null) = action {
-        if (target == null) evaluate("window.scrollBy(0,$dy)")
+        if (target == null) evaluate("void window.scrollBy(0,$dy)")
         else {
             val p = center(target, false)
             session.call("Input.dispatchMouseEvent", json("type" to "mouseWheel", "x" to p.x, "y" to p.y,
@@ -275,6 +295,7 @@ internal class WebPage(private val session: CdpSession) {
     }
 
     suspend fun eval(expression: String, arg: Any? = null, isFunction: Boolean = false, timeoutMs: Long = 10_000): Any {
+        var inCallFunction = false
         try {
             return withTimeout(timeoutMs) {
                 suspend fun runtime(method: String, params: JSONObject): JSONObject {
@@ -287,7 +308,7 @@ internal class WebPage(private val session: CdpSession) {
                 }
                 val remote = runtime("Runtime.evaluate", json(
                     "expression" to if (isFunction) "globalThis" else expression,
-                    "awaitPromise" to !isFunction, "returnByValue" to false,
+                    "timeout" to timeoutMs.toDouble(), "awaitPromise" to !isFunction, "returnByValue" to false,
                     "allowUnsafeEvalBlockedByCSP" to true, "objectGroup" to "helm"))
                 if (!remote.has("objectId")) {
                     val value = remote.opt("value") ?: JSONObject.NULL
@@ -297,21 +318,49 @@ internal class WebPage(private val session: CdpSession) {
                 val value = if (isFunction) "await ($expression\n)(__arg)" else "this"
                 val declaration = """
                     async function(__arg) {
-                      const __json = JSON.stringify($value) ?? 'null';
+                      const __json = '' + (JSON.stringify($value) ?? 'null');
                       if (new TextEncoder().encode(__json).length > 65536) throw Error('Result exceeds 64 KiB');
-                      return __json;
+                      return __json.slice(0, 65537);
                     }
                 """.trimIndent()
                 val params = json("objectId" to remote.getString("objectId"), "functionDeclaration" to declaration,
                     "awaitPromise" to true, "returnByValue" to true)
                 if (isFunction) params.put("arguments", JSONArray().put(json("value" to (arg ?: JSONObject.NULL))))
-                JSONTokener(runtime("Runtime.callFunctionOn", params).getString("value")).nextValue()
+                inCallFunction = true
+                val raw = runtime("Runtime.callFunctionOn", params).getString("value")
+                inCallFunction = false
+                parseBoundedJson(raw)
             }
         } catch (e: CancellationException) {
-            withContext(NonCancellable) { runCatching { session.call("Runtime.terminateExecution", timeoutMs = 1000) } }
+            if (inCallFunction) withContext(NonCancellable) {
+                runCatching { session.call("Runtime.terminateExecution", timeoutMs = 1000) }
+            }
             throw e
         } finally {
             release("helm")
+        }
+    }
+
+    private fun parseBoundedJson(raw: String): Any {
+        check(raw.toByteArray().size <= 65_536) { "Result exceeds 64 KiB" }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (c in raw) {
+            if (inString) {
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') inString = false
+            } else when (c) {
+                '"' -> inString = true
+                '[', '{' -> check(++depth <= 64) { "Result exceeds maximum JSON nesting depth" }
+                ']', '}' -> depth = (depth - 1).coerceAtLeast(0)
+            }
+        }
+        return try {
+            JSONTokener(raw).nextValue()
+        } catch (_: StackOverflowError) {
+            error("Result exceeds maximum JSON nesting depth")
         }
     }
 
@@ -319,9 +368,10 @@ internal class WebPage(private val session: CdpSession) {
         val params = json("format" to "jpeg", "quality" to 75, "captureBeyondViewport" to fullPage)
         if (fullPage) {
             val size = session.call("Page.getLayoutMetrics").getJSONObject("cssContentSize")
-            params.put("clip", json("x" to 0, "y" to 0, "scale" to 1,
-                "width" to size.getDouble("width").coerceAtMost(4096.0),
-                "height" to size.getDouble("height").coerceAtMost(8192.0)))
+            val w = size.getDouble("width")
+            val h = size.getDouble("height")
+            val scale = minOf(1.0, 4096.0 / maxOf(w, h))
+            params.put("clip", json("x" to 0, "y" to 0, "width" to w, "height" to h, "scale" to scale))
         }
         return Base64.getDecoder().decode(session.call("Page.captureScreenshot", params).getString("data"))
     }

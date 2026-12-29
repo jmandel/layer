@@ -298,14 +298,26 @@ internal fun httpResult(status: Int, type: String?, body: String, browserEnabled
     else result
 }
 
-private fun needsBrowser(status: Int, type: String?, body: String): Boolean {
+internal fun needsBrowser(status: Int, type: String?, body: String): Boolean {
+    val sample = body.take(32_768)
     if (status in setOf(403, 503)) return true
-    if (type?.contains("html", true) != true && !body.trimStart().startsWith("<")) return false
-    if (listOf("enable javascript", "cloudflare", "verify you are human").any { body.contains(it, true) }) return true
-    if (!body.contains("<script", true)) return false
-    val text = body.replace(Regex("(?is)<(script|style|head)\\b[^>]*>.*?</\\1>"), " ")
-        .replace(Regex("<[^>]*>"), " ").replace(Regex("\\s+"), " ").trim()
-    return text.length < 200
+    if (type?.contains("html", true) != true && !sample.trimStart().startsWith("<")) return false
+    if (listOf("enable javascript", "cloudflare", "verify you are human").any { sample.contains(it, true) }) return true
+    if (!sample.contains("<script", true)) return false
+    // Scan tags once so repeated unclosed scripts never rescan the rest of the sample.
+    val text = StringBuilder()
+    var hiddenUntil: String? = null
+    var start = 0
+    for (tag in Regex("<[^<>]*>").findAll(sample)) {
+        val name = tag.value.drop(1).takeWhile { it.isLetter() || it == '/' }.lowercase()
+        if (hiddenUntil == null) {
+            text.append(sample, start, tag.range.first).append(' ')
+            if (name == "script" || name == "style" || name == "head") hiddenUntil = "/$name"
+        } else if (name == hiddenUntil) hiddenUntil = null
+        start = tag.range.last + 1
+    }
+    if (hiddenUntil == null) text.append(sample, start, sample.length)
+    return text.toString().replace(Regex("\\s+"), " ").trim().length < 200
 }
 
 /** Runs chats: streams the model's answer, does what it calls for, and goes on until it's done talking. */
@@ -319,11 +331,11 @@ class Agent(private val app: Context) {
         "$id:${store.run(id)?.runToken ?: "run"}" else id
 
     private fun closeBrowser(id: String) {
-        val key = browserKey(id)
         scope.launch {
-            browser.closeTabsForChat(id)
-            browser.releaseEphemeralLease(key)
-            if (key != id) browser.releaseEphemeralLease(id)
+            withContext(NonCancellable) {
+                browser.closeTabsForChat(id)
+                browser.releaseEphemeralLeasesForChat(id)
+            }
         }
     }
 
@@ -1773,10 +1785,10 @@ class Agent(private val app: Context) {
 
         /** Leaves the app behind as if the owner had used it and switched away. */
         override suspend fun leave(id: String, leaf: String?) {
-            if (authority(id) == TurnAuthority.Child || authority(id).unattendedCoordinator) {
-                val key = browserKey(id)
-                if (key == id) browser.closeTabsForChat(id)
-                browser.releaseEphemeralLease(key)
+            val turn = authority(id)
+            if (turn == TurnAuthority.Child || turn.unattendedCoordinator) withContext(NonCancellable) {
+                if (turn == TurnAuthority.Child) browser.closeTabsForChat(id)
+                browser.releaseEphemeralLeasesForChat(id, runsOnly = turn != TurnAuthority.Child)
             }
             callTurns.remove(id)
             parentTrials.remove(id)?.let { tid ->

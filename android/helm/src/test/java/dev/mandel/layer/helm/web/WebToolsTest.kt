@@ -3,13 +3,30 @@ package dev.mandel.layer.helm.web
 import dev.mandel.layer.helm.Tools
 import dev.mandel.layer.helm.TurnAuthority
 import kotlinx.coroutines.*
+import dev.mandel.layer.helm.needsBrowser
 import dev.mandel.layer.helm.shouldTrimBrowser
 import org.junit.Assert.*
 import org.junit.Test
 
 class WebToolsTest {
+    @Test fun ownerLocationIsPrivateUntilReturn() {
+        val tab = BrowserTabSummary("tab", "chat", "https://example.org/?code=private", "Private",
+            ownerControl = true, handoffReason = "Sign in")
+        val summary = tab.toJson(redactForAgent = true)
+        assertFalse(summary.has("url") || summary.has("title"))
+        assertTrue(summary.getBoolean("ownerControl"))
+        assertEquals("Sign in", summary.getString("handoffReason"))
+        assertEquals(tab.url, tab.toJson().getString("url"))
+        assertEquals(tab.title, tab.copy(ownerControl = false).toJson(redactForAgent = true).getString("title"))
+    }
+
+    @Test(timeout = 1000) fun hostileScriptsAreBounded() {
+        assertTrue(needsBrowser(200, "text/html", "<script>".repeat(12800)))
+        assertFalse(needsBrowser(200, "text/html", "a".repeat(32768) + "enable javascript"))
+    }
+
     @Test fun trimOnlyIdleHeadlessTabsUnderPressure() {
-        assertEquals(listOf(10, 15, 80), (0..100).filter(::shouldTrimBrowser))
+        assertEquals(listOf(10, 15, 40, 80), (0..100).filter(::shouldTrimBrowser))
         assertTrue(canEvict(false, false, null, false))
         assertFalse(canEvict(true, false, null, false))
         assertFalse(canEvict(false, true, null, false))
@@ -148,5 +165,13 @@ class WebToolsTest {
         val tab = BrowserTabSummary("id", "chat", ephemeral = true, openerId = "parent", canGoForward = true).toJson()
         assertEquals("parent", tab.getString("openerId"))
         assertTrue(tab.getBoolean("ephemeral") && tab.getBoolean("canGoForward") && !tab.getBoolean("canGoBack"))
+    }
+
+    @Test fun unattendedLeaseCleanupPreservesInteractiveGuestTabs() {
+        assertTrue(matchesEphemeralLease("chat", "chat:run1", runsOnly = true))
+        assertFalse(matchesEphemeralLease("chat", "chat", runsOnly = true))
+        assertFalse(matchesEphemeralLease("chat", "chat2:run1", runsOnly = true))
+        assertTrue(matchesEphemeralLease("chat", "chat", runsOnly = false))
+        assertTrue(matchesEphemeralLease("chat", "chat:run1", runsOnly = false))
     }
 }

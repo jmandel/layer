@@ -77,6 +77,14 @@ internal class WebHost(private val app: Context) {
                 setAcceptCookie(true)
                 setAcceptThirdPartyCookies(view, true)
             }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_VIEW_RENDERER_CLIENT_BASIC_USAGE)) {
+                WebViewCompat.setWebViewRenderProcessClient(view, object : androidx.webkit.WebViewRenderProcessClient() {
+                    override fun onRenderProcessUnresponsive(view: WebView, renderer: androidx.webkit.WebViewRenderProcess?) {
+                        renderer?.terminate()
+                    }
+                    override fun onRenderProcessResponsive(view: WebView, renderer: androidx.webkit.WebViewRenderProcess?) = Unit
+                })
+            }
             view.webChromeClient = chrome(client)
             view.webViewClient = object : WebViewClient() {
                 // Serve the nonce locally so the target URL never depends on data: URL reporting or DNS.
@@ -159,6 +167,9 @@ internal class WebHost(private val app: Context) {
     suspend fun clearProfileData(profileName: String) {
         val view = named(profileName)
         try {
+            view.webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail) = true
+            }
             val profile = WebViewCompat.getProfile(view)
             val storage = profile.webStorage
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
