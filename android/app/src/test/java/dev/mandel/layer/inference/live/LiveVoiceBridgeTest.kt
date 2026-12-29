@@ -23,6 +23,7 @@ import okio.ByteString
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -146,19 +147,37 @@ class LiveVoiceBridgeTest {
             ws.receive("""{"type":"session.delegation.created","delegation_id":"d","prompt":"Help"}""")
             val ask = peer.event() as LiveVoiceEvent.DelegationRequested
             assertEquals("Help", ask.summary)
-            peer.command(LiveVoiceWire.encodeResolve(ask.requestId, ask.kind, "yes", "WHEN_IDLE"))
-            val response = ws.next("session.commentary.append")
-            assertEquals("d", response.getString("delegation_id"))
-            assertEquals("yes", response.getString("text"))
-            peer.command(LiveVoiceWire.encodeNote("private", "SILENT"))
-            ws.next("session.thinking.append")
+            assertEquals("ask_helm", ask.kind)
+            for ((urgency, channel) in listOf("WHEN_IDLE" to "commentary", "INTERRUPT" to "commentary", "SILENT" to "thinking")) {
+                peer.command(LiveVoiceWire.encodeNote("private", urgency))
+                val note = ws.next("session.$channel.append")
+                assertEquals("private", note.getString("content"))
+                assertFalse(note.has("text"))
+                assertFalse(note.has("delegation_id"))
+
+                peer.command(LiveVoiceWire.encodeResolve(ask.requestId, ask.kind, "yes", urgency))
+                val response = ws.next("session.$channel.append")
+                assertEquals("d", response.getString("delegation_id"))
+                assertEquals("yes", response.getString("content"))
+                assertFalse(response.has("text"))
+            }
+            for ((field, kind) in listOf("name" to "send_dtmf", "kind" to "end_call", "action" to "send_dtmf")) {
+                ws.receive("""{"type":"delegation.created","delegation":{"id":"$field","$field":"$kind","arguments":{"digits":"1"}}}""")
+                val request = peer.event() as LiveVoiceEvent.DelegationRequested
+                assertEquals(kind, request.kind)
+                assertEquals("1", JSONObject(request.argsJson).getString("digits"))
+            }
             peer.command(LiveVoiceWire.encodePhase("HOLD"))
             ws.next("session.input_audio.mute")
-            ws.next("session.instructions.append")
+            val holdInst = ws.next("session.instructions.append")
+            assertEquals("Call phase: HOLD", holdInst.getString("content"))
+            assertFalse(holdInst.has("text"))
             peer.audio(ByteArray(1280))
             peer.command(LiveVoiceWire.encodePhase("ACTIVE"))
             ws.next("session.input_audio.unmute")
-            ws.next("session.instructions.append")
+            val activeInst = ws.next("session.instructions.append")
+            assertEquals("Call phase: ACTIVE", activeInst.getString("content"))
+            assertFalse(activeInst.has("text"))
             ws.receive("""{"type":"session.input_audio_transcription.delta","delta":"Hi"}""")
             ws.receive("""{"type":"session.input_audio_transcription.done"}""")
             val partial = peer.event() as LiveVoiceEvent.TranscriptDelta

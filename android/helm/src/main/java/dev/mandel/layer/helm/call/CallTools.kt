@@ -18,14 +18,15 @@ private fun JSONObject.flag(key: String): Boolean? =
 
 private fun JSONObject.driver(): DriverConfig {
     val d = if (has("driver")) getJSONObject("driver") else JSONObject()
+    val prompt = d.optString("systemPrompt").ifBlank { d.optString("instructions") }
     val options = d.opt("options")?.toString() ?: "{}"
     return when (d.optString("kind", "cascade").replace('_', '-')) {
         "fast-voice", "cascade" -> DriverConfig.Cascade(d.optString("modelSelector", ""),
             d.optDouble("voiceRate", 1.0).toFloat().also { require(it.isFinite() && it > 0) },
-            d.optString("systemPrompt"), d.flag("fillersEnabled") ?: true)
+            prompt, d.flag("fillersEnabled") ?: true)
         "direct", "this-chat", "script" -> DriverConfig.Script
-        "gpt-live" -> DriverConfig.GptLive(d.optString("model"), d.optString("voice"), options)
-        "gemini-live" -> DriverConfig.GeminiLive(d.optString("model"), d.optString("voice"), options)
+        "gpt-live" -> DriverConfig.GptLive(d.optString("model"), d.optString("voice"), options, prompt)
+        "gemini-live" -> DriverConfig.GeminiLive(d.optString("model"), d.optString("voice"), options, prompt)
         else -> error("Unknown call driver")
     }
 }

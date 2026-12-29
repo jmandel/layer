@@ -83,15 +83,12 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
         is DriverConfig.OpenAiRealtime -> false
     }
     val drivers = remember(row.driver) {
-        listOf(DriverConfig.Cascade("fast-local"), DriverConfig.Script,
-            DriverConfig.GptLive("", ""), DriverConfig.GeminiLive("", ""))
+        val prompt = row.driver.systemPrompt
+        listOf(DriverConfig.Cascade("fast-local", systemPrompt = prompt), DriverConfig.Script,
+            DriverConfig.GptLive("", "", systemPrompt = prompt), DriverConfig.GeminiLive("", "", systemPrompt = prompt))
             .map { if (it.kind == row.driver.kind) row.driver else it }
     }
     var selected by remember(row.id) { mutableStateOf(row.driver) }
-    val expired by produceState(false, row.id) {
-        delay((row.startedAt + DialPolicy.TTL_MS - System.currentTimeMillis()).coerceAtLeast(0))
-        value = true
-    }
     val scheme = MaterialTheme.colorScheme
     val models by agent.models.collectAsState()
     val defaultFastLabel = remember(models, row.chatId) {
@@ -111,9 +108,8 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
                 if (row.sharedFacts.isNotEmpty()) {
                     Text("Shared facts: " + row.sharedFacts.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
                 }
-                val cascade = selected as? DriverConfig.Cascade
-                if (cascade != null && cascade.systemPrompt.isNotBlank()) {
-                    Text("Instructions: ${cascade.systemPrompt}", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                if (selected.systemPrompt.isNotBlank()) {
+                    Text("Instructions: ${selected.systemPrompt}", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
                 }
             }
             HorizontalDivider()
@@ -132,13 +128,11 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
                 style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             if ("gemini_live" !in providers) Text("Add a Gemini API key in Layer → AI & Models",
                 style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-            if (expired) Text("Approval expired. Ask the chat to request a new call.",
-                style = MaterialTheme.typography.bodySmall, color = scheme.error)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Button({
                     val driver = selected
                     agent.callAction { approveCall(row.id, driver) }
-                }, enabled = available(selected) && !expired) { Text("Approve & Dial") }
+                }, enabled = available(selected)) { Text("Approve & Dial") }
                 TextButton({ agent.callAction { denyCall(row.id) } }) { Text("Deny") }
             }
         }

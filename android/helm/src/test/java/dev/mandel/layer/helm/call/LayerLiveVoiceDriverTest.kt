@@ -74,6 +74,14 @@ class LayerLiveVoiceDriverTest {
         }
     }
 
+    @Test fun instructionsCoverHoldCueAndClosingChecks() = session {
+        val instructions = incoming.request.instructions
+        assertTrue("Before every ask_helm" in instructions && "One moment" in instructions)
+        assertTrue("Before end_call" in instructions && "every requested goal and supervisor note" in instructions)
+        assertTrue("follow-up details or reference numbers" in instructions)
+        assertTrue("wait for the other party’s goodbye" in instructions && "voicemail" in instructions)
+    }
+
     @Test fun duplexAudioAndInterruption() = session {
         for (part in listOf("Confirm visit", "Alex", "Which day?", "untrusted", "ask_helm", "send_dtmf", "end_call"))
             assertTrue(part in incoming.request.instructions)

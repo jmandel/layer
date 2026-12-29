@@ -186,12 +186,13 @@ open class ScriptDriver(
 
     override suspend fun note(text: String, urgency: Urgency) = withContext(serial) {
         if (urgency == Urgency.INTERRUPT) interrupt(InterruptReason.REPLACED)
-        transcript(entry(text, TranscriptSpeaker.OWNER))
+        // CallManager publishes supervision once for all drivers. Keep local context for Cascade.
+        entries += entry(text, TranscriptSpeaker.OWNER)
     }
 
     override suspend fun resolve(requestId: String, resultText: String, urgency: Urgency) = withContext(serial) {
         if (urgency == Urgency.INTERRUPT) interrupt(InterruptReason.REPLACED)
-        transcript(entry(resultText, TranscriptSpeaker.TOOL).copy(utteranceId = requestId))
+        entries += entry(resultText, TranscriptSpeaker.TOOL).copy(utteranceId = requestId)
     }
 
     internal suspend fun takeOver() = withContext(serial) { interrupt(InterruptReason.OWNER_TAKEOVER) }

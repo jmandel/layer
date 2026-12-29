@@ -47,21 +47,21 @@ internal fun DriverConfig.json(): String {
     return when (this) {
         DriverConfig.Script -> JSONObject()
         is DriverConfig.Cascade -> JSONObject().put("modelSelector", modelSelector)
-            .put("voiceRate", voiceRate.toDouble()).put("systemPrompt", systemPrompt).put("fillers", fillersEnabled)
+            .put("voiceRate", voiceRate.toDouble()).put("fillers", fillersEnabled)
         is DriverConfig.GptLive -> live(model, voice, optionsJson)
         is DriverConfig.GeminiLive -> live(model, voice, optionsJson)
         is DriverConfig.OpenAiRealtime -> live(model, voice, optionsJson)
-    }.toString()
+    }.apply { if (systemPrompt.isNotEmpty()) put("systemPrompt", systemPrompt) }.toString()
 }
 
 internal fun decodeDriver(kind: String, json: String): DriverConfig = with(JSONObject(json)) {
     when (kind) {
         "script" -> DriverConfig.Script
         "cascade" -> DriverConfig.Cascade(getString("modelSelector"), getDouble("voiceRate").toFloat(),
-            getString("systemPrompt"), getBoolean("fillers"))
-        "gpt_live" -> DriverConfig.GptLive(getString("model"), getString("voice"), getString("options"))
-        "gemini_live" -> DriverConfig.GeminiLive(getString("model"), getString("voice"), getString("options"))
-        "openai_realtime" -> DriverConfig.OpenAiRealtime(getString("model"), getString("voice"), getString("options"))
+            optString("systemPrompt"), getBoolean("fillers"))
+        "gpt_live" -> DriverConfig.GptLive(getString("model"), getString("voice"), getString("options"), optString("systemPrompt"))
+        "gemini_live" -> DriverConfig.GeminiLive(getString("model"), getString("voice"), getString("options"), optString("systemPrompt"))
+        "openai_realtime" -> DriverConfig.OpenAiRealtime(getString("model"), getString("voice"), getString("options"), optString("systemPrompt"))
         else -> error("Unknown voice driver")
     }
 }

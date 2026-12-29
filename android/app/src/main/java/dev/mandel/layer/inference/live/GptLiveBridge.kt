@@ -79,7 +79,9 @@ internal class GptLiveBridge(
         val summary = d.firstText("prompt", "query", "summary")
             .ifBlank { args?.firstText("prompt", "query", "summary").orEmpty() }
             .ifBlank { d.optString("arguments") }
-        emit(LiveVoiceEvent.DelegationRequested(id, "ask_helm", summary, (args ?: json("prompt" to summary)).toString()))
+        val kind = sequenceOf("name", "kind", "action").map { d.optString(it) }
+            .firstOrNull { it == "send_dtmf" || it == "end_call" } ?: "ask_helm"
+        emit(LiveVoiceEvent.DelegationRequested(id, kind, summary, (args ?: json("prompt" to summary)).toString()))
     }
 
     override fun control(o: JSONObject) {
@@ -87,9 +89,9 @@ internal class GptLiveBridge(
             "note", "resolve" -> {
                 val resolve = o.getString("type") == "resolve"
                 val text = o.getString(if (resolve) "result" else "text")
-                val silent = !resolve && o.optString("urgency") == "SILENT"
+                val silent = o.optString("urgency") == "SILENT"
                 val command = event(if (silent) "thinking.append" else "commentary.append")
-                    .put("text", text).put("content", text)
+                    .put("content", text)
                 if (resolve) command.put("delegation_id", o.getString("requestId"))
                 send(command)
             }
@@ -99,7 +101,7 @@ internal class GptLiveBridge(
                     muted = phase == "HOLD"
                     send(event(if (muted) "input_audio.mute" else "input_audio.unmute"))
                 }
-                send(event("instructions.append").put("text", "Call phase: $phase").put("content", "Call phase: $phase"))
+                send(event("instructions.append").put("content", "Call phase: $phase"))
             }
         }
     }

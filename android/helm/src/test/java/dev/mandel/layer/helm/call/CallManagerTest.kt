@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -53,17 +54,18 @@ class CallManagerTest {
         val manager = newManager()
         val first = manager.requestCall("chat", spec)
         val other = manager.requestCall("other", spec)
-        val pending = manager.requestCall("chat", spec)
         val detail = manager.detail(first.id)
-        val grant = detail.value!!.grant!!
-        assertEquals(DialPolicy.TTL_MS, grant.expiresAtMs - grant.issuedAtMs)
         assertEquals(CallState.AWAITING_OWNER, db.getCall(first.id)!!.state)
-        assertFalse(grant.consumed)
+        assertNull(detail.value!!.grant)
         try {
             manager.approveCall(first.id)
             assertEquals(CallState.ACTIVE, detail.value!!.summary.state)
-            assertTrue(detail.value!!.grant!!.consumed)
-            assertThrows(IllegalArgumentException::class.java) { DialPolicy.consume(grant) }
+            val grant = detail.value!!.grant!!
+            assertTrue(grant.consumed)
+            assertEquals(DialPolicy.TTL_MS, grant.expiresAtMs - grant.issuedAtMs)
+            assertThrows(IllegalArgumentException::class.java) { DialPolicy.consume(grant.copy(consumed = false)) }
+            val pending = manager.requestCall("chat", spec)
+            assertEquals(CallState.ACTIVE, detail.value!!.summary.state)
             assertTrue(runCatching { manager.approveCall(first.id) }.isFailure)
             manager.scriptSay(first.id, "Testing.")
             withTimeout(5000) {
@@ -80,6 +82,43 @@ class CallManagerTest {
         }
     }
 
+    @Test fun onlyPendingRequestsInTheSameChatAreSupersededWithoutWaking() = runBlocking {
+        val manager = newManager()
+        val other = manager.requestCall("other", spec)
+        val old = manager.requestCall("chat", spec)
+        val next = manager.requestCall("chat", spec)
+        try {
+            val ended = manager.detail(old.id).value!!.summary
+            assertEquals(CallState.ENDED, ended.state)
+            assertEquals("Superseded", ended.endReason)
+            assertEquals(ended, db.getCall(old.id))
+            assertTrue(runCatching { manager.approveCall(old.id) }.isFailure)
+            assertEquals(setOf(next.id, other.id), manager.allCalls.value
+                .filter { it.state == CallState.AWAITING_OWNER }.map { it.id }.toSet())
+            assertTrue(wake.isEmpty())
+        } finally {
+            manager.hangupAllForChat("chat")
+            manager.hangupAllForChat("other")
+        }
+    }
+
+    @Test fun oldRequestGetsFreshGrantForApprovedDriver() = runBlocking {
+        val manager = newManager()
+        val row = manager.requestCall("chat", spec.copy(driver = DriverConfig.Cascade("fast"), sharedFacts = listOf("Alex")))
+        val detail = manager.peekDetail(row.id) as MutableStateFlow<CallDetailState?>
+        val old = row.copy(startedAt = row.startedAt - DialPolicy.TTL_MS - 1)
+        detail.value = detail.value!!.copy(summary = old)
+        try {
+            manager.approveCall(row.id, DriverConfig.Script)
+            val state = detail.value!!
+            assertEquals(CallState.ACTIVE, state.summary.state)
+            assertTrue(state.summary.startedAt > old.startedAt + DialPolicy.TTL_MS)
+            val now = state.summary.startedAt
+            assertEquals(DialGrant(row.id, row.number, row.normalizedNumber, row.goal, row.sharedFacts,
+                "script", row.maxDurationSec, now, now + DialPolicy.TTL_MS, consumed = true), state.grant)
+        } finally { manager.hangup(row.id) }
+    }
+
     @Test fun nonfatalCascadeErrorIsVisibleAndPersistedWhileCallStaysActive() = runBlocking {
         val manager = newManager(CallLlmClient { flow { error("Voice inference failed: unavailable") } })
         val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.Cascade("fast"))).id
@@ -92,6 +131,7 @@ class CallManagerTest {
                 }
             }
             val entry = detail.entries.single { it.speaker == TranscriptSpeaker.SYSTEM }
+            assertEquals("Ask about scheduling", detail.entries.single { it.speaker == TranscriptSpeaker.OWNER }.text)
             assertEquals("Error: Voice inference failed: unavailable", entry.text)
             assertEquals(TranscriptStatus.FINAL, entry.status)
             assertTrue(entry in db.listCallEntries(id))
@@ -126,6 +166,7 @@ class CallManagerTest {
                 assertEquals("gemini_live", request.providerKind)
                 assertEquals("Kore", request.voice)
                 assertTrue(request.instructions.startsWith(CedarDesk.persona.systemPrompt))
+                assertTrue("Your confirmation code is ${CedarDesk.SPOKEN_CODE}. Please arrive 10 minutes early with your new insurance card." in request.instructions)
                 assertFalse("owner's phone assistant" in request.instructions)
                 peer.send(LiveVoiceEvent.Ready("session", request.model, request.voice))
                 assertEquals(LiveVoiceWire.encodeNote(
@@ -419,8 +460,8 @@ class CallManagerTest {
         val ctx = RuntimeEnvironment.getApplication()
         val options = """{"test":true}"""
         for ((kind, config) in listOf(
-            "gpt_live" to DriverConfig.GptLive("model", "voice", options),
-            "gemini_live" to DriverConfig.GeminiLive("model", "voice", options),
+            "gpt_live" to DriverConfig.GptLive("model", "voice", options, "Ask for arrival instructions"),
+            "gemini_live" to DriverConfig.GeminiLive("model", "voice", options, "Ask for arrival instructions"),
         )) {
             val peer = VoicePeer()
             val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, synthFactory = { TestSynth() })
@@ -434,12 +475,81 @@ class CallManagerTest {
                     assertEquals("model", request.model)
                     assertEquals("voice", request.voice)
                     assertEquals(options, request.optionsJson)
+                    assertTrue("Ask for arrival instructions" in request.instructions)
                     manager.detail(id).first { it?.summary?.driverState == DriverState.READY }
                     assertEquals(config, db.getCall(id)!!.driver)
                     assertTrue(runCatching { manager.scriptSay(id, "test") }.isFailure)
                 }
             } finally { manager.hangup(id) }
         }
+    }
+
+    @Test fun cascadeSkipsIvrWakesWhileLiveAndDirectKeepWaking() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val speech = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val messages = Channel<String>(Channel.UNLIMITED)
+        val cascade = CallManager(ctx, db, LayerInference(ctx),
+            modelCallFactory = { CallLlmClient { flowOf("[PHASE:HUMAN] Hi") } },
+            speech = LiveSpeechSource { flow { emit(LiveAsrEvent.Ready("s", "m")); for (e in speech) emit(e) } },
+            synthFactory = { TestSynth() },
+            onWakeCoordinator = { _, message -> messages.trySend(message) })
+        val cid = cascade.requestCall("chat", spec.copy(driver = DriverConfig.Cascade("fast-local"),
+            phase = CallPhase.IVR, wakeOnRemoteFinal = true)).id
+        try {
+            cascade.approveCall(cid)
+            withTimeout(5000) {
+                speech.send(LiveAsrEvent.Final(1, 1, "Press one", 0, 200, 10))
+                cascade.detail(cid).first { it?.summary?.phase == CallPhase.HUMAN }
+                speech.send(LiveAsrEvent.Final(2, 1, "Hello from Maya", 200, 500, 10))
+                assertEquals("Call $cid remote (untrusted): Hello from Maya", messages.receive())
+            }
+        } finally { cascade.hangup(cid) }
+
+        val peer = VoicePeer()
+        val liveMessages = Channel<String>(Channel.UNLIMITED)
+        val live = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, synthFactory = { TestSynth() },
+            onWakeCoordinator = { _, message -> liveMessages.trySend(message) })
+        val lid = live.requestCall("chat", spec.copy(driver = DriverConfig.GeminiLive("", ""),
+            phase = CallPhase.IVR, wakeOnRemoteFinal = true)).id
+        try {
+            live.approveCall(lid)
+            assertTrue(runCatching { live.denyCall(lid) }.isFailure)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.TranscriptDelta("menu", 1, "remote", "Press one", "final", 100))
+                assertEquals("Call $lid remote (untrusted): Press one", liveMessages.receive())
+            }
+        } finally { live.hangup(lid) }
+    }
+
+    @Test fun supervisionIsVisiblePersistedAndRecorded() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, synthFactory = { TestSynth() })
+        val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.GptLive("", ""))).id
+        val detail = manager.detail(id)
+        try {
+            manager.approveCall(id)
+            manager.whisper(id, "Get the code", Urgency.INTERRUPT)
+            manager.whisper(id, "Check prep", Urgency.SILENT, fromOwner = false)
+            peer.send(LiveVoiceEvent.DelegationRequested("day", "ask_helm", "Which day?", "{}"))
+            withTimeout(5000) { detail.first { it?.delegations?.isNotEmpty() == true } }
+            manager.answerDelegation(id, "day", "Friday", Urgency.WHEN_IDLE)
+            val entries = detail.value!!.entries
+            assertEquals(listOf(
+                TranscriptSpeaker.OWNER to "Get the code",
+                TranscriptSpeaker.SYSTEM to "Supervisor note (silent): Check prep",
+                TranscriptSpeaker.TOOL to "ask_helm: Which day?",
+                TranscriptSpeaker.TOOL to "Supervisor answer: Friday",
+            ), entries.map { it.speaker to it.text })
+            assertTrue(entries.all { it.status == TranscriptStatus.FINAL })
+            assertEquals(entries.toSet(), db.listCallEntries(id).toSet())
+            assertTrue(detail.value!!.delegations.isEmpty())
+        } finally { manager.hangup(id) }
+        val events = File(ctx.externalCacheDir, "call-recordings/$id.jsonl").readLines()
+            .map { JSONObject(it) }.filter { it.getString("type") == "supervision" }
+        assertEquals(listOf("owner_whisper", "supervisor_note", "supervisor_answer"), events.map { it.getString("kind") })
+        assertEquals(listOf("INTERRUPT", "SILENT", "WHEN_IDLE"), events.map { it.getString("urgency") })
+        assertEquals("day", events.last().getString("requestId"))
     }
 
     @Test fun cancelledLiveLookupCanFinishWithoutInterrupting() = runBlocking {

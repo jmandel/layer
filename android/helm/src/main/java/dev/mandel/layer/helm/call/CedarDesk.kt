@@ -24,9 +24,10 @@ internal class CedarDesk {
                 Confirm the selected appointment with the caller. Delta Dental is on file. For an
                 insurance change, ask for the new carrier first, wait, then ask for the member ID,
                 then the group number (proceed without it if unavailable), then date of birth—one at a time.
-                Confirm day, time, duration, provider and updated insurance, spell the code slowly as
-                $SPOKEN_CODE, mention $PREP, and ask if they need anything else. Wait for the caller's
-                goodbye before saying goodbye and calling end_call.
+                Confirm day, time, duration, provider and updated insurance. Then say both sentences,
+                spelling the code slowly: "Your confirmation code is $SPOKEN_CODE. $PREP"
+                Only after giving both the code and arrival instructions, ask if they need anything else.
+                Wait for the caller's goodbye before saying goodbye and calling end_call.
             """.trimIndent(),
             "Hi, this is Maya. $FILE What kind of visit do you need?",
             "Thank you for calling Cedar Street Dental. For appointments and scheduling, press 1. For billing, press 2.",

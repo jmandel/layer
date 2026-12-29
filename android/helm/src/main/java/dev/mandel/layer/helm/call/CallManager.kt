@@ -10,6 +10,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /** One per process. Queue recovery ahead of any call reads or writes. */
@@ -33,6 +34,7 @@ class CallManager internal constructor(
     val exchange = VirtualExchange({ synthFactory(1f) }, LayerPeerSpeechRecognizer(speech),
         liveVoice, liveVoiceProviders,
         ctx.externalCacheDir?.let { File(it, "call-recordings") })
+    private val requestLock = Mutex()
     private val sessions = ConcurrentHashMap<String, VoiceSession>()
     private val details = ConcurrentHashMap<String, MutableStateFlow<CallDetailState?>>()
     private val calls = MutableStateFlow<List<CallSummary>>(emptyList())
@@ -89,23 +91,23 @@ class CallManager internal constructor(
         removed.forEach { it.scope.launch { it.requestEnd("Chat closed", notify = false) } }
     }
 
-    fun requestCall(chatId: String, spec: CallSpec): CallSummary {
+    suspend fun requestCall(chatId: String, spec: CallSpec): CallSummary = requestLock.withLock {
         val number = DialPolicy.normalize(spec.number)
         require(spec.maxDurationSec > 0)
         val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
-        val grant = DialGrant(id, spec.number, number, spec.goal, spec.sharedFacts.toList(), spec.driver.kind,
-            spec.maxDurationSec, now, now + DialPolicy.TTL_MS)
         val label = spec.displayLabel.ifBlank { exchange.directory().find { it.number == number }?.label ?: number }
-        val row = CallSummary(id, chatId, spec.number, number, label, spec.goal, grant.sharedFacts,
+        val row = CallSummary(id, chatId, spec.number, number, label, spec.goal, spec.sharedFacts.toList(),
             spec.driver, CallState.AWAITING_OWNER, DriverState.IDLE, spec.phase, spec.control, now, null, null,
             spec.maxDurationSec)
-        val flow = MutableStateFlow<CallDetailState?>(CallDetailState(row, grant))
+        sessions.values.filter { it.summary.chatId == chatId && it.summary.state == CallState.AWAITING_OWNER }
+            .forEach { it.requestEnd("Superseded", pendingOnly = true, notify = false, automatic = true) }
+        val flow = MutableStateFlow<CallDetailState?>(CallDetailState(row))
         val session = VoiceSession(flow, spec.wakeOnRemoteFinal)
         details[id] = flow
         sessions[id] = session
         session.save(row)
-        return row
+        row
     }
 
     private fun session(id: String) = checkNotNull(sessions[id]) { "Call is not open" }
@@ -116,10 +118,14 @@ class CallManager internal constructor(
             lock.withLock {
                 check(summary.state == CallState.AWAITING_OWNER && details[callId] === detail)
                 val config = driverOverride ?: summary.driver
-                val grant = DialPolicy.consume(checkNotNull(current.grant).copy(driverKind = config.kind))
-                detail.value = current.copy(grant = grant)
+                val now = System.currentTimeMillis()
+                val grant = with(summary) {
+                    DialGrant(id, number, normalizedNumber, goal, sharedFacts, config.kind, maxDurationSec,
+                        issuedAtMs = now, expiresAtMs = now + DialPolicy.TTL_MS)
+                }
+                detail.value = current.copy(grant = DialPolicy.consume(grant, now))
                 save(summary.copy(driver = config, state = CallState.PREPARING,
-                    driverState = DriverState.CONNECTING, startedAt = System.currentTimeMillis()))
+                    driverState = DriverState.CONNECTING, startedAt = now))
             }
             onApproved()
             val config = summary.driver
@@ -176,7 +182,7 @@ class CallManager internal constructor(
                         engine.events.collect { handle(it) }
                     }
                     engine.start(CallBrief(callId, summary.normalizedNumber, summary.goal, summary.sharedFacts,
-                        (config as? DriverConfig.Cascade)?.systemPrompt.orEmpty(), summary.phase))
+                        config.systemPrompt, summary.phase))
                 }
 
                 val cellular = !number.startsWith(TEST_PREFIX)
@@ -262,6 +268,7 @@ class CallManager internal constructor(
                     val firstFinal = old == null || old.status == TranscriptStatus.PARTIAL
                     if (firstFinal && entry.speaker == TranscriptSpeaker.REMOTE && entry.status == TranscriptStatus.FINAL &&
                         entry.text.isNotBlank() && !event.deliveredToListener &&
+                        (summary.phase != CallPhase.IVR || summary.driver !is DriverConfig.Cascade) &&
                         (wakeOnRemoteFinal ?: (summary.driver == DriverConfig.Script))) {
                         wake = "Call ${summary.id} remote (untrusted): ${entry.text.take(800)}"
                     }
@@ -299,7 +306,10 @@ class CallManager internal constructor(
                 if (failed && driver != null) disconnectAgent()
                 return@withContext
             }
-            if (pendingOnly) check(summary.state == CallState.AWAITING_OWNER)
+            if (pendingOnly) {
+                if (automatic && summary.state != CallState.AWAITING_OWNER) return@withContext
+                check(summary.state == CallState.AWAITING_OWNER)
+            }
             finish(reason, failed)
         }
         if (notify) onWakeCoordinator(summary.chatId, "Call ${summary.id} ended (untrusted reason): ${reason.take(300)}")
@@ -352,9 +362,33 @@ class CallManager internal constructor(
     suspend fun scriptListen(callId: String, timeoutMs: Long) = script(callId).listen(timeoutMs)
     suspend fun scriptSay(callId: String, text: String) = script(callId).say(text)
     suspend fun scriptDtmf(callId: String, digits: String) = script(callId).sendDtmf(digits)
+
+    private fun VoiceSession.recordSupervision(
+        speaker: TranscriptSpeaker, text: String, kind: String, urgency: Urgency, requestId: String? = null,
+    ) {
+        val entry = TranscriptEntry(UUID.randomUUID().toString(), 0, speaker, text,
+            TranscriptStatus.FINAL, System.currentTimeMillis())
+        detail.value = current.copy(entries = current.entries + entry)
+        persist(entry)
+        recorder?.event("supervision") {
+            put("kind", kind).put("urgency", urgency.name).put("utteranceId", entry.utteranceId)
+            if (requestId != null) put("requestId", requestId)
+        }
+    }
+
     suspend fun whisper(callId: String, text: String, urgency: Urgency, fromOwner: Boolean = true) {
-        val call = session(callId).summary
-        engine(callId).note(text, urgency)
+        val call = with(session(callId)) {
+            lock.withLock {
+                engine(callId).note(text, urgency)
+                if (fromOwner) {
+                    recordSupervision(TranscriptSpeaker.OWNER, text, "owner_whisper", urgency)
+                } else {
+                    recordSupervision(TranscriptSpeaker.SYSTEM, "Supervisor note (${urgency.name.lowercase()}): $text",
+                        "supervisor_note", urgency)
+                }
+                summary
+            }
+        }
         if (fromOwner && call.driver == DriverConfig.Script && urgency != Urgency.SILENT) {
             onWakeCoordinator(call.chatId, "Call $callId owner whisper: ${text.take(800)}")
         }
@@ -368,6 +402,7 @@ class CallManager internal constructor(
                 val effective = if (delivered.urgency == Urgency.WHEN_IDLE && urgency == Urgency.INTERRUPT)
                     Urgency.WHEN_IDLE else urgency
                 engine(callId).resolve(requestId, text, effective)
+                recordSupervision(TranscriptSpeaker.TOOL, "Supervisor answer: $text", "supervisor_answer", effective, requestId)
                 detail.value = current.copy(delegations = current.delegations.filterNot { it.requestId == requestId })
             }
         }

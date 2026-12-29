@@ -56,10 +56,32 @@ class CallToolsTest {
         assertEquals("AWAITING_OWNER", result.getString("state"))
         assertEquals(CallState.AWAITING_OWNER, db.getCall(row.id)!!.state)
         assertTrue(row.driver is DriverConfig.Cascade)
-        assertFalse(manager.peekDetail(row.id)!!.value!!.grant!!.consumed)
+        assertNull(manager.peekDetail(row.id)!!.value!!.grant)
         assertTrue(runCatching {
             manager.dispatchCall("other", TurnAuthority.Interactive, emptySet(), "callHangup", JSONObject().put("id", row.id))
         }.isFailure)
+    }
+
+    @Test fun liveInstructionsSurviveDialAndStorage() = runBlocking {
+        for (kind in listOf("gpt-live", "gemini-live")) {
+            for ((prompt, expected) in listOf("Ask for prep" to "Ask for prep", " " to "Fallback")) {
+                val id = runJs("""print(call.dial({number:"+9995550100", goal:"Test",
+                    driver:{kind:"$kind", systemPrompt:"$prompt", instructions:"Fallback"}}).id)""")
+                val driver = manager.detail(id).value!!.summary.driver
+                assertEquals(expected, driver.systemPrompt)
+                assertEquals(driver, db.getCall(id)!!.driver)
+            }
+        }
+    }
+
+    @Test fun liveDriverJsonAcceptsLegacyRows() {
+        for (kind in listOf("gpt_live", "gemini_live", "openai_realtime")) {
+            val legacy = """{"model":"m","voice":"v","options":"{}"}"""
+            assertEquals("", decodeDriver(kind, legacy).systemPrompt)
+            val driver = decodeDriver(kind, JSONObject(legacy).put("systemPrompt", "Check prep").toString())
+            assertEquals("Check prep", driver.systemPrompt)
+            assertEquals(driver, decodeDriver(kind, driver.json()))
+        }
     }
 
     @Test fun driverAliasesReportCanonicalNames() = runBlocking {
@@ -96,8 +118,21 @@ class CallToolsTest {
         }
     }
 
-    @Test fun scriptFinalGoesToExactlyOneConsumer() = runBlocking {
-        val spec = CallSpec("+9995550100", "Test", driver = DriverConfig.Script, control = AudioControl(monitor = false))
+    @Test fun directNoteAppearsOnceWithoutAnOwnerWake() = runBlocking {
+        val id = manager.requestCall("chat", CallSpec("+9995550100", "Test", driver = DriverConfig.Script,
+            control = AudioControl(monitor = false))).id
+        manager.approveCall(id)
+        runJs("""call.note("$id", "Check prep")""")
+        speech.send(LiveAsrEvent.Final(1, 1, "Hello", 0, 250, 10))
+        assertTrue(withTimeout(5000) { wakes.receive() }.second.contains("Hello"))
+        assertEquals("SYSTEM Supervisor note (when_idle): Check prep", runJs("""
+            const notes = call.transcript("$id").filter(e => e.speaker !== "REMOTE");
+            print(notes.map(e => e.speaker + " " + e.text).join(","));
+        """))
+    }
+
+    @Test fun scriptIvrFinalGoesToExactlyOneConsumer() = runBlocking {
+        val spec = CallSpec("+9995550100", "Test", driver = DriverConfig.Script, phase = CallPhase.IVR, control = AudioControl(monitor = false))
         val id = manager.requestCall("chat", spec).id
         manager.approveCall(id)
         withTimeout(5000) {

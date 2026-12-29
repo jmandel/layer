@@ -80,14 +80,22 @@ data class PlaybackReceipt(
     val reason: InterruptReason? = null,
 )
 sealed interface DriverConfig {
+    val systemPrompt: String get() = ""
+
     data object Script : DriverConfig
     data class Cascade(
         val modelSelector: String, val voiceRate: Float = 1f,
-        val systemPrompt: String = "", val fillersEnabled: Boolean = true,
+        override val systemPrompt: String = "", val fillersEnabled: Boolean = true,
     ) : DriverConfig
-    data class GptLive(val model: String, val voice: String, val optionsJson: String = "{}") : DriverConfig
-    data class GeminiLive(val model: String, val voice: String, val optionsJson: String = "{}") : DriverConfig
-    data class OpenAiRealtime(val model: String, val voice: String, val optionsJson: String = "{}") : DriverConfig
+    data class GptLive(
+        val model: String, val voice: String, val optionsJson: String = "{}", override val systemPrompt: String = "",
+    ) : DriverConfig
+    data class GeminiLive(
+        val model: String, val voice: String, val optionsJson: String = "{}", override val systemPrompt: String = "",
+    ) : DriverConfig
+    data class OpenAiRealtime(
+        val model: String, val voice: String, val optionsJson: String = "{}", override val systemPrompt: String = "",
+    ) : DriverConfig
 }
 sealed interface DriverEvent {
     data class TranscriptDelta(val entry: TranscriptEntry, val deliveredToListener: Boolean = false) : DriverEvent
