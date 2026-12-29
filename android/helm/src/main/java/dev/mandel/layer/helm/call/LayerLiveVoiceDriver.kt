@@ -32,6 +32,7 @@ internal class LayerLiveVoiceDriver(
     private val sink: InterruptibleAudioSink,
     private val transport: LiveVoiceTransport,
     private val rawInstructions: Boolean = false,
+    private val closeSink: Boolean = true,
 ) : ConversationDriver {
     override val capabilities = DriverCapabilities(true, true, false, true)
     private val state = MutableStateFlow(DriverState.IDLE)
@@ -48,6 +49,8 @@ internal class LayerLiveVoiceDriver(
     @Volatile private var finishingInput = false
     @Volatile private var activeEpoch = 0L
     private var sinkGen = sink.generation
+    @Volatile var completedTurn = false
+        private set
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, error ->
         fail(error.message ?: "Live voice failed")
     })
@@ -128,7 +131,8 @@ internal class LayerLiveVoiceDriver(
         }
     }
 
-    private fun playback(packet: LiveVoicePacket) {
+    @Synchronized private fun playback(packet: LiveVoicePacket) {
+        if (state.value == DriverState.CLOSED) return
         val epoch = packet.epoch
         if (epoch < activeEpoch) return
         when (packet.type) {
@@ -143,6 +147,7 @@ internal class LayerLiveVoiceDriver(
                 // Muting or owner takeover can also cut the sink between provider packets.
                 sinkGen = sink.generation
                 val end = packet.type == TYPE_TURN_END
+                if (end && packet.seq > 0) completedTurn = true
                 sink.offer(AudioChunk(sinkGen, "live-$epoch",
                     pcm16k = if (end) byteArrayOf() else packet.payload, endOfTurn = end))
             }
@@ -178,20 +183,38 @@ internal class LayerLiveVoiceDriver(
                     command(LiveVoiceWire.encodeResolve(id, event.kind, "Invalid DTMF digits", "SILENT"))
                     return
                 }
-                sink.offer(AudioChunk(sink.generation, id, pcm16k = DtmfGenerator.generate(digits), endOfTurn = true))
+                val gen = sink.generation
+                sink.offer(AudioChunk(gen, id, pcm16k = DtmfGenerator.generate(digits), endOfTurn = true))
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    val receipt = sink.awaitDrainedOrCancelled(gen)
+                    val result = if (receipt.truncated) "DTMF interrupted before finishing" else "Sent DTMF $digits"
+                    command(LiveVoiceWire.encodeResolve(id, event.kind, result, "SILENT"))
+                }
                 tool("DTMF $digits")
-                command(LiveVoiceWire.encodeResolve(id, event.kind, "Sent DTMF $digits", "SILENT"))
             }
             "end_call" -> {
                 val targetEpoch = activeEpoch
                 val targetGen = sinkGen
                 scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    val receipt = withTimeoutOrNull(8_000) { sink.awaitDrainedOrCancelled(targetGen) }
+                    val timeout = (sink.stats.bufferedSamples / 16L + 2_500L).coerceIn(3_000L, 125_000L)
+                    val receipt = withTimeoutOrNull(timeout) { sink.awaitDrainedOrCancelled(targetGen) }
+                    fun changed() = sink.generation != targetGen || activeEpoch != targetEpoch
+                    // The last pull still has to cross the cellular pipe and AudioTrack.
+                    if (receipt?.truncated == false) {
+                        for (tick in 1..10) {
+                            if (changed()) break
+                            delay(25L)
+                        }
+                    }
                     if (finishingInput) return@launch
-                    if (activeEpoch > targetEpoch || receipt?.reason == InterruptReason.BARGE_IN) {
-                        command(LiveVoiceWire.encodeResolve(id, event.kind, "Caller interrupted; stay on the line", "INTERRUPT"))
+                    val interrupted = receipt?.reason != InterruptReason.HANGUP &&
+                        (receipt?.truncated == true || sink.generation != targetGen)
+                    if (activeEpoch > targetEpoch || interrupted) {
+                        command(LiveVoiceWire.encodeResolve(id, event.kind,
+                            "Caller or owner intervened; stay on the line", "INTERRUPT"))
                     } else {
                         command(LiveVoiceWire.encodeResolve(id, event.kind, "Ending call", "SILENT"))
+                        completedTurn = true
                         output.trySend(DriverEvent.CallEndRequested(event.summary))
                     }
                 }
@@ -249,6 +272,6 @@ internal class LayerLiveVoiceDriver(
                 runCatching { channel?.close() }
             }
         }
-        sink.close()
+        if (closeSink) sink.close()
     }
 }

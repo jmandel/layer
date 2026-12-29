@@ -1,10 +1,14 @@
 package dev.mandel.layer.helm.call
 
 import android.os.ParcelFileDescriptor
+import dev.mandel.layer.client.inference.InferenceError
+import dev.mandel.layer.client.inference.InferenceErrorCode
 import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.client.inference.LiveVoiceEvent
 import dev.mandel.layer.client.inference.LiveVoicePacket
 import dev.mandel.layer.client.inference.TYPE_AUDIO_IN
+import dev.mandel.layer.client.inference.TYPE_FLUSH
+import dev.mandel.layer.client.inference.TYPE_TURN_END
 import dev.mandel.layer.client.inference.TYPE_AUDIO_OUT
 import dev.mandel.layer.client.inference.TYPE_AUDIO_IN_EOF
 import dev.mandel.layer.client.inference.LiveVoiceWire
@@ -143,6 +147,37 @@ class CallManagerTest {
         } finally { line.hangup() }
     }
 
+    @Test fun cedarFallsBackWithPlayableSinkAfterEarlyLiveFailure() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val spoken = Channel<String>(Channel.UNLIMITED)
+        val peer = VoicePeer()
+        val opened = CompletableDeferred<Unit>()
+        val manager = CallManager(ctx, db, LayerInference(ctx),
+            liveVoice = LiveVoiceTransport { peer.open(it).also { opened.complete(Unit) } },
+            liveVoiceProviders = { setOf("gpt_live") }, synthFactory = { TestSynth(spoken) })
+        val line = manager.exchange.openLine("+9995550102")
+        val caller = InterruptibleAudioSink()
+        val offlineAudio = CompletableDeferred<Unit>()
+        try {
+            withTimeout(6_000) {
+                line.setControl(AudioControl(monitor = false))
+                line.open("test", "+9995550102") { _, rx, tx ->
+                    if (opened.isCompleted && rx[0].toInt() == 0x0c0c) offlineAudio.complete(Unit)
+                    caller.pull(tx)
+                }
+                assertTrue(spoken.receive().contains("scheduling"))
+                caller.offer(AudioChunk(0, "ivr", pcm16k = DtmfGenerator.generate("1"), endOfTurn = true))
+                opened.await()
+                peer.send(LiveVoiceEvent.Ready("s", "", "cedar"))
+                peer.control()
+                peer.send(LiveVoiceEvent.Failed(InferenceError(InferenceErrorCode.LAYER_UNAVAILABLE, "Offline")))
+                assertEquals(CedarDesk.persona.openingLine, spoken.receive())
+                offlineAudio.await()
+                assertEquals(CallState.ACTIVE, line.state.value)
+            }
+        } finally { line.hangup() }
+    }
+
     @Test fun watchdogEndsUnattendedCall() = runBlocking {
         val manager = newManager()
         val id = manager.requestCall("chat", spec.copy(maxDurationSec = 1)).id
@@ -150,6 +185,24 @@ class CallManagerTest {
             manager.approveCall(id)
             withTimeout(5000) { manager.detail(id).first { it?.summary?.state == CallState.ENDED } }
             assertEquals("Maximum duration reached", db.getCall(id)!!.endReason)
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun watchdogDefersUntilOwnerHandsBackEvenWhileMuted() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { TestLine() }, liveVoice = VoicePeer())
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GptLive("", ""), maxDurationSec = 1)).id
+        try {
+            manager.approveCall(id)
+            manager.takeOver(id)
+            manager.toggleMute(id)
+            val detail = manager.detail(id).filterNotNull()
+            assertNull(withTimeoutOrNull(1_300) { detail.first { it.summary.state == CallState.ENDED } })
+            assertEquals(CallState.ACTIVE, detail.first().summary.state)
+            manager.toggleTakeOver(id)
+            val ended = withTimeout(5_000) { detail.first { it.summary.state == CallState.ENDED } }
+            assertEquals("Maximum duration reached", ended.summary.endReason)
         } finally { manager.hangup(id) }
     }
 
@@ -167,16 +220,102 @@ class CallManagerTest {
         assertEquals(2, wake.size)
     }
 
-    private class TestLine : CallLine {
+    private class TestLine(val onOpen: () -> Unit = {}) : CallLine {
+        val flushes = Channel<Long>(Channel.UNLIMITED)
+        override suspend fun flush(epoch: Long) { flushes.send(epoch) }
         override val capabilities = CallCapabilities()
         override val state = MutableStateFlow(CallState.PREPARING)
         lateinit var port: FramePort
         override suspend fun open(callId: String, number: String, port: FramePort) {
+            onOpen()
             this.port = port
             state.value = CallState.ACTIVE
         }
         override suspend fun setControl(control: AudioControl) {}
         override suspend fun hangup() { state.value = CallState.ENDED }
+    }
+
+    @Test fun failedDialClosesPreconnectedVoice() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        var connectedAtDial = false
+        val line = TestLine {
+            connectedAtDial = peer.request.model == "model"
+            error("Dial failed")
+        }
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line }, liveVoice = peer)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GptLive("model", "voice"))).id
+        manager.approveCall(id)
+        assertTrue(connectedAtDial)
+        assertEquals(CallState.ENDED, manager.detail(id).value!!.summary.state)
+        withTimeout(5_000) { assertEquals(LiveVoiceWire.encodeClose("Hangup"), peer.control()) }
+    }
+
+    @Test fun bargeInAndTakeoverFlushSuccessiveGenerations() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line }, liveVoice = peer)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GeminiLive("", ""))).id
+        try {
+            manager.approveCall(id)
+            withTimeout(5_000) {
+                peer.send(LiveVoicePacket(TYPE_FLUSH, 1))
+                assertEquals(1L, line.flushes.receive())
+                manager.takeOver(id)
+                assertEquals(2L, line.flushes.receive())
+            }
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun ownerKeepsLineThroughAgentHangupAndFailure() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val line = TestLine()
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line }, liveVoice = peer)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GptLive("", ""))).id
+        try {
+            manager.approveCall(id)
+            manager.takeOver(id)
+            withTimeout(5_000) {
+                // A fresh turn after takeover reaches the manager's independent hangup guard.
+                peer.send(LiveVoicePacket(TYPE_TURN_END, 1, 1))
+                peer.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Goodbye", "{}"))
+                assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Ending call", "SILENT"), peer.control())
+                peer.send(LiveVoiceEvent.Failed(InferenceError(InferenceErrorCode.LAYER_UNAVAILABLE, "Offline")))
+                val detail = manager.detail(id).filterNotNull().first {
+                    it.summary.driverState == DriverState.FAILED && it.entries.isNotEmpty()
+                }
+                assertEquals(TranscriptSpeaker.SYSTEM, detail.entries.single().speaker)
+                assertEquals("Voice agent disconnected; call remains active with you.", detail.entries.single().text)
+                manager.toggleTakeOver(id)
+                val summary = manager.detail(id).value!!.summary
+                assertTrue(summary.control.localMic)
+                assertEquals(DriverState.FAILED, summary.driverState)
+                assertEquals(CallState.ACTIVE, summary.state)
+                assertEquals(CallState.ACTIVE, line.state.value)
+            }
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun hangupFinalizesAndPersistsOpenTranscript() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { TestLine() }, liveVoice = peer)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GptLive("", ""))).id
+        val detail = manager.detail(id)
+        try {
+            manager.approveCall(id)
+            peer.send(LiveVoiceEvent.TranscriptDelta("u", 2, "remote", "Last line", "partial", 123))
+            withTimeout(5_000) { detail.first { it?.entries?.singleOrNull()?.status == TranscriptStatus.PARTIAL } }
+        } finally { manager.hangup(id) }
+        val entry = TranscriptEntry("u", 2, TranscriptSpeaker.REMOTE, "Last line", TranscriptStatus.FINAL, 123)
+        assertEquals(listOf(entry), detail.value!!.entries)
+        assertEquals(listOf(entry), db.listCallEntries(id))
     }
 
     @Test fun lateLiveFinalIsPersistedDuringRemoteDrain() = runBlocking {

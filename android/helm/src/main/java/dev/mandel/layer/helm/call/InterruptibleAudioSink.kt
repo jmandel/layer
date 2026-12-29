@@ -13,6 +13,7 @@ internal fun ByteArray.putSample(index: Int, sample: Int) {
 }
 
 internal const val FRAME = 320
+private const val MAX_SAMPLES = 1_920_000 // 120 seconds at 16 kHz
 
 internal fun ShortArray.rms(): Float {
     var energy = 0L
@@ -75,7 +76,7 @@ class InterruptibleAudioSink(private val prebufferFrames: Int = 3) : Closeable {
     }
 
     private val lock = Any()
-    private val pcm = ShortArray(240_000)
+    private var pcm = ShortArray(64_000)
     private var read = 0
     private var buffered = 0
     private var head: Span? = null
@@ -102,6 +103,17 @@ class InterruptibleAudioSink(private val prebufferFrames: Int = 3) : Closeable {
 
     internal fun offeredMs(id: String) = synchronized(lock) { (items[id]?.offered ?: 0L) / 16.0 }
 
+    private fun grow(required: Int) {
+        var capacity = pcm.size
+        while (capacity < required) capacity = minOf(capacity * 2, MAX_SAMPLES)
+        val expanded = ShortArray(capacity)
+        val first = minOf(buffered, pcm.size - read)
+        pcm.copyInto(expanded, 0, read, read + first)
+        pcm.copyInto(expanded, first, 0, buffered - first)
+        pcm = expanded
+        read = 0
+    }
+
     fun offer(chunk: AudioChunk): Long = synchronized(lock) {
         if (closed || chunk.generation != generation) return generation
         require(chunk.sampleRateHz > 0 && chunk.pcm16k.size % 2 == 0)
@@ -109,8 +121,13 @@ class InterruptibleAudioSink(private val prebufferFrames: Int = 3) : Closeable {
         val bytes = item.resampler.convert(chunk.pcm16k, chunk.sampleRateHz)
         val count = bytes.size / 2
         item.offered += count
-        val n = minOf(count, pcm.size - buffered)
-        overflow += count - n
+        val n = minOf(count, MAX_SAMPLES - buffered)
+        if (buffered + n > pcm.size) grow(buffered + n)
+        if (n < count) {
+            if (overflow == 0L) java.util.logging.Logger.getLogger("HelmCall")
+                .warning("Playout exceeded 120 seconds, dropping ${count - n} samples")
+            overflow += count - n
+        }
         if (n > 0) {
             var write = (read + buffered) % pcm.size
             repeat(n) {

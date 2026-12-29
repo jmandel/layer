@@ -13,6 +13,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 internal fun json(vararg fields: Pair<String, Any>) = JSONObject().apply {
     for ((key, value) in fields) put(key, value)
@@ -29,7 +30,10 @@ internal fun JSONObject.firstText(vararg keys: String): String =
     keys.firstNotNullOfOrNull { (opt(it) as? String)?.takeIf(String::isNotEmpty) }.orEmpty()
 
 // Disable redirects so a credential-bearing handshake always stays on the configured endpoint.
-internal val voiceClient = OkHttpClient.Builder().followRedirects(false).build()
+internal val voiceClient = OkHttpClient.Builder()
+    .followRedirects(false)
+    .pingInterval(10, TimeUnit.SECONDS)
+    .build()
 
 /** One serialized session loop owns provider state, even across socket replacement. */
 internal abstract class LiveVoiceBridge(
@@ -261,7 +265,7 @@ internal abstract class LiveVoiceBridge(
                 }
                 is Input.Audio -> if (!hold && eofDeadline == null) appendAudio(input.pcm)
                 Input.Eof -> if (eofDeadline == null) {
-                    eofDeadline = System.nanoTime() + 2_000_000_000L
+                    eofDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_500L)
                     if (frameSize > 0) submitFrame(frame.copyOf(frameSize))
                     frameSize = 0
                     if (ready) onInputEof()

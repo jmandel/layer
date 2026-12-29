@@ -71,6 +71,30 @@ class InterruptibleAudioSinkTest {
         assertEquals(PlaybackReceipt(0, "b", 30, false), sink.awaitDrained(0))
     }
 
+    @Test fun twentySecondBurstPreservesWrappedAudioAcrossGrowth() = runBlocking {
+        val sink = InterruptibleAudioSink()
+        var offered = 0
+        var played = 0
+        fun offer(samples: Int) {
+            val bytes = ByteArray(samples * 2)
+            repeat(samples) { bytes.putSample(it, offered++) }
+            sink.offer(AudioChunk(0, "echo", pcm16k = bytes))
+        }
+        fun pull() {
+            assertTrue(sink.pull(frame))
+            for (sample in frame) assertEquals((played++).toShort(), sample)
+        }
+        offer(64_000)
+        repeat(100) { pull() }
+        offer(32_000)
+        offer(320_000)
+        assertEquals(0L, sink.stats.overflowSamples)
+        assertEquals(384_000, sink.stats.bufferedSamples)
+        repeat(1200) { pull() }
+        assertEquals(offered, played)
+        assertEquals(26_000L, sink.awaitDrained(0).playedMs)
+    }
+
     @Test fun boundedPrebufferUnderrunAndOverflow() {
         val sink = InterruptibleAudioSink()
         sink.offer(AudioChunk(0, "a", pcm16k = ByteArray(640)))
@@ -78,8 +102,8 @@ class InterruptibleAudioSinkTest {
         assertTrue(sink.pull(frame))
         assertFalse(sink.pull(frame))
         assertEquals(1L, sink.stats.underrunFrames)
-        sink.offer(AudioChunk(0, "a", pcm16k = ByteArray(480640)))
+        sink.offer(AudioChunk(0, "a", pcm16k = ByteArray(3_840_640)))
         assertEquals(320L, sink.stats.overflowSamples)
-        assertEquals(240000, sink.stats.bufferedSamples)
+        assertEquals(1_920_000, sink.stats.bufferedSamples)
     }
 }

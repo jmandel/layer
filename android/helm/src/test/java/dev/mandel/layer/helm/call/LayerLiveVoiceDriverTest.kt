@@ -110,15 +110,23 @@ class LayerLiveVoiceDriverTest {
         driver.resolve("ask", "Friday", Urgency.WHEN_IDLE)
         driver.note("Café\nvisit", Urgency.SILENT)
         driver.setPhase(CallPhase.HOLD)
-        assertEquals(LiveVoiceWire.encodeResolve("keys", "send_dtmf", "Sent DTMF 1#", "SILENT"), incoming.control())
         assertEquals(LiveVoiceWire.encodeResolve("ask", "ask_helm", "Friday", "WHEN_IDLE"), incoming.control())
         assertEquals(LiveVoiceWire.encodeNote("Café\nvisit", "SILENT"), incoming.control())
         assertEquals(LiveVoiceWire.encodePhase("HOLD"), incoming.control())
         pullAll()
-        sink.awaitDrained(sink.generation)
+        assertEquals(LiveVoiceWire.encodeResolve("keys", "send_dtmf", "Sent DTMF 1#", "SILENT"), incoming.control())
         assertArrayEquals(audio + DtmfGenerator.generate("1#"), played.toByteArray())
         incoming.send(LiveVoiceEvent.ToolCancelled(listOf("another")))
         assertEquals(DriverEvent.DelegationsCancelled(listOf("another")), driver.events.first())
+    }
+
+    @Test fun interruptedKeypadReportsTruncation() = session {
+        incoming.send(LiveVoiceEvent.DelegationRequested("keys", "send_dtmf", "", """{"digits":"12"}"""))
+        assertTrue(driver.events.first() is DriverEvent.TranscriptDelta)
+        assertTrue(sink.pull(ShortArray(FRAME)))
+        sink.cut(InterruptReason.OWNER_TAKEOVER)
+        assertEquals(LiveVoiceWire.encodeResolve("keys", "send_dtmf",
+            "DTMF interrupted before finishing", "SILENT"), incoming.control())
     }
 
     private suspend fun goodbye() {
@@ -143,10 +151,30 @@ class LayerLiveVoiceDriverTest {
         goodbye()
         incoming.send(LiveVoicePacket(TYPE_FLUSH, 2))
         assertEquals(DriverEvent.SpeechStarted, driver.events.first())
-        assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Caller interrupted; stay on the line", "INTERRUPT"),
+        assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Caller or owner intervened; stay on the line", "INTERRUPT"),
             incoming.control())
         incoming.send(LiveVoiceEvent.Reconnecting("retry"))
         assertEquals(DriverEvent.DriverStateChanged(DriverState.RECONNECTING, "retry"), driver.events.first())
+    }
+
+    private suspend fun assertOwnerCancelsGoodbye() {
+        sink.cut(InterruptReason.OWNER_TAKEOVER)
+        assertEquals(LiveVoiceWire.encodeResolve("end", "end_call",
+            "Caller or owner intervened; stay on the line", "INTERRUPT"), incoming.control())
+        incoming.send(LiveVoiceEvent.Reconnecting("retry"))
+        assertEquals(DriverEvent.DriverStateChanged(DriverState.RECONNECTING, "retry"), driver.events.first())
+    }
+
+    @Test fun takeoverCancelsBufferedGoodbye() = session {
+        goodbye()
+        assertOwnerCancelsGoodbye()
+    }
+
+    @Test fun takeoverCancelsGoodbyeDuringCellularTail() = session {
+        goodbye()
+        pullAll()
+        delay(50)
+        assertOwnerCancelsGoodbye()
     }
 
     @Test fun binderRejectionSurvivesEarlySocketClose() = runBlocking {

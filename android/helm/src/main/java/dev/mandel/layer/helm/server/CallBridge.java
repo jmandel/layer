@@ -22,6 +22,9 @@ import java.io.BufferedReader;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -35,6 +38,7 @@ final class CallBridge {
             "\\bstate=([A-Z_]+)\\b");
     private final Context context;
     private final Supplier<IHelmListener> listener;
+    private final LinkedHashSet<String> cancelledIds = new LinkedHashSet<>();
     private Session current;
 
     CallBridge(Context context, Supplier<IHelmListener> listener) {
@@ -49,7 +53,15 @@ final class CallBridge {
         volatile boolean ended, listen = true, output = true;
         int rxRate, txRate;
         AudioRecord record;
+        final ReentrantLock trackLock = new ReentrantLock(true);
         volatile AudioTrack track;
+        volatile boolean pausing;
+        StreamingResampler rxResampler, txResampler;
+        final UplinkRing ring = new UplinkRing();
+        final byte[] txBytes = new byte[640];
+        int used;
+        long txEpoch, flushes;
+        volatile long rxEvictions;
         ParcelFileDescriptor rx, tx;
         FileDescriptor discard;
 
@@ -80,7 +92,9 @@ final class CallBridge {
         try {
             return new JSONObject().put("callId", id).put("state", s.state).put("detail", s.detail)
                     .put("rxRate", s.rxRate).put("txRate", s.txRate).put("agentOutput", s.output)
-                    .put("agentListen", s.listen).put("localMic", s.mic).toString();
+                    .put("agentListen", s.listen).put("localMic", s.mic)
+                    .put("txUnderruns", s.ring.underruns).put("txOverflows", s.ring.overflows)
+                    .put("rxEvictions", s.rxEvictions).put("flushes", s.flushes).toString();
         } catch (org.json.JSONException e) { throw new IllegalStateException(e); }
     }
 
@@ -88,7 +102,7 @@ final class CallBridge {
         Session s = new Session(id);
         ParcelFileDescriptor read = null, write = null;
         synchronized (this) {
-            if (id == null || id.isEmpty() || (current != null && !current.ended)) return null;
+            if (id == null || id.isEmpty() || cancelledIds.remove(id) || (current != null && !current.ended)) return null;
             current = s;
         }
         try {
@@ -207,6 +221,7 @@ final class CallBridge {
                     if (s.record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
                         throw new IOException("Cannot start downlink");
                     s.rxRate = rate;
+                    s.rxResampler = new StreamingResampler(rate, 16000);
                 } else {
                     AudioTrack track = (AudioTrack) AudioManager.class
                             .getMethod("getCallUplinkInjectionAudioTrack", AudioFormat.class)
@@ -215,6 +230,7 @@ final class CallBridge {
                         track.setBufferSizeInFrames(rate * 80 / 1000);
                         track.play();
                         s.txRate = rate;
+                        s.txResampler = new StreamingResampler(16000, rate);
                         s.track = track;
                     } catch (RuntimeException e) {
                         track.release();
@@ -234,9 +250,18 @@ final class CallBridge {
         throw failure;
     }
 
+    // These callers hold the session monitor. Wake a blocked write before waiting for trackLock.
+    private static void pauseWriter(Session s) {
+        s.pausing = true;
+        AudioTrack track = s.track;
+        if (track != null) try { track.pause(); } catch (RuntimeException ignored) {}
+    }
+
     private static void releaseTrack(Session s) {
         AudioTrack track = s.track;
         s.track = null;
+        // A detached track cannot play its fade. Never carry it into a later takeover reversal.
+        s.ring.silence();
         if (track != null) {
             try { track.pause(); track.flush(); }
             finally { track.release(); }
@@ -253,13 +278,47 @@ final class CallBridge {
                 while (Os.read(s.discard, stale, 0, stale.length) > 0) { /* drain */ }
             } catch (IOException | ErrnoException ignored) { /* empty or closed */ }
         }
+        boolean wasOutput = s.output;
         s.mic = mic;
-        s.output = output && !mic;
+        boolean nextOutput = output && !mic;
+        if (wasOutput == nextOutput && (!nextOutput || s.track != null)) return state(id);
+        if (wasOutput && !nextOutput) pauseWriter(s);
+        s.trackLock.lock();
+        s.output = nextOutput;
         try {
-            if (!s.output) releaseTrack(s);
-            else if (s.track == null && s.record != null)
+            if (wasOutput && !s.output) {
+                clearUplink(s);
+                releaseTrack(s);
+            } else if (s.output && s.track == null && s.record != null) {
+                drain(s, false);
                 openAudio(s, context.getSystemService(AudioManager.class), false);
+            }
         } catch (Exception e) { finish(s, !mic, message(e)); }
+        finally { s.pausing = false; s.trackLock.unlock(); }
+        return state(id);
+    }
+
+    private static void clearUplink(Session s) throws Exception {
+        s.flushes++;
+        drain(s, false);
+        s.ring.flush();
+        if (s.txResampler != null) s.txResampler.reset();
+    }
+
+    synchronized String flush(String id, long epoch) {
+        if (!matches(id) || current.ended || epoch <= current.txEpoch) return state(id);
+        Session s = current;
+        s.txEpoch = epoch;
+        pauseWriter(s);
+        s.trackLock.lock();
+        try {
+            clearUplink(s);
+            if (s.track != null) {
+                s.track.flush();
+                s.track.play();
+            }
+        } catch (Exception e) { finish(s, !s.mic, message(e)); }
+        finally { s.pausing = false; s.trackLock.unlock(); }
         return state(id);
     }
 
@@ -285,7 +344,7 @@ final class CallBridge {
         while (!s.ended) {
             int n = s.record.read(input, 0, input.length);
             if (n <= 0) throw new IOException("Downlink read: " + n);
-            short[] samples = convert(input, n, s.rxRate, 16000);
+            short[] samples = s.rxResampler.convert(input, n);
             byte[] frame = new byte[samples.length * 2];
             for (int i = 0; i < samples.length; i++) {
                 frame[2*i] = (byte) samples[i];
@@ -294,7 +353,7 @@ final class CallBridge {
             // Writes below PIPE_BUF are atomic. Evict only as much old audio as needed.
             // Downlink reads also clock Helm's uplink. Preserve cadence without forwarding muted audio.
             while (!s.ended) {
-                if (!s.listen) java.util.Arrays.fill(frame, (byte) 0);
+                if (!s.listen) Arrays.fill(frame, (byte) 0);
                 try {
                     Os.write(s.rx.getFileDescriptor(), frame, 0, frame.length);
                     break;
@@ -302,6 +361,7 @@ final class CallBridge {
                     if (e.errno != OsConstants.EAGAIN) throw e;
                     try {
                         if (Os.read(s.discard, inputBytes, 0, inputBytes.length) == 0) break;
+                        s.rxEvictions++;
                     } catch (ErrnoException empty) {
                         if (empty.errno != OsConstants.EAGAIN) throw empty;
                         break;
@@ -311,66 +371,174 @@ final class CallBridge {
         }
     }
 
-    private static void inject(Session s) throws Exception {
-        byte[] bytes = new byte[640];
-        short[] input = new short[320];
-        int used = 0;
-        AudioTrack previous = null;
+    // Keep partial PCM frames (including split shorts) only within the current epoch.
+    private static void drain(Session s, boolean enqueue) throws Exception {
+        if (s.tx == null) return;
+        byte[] bytes = s.txBytes;
+        if (!enqueue) s.used = 0;
         while (!s.ended) {
-            AudioTrack track = s.track;
-            if (previous != track) {
-                used = 0;
-                previous = track;
-            }
             int n;
             try {
-                n = Os.read(s.tx.getFileDescriptor(), bytes, used, bytes.length - used);
+                n = Os.read(s.tx.getFileDescriptor(), bytes, s.used, bytes.length - s.used);
             } catch (ErrnoException e) {
-                if (e.errno != OsConstants.EAGAIN) throw e;
-                if (track == null) {
-                    Thread.sleep(4);
-                    continue;
-                }
-                // Keep injection active even while the agent is silent.
-                java.util.Arrays.fill(bytes, used, bytes.length, (byte) 0);
-                n = bytes.length - used;
+                if (e.errno == OsConstants.EAGAIN) return;
+                if (e.errno == OsConstants.EINTR) continue;
+                throw e;
             }
             if (n == 0) throw new IOException("Helm closed uplink");
-            if (track == null || !s.output) { used = 0; continue; }
-            used += n;
-            int count = used / 2;
-            for (int i = 0; i < count; i++)
-                input[i] = (short) ((bytes[2*i] & 255) | (bytes[2*i+1] << 8));
-            if ((used & 1) != 0) bytes[0] = bytes[used-1];
-            used &= 1;
-            short[] samples = convert(input, count, 16000, s.txRate);
-            int pos = 0;
-            while (pos < samples.length && track == s.track) {
-                int wrote;
-                try {
-                    wrote = track.write(samples, pos, samples.length - pos, AudioTrack.WRITE_BLOCKING);
-                } catch (IllegalStateException released) {
-                    if (track != s.track) break;
-                    throw released;
-                }
-                if (wrote <= 0 && track == s.track) throw new IOException("Uplink write: " + wrote);
-                pos += wrote;
+            if (!enqueue) continue;
+            s.used += n;
+            if (s.used == bytes.length) {
+                s.ring.push(bytes);
+                s.used = 0;
             }
         }
     }
 
-    private static short[] convert(short[] input, int count, int from, int to) {
-        short[] out = new short[Math.round(count * (float) to / from)];
-        for (int i = 0; i < out.length; i++) {
-            double x = i * (double) from / to;
-            int j = (int) x;
-            out[i] = (short) (input[j] + (input[Math.min(j+1, count-1)] - input[j]) * (x-j));
+    private static void inject(Session s) throws Exception {
+        short[] frame = new short[320];
+        while (!s.ended) {
+            // Fair lock gives a waiting flush priority over the next hardware pull.
+            s.trackLock.lock();
+            try {
+                if (s.ended) return;
+                AudioTrack track = s.pausing ? null : s.track;
+                drain(s, track != null);
+                if (track != null) {
+                    s.ring.pull(frame);
+                    short[] samples = s.txResampler.convert(frame, frame.length);
+                    for (int pos = 0; !s.pausing && pos < samples.length;) {
+                        int n = track.write(samples, pos, samples.length - pos, AudioTrack.WRITE_BLOCKING);
+                        if (s.pausing) break;
+                        if (n <= 0) throw new IOException("Uplink write: " + n);
+                        pos += n;
+                    }
+                    continue;
+                }
+            } finally { s.trackLock.unlock(); }
+            Thread.sleep(20);
         }
-        return out;
+    }
+
+    /** Fixed 20 ms frames. Drop oldest on overflow, count once per lost frame or starvation. */
+    static final class UplinkRing {
+        private static final int FRAME = 320, FADE = 160;
+        private final short[] pcm = new short[10 * FRAME];
+        private int head, size, last, trailingSilence;
+        private boolean playing, fading;
+        volatile long underruns, overflows;
+
+        void push(byte[] bytes) {
+            int tail = (head + size) % pcm.length;
+            boolean silent = true;
+            for (int i = 0; i < FRAME; i++) {
+                short sample = (short) ((bytes[2*i] & 255) | (bytes[2*i+1] << 8));
+                pcm[tail + i] = sample;
+                if (sample != 0) silent = false;
+            }
+            if (size == 0 && silent && !playing) return;
+            if (size == pcm.length) {
+                head = (head + FRAME) % pcm.length;
+                overflows++;
+            } else size += FRAME;
+            trailingSilence = silent ? Math.min(size, trailingSilence + FRAME) : 0;
+        }
+
+        void flush() {
+            size = trailingSilence = 0;
+            playing = false;
+            fading = last != 0;
+        }
+
+        void pull(short[] frame) {
+            if (!fading && size >= 3 * FRAME) playing = true;
+            if (playing && size > 0) {
+                System.arraycopy(pcm, head, frame, 0, FRAME);
+                head = (head + FRAME) % pcm.length;
+                size -= FRAME;
+                last = frame[FRAME - 1];
+                if (trailingSilence > 0 && size < trailingSilence) {
+                    // One silent frame played and only silence remains. Rearm for speech.
+                    size = trailingSilence = 0;
+                    playing = false;
+                }
+                return;
+            }
+            if (playing) underruns++;
+            Arrays.fill(frame, (short) 0);
+            for (int i = 0; i < FADE; i++) frame[i] = (short) (last * (FADE - 1 - i) / FADE);
+            silence();
+        }
+
+        private void silence() {
+            last = 0;
+            playing = fading = false;
+        }
+    }
+
+    /** Causal FIR at the higher rate. All supported ratios are integers. */
+    static final class StreamingResampler {
+        private static final int TAPS = 33;
+        private final int up, down;
+        private final double[] kernel = new double[TAPS];
+        private final short[] history = new short[TAPS];
+        private int cursor, phase;
+
+        StreamingResampler(int from, int to) {
+            int rate = Math.max(from, to);
+            up = rate / from;
+            down = rate / to;
+            if (from == to) return;
+            // Blackman-windowed sinc, cutoff at 90% of the lower Nyquist frequency.
+            double cutoff = 0.45 / Math.max(up, down);
+            for (int p = 0; p < up; p++) {
+                double gain = 0;
+                for (int i = p; i < TAPS; i += up) {
+                    double x = Math.PI * (i - TAPS / 2);
+                    double a = 2 * Math.PI * i / (TAPS - 1);
+                    double window = 0.42 - 0.5 * Math.cos(a) + 0.08 * Math.cos(2 * a);
+                    kernel[i] = window * (x == 0 ? 2 * cutoff : Math.sin(2 * cutoff * x) / x);
+                    gain += kernel[i];
+                }
+                for (int i = p; i < TAPS; i += up) kernel[i] /= gain;
+            }
+        }
+
+        void reset() {
+            Arrays.fill(history, (short) 0);
+            cursor = phase = 0;
+        }
+
+        short[] convert(short[] input, int count) {
+            if (up == down) return count == input.length ? input : Arrays.copyOf(input, count);
+            short[] out = new short[(count * up + phase) / down];
+            int pos = 0;
+            for (int i = 0; i < count; i++) {
+                cursor = cursor == 0 ? TAPS - 1 : cursor - 1;
+                history[cursor] = input[i];
+                for (int p = 0; p < up; p++) {
+                    if (++phase < down) continue;
+                    phase = 0;
+                    double value = 0;
+                    int j = cursor;
+                    for (int k = p; k < TAPS; k += up) {
+                        value += kernel[k] * history[j];
+                        if (++j == TAPS) j = 0;
+                    }
+                    out[pos++] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(value)));
+                }
+            }
+            return out;
+        }
     }
 
     synchronized String hangup(String id) {
-        if (matches(id)) finish(current, true, "Hung up");
+        if (matches(id)) {
+            finish(current, true, "Hung up");
+        } else if (id != null && !id.isEmpty()) {
+            cancelledIds.add(id);
+            if (cancelledIds.size() > 32) cancelledIds.remove(cancelledIds.iterator().next());
+        }
         return state(id);
     }
 
@@ -385,6 +553,7 @@ final class CallBridge {
     private synchronized void finish(Session s, boolean hangup, String detail) {
         if (s.ended) return;
         s.ended = true;
+        pauseWriter(s);
         if (hangup && s.placed) {
             try {
                 Object ended = Class.forName(API).getMethod("endCall", String.class)
@@ -394,8 +563,12 @@ final class CallBridge {
         }
         if (s.discard != null) try { Os.close(s.discard); } catch (ErrnoException ignored) {}
         close(s.rx);
-        close(s.tx);
-        try { releaseTrack(s); } catch (RuntimeException ignored) {}
+        s.trackLock.lock();
+        try {
+            close(s.tx);
+            releaseTrack(s);
+        } catch (RuntimeException ignored) {}
+        finally { s.trackLock.unlock(); }
         if (s.record != null) s.record.release();
         update(s, "Ended", detail);
     }

@@ -57,7 +57,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 24;
+    public static final int VERSION = 25;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -473,6 +473,13 @@ public final class HelmServer extends IHelmServer.Stub {
         checkCaller();
         long token = Binder.clearCallingIdentity();
         try { return callBridge.control(id, output, listen, mic); }
+        finally { Binder.restoreCallingIdentity(token); }
+    }
+
+    @Override public String callFlush(String id, long epoch) {
+        checkCaller();
+        long token = Binder.clearCallingIdentity();
+        try { return callBridge.flush(id, epoch); }
         finally { Binder.restoreCallingIdentity(token); }
     }
 

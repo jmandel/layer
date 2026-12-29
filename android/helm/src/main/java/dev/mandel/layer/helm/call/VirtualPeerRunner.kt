@@ -246,7 +246,9 @@ internal class VirtualPeerRunner(
         }
         val provider = pickLiveProvider()
         if (provider != null && liveVoice != null) {
-            return converseLive(persona, provider, liveVoice)
+            if (converseLive(persona, provider, liveVoice)) return
+            Log.w("HelmCall", "${persona.name} unavailable before first turn, switching to offline reception")
+            sink.cut(InterruptReason.REPLACED)
         }
 
         say(persona.openingLine)
@@ -259,16 +261,18 @@ internal class VirtualPeerRunner(
         }
     }
 
-    private suspend fun converseLive(persona: VirtualPeerSpec.Persona, provider: String, transport: LiveVoiceTransport) {
+    private suspend fun converseLive(
+        persona: VirtualPeerSpec.Persona, provider: String, transport: LiveVoiceTransport,
+    ): Boolean {
         val voice = if (provider == "gemini_live") "Kore" else "cedar"
         val prompt = persona.systemPrompt + "\n\n" + """
             Speak naturally on the phone in short turns. Listen and yield immediately if interrupted.
             Handle questions yourself using office policy. Never ask Helm for help.
             Call end_call only after stating any confirmation code clearly and saying goodbye.
         """.trimIndent()
-        val driver = LayerLiveVoiceDriver(provider, "", voice, "{}", sink, transport, rawInstructions = true)
+        val driver = LayerLiveVoiceDriver(provider, "", voice, "{}", sink, transport,
+            rawInstructions = true, closeSink = false)
         try {
-            driver.start(CallBrief("peer-$callId", line.number, persona.name, emptyList(), prompt))
             val events = driver.events.onEach { event ->
                 when (event) {
                     is DriverEvent.TranscriptDelta -> {
@@ -284,12 +288,18 @@ internal class VirtualPeerRunner(
             fun ended(event: DriverEvent) = event is DriverEvent.CallEndRequested ||
                 event is DriverEvent.Error && event.fatal
             val ready = withTimeoutOrNull(15_000L) {
+                driver.start(CallBrief("peer-$callId", line.number, persona.name, emptyList(), prompt))
                 events.first { ended(it) || it is DriverEvent.DriverStateChanged && it.state == DriverState.READY }
             }
-            if (ready !is DriverEvent.DriverStateChanged) return
+            if (ready !is DriverEvent.DriverStateChanged) return false
             livePeer = driver
             driver.note("The caller just connected to reception. Greet them now: ${persona.openingLine}", Urgency.INTERRUPT)
             events.first(::ended)
+            return driver.completedTurn
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (driver.completedTurn) throw e
+            return false
         } finally {
             livePeer = null
             driver.close()

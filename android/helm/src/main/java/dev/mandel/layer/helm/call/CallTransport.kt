@@ -8,6 +8,8 @@ import java.io.IOException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 fun interface FramePort {
@@ -22,6 +24,7 @@ interface CallLine {
     val state: StateFlow<CallState>
     suspend fun open(callId: String, number: String, port: FramePort)
     suspend fun setControl(control: AudioControl)
+    suspend fun flush(epoch: Long) {}
     suspend fun hangup()
 }
 
@@ -33,7 +36,8 @@ class CellularCallTransport : CallLine {
     private lateinit var server: IHelmServer
     private lateinit var id: String
     private var observer: Job? = null
-    @Volatile private var control = AudioControl()
+    private var control: AudioControl? = null
+    private val uplink = Mutex()
     private var rxIn: DataInputStream? = null
     private var txOut: ParcelFileDescriptor.AutoCloseOutputStream? = null
 
@@ -76,15 +80,18 @@ class CellularCallTransport : CallLine {
                     try {
                         while (status.value == CallState.ACTIVE) {
                             input.readFully(bytes)
-                            val mode = control
-                            if (mode.agentListen) {
-                                for (i in rx.indices) rx[i] = bytes.sample(i).toShort()
-                            } else rx.fill(0)
-                            port.tick(seq++, rx, tx)
-                            if (!mode.agentOutput || mode.localMic) tx.fill(0)
-                            port.levels(rx.rms(), tx.rms())
-                            tx.encode(bytes)
-                            output.write(bytes)
+                            uplink.withLock {
+                                // Keep preconnected audio queued until the initial controls are applied.
+                                val mode = control ?: return@withLock
+                                if (mode.agentListen) {
+                                    for (i in rx.indices) rx[i] = bytes.sample(i).toShort()
+                                } else rx.fill(0)
+                                port.tick(seq++, rx, tx)
+                                if (!mode.agentOutput || mode.localMic) tx.fill(0)
+                                port.levels(rx.rms(), tx.rms())
+                                tx.encode(bytes)
+                                output.write(bytes)
+                            }
                         }
                     } catch (_: IOException) {
                         // EOF or local hangup.
@@ -101,9 +108,18 @@ class CellularCallTransport : CallLine {
     }
 
     override suspend fun setControl(control: AudioControl) = withContext(Dispatchers.IO) {
-        this@CellularCallTransport.control = control
-        val result = server.callSetControl(id, control.agentOutput, control.agentListen, control.localMic)
-        update(JSONObject(result).getString("state"))
+        uplink.withLock {
+            this@CellularCallTransport.control = control
+            val result = server.callSetControl(id, control.agentOutput, control.agentListen, control.localMic)
+            update(JSONObject(result).getString("state"))
+        }
+    }
+
+    override suspend fun flush(epoch: Long) = withContext(Dispatchers.IO) {
+        // Order the cut after any in-flight tick/write, before the next sink pull.
+        uplink.withLock {
+            if (status.value == CallState.ACTIVE) update(JSONObject(server.callFlush(id, epoch)).getString("state"))
+        }
     }
 
     override suspend fun hangup() = withContext(Dispatchers.IO) {

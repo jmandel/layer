@@ -88,4 +88,5 @@ interface IHelmServer {
     String callSetControl(String callId, boolean agentOutput, boolean agentListen, boolean localMic);
     String callHangup(String callId);
     String callState(String callId);
+    String callFlush(String callId, long epoch);
 }
