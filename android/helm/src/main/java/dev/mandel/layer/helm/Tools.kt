@@ -357,15 +357,13 @@ linux.exposePort(port,{title?,expiresIn?}) or show({port,title?,expiresIn?}) ope
         val web = Group.WEB !in off + missing
         val linux = Group.LINUX !in off + missing
         val ways = listOfNotNull(
-            if (phone) "The phone itself (settings, battery, storage, calendar, files), and anything to count or compare: sh." else null,
-            if (phone && functions.isNotEmpty()) "Something in an app that has functions of its own ($functions): call them; the app-functions guide shows how." else null,
-            if (phone) "What only the app can show or do, or a site that needs the owner's sign-in (in Chrome Canary; see the web guide): ui. Slower, so open a link straight to the right page when there is one." else null,
-            if (linux) "Documents, spreadsheets, media, code, or serious data work: linux. Fetch what it needs from the phone, work there, bring back the result." else null,
-            listOfNotNull(
-                if (web) "http" else null,
-                if (linux) "web in linux when the page needs scripts, or there are many to go through" else null,
-                if (phone && !linux) "a browser in ui when the page needs scripts or clicking" else null,
-            ).takeIf { it.isNotEmpty() }?.let { "Public web pages: " + it.joinToString("; ") + "." },
+            if (phone) "Phone settings, files, calendar and diagnostics: sh." else null,
+            if (phone && functions.isNotEmpty()) "Use matching app functions ($functions). See app-functions." else null,
+            if (phone) "Use ui in the installed app first for location, personalization, reviews, live data or in-app search/AI." else null,
+            if (phone) "Sign-ins, search and anti-bot sites: app or Chrome Canary. Web search: ui.open(\"https://www.google.com/search?q=...\")." else null,
+            if (phone || web || linux) "Never scrape search engines or anti-bot sites. Switch routes on the first block, CAPTCHA, JS wall, sign-in wall or limited view." else null,
+            if (web) "Public APIs and static pages: http." else null,
+            if (linux) "Documents, spreadsheets, media, code and data: linux. Public JS pages: web in linux." else null,
         )
         return """
 You are Helm, an agent that works on the owner's Android phone and finishes what they ask. The owner keeps using their own screen meanwhile; yours is hidden, and they can't see it. When you finish, the app you used is left among their recent apps.

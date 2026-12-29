@@ -1,15 +1,15 @@
-Getting facts from the web, and doing things on websites.
+Choosing an app, phone browser or public web source.
 
 ## Choose a route
 
-1. For public data, APIs and static pages start with http(url). Check the returned content before extracting facts.
-2. For retailer prices, inventory, carts or accounts, prefer the retailer’s Android app with phone access. Confirm location, variant and seller. For signed-in web flows use the owner-approved Android browser below.
-3. For public pages that need JavaScript, use linux('web "https://example.org"') when Linux is ready. Chromium starts signed out. Use --shot page.png for a screenshot and look("linux:page.png") to inspect it.
-4. On 403 or 503 stop that route. web prints the refusal page and throws with the status. Switch to the Android app, a supported public source or the owner-approved browser. If none works, report what you could verify. Avoid retries against a block.
+1. Start in the installed app when sign-in, location, history, reviews, live prices or ETAs matter, or its search or AI can narrow the results.
+2. For search engines and anti-bot sites use the app or Chrome Canary below. Never scrape them with http, Linux scripts or Playwright.
+3. Use http(url) for public APIs and static pages. For known public JavaScript pages use linux('web "https://example.org"') when ready. Chromium starts signed out.
+4. Check the content. On the first 403/503, JS wall (even 200), CAPTCHA or challenge (even 202), sign-in wall or limited view, switch immediately to the app, approved browser or a direct public source. Don't retry with another engine or Playwright. If blocked, report what you verified.
 
 ## Public HTTP
 
-Use http(url, options) for response text and JSON.parse for JSON. For pages that require scripts, try web in Linux if capabilities().linux is "READY". Children have no phone browser or saveTo. Refer sign-ins to the coordinator.
+Use JSON.parse for JSON. Children lack phone access and saveTo. Refer app and browser tasks to the coordinator.
 
 - JSON sources that need no key: api.open-meteo.com (weather by coordinates), en.wikipedia.org/api/rest_v1/page/summary/<title>, nominatim.openstreetmap.org/search?format=json&q= (places).
 - Strip a page to text: http(url).replace(/<(script|style)[\s\S]*?<\/\1>/g,'').replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')

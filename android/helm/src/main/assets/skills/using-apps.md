@@ -1,4 +1,6 @@
-Working through an app's screens when it isn't going smoothly: links that don't land, controls that don't respond, first-run pages, sharing a link.
+Using installed apps, search, deep links and screen controls.
+
+- Find apps with apps("word"). Open by name with ui.open("<name>"). Use in-app search, filters or AI. Verify against the underlying details.
 
 - Go straight to the right page. An https link for the app's own site usually opens inside it: ui.open("<url>", {app: "<name>"}). Others: geo:0,0?q=<place>, google.navigation:q=<place>, mailto:, sms:<number>?body=<text>, tel:, market://details?id=<package>. Check you landed there: some apps drop a link and show their home page. If Canary starts on New Tab, wait for startup and check again. If still there, open the link once more and verify the destination.
 - Find the screens and links an app takes: sh("dumpsys package <package> | grep -A2 -E 'scheme|Action:'").
