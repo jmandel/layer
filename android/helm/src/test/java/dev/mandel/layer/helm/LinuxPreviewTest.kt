@@ -61,7 +61,7 @@ class LinuxPreviewTest {
                 val response = it.head()
                 assertTrue(response.startsWith("HTTP/1.1 302 Found"))
                 assertTrue(response.contains("Location: $expected\r\n"))
-                assertTrue(response.contains("Set-Cookie: ${port.cookie}; Path=/; HttpOnly; SameSite=Strict"))
+                assertTrue(response.contains("Set-Cookie: ${port.cookie}; Path=/; HttpOnly; SameSite=Lax"))
                 assertTrue(response.contains("Referrer-Policy: no-referrer"))
                 assertTrue(response.contains("Cache-Control: no-store"))
             }

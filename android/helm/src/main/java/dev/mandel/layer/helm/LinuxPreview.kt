@@ -184,7 +184,9 @@ class LinuxPortManager private constructor(
             val next = target.substringAfter('?', "").split('&').find { it.startsWith("next=") }
                 ?.let { runCatching { URLDecoder.decode(it.drop(5), "UTF-8") }.getOrNull() }
                 ?.takeIf { it.startsWith('/') && !it.startsWith("//") && '\\' !in it && it.all { c -> c in '!'..'~' } } ?: "/"
-            return respond("302 Found", "Location: $next\r\nSet-Cookie: $cookie=${p.token}; Path=/; HttpOnly; SameSite=Strict\r\nReferrer-Policy: no-referrer\r\n")
+            // SameSite=Lax is required so Chrome sends the auth cookie on the 302 redirect from an Android ACTION_VIEW intent,
+            // while still blocking cross-site POST/subresource requests (and foreign Origins are rejected below).
+            return respond("302 Found", "Location: $next\r\nSet-Cookie: $cookie=${p.token}; Path=/; HttpOnly; SameSite=Lax\r\nReferrer-Policy: no-referrer\r\n")
         }
 
         var authorized = false
