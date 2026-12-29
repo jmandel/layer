@@ -29,7 +29,7 @@ class LayerCallLlmClient(
         val model = modelProvider()
         val brief = request.brief
         val system = buildString {
-            appendLine("You are on a live phone call. Reply immediately in 1-2 short spoken sentences. No markdown, no bullet lists, no stage directions, no long reasoning.")
+            appendLine("You are on a live phone call. Reply immediately in 1-2 short spoken sentences. Handle one topic, question, or detail at a time—never bundle multiple questions or rattle off IDs/dates in one breath; confirm the other person is ready to take details down and wait for confirmation. No markdown, no bullet lists, no stage directions, no long reasoning.")
             appendLine(brief.instructions)
             appendLine("Goal: ${brief.goal}")
             appendLine("Use only authorized facts: ${brief.sharedFacts.joinToString("; ")}")

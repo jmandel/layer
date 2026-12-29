@@ -5,7 +5,7 @@ Use call.dial(spec) or call.start(spec) once. Both return {id, state:"AWAITING_O
 ## Drivers
 
 - `fast-voice` (Fast voice, default) uses on-device Silero, Parakeet and TTS with a fast LLM for autonomous turns. Set driver.modelSelector if needed. Hard or private lookups arrive as ask_helm requests. Use call.answer(id, requestId, text, {urgency:"WHEN_IDLE"}) with a safe answer.
-- `direct` (This chat) puts you in control. Each final remote utterance wakes this chat with full thread context and tools. Reply with call.say(id, text) or call.dtmf(id, digits) and end the turn. Alternatively, while active, call.listen(id, {timeoutMs:15000}) waits for speech (string or null) without a duplicate wake. Set wakeOnRemoteFinal:false in the dial spec to queue speech for synchronous listening only. Other drivers default to false.
+- `direct` (This chat) puts you in control. Each final remote utterance wakes this chat with full thread context and tools. Reply with call.say(id, text) or call.dtmf(id, digits) and end the turn. Keep turns natural: one topic, question, or detail at a time—confirm the other person is ready before giving IDs or multi-part details. Alternatively, while active, call.listen(id, {timeoutMs:15000}) waits for speech (string or null) without a duplicate wake. Set wakeOnRemoteFinal:false in the dial spec to queue speech for synchronous listening only. Other drivers default to false.
 - `gpt-live` (GPT-Live) sends call audio to OpenAI for full-duplex conversation. Configure an OpenAI API key or ChatGPT account in Layer → AI & Models.
 - `gemini-live` (Gemini Live) sends call audio to Gemini for full-duplex conversation. Configure a Gemini API key in Layer → AI & Models.
 

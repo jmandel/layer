@@ -105,6 +105,7 @@ internal abstract class LiveVoiceBridge(
     }
 
     protected fun play(data: String) {
+        if (eofDeadline != null) return
         val pcm = downsample.convert(Base64.getDecoder().decode(data))
         if (pcm.isNotEmpty()) {
             if (!loggedRx) {
@@ -341,6 +342,7 @@ internal abstract class LiveVoiceBridge(
     private val active = mutableMapOf<String, Utterance>()
 
     protected fun transcript(speaker: String, text: String, final: Boolean = false, id: String = "") {
+        if (eofDeadline != null && speaker == "AGENT" && speaker !in active) return
         if (text.isEmpty() && (!final || speaker !in active)) return
         val item = active.getOrPut(speaker) { Utterance(id.ifBlank { UUID.randomUUID().toString() }) }
         if (final) active.remove(speaker)
