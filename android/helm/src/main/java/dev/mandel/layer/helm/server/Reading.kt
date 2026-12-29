@@ -11,6 +11,13 @@ class Reading(elements: List<El>) {
     private val tops = elements.map { it.redacted(json = false) }
     private class Page(val max: Int) {
         val out = StringBuilder()
+        val passive = ArrayList<String>()
+        fun flush() {
+            if (passive.isEmpty()) return
+            compact(passive).forEach { out.append(line(it)).append('\n') }
+            passive.clear()
+        }
+
         /** Each control's number, and where its line starts. */
         val starts = ArrayList<Pair<Int, Int>>()
 
@@ -29,7 +36,11 @@ class Reading(elements: List<El>) {
     private val found = ArrayList<El>()
     private var unnamed = 0
 
-    init { for (e in tops) walk(e) }
+    init {
+        for (e in tops) walk(e)
+        on.flush()
+        below.flush()
+    }
 
     /** The controls and lists by their numbers in [text], from 1. */
     val items: List<El> get() = found
@@ -58,10 +69,11 @@ class Reading(elements: List<El>) {
         val out = page.out
         val own = e.label
         if (e.place < 0 || !(e.control || e.scrolls)) {
-            if (own != null && e.place >= 0) out.append(line(own)).append('\n')
+            if (own != null && e.place >= 0) page.passive += own
             e.kids.forEach(::walk)
             return
         }
+        page.flush()
         found += e
         page.starts += found.size to out.length
         out.append("[${found.size}] ").append(if (e.edit) "field" else if (e.checkable) (if (e.checked) "on" else "off") else if (e.control) "button" else "list")
@@ -75,6 +87,17 @@ class Reading(elements: List<El>) {
         if (name.isBlank() && e.id != null) out.append(" id:").append(e.id)
         if (e.edit) out.append(if (e.password) " (password)" else if (e.sensitive) " (private)" else if (value.isEmpty()) " (empty)" else " holds \"${line(value)}\"")
         if (!e.control && e.sideways) out.append(" (sideways)")
+        e.displayState?.let { state ->
+            val redundant = when (state.trim().lowercase()) {
+                "on", "checked" -> e.checkable && e.checked
+                "off", "unchecked", "not checked" -> e.checkable && !e.checked
+                "selected" -> e.selected
+                "focused" -> e.focused
+                "disabled" -> !e.enabled
+                else -> false
+            }
+            if (!redundant && !says(name, state) && !says(value, state)) out.append(" (${line(state)})")
+        }
         if (e.selected) out.append(" (selected)")
         if (e.focused) out.append(" (focused)")
         if (!e.enabled) out.append(" (disabled)")
@@ -86,18 +109,28 @@ class Reading(elements: List<El>) {
     private fun listed(e: El): List<El> = e.kids.flatMap { if (it.control || it.scrolls) listOf(it) else listed(it) }
 
     /** A control's own words, then the text in it that they leave out. */
-    private fun folded(e: El, own: String, value: String = ""): String {
+    private fun folded(e: El, own: String, value: String = "", condense: Boolean = true): String {
+        val passive = ArrayList<String>()
         val parts = ArrayList<String>()
         if (own.isNotBlank()) parts += own
+        fun flush() {
+            if (passive.isEmpty()) return
+            parts.addAll(if (condense) compact(passive) else passive)
+            passive.clear()
+        }
         fun add(x: El, said: List<String>) {
             for (k in x.kids) {
-                if (k.control || k.scrolls) continue
+                if (k.control || k.scrolls) {
+                    flush()
+                    continue
+                }
                 val l = k.label
-                if (l != null && said.none { says(it, l) }) parts += l
+                if (l != null && said.none { says(it, l) }) passive += l
                 add(k, if (l == null) said else said + l)
             }
         }
         add(e, listOf(own, value))
+        flush()
         return parts.joinToString(" · ")
     }
 
@@ -123,15 +156,16 @@ class Reading(elements: List<El>) {
         put("text", e.text)
         put("desc", e.desc)
         put("hint", e.hint)
-        put("state", e.state)
+        put("state", e.displayState)
         put("more", e.more)
         put("role", e.role)
         put("id", e.id)
         if (parent == 0) put("app", e.app)
         // Not what's in a list: looking for a row's words would find the list first.
-        if (e.control || e.scrolls) put("name", if (!e.control || e.edit && e.label != null) e.label else folded(e, e.label.orEmpty()))
+        if (e.control || e.scrolls) put("name", if (!e.control || e.edit && e.label != null) e.label else folded(e, e.label.orEmpty(), condense = false))
         flag("password", e.password)
         flag("can", e.can)
+        flag("holds", e.holds)
         flag("edit", e.edit)
         flag("scrolls", e.scrolls)
         flag("sideways", e.sideways)
@@ -146,6 +180,33 @@ class Reading(elements: List<El>) {
     private companion object {
         val SPACES = Regex("[\\s\\u00a0\\u202f]+")
         fun line(s: String) = s.replace('\n', ' ').trim()
+
+        /** Only adjacent repetitions count. Keep the spelling of the first occurrence. */
+        fun compact(parts: List<String>): List<String> {
+            if (parts.size < 3) return parts
+            val keys = parts.map { it.replace(SPACES, " ").trim().lowercase() }
+            fun count(start: Int, width: Int): Int {
+                var end = start + width
+                while (end + width <= keys.size && keys[end] == keys[start] &&
+                    (width == 1 || keys[end + 1] == keys[start + 1])) end += width
+                return (end - start) / width
+            }
+            return buildList {
+                var i = 0
+                nextPart@ while (i < parts.size) {
+                    for (width in 1..2) {
+                        if (i + 3 * width > parts.size) break
+                        val repeats = count(i, width)
+                        if (repeats < 3) continue
+                        val pattern = parts.subList(i, i + width).joinToString(" · ") { it.trim() }
+                        add("$pattern ×$repeats")
+                        i += width * repeats
+                        continue@nextPart
+                    }
+                    add(parts[i++])
+                }
+            }
+        }
 
         /** Whether [part] is in [whole] as words of its own: "5" isn't in "15 left". */
         fun says(whole: String, part: String): Boolean {

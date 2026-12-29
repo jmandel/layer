@@ -527,6 +527,81 @@ const ui = (() => {
     }
     return top.flatMap(e => [e, ...e.all]);
   };
+  const see = (...args) => {
+    if (!args.length) return _op('see');
+    const {around, context = 2, limit = 8, maxChars = 2400} = args[0] ?? {};
+    if (args.length !== 1 || !(typeof around === 'string' || around instanceof RegExp))
+      throw new Error('ui.see() takes no arguments or {around: string or RegExp, context?, limit?, maxChars?}');
+    if (![context, limit, maxChars].every(n => Number.isSafeInteger(n) && n >= 0))
+      throw new Error('context, limit and maxChars must be nonnegative integers');
+    const re = around instanceof RegExp ? new RegExp(around) : null;
+    const query = re ? '' : low(around);
+    const index = s => {
+      if (!re) return s.toLowerCase().indexOf(query);
+      re.lastIndex = 0;
+      return re.exec(s)?.index ?? -1;
+    };
+    const matches = s => s && index(s) >= 0;
+    const control = e => e.usable || e.holds;
+    const nodes = all(), roots = nodes.filter(e => !e.up);
+    // Visit children first. Skip aggregate words when a child already matched,
+    // and put passive echoes of a folded control on that control's line.
+    const ancestors = new Set(), hits = new Map();
+    for (let i = nodes.length - 1; i >= 0; --i) {
+      const e = nodes[i];
+      if (ancestors.has(e)) {
+        ancestors.add(e.up);
+        continue;
+      }
+      const direct = [e.label, e.text, e.desc, e.state].find(matches);
+      const match = direct || e.words;
+      if (!direct && !matches(match)) continue;
+      ancestors.add(e.up);
+      let target = e;
+      if (!control(e) && !e.scrolls) {
+        let p = e.up;
+        while (p && !control(p) && !p.scrolls) p = p.up;
+        if (p && control(p) && (!p.label || matches(p.label))) target = p;
+      }
+      hits.set(target, match);
+    }
+    const footer = n => n + ' matches of ' + hits.size + ' total';
+    const selected = nodes.filter(e => hits.has(e)).slice(0, limit);
+    const snippets = [];
+    let room = maxChars - footer(selected.length).length;
+    const render = (e, width, hit) => {
+      const prefix = (hit ? '> ' : '') + (control(e) || e.scrolls ? '[' + e.ref + '] ' : '');
+      const state = clean(e.state);
+      let s = e.label || e.words || e.class || '';
+      if (hit && !matches(s) && !matches(state)) s = clean(hits.get(e));
+      const suffix = (state && !holds(low(s), low(state)) ? ' (' + state + ')' : '') +
+        (e.place === 1 ? ' (below screen)' : e.place === -1 ? ' (above screen)' : '');
+      const size = Math.max(1, width - prefix.length - suffix.length);
+      if (s.length > size) {
+        const start = Math.max(0, Math.min(s.length - size + 1, (hit ? index(s) : 0) - Math.floor(size / 3)));
+        s = start ? '…' + s.slice(start, start + size - 1) : s.slice(0, size - 1) + '…';
+      }
+      return (prefix + s + suffix).slice(0, width);
+    };
+    for (const e of selected) {
+      if (room < 4) break;
+      const siblings = e.up?.kids ?? roots, at = siblings.indexOf(e);
+      const lines = [render(e, Math.min(400, room - 1), true)];
+      room -= lines[0].length + 1;
+      for (let d = 1; d <= context && room > 1; ++d) {
+        if (at - d < 0 && at + d >= siblings.length) break;
+        for (const j of [at - d, at + d]) {
+          if (!siblings[j]) continue;
+          const line = render(siblings[j], 180, false);
+          if (!line || line.length + 1 > room) continue;
+          if (j < at) lines.unshift(line); else lines.push(line);
+          room -= line.length + 1;
+        }
+      }
+      snippets.push(lines.join('\n'));
+    }
+    return [...snippets, footer(snippets.length)].join('\n').slice(0, maxChars);
+  };
   const test = q => typeof q === 'function' ? q : q instanceof RegExp ? e => q.test(e.label) || q.test(clean(e.text)) : q.startsWith('id:') ? e => e.id === q.slice(3) : e => low(e.label).includes(low(q));
   const findAll = q => { const t = test(q); return all().filter(e => t(e)); };
   // The likeliest one: an exact match before a partial one, then what can be used, then what's on the screen, then the one that says least besides.
@@ -582,7 +657,7 @@ const ui = (() => {
       return _op('paste', {text:options.text, html:options.html});
     },
     snapshot: () => JSON.parse(_op('snapshot')),
-    see: (...a) => { if (a.length) throw new Error('ui.see() takes no arguments. The full current screen is already shown above—read the answer from it directly instead of calling ui.see() again.'); return _op('see'); },
+    see,
     look: q => { const note = _op('look', q == null ? {} : { at: el(q).at }); if (note) print(note); },
     ocr: q => ocr(q == null ? null : Array.isArray(q) ? q : el(q).at),
     all, find, findAll, wait,

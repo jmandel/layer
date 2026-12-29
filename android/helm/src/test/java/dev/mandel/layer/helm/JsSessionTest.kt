@@ -20,13 +20,71 @@ class JsSessionTest {
     private val calls = CopyOnWriteArrayList<String>()
     /** The owner says something once this many calls were made. */
     private var after = Int.MAX_VALUE
+    private var nodes = "[]"
     private val js = JsSession({ File("src/main/assets/prelude.js").readText() }, nap = { if (calls.size >= after) throw Halt() else delay(it) }) { what, a ->
         if (calls.size >= after) throw Halt()
         calls += a.optString("command", what)
-        "ok"
+        if (what == "nodes") nodes else "ok"
     }
 
     private fun run(code: String, ms: Long = 20_000) = runBlocking { withTimeout(30_000) { js.run(code, ms) {} } }
+
+    @Test fun uiSeeWithoutOptionsStillUsesTheScreen() {
+        assertEquals("ok", run("print(ui.see())"))
+        assertEquals(listOf("see"), calls)
+    }
+
+    @Test fun seeSearchesTheEntireCaptureAndPrefersTheFoldedControl() {
+        nodes = """[
+            {"ref":1,"in":0,"scrolls":true},
+            {"ref":2,"in":1,"text":"${"x".repeat(20000)}"},
+            {"ref":3,"in":1,"text":"Previous"},
+            {"ref":4,"in":1,"can":true,"name":"More details","state":"collapsed","place":1},
+            {"ref":5,"in":4,"text":"More details","place":1},
+            {"ref":6,"in":1,"text":"Next"},
+            {"ref":7,"in":1,"desc":"Other details","place":-1}
+        ]"""
+        assertEquals("Previous\n> [4] More details (collapsed) (below screen)\nNext\n1 matches of 2 total",
+            run("print(ui.see({around:/details/gi, context:1, limit:1}))"))
+        assertEquals(listOf("nodes"), calls)
+        assertEquals("> [4] More details (collapsed) (below screen)\n1 matches of 1 total",
+            run("print(ui.see({around:'COLLAPSED', context:0}))"))
+        assertEquals("> Other details (above screen)\n1 matches of 1 total",
+            run("print(ui.see({around:'OTHER', context:0}))"))
+        assertEquals("0 matches of 0 total", run("print(ui.see({around:'absent'}))"))
+    }
+
+    @Test fun seeUsesTwoNeighborsByDefaultAndKeepsRepeatedControlsSeparate() {
+        nodes = (1..7).joinToString(",", "[", "]") {
+            val label = if (it == 4 || it == 7) "Details" else "Row $it"
+            """{"ref":$it,"in":0,"can":true,"text":"$label"}"""
+        }
+        assertEquals("[2] Row 2\n[3] Row 3\n> [4] Details\n[5] Row 5\n[6] Row 6\n1 matches of 2 total",
+            run("print(ui.see({around:'details', limit:1}))"))
+        assertEquals("0 matches of 2 total", run("print(ui.see({around:'details', limit:0}))"))
+        assertTrue(run("print(ui.see({around:'details', maxChars:10}))").length <= 10)
+    }
+
+    @Test fun seeBoundsLongMatchesAndCountsBeyondTheDefaultLimit() {
+        nodes = (1..12).joinToString(",", "[", "]") {
+            """{"ref":$it,"in":0,"text":"${"z".repeat(500)}Needle $it"}"""
+        }
+        val short = run("print(ui.see({around:'needle', maxChars:80}))")
+        assertTrue(short, short.length <= 80 && "Needle 1" in short && short.endsWith("1 matches of 12 total"))
+        val many = run("print(ui.see({around:/Needle/g, context:0}))")
+        assertTrue(many, many.length <= 2400 && "Needle 1" in many)
+        assertTrue(run("print(ui.see({around:/Needle/g, context:0, maxChars:5000}))").endsWith("8 matches of 12 total"))
+    }
+
+    @Test fun seeMatchesWordsAcrossSiblingsAndSecondaryDescriptions() {
+        nodes = """[{"ref":1,"in":0,"scrolls":true},{"ref":2,"in":1,"text":"First","desc":"Alternate"},
+            {"ref":3,"in":1,"text":"Second"}]"""
+        assertEquals("> [1] First · Alternate · Second\n1 matches of 1 total",
+            run("print(ui.see({around:/First.*Second/}))"))
+        assertEquals("> First · Alternate\n1 matches of 1 total",
+            run("print(ui.see({around:/First.*Alternate/, context:0}))"))
+        assertEquals("> Alternate\n1 matches of 1 total", run("print(ui.see({around:'alternate', context:0}))"))
+    }
 
     @Test fun imagePasteIsRejectedBeforeTheClipboardBridge(){
         assertTrue(run("ui.paste({image:\"helm-cache:abc\"})").contains("Linux"))

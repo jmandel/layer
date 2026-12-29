@@ -16,6 +16,48 @@ class ReadingTest {
     private fun button(label: String?, vararg kids: El, id: String? = null) = El(Box(0, 100, 500, 300), "View", desc = label, can = true, id = id, kids = kids.toList())
     private fun read(vararg tops: El) = Reading(tops.flatMap { it.shown(window) })
 
+    @Test fun foldedRunsKeepTheirFirstSpellingAndAllJsonNodes() {
+        val labels = List(63) { if (it == 0) "Loading" else " loading " }
+        val r = read(button("Gallery", *labels.map { text(it) }.toTypedArray()))
+        assertEquals("[1] button Gallery · Loading ×63\n", r.text)
+        var ref = 0
+        val nodes = JSONArray(r.json { ++ref })
+        assertEquals(64, nodes.length())
+        assertEquals("Gallery · " + labels.joinToString(" · "), nodes.getJSONObject(0).getString("name"))
+        labels.forEachIndexed { i, label -> assertEquals(label, nodes.getJSONObject(i + 1).getString("text")) }
+    }
+
+    @Test fun passiveRunsAndPairsCompactOnBothPagesAndInsideControls() {
+        val pair = List(3) { listOf(text("Image"), text("Loading")) }.flatten().toTypedArray()
+        val r = read(box(text("Please wait"), text("Please  wait"), text("PLEASE WAIT"),
+            button(null, *pair), *pair, *List(3) { text("Later").copy(place = 1) }.toTypedArray()))
+        assertEquals("Please wait ×3\n[1] button Image · Loading ×3\nImage · Loading ×3\n",
+            r.text.substringBefore("\nFurther"))
+        assertTrue(r.text.endsWith("Later ×3\n"))
+    }
+
+    @Test fun distinctValuesShortRunsAndControlBoundariesSurvive() {
+        val prices = arrayOf(text("$10"), text("$11"), text("$12"))
+        val two = arrayOf(text("A"), text("A"))
+        val r = read(*prices, *two, button(null, *two, button("Link"), *two, *prices), *two,
+            button("Link"), button("Link"), button("Link"))
+        assertEquals("$10\n$11\n$12\nA\nA\n[1] button A · A · A · A · $10 · $11 · $12\n" +
+            "[2] button Link\nA\nA\n[3] button Link\n[4] button Link\n[5] button Link\n", r.text)
+    }
+
+    @Test fun stateDescriptionsTakePrecedenceAndSkipEchoes() {
+        val r = read(button("Contents").copy(canExpand = true),
+            button("More").copy(canCollapse = true, state = " "),
+            button("Progress").copy(state = "50%", canExpand = true),
+            button("Details (Expanded)").copy(state = "expanded"),
+            button("Sound").copy(checkable = true, checked = true, state = "On"),
+            button("Mail").copy(checkable = true, state = "Not checked"),
+            button("Options").copy(canExpand = true, canCollapse = true))
+        assertEquals("[1] button Contents (collapsed)\n[2] button More (expanded)\n" +
+            "[3] button Progress (50%)\n[4] button Details (Expanded)\n[5] on Sound\n[6] off Mail\n[7] button Options\n", r.text)
+        assertEquals("collapsed", JSONArray(r.json { 1 }).getJSONObject(0).getString("state"))
+    }
+
     @Test fun aHiddenHolderDoesntHideWhatShowsInIt() {
         val page = box(text("Store"), button("Buy"))
         assertEquals("Store\n[1] button Buy\n", read(box(box(page, visible = false))).text)

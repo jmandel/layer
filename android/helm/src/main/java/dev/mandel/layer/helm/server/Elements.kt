@@ -26,6 +26,8 @@ data class El(
     val more: String? = null,
     val hint: String? = null,
     val state: String? = null,
+    val canExpand: Boolean = false,
+    val canCollapse: Boolean = false,
     val role: String? = null,
     val id: String? = null,
     val app: String? = null,
@@ -64,6 +66,13 @@ data class El(
 
     val control get() = can || edit || checkable || holds
 
+    val displayState: String?
+        get() = state?.takeUnless(::blank) ?: when {
+            canExpand && !canCollapse -> "collapsed"
+            canCollapse && !canExpand -> "expanded"
+            else -> null
+        }
+
     val label: String?
         get() {
             val own = text.orEmpty().ifEmpty { desc.orEmpty() }
@@ -94,6 +103,8 @@ data class El(
                 more = if (Build.VERSION.SDK_INT >= 36) n.supplementalDescription?.toString() else null,
                 hint = n.hintText?.toString(),
                 state = n.stateDescription?.toString(),
+                canExpand = n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_EXPAND },
+                canCollapse = n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_COLLAPSE },
                 role = x.getCharSequence("AccessibilityNodeInfo.roleDescription")?.toString(),
                 id = n.viewIdResourceName?.substringAfterLast('/'),
                 app = n.packageName?.toString(),

@@ -29,6 +29,7 @@ For restart-safe work read `guide("scheduled-jobs")`.
 
 ## Working with controls
 
+- On long pages or complex screens, search with ui.findAll(/term1|term2/i) or ui.see({around: /term1|term2/i}) instead of slicing ui.see() across turns. Look for (collapsed) sections if details are missing.
 - Name controls by their words, not numbers, when a program goes on past the first change: numbers are only good for the screen you last saw.
 - Read a whole list with ui.rows() before you say what's best, cheapest, newest or missing. Sort and compare in the program. If it picks the wrong list, name one by the id shown: ui.rows("id:<id>").
 - What to do depends on what comes up: const x = ui.find("Not now"); if (x) x.tap();
