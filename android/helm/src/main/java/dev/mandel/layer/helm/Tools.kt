@@ -240,7 +240,7 @@ routine.dir is this routine's persistent Linux folder (/work/routine-<id>/; mana
             append(if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT)
             if (authority == TurnAuthority.Interactive || authority == TurnAuthority.Resumption)
                 append("""
-If it helps during multi-step work, scratch.put("plan", [{text, done?}]) shows live progress in the chat bar (1–12 short steps). It's optional. Skip it for quick tasks. You can clear it with scratch.remove("plan").""")
+Live progress in the owner's UI: for tasks with 3+ distinct steps (research, multi-app flows, builds, multi-agent runs), publish your checklist in scratch with scratch.put("plan", [{text, done?}]) (1–12 short steps) in your first js call alongside your first action, and mark steps done as you go so the owner can track what's happening. Skip for quick 1–2 step tasks; clear with scratch.remove("plan") if abandoned.""")
             if (authority.coordinator) {
                 append(AGENTS + automation(authority))
                 if (Group.CALLS !in off) append(CALL_GUIDE)
