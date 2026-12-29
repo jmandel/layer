@@ -79,7 +79,9 @@ private val FENCE = Regex("""^\s*(`{3,}|~{3,})\s*(\S*).*""")
 private val TABLE_RULE = Regex("^\\s*\\|?[\\s:|-]*-[\\s:|-]*$")
 
 /** Works on text that's still arriving: an unclosed code block runs to the end. */
-fun parseMarkdown(text: String): List<Block> {
+fun parseMarkdown(text: String): List<Block> = parseMarkdown(text, null)
+
+internal fun parseMarkdown(text: String, blockLines: MutableList<Int>?): List<Block> {
     val out = ArrayList<Block>()
     val lines = text.lines()
     // Slice fenced content from the source. Joining lines would normalize CRLF and mixed endings.
@@ -97,6 +99,7 @@ fun parseMarkdown(text: String): List<Block> {
     fun flush() { if (para.isNotBlank()) out += Block.Paragraph(para.toString().trim()); para.clear() }
     var i = 0
     while (i < lines.size) {
+        val startLine = i
         val l = lines[i]
         val item = ITEM.find(l)
         val heading = HEADING.find(l)
@@ -136,6 +139,9 @@ fun parseMarkdown(text: String): List<Block> {
             }
             else -> para.append(if (para.isEmpty()) "" else "\n").append(l)
         }
+        // A paragraph starts before it is flushed. Continuations keep the item's original line.
+        if (blockLines != null && blockLines.size < out.size + (if (para.isEmpty()) 0 else 1))
+            blockLines.add(startLine)
         i++
     }
     flush()

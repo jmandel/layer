@@ -578,6 +578,16 @@ class Agent(private val app: Context) {
     internal fun postBoardMessage(rootId: String, text: String) = worker.agents.postBoardAsOwner(rootId, text)
     internal fun sendDirectInstruction(rootId: String, memberId: String, memberName: String, text: String) =
         worker.agents.sendDirect(rootId, memberName, text, expectedRecipient = memberId)
+
+    // Keep the question check and admission together. A normal send clears any answer draft.
+    internal fun sendArtifactReview(chatId: String, text: String): Unit = synchronized(worker.lock) {
+        val chat = checkNotNull(open.value[chatId]) { "Chat deleted" }
+        check(chat.canSendReview()) { REVIEW_BLOCKED }
+        val link = chat.agent
+        if (link == null) send(chatId, text, how = How.AFTER)
+        else sendDirectInstruction(link.rootId, chatId, link.name, text)
+    }
+
     internal fun switchAgentModel(rootId: String, memberId: String, model: ModelChoice) =
         worker.agents.swarmModel(rootId, memberId, model)
     internal fun stopAgent(rootId: String, memberId: String) = worker.agents.stop(rootId, memberId)

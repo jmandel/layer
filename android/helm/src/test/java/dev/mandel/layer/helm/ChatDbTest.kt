@@ -57,6 +57,49 @@ internal object Made {
 
 @RunWith(RobolectricTestRunner::class)
 class ChatDbTest {
+    @Test fun versionThirteenAddsLocalPendingArtifactComments() {
+        val dir = folder()
+        val old = db(dir)
+        val root = Chat("root", "Review")
+        old.write(null, root)
+        old.db {
+            execSQL("drop table artifact_comments")
+            version = 13
+        }
+        old.close()
+        val db = db(dir)
+        assertEquals(14, db.db { version })
+        assertEquals(root, db.read(root.id))
+        assertEquals("artifact_comments_target", one(db, "select name from sqlite_master where type='index' and tbl_name='artifact_comments' and name='artifact_comments_target'"))
+        db.write(null, Chat("child", "Reader", agent = AgentLink("root", "root", "reader", AgentKind.DIRECT, "read")))
+        db.write(null, Chat("other", "Other"))
+        val pending = db.artifactComments
+        val row = ArtifactComment("a", "root", "helm:file/f", "sha", 2, 1, "quote", "comment", 10)
+        pending.insert(row)
+        pending.insert(row.copy(id = "b", createdAt = 5))
+        pending.insert(row.copy(id = "c", target = "/work/root/x"))
+        pending.insert(row.copy(id = "d", chatId = "child"))
+        pending.insert(row.copy(id = "e", chatId = "other"))
+        pending.update("a", "edited")
+        assertEquals(listOf(row.copy(id = "b", createdAt = 5), row.copy(comment = "edited")), pending.list("root", row.target))
+        assertEquals(6L, pending.revision.value)
+        val copy = File(dir, "export.db")
+        db.only("root", copy)
+        SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
+            assertEquals(0L, it.count("select count(*) from sqlite_master where name='artifact_comments'"))
+        }
+        pending.delete("b")
+        assertEquals("a", pending.list("root", row.target).single().id)
+        pending.insert(row.copy(id = "f"))
+        pending.delete(listOf("a", "f"))
+        assertTrue(pending.list("root", row.target).isEmpty())
+        assertEquals("c", pending.list("root", "/work/root/x").single().id)
+        db.delete("root")
+        assertTrue(pending.list("root", "/work/root/x").isEmpty())
+        assertTrue(pending.list("child", row.target).isEmpty())
+        assertEquals("e", pending.list("other", row.target).single().id)
+    }
+
     @Test fun versionTwelveAddsCrossChatRangeIndex() {
         val root = folder()
         val old = db(root)
@@ -66,7 +109,7 @@ class ChatDbTest {
         }
         old.close()
         db(root).db {
-            assertEquals(13, version)
+            assertEquals(14, version)
             val plan = all("EXPLAIN QUERY PLAN $ACTIVITY_SQL", "1", "2") { getString(3) }
             assertTrue(plan.toString(), plan.any { "SEARCH" in it && "turn_traces_started" in it })
         }
@@ -122,7 +165,7 @@ class ChatDbTest {
         original.close()
         val upgraded = db(root)
         val swarm = SwarmStore(upgraded)
-        assertEquals(13, upgraded.db { version })
+        assertEquals(14, upgraded.db { version })
         assertTrue(swarm.assignments().isEmpty())
         swarm.beginAssignment("root", "claim")
         assertEquals(listOf("root" to "claim"), swarm.assignments())
@@ -223,7 +266,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(13, it.version)
+            assertEquals(14, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'agent_%'"))
             assertEquals(back, it.chat("test", true))
         }

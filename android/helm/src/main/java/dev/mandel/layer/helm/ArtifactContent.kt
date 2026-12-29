@@ -19,7 +19,7 @@ internal enum class FileFormat { Html, Markdown, Table, Plain, Code, Binary }
 internal data class ArtifactContent(
     val disk: File, val file: Attached, val format: FileFormat, val pages: Int,
     val text: String?, val lines: List<String>, val table: List<List<String>>, val blocks: List<Block>,
-    val origin: String?,
+    val origin: String?, val review: ReviewDocument?,
 )
 
 internal fun readArtifact(disk: File, metadata: Attached): ArtifactContent {
@@ -48,9 +48,12 @@ internal fun readArtifact(disk: File, metadata: Attached): ArtifactContent {
         val tsv = ext == "tsv" || mime in setOf("text/tab-separated-values", "text/tsv")
         parseDelimited(text.orEmpty(), if (tsv) '\t' else ',')
     } else emptyList()
-    val blocks = if (format == FileFormat.Markdown) parseMarkdown(text.orEmpty()) else emptyList()
-    return ArtifactContent(disk, file, format, pages, text, text?.let(::artifactLines).orEmpty(), table, blocks,
-        if (format == FileFormat.Html) artifactOrigin(file.id) else null)
+    val blockLines = mutableListOf<Int>()
+    val blocks = if (format == FileFormat.Markdown) parseMarkdown(text.orEmpty(), blockLines) else emptyList()
+    val lines = text?.let(::artifactLines).orEmpty()
+    val review = text?.let { ReviewDocument(artifactFingerprint(disk), lines, blocks, blockLines, it) }
+    return ArtifactContent(disk, file, format, pages, text, lines, table, blocks,
+        if (format == FileFormat.Html) artifactOrigin(file.id) else null, review)
 }
 
 // Keep minified JSON and long data URIs within Compose text layout limits.

@@ -30,8 +30,9 @@ internal fun WatchSheet(
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Watching · ${watches.size}", style = MaterialTheme.typography.titleLarge)
-            for (watch in watches) key(watch.id) {
+            val visible = watches.filter { it.on != WatchTrigger.TaskExit }
+            Text("Watching · ${visible.size}", style = MaterialTheme.typography.titleLarge)
+            for (watch in visible) key(watch.id) {
                 HorizontalDivider()
                 val trigger = when (val on = watch.on) {
                     is WatchTrigger.Poll -> watch.liveUntil?.let {
@@ -40,7 +41,7 @@ internal fun WatchSheet(
                     is WatchTrigger.Notification -> "Notifications from ${on.filter.packageName}"
                     is WatchTrigger.Timer -> "Check back at ${formatHumanTime(watch.due ?: on.due, now, is24Hour = clock)}"
                     WatchTrigger.Screen -> "Screen changes in ${watch.app}"
-                    WatchTrigger.TaskExit -> return@key
+                    WatchTrigger.TaskExit -> ""
                 }
                 Text(watch.purpose, style = MaterialTheme.typography.titleMedium)
                 Text(if (watch.renewable) "Watch expired" else trigger,

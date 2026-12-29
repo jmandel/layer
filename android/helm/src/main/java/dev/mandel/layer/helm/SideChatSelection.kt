@@ -34,9 +34,9 @@ internal class SelectionClipboard(private val original: ClipboardManager) : Clip
     }
 }
 
-private class SideToolbar(
+private class SelectionToolbar(
     private val view: View, private val fallback: TextToolbar,
-    private val clipboard: SelectionClipboard, private val ask: (String) -> Unit,
+    private val clipboard: SelectionClipboard, private val label: String, private val action: (String, Rect) -> Unit,
 ) : ActionMode.Callback2(), TextToolbar {
     private var mode: ActionMode? = null
     private var delegated = false
@@ -75,7 +75,7 @@ private class SideToolbar(
         menu.clear()
         if (copy != null) menu.add(0, android.R.id.copy, 0, android.R.string.copy)
         if (selectAll != null) menu.add(0, android.R.id.selectAll, 1, android.R.string.selectAll)
-        if (copy != null) menu.add(0, ASK, 2, "Ask in side chat")
+        if (copy != null) menu.add(0, ACTION, 2, label)
         return menu.size() > 0
     }
 
@@ -87,9 +87,10 @@ private class SideToolbar(
         when (item.itemId) {
             android.R.id.copy -> { copy?.invoke(); hide() }
             android.R.id.selectAll -> selectAll?.invoke()
-            ASK -> {
+            ACTION -> {
+                val rect = bounds
                 val selected = try { copy?.let(clipboard::capture) } finally { hide() }
-                selected?.takeIf { it.isNotEmpty() }?.let(ask)
+                selected?.takeIf { it.isNotEmpty() }?.let { action(it, rect) }
             }
             else -> return false
         }
@@ -107,7 +108,7 @@ private class SideToolbar(
         delegated = false
     }
 
-    private companion object { const val ASK = 1 }
+    private companion object { const val ACTION = 1 }
 }
 
 @Composable
@@ -117,15 +118,20 @@ internal fun SelectableChatContent(entry: Entry, content: @Composable () -> Unit
         SelectionContainer(content = content)
         return
     }
+    key(entry.id, entry.turn) {
+        SelectableContent("Side chat", { text, _ -> action(SideAnchor(entry.id, entry.turn.ifEmpty { null }, text)) }, content)
+    }
+}
+
+@Composable
+internal fun SelectableContent(label: String, action: (String, Rect) -> Unit, content: @Composable () -> Unit) {
     val open by rememberUpdatedState(action)
     val original = LocalClipboardManager.current
     val clipboard = remember(original) { SelectionClipboard(original) }
     val view = LocalView.current
     val fallback = LocalTextToolbar.current
-    val id = entry.id
-    val turn = entry.turn
-    val toolbar = remember(view, fallback, clipboard, id, turn) {
-        SideToolbar(view, fallback, clipboard) { open(SideAnchor(id, turn.ifEmpty { null }, it)) }
+    val toolbar = remember(view, fallback, clipboard, label) {
+        SelectionToolbar(view, fallback, clipboard, label) { text, rect -> open(text, rect) }
     }
     DisposableEffect(toolbar) { onDispose { toolbar.hide() } }
     CompositionLocalProvider(LocalClipboardManager provides clipboard, LocalTextToolbar provides toolbar) {

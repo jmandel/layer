@@ -5,6 +5,15 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.text.style.TextOverflow
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -113,7 +122,7 @@ private fun FileDestination(
                         readArtifact(agent.chats.attachment(file.id), file)
                     }
                     is ArtifactFileSource.Linux -> {
-                        val disk = agent.materializeLinuxFile(chat.id, source.relativePath)
+                        val disk = agent.materializeLinuxFile(chat.agent?.rootId ?: chat.id, source.relativePath)
                         val id = requireNotNull(disk.parentFile).name
                         readArtifact(disk, Attached(id, name, inferMime(name), disk.length()))
                     }
@@ -123,7 +132,7 @@ private fun FileDestination(
     }
     val content = result?.getOrNull()
     val file = content?.file
-    if (file == null || (source is ArtifactFileSource.Stored && stored == null)) {
+    if (chat == null || file == null || (source is ArtifactFileSource.Stored && stored == null)) {
         DetailBar(name, gutter, if (result == null) "Loading…" else "No longer available", close)
         return
     }
@@ -136,7 +145,7 @@ private fun FileDestination(
         }) { Text("Open viewer") }
         return
     }
-    FileReader(agent, host, target, content, gutter, close)
+    FileReader(agent, host, chat, source, content, gutter, close)
 }
 
 private fun copyText(context: android.content.Context, host: Host, text: String) {
@@ -147,7 +156,7 @@ private fun copyText(context: android.content.Context, host: Host, text: String)
 
 @Composable
 private fun FileReader(
-    agent: Agent, host: Host, target: ArtifactTarget.File, content: ArtifactContent, gutter: Dp, close: () -> Unit,
+    agent: Agent, host: Host, chat: Chat, source: ArtifactFileSource, content: ArtifactContent, gutter: Dp, close: () -> Unit,
 ) {
     val context = LocalContext.current
     val file = content.file
@@ -156,7 +165,7 @@ private fun FileReader(
     var raw by rememberSaveable { mutableStateOf(false) }
     var wrap by rememberSaveable { mutableStateOf(plain) }
     var reload by remember { mutableIntStateOf(0) }
-    val source = target.source
+    val target = source.reviewTarget(chat.agent?.rootId ?: chat.id)
     fun handoff(action: String) {
         if (source is ArtifactFileSource.Stored) {
             if (action == Intent.ACTION_SEND) shareFile(context, agent.chats, file)
@@ -193,10 +202,7 @@ private fun FileReader(
         if (format == FileFormat.Html && !raw) add("Reload" to { reload++ })
         if (lines) add((if (wrap) "Don’t wrap lines" else "Wrap lines") to { wrap = !wrap })
         content.text?.let { text -> add("Copy" to { copyText(context, host, text) }) }
-        when (source) {
-            is ArtifactFileSource.Stored -> add("Copy link" to { host.copy(HELM_FILE_PREFIX + file.id) })
-            is ArtifactFileSource.Linux -> add("Copy path" to { host.copy("/work/${target.chatId}/${source.relativePath}") })
-        }
+        add((if (source is ArtifactFileSource.Stored) "Copy link" else "Copy path") to { host.copy(target) })
         add("Share" to share)
         add("Save to Downloads" to save)
         add("Open in another app" to open)
@@ -208,36 +214,236 @@ private fun FileReader(
         }
     }
     if (largeTable) Text("This table is too large to format. Showing raw text.", Modifier.padding(gutter))
-    when {
-        lines -> TextLines(content.lines, wrap, plain, gutter)
-        format == FileFormat.Html -> SandboxedHtmlBody(requireNotNull(content.origin), content.disk, reload) { reload++ }
-        format == FileFormat.Markdown -> SelectionContainer {
-            LazyColumn(contentPadding = PaddingValues(gutter, 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(content.blocks.size) { Markdown(listOf(content.blocks[it]), host.copy) }
+    if (content.review != null) {
+        val rendered = !lines && format == FileFormat.Markdown
+        ArtifactReview(agent, chat, target, content, rendered) { items, focus, comment ->
+            when {
+                lines || rendered -> key(rendered) {
+                    ReviewText(content, rendered, wrap, plain, gutter, host.copy, items, focus, comment)
+                }
+                format == FileFormat.Html -> SandboxedHtmlBody(requireNotNull(content.origin), content.disk, reload) { reload++ }
+                else -> FormattedTable(content, gutter)
             }
         }
-        format == FileFormat.Table -> SelectionContainer {
-            LazyColumn(Modifier.horizontalScroll(rememberScrollState()), contentPadding = PaddingValues(gutter, 12.dp)) {
-                itemsIndexed(content.table) { index, row ->
-                    Surface(color = if (index == 0) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface) {
-                        Row {
-                            row.forEach { cell ->
-                                Text(cell, Modifier.width(160.dp).padding(8.dp),
-                                    style = if (index == 0) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium)
+    } else Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(gutter, 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        StatusBadge(fileBadge(file))
+        Text(file.name, style = MaterialTheme.typography.titleMedium)
+        Text("${file.mime} · ${Attached.sizeText(file.size)}")
+        FilledTonalButton(open) { Text("Open with…") }
+        OutlinedButton(share) { Text("Share") }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ArtifactReview(
+    agent: Agent, chat: Chat, target: String, content: ArtifactContent, rendered: Boolean,
+    body: @Composable (List<ReviewItem>, (String) -> Unit, (Int, String) -> Unit) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val document = requireNotNull(content.review)
+    val store = agent.chats.db.artifactComments
+    val revision by store.revision.collectAsState()
+    fun failure(e: Throwable) {
+        Toast.makeText(context, e.message ?: "Couldn’t update review", Toast.LENGTH_LONG).show()
+    }
+    val items by produceState(emptyList<ReviewItem>(), revision, rendered, document) {
+        runCatching {
+            withContext(Dispatchers.IO) { document.review(store.list(chat.id, target), rendered) }
+        }.onSuccess { value = it }.onFailure { ensureActive(); failure(it) }
+    }
+    var editing by remember { mutableStateOf<ArtifactComment?>(null) }
+    var focus by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    fun change(work: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                work()
+            } catch (e: Exception) {
+                ensureActive()
+                failure(e)
+            } finally {
+                busy = false
+            }
+        }
+    }
+    suspend fun send(rows: List<ArtifactComment>) = withContext(Dispatchers.IO) {
+        val batch = document.review(rows, rendered)
+        agent.sendArtifactReview(chat.id, formatReview(content.file.name, target, batch))
+        store.delete(batch.map { it.row.id })
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f)) {
+            body(items, { focus = it }) { near, quote ->
+                if (quote.isNotBlank()) change {
+                    editing = withContext(Dispatchers.Default) { document.anchor(chat.id, target, rendered, near, quote) }
+                }
+            }
+        }
+        if (items.isNotEmpty()) TextButton({ focus = items.first().row.id }, Modifier.fillMaxWidth()) {
+            Text("${items.size} ${if (items.size == 1) "comment" else "comments"} · Review & send")
+        }
+    }
+
+    val draft = editing
+    val allowed = chat.canSendReview()
+    if (draft != null || (focus != null && items.isNotEmpty())) {
+        ModalBottomSheet(onDismissRequest = { if (!busy) { editing = null; focus = null } },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            if (draft != null) {
+                CommentEditor(draft, allowed, busy) { text, immediate ->
+                    val row = draft.copy(comment = text)
+                    change {
+                        withContext(Dispatchers.IO) {
+                            if (draft.comment.isEmpty()) store.insert(row) else store.update(row.id, text)
+                        }
+                        editing = null
+                        if (immediate) send(listOf(row))
+                    }
+                }
+            } else ReviewTray(items, focus, allowed, busy, edit = { editing = it }, delete = { id ->
+                change {
+                    val last = items.size == 1
+                    withContext(Dispatchers.IO) { store.delete(id) }
+                    if (last) focus = null
+                }
+            }, send = {
+                change {
+                    send(items.map { it.row })
+                    focus = null
+                }
+            })
+        }
+    }
+}
+
+@Composable
+private fun CommentEditor(
+    draft: ArtifactComment, allowed: Boolean, busy: Boolean, save: (String, Boolean) -> Unit,
+) {
+    val fresh = draft.comment.isEmpty()
+    var text by remember(draft.id) { mutableStateOf(draft.comment) }
+    var immediate by remember(draft.id, allowed) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(if (fresh) "New comment" else "Edit comment", style = MaterialTheme.typography.titleLarge)
+        Text("Commenting on", style = MaterialTheme.typography.labelMedium)
+        Text(draft.quote, maxLines = 5, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), enabled = !busy,
+            placeholder = { Text("Add a comment") }, minLines = 2, maxLines = 6)
+        if (fresh) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Send right away", Modifier.weight(1f))
+                Switch(immediate, { immediate = it }, enabled = allowed && !busy)
+            }
+            Text(if (allowed) "When off, this comment joins your review and is sent with the others." else REVIEW_BLOCKED,
+                style = MaterialTheme.typography.bodySmall)
+        }
+        Button({ save(text.trim(), immediate) }, Modifier.align(Alignment.End), enabled = !busy && text.isNotBlank()) {
+            Text(if (!fresh) "Save" else if (immediate) "Send" else "Add")
+        }
+    }
+}
+
+@Composable
+private fun ReviewTray(
+    items: List<ReviewItem>, focus: String?, allowed: Boolean, busy: Boolean,
+    edit: (ArtifactComment) -> Unit, delete: (String) -> Unit, send: () -> Unit,
+) {
+    val state = rememberLazyListState(items.indexOfFirst { it.row.id == focus }.coerceAtLeast(0))
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        Text("Review", style = MaterialTheme.typography.titleLarge)
+        LazyColumn(Modifier.weight(1f, fill = false), state) {
+            itemsIndexed(items, key = { _, item -> item.row.id }) { i, item ->
+                val row = item.row
+                Column(Modifier.padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${i + 1}. ${item.location}", style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary)
+                    Text(row.quote, maxLines = 5, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(row.comment)
+                    Row {
+                        TextButton({ edit(row) }, enabled = !busy) { Text("Edit") }
+                        TextButton({ delete(row.id) }, enabled = !busy) { Text("Delete") }
+                    }
+                    HorizontalDivider()
+                }
+            }
+        }
+        if (!allowed) Text(REVIEW_BLOCKED, style = MaterialTheme.typography.bodySmall)
+        Button(send, Modifier.fillMaxWidth().padding(vertical = 12.dp), enabled = allowed && !busy) { Text("Send review") }
+    }
+}
+
+@Composable
+private fun ReviewText(
+    content: ArtifactContent, rendered: Boolean, wrap: Boolean, plain: Boolean, gutter: Dp,
+    copy: (String) -> Unit, items: List<ReviewItem>, focus: (String) -> Unit, comment: (Int, String) -> Unit,
+) {
+    val state = rememberLazyListState()
+    var top by remember { mutableFloatStateOf(0f) }
+    val badges = remember(items) { items.withIndex().groupBy { it.value.block } }
+    val toolbar = LocalTextToolbar.current
+    SelectableContent("Comment", { text, rect ->
+        val layout = state.layoutInfo
+        val y = rect.top - top + layout.viewportStartOffset
+        val near = layout.visibleItemsInfo.lastOrNull { it.offset <= y } ?: layout.visibleItemsInfo.firstOrNull()
+        if (near != null) comment(near.index, text)
+    }) {
+        val scroll = rememberScrollState()
+        LazyColumn(Modifier.fillMaxSize().onGloballyPositioned { top = it.positionInRoot().y }
+            .then(if (rendered || wrap) Modifier else Modifier.horizontalScroll(scroll)), state,
+            contentPadding = PaddingValues(gutter, if (rendered) 16.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (rendered) 10.dp else 0.dp)) {
+            items(if (rendered) content.blocks.size else content.lines.size) { index ->
+                Row {
+                    badges[index]?.let { group ->
+                        DisableSelection {
+                            Column(Modifier.padding(end = 6.dp)) {
+                                for ((i, item) in group) Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                                    Text("${i + 1}", Modifier.clickable(onClickLabel = "Review comment") { focus(item.row.id) }
+                                        .padding(horizontal = 7.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall)
+                                }
                             }
                         }
+                    }
+                    if (!rendered) LineText(content.lines[index], wrap, plain)
+                    else {
+                        val block = content.blocks[index]
+                        if (block is Block.Table) CompositionLocalProvider(LocalTextToolbar provides toolbar) {
+                            SelectionContainer { Markdown(listOf(block), copy) }
+                        } else Markdown(listOf(block), copy)
                     }
                 }
             }
         }
-        else -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(gutter, 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            StatusBadge(fileBadge(file))
-            Text(file.name, style = MaterialTheme.typography.titleMedium)
-            Text("${file.mime} · ${Attached.sizeText(file.size)}")
-            FilledTonalButton(open) { Text("Open with…") }
-            OutlinedButton(share) { Text("Share") }
-            OutlinedButton(save) { Text("Save to Downloads") }
+    }
+}
+
+@Composable
+private fun LineText(line: String, wrap: Boolean, plain: Boolean) {
+    Text(line, softWrap = wrap, fontFamily = if (plain) null else FontFamily.Monospace,
+        style = if (plain) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+private fun FormattedTable(content: ArtifactContent, gutter: Dp) {
+    SelectionContainer {
+        LazyColumn(Modifier.horizontalScroll(rememberScrollState()), contentPadding = PaddingValues(gutter, 12.dp)) {
+            itemsIndexed(content.table) { index, row ->
+                Surface(color = if (index == 0) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface) {
+                    Row {
+                        row.forEach { cell ->
+                            Text(cell, Modifier.width(160.dp).padding(8.dp),
+                                style = if (index == 0) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -249,8 +455,7 @@ private fun TextLines(lines: List<String>, wrap: Boolean, plain: Boolean, gutter
         LazyColumn(Modifier.fillMaxSize().then(if (wrap) Modifier else Modifier.horizontalScroll(scroll)),
             contentPadding = PaddingValues(gutter, 12.dp)) {
             items(lines.size) { index ->
-                Text(lines[index], softWrap = wrap, fontFamily = if (plain) null else FontFamily.Monospace,
-                    style = if (plain) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall)
+                LineText(lines[index], wrap, plain)
             }
         }
     }

@@ -138,8 +138,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..13) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 13 }
+            check(d.version in 0..14) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 14 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -222,6 +222,10 @@ class ChatDb(val file: File, private val old: File) {
             if (d.version < 13) d.transact {
                 TRACE_SCHEMA.forEach(::execSQL)
                 version = 13
+            }
+            if (d.version < 14) d.transact {
+                if (tables !== TABLES) COMMENT_SCHEMA.forEach(::execSQL)
+                version = 14
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -320,6 +324,8 @@ class ChatDb(val file: File, private val old: File) {
     /** Local-only diagnostic traces for [id], oldest first. */
     fun traces(id: String): List<TurnTrace> = db { traces(id) }
 
+    internal val artifactComments = ArtifactComments(this)
+
     private val revision = MutableStateFlow(0L)
     internal val traceRevision = revision.asStateFlow()
 
@@ -378,7 +384,7 @@ class ChatDb(val file: File, private val old: File) {
         db {
             transact {
                 for (chat in childIds(id) + id) {
-                    for (t in listOf("side_messages", "side_threads", "turn_traces", "entries", "uses")) delete(t, "chat_id = ?", arrayOf(chat))
+                    for (t in listOf("artifact_comments", "side_messages", "side_threads", "turn_traces", "entries", "uses")) delete(t, "chat_id = ?", arrayOf(chat))
                     delete("chats", "id = ?", arrayOf(chat))
                 }
                 for (t in listOf("agent_limits", "agent_deliveries", "agent_messages", "agent_members", "agent_groups"))
@@ -386,6 +392,7 @@ class ChatDb(val file: File, private val old: File) {
                 if (f.exists()) record(f, f.length(), f.lastModified()) else execSQL("delete from imports where file = ?", arrayOf(f.name))
             }
         }
+        artifactComments.changed()
         unread -= f.name
         lost.update { it - id }
         revision.update { it + 1 }
@@ -589,12 +596,20 @@ class ChatDb(val file: File, private val old: File) {
             "create index if not exists turn_traces_started on turn_traces(started_at)",
         )
 
+        private val COMMENT_SCHEMA = listOf(
+            """create table if not exists artifact_comments(
+                id text primary key, chat_id text not null, target text not null, fingerprint text not null,
+                block integer not null, occurrence integer not null, quote text not null, comment text not null,
+                created_at integer not null)""",
+            "create index if not exists artifact_comments_target on artifact_comments(chat_id, target, created_at)",
+        )
+
         /** The files each chat uses, from [Chat.uses]; and those that chats came from, as each was then, with the days since and when one was last counted. */
         private val BESIDE = listOf(
             "create table uses(chat_id text not null, file text not null, primary key(chat_id, file)) without rowid",
             "create index uses_file on uses(file)",
             "create table imports(file text primary key not null, size integer not null, modified integer not null, days integer not null, at integer not null)",
-        ) + TRACE_SCHEMA + COORDINATION + SIDE_SCHEMA
+        ) + TRACE_SCHEMA + COORDINATION + SIDE_SCHEMA + COMMENT_SCHEMA
     }
 }
 
@@ -610,11 +625,11 @@ internal fun <T> SQLiteDatabase.all(sql: String, vararg args: String, f: Cursor.
 internal fun SQLiteDatabase.count(sql: String, vararg args: String) = rawQuery(sql, args).use { it.moveToFirst(); it.getLong(0) }
 
 /** Rows go through a window that has to hold a whole one. It's made larger for a chat that needs it. */
-internal fun <T> SQLiteDatabase.large(sql: String, id: String, f: Cursor.() -> T): List<T> {
+internal fun <T> SQLiteDatabase.large(sql: String, vararg args: String, f: Cursor.() -> T): List<T> {
     var size = 4L shl 20
     while (true) {
         try {
-            return rawQuery(sql, arrayOf(id)).use { c -> (c as AbstractWindowedCursor).window = CursorWindow("chat", size); c.map(f) }
+            return rawQuery(sql, args).use { c -> (c as AbstractWindowedCursor).window = CursorWindow("chat", size); c.map(f) }
         } catch (e: SQLiteBlobTooBigException) {
             if (size >= 1L shl 30) throw e
             size *= 4
