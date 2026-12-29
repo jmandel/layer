@@ -20,6 +20,20 @@ class ModelCallsTest {
         ModelCalls({ resolveModelChoice(models, it) }, { Part.Text(it.decodeToString()) }, generate)
     private fun InferenceRequest.body() = (parts.single() as Part.Text).text
 
+    @Test fun callModelPrefersFastCloudIdsOrLabelsAndSkipsPhoneModels() {
+        val local = listOf(ModelChoice(), ModelChoice("Mini", ModelChoice.ON_PHONE, "gemma"),
+            ModelChoice("Incomplete", "api", null))
+        assertNull(selectCallModel(local))
+        val cloud = local + listOf(ModelChoice("First", "api", "one"), ModelChoice("Second", "api", "two"))
+        assertEquals(cloud[3], selectCallModel(cloud))
+        for (name in listOf("Flash", "MINI", "Haiku", "DeepSeek")) {
+            val byId = ModelChoice("Fast", "api", "model-$name")
+            val byLabel = ModelChoice("Fast $name", "api", "three")
+            assertEquals(byId, selectCallModel(cloud + byId))
+            assertEquals(byLabel, selectCallModel(cloud + byLabel))
+        }
+    }
+
     @Test fun plainAndSystemCalls() = runBlocking {
         val sent = mutableListOf<InferenceRequest>()
         val calls = calls {

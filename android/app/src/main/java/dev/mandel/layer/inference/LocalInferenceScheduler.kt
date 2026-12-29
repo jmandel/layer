@@ -42,7 +42,8 @@ class LocalInferenceScheduler(
     private val stateLock = Mutex()
     private val seqGen = AtomicLong(0L)
 
-    private var activeLease: Lease? = null
+    private val activeLeases = mutableSetOf<Lease>()
+    private val activeSlot get() = activeLeases.firstOrNull()?.slot
     private var residentSlot: LocalModelSlot = LocalModelSlot.EMPTY
 
     private val waiters = PriorityQueue<Waiter>(
@@ -87,9 +88,8 @@ class LocalInferenceScheduler(
 
     /** Returns how many requests are currently ahead of a new request with [priority]. */
     suspend fun queuedAhead(priority: LocalWorkPriority): Int = stateLock.withLock {
-        val activeCount = if (activeLease != null) 1 else 0
         val waitingAhead = waiters.count { it.priority.rank <= priority.rank }
-        activeCount + waitingAhead
+        activeLeases.size + waitingAhead
     }
 
     /**
@@ -104,7 +104,7 @@ class LocalInferenceScheduler(
     suspend fun currentResidentSlot(): LocalModelSlot = stateLock.withLock { residentSlot }
 
     /**
-     * Acquires exclusive local execution ownership for [slot] at [priority].
+     * Acquires [slot] at [priority]. Parakeet serializes decodes, so ASR clients can share residency.
      *
      * Throws [InsufficientMemoryException] if [canAdmit] fails after unloading any other resident model.
      */
@@ -115,36 +115,27 @@ class LocalInferenceScheduler(
     ): Lease {
         require(slot != LocalModelSlot.EMPTY) { "Cannot acquire EMPTY slot." }
 
-        var waiter: Waiter? = null
-        var immediateLease: Lease? = null
-        stateLock.withLock {
-            if (activeLease == null && waiters.isEmpty()) {
-                val lease = Lease(slot, priority, onPreempt, ::releaseLease)
-                activeLease = lease
-                immediateLease = lease
-            } else {
-                if (priority == LocalWorkPriority.INTERACTIVE && activeLease?.priority == LocalWorkPriority.BACKGROUND) {
-                    activeLease?.signalPreempt()
-                }
-                val w = Waiter(slot, priority, seqGen.incrementAndGet(), onPreempt)
-                waiters.add(w)
-                waiter = w
+        val waiter = stateLock.withLock {
+            if (priority == LocalWorkPriority.INTERACTIVE) {
+                activeLeases.forEach { if (it.priority == LocalWorkPriority.BACKGROUND) it.signalPreempt() }
             }
+            val request = Waiter(slot, priority, seqGen.incrementAndGet(), onPreempt)
+            waiters.add(request)
+            wakeNextLocked()
+            request
         }
 
-        val acquiredLease: Lease = immediateLease ?: run {
-            val w = waiter!!
-            try {
-                w.ready.await()
-            } catch (ce: CancellationException) {
-                val leaseToRelease = withContext(NonCancellable) {
-                    stateLock.withLock {
-                        if (!waiters.remove(w)) w.handedLease else null
-                    }
-                }
-                leaseToRelease?.release()
-                throw ce
+        val acquiredLease = try {
+            waiter.ready.await()
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                stateLock.withLock {
+                    // Cancelling a queued Gemma can unblock ASR even while other readers are active.
+                    if (waiters.remove(waiter)) wakeNextLocked()
+                    waiter.handedLease
+                }?.release()
             }
+            throw ce
         }
 
         return try {
@@ -180,9 +171,9 @@ class LocalInferenceScheduler(
         block: suspend (Lease) -> Unit,
     ): Boolean {
         val candidate = stateLock.withLock {
-            if (activeLease != null || waiters.isNotEmpty()) return false
+            if (activeLeases.isNotEmpty() || waiters.isNotEmpty()) return false
             Lease(slot, LocalWorkPriority.BACKGROUND, onPreempt = null, ::releaseLease).also {
-                activeLease = it
+                activeLeases.add(it)
             }
         }
         val lease = try {
@@ -202,11 +193,11 @@ class LocalInferenceScheduler(
     }
 
     /**
-     * Unloads all resident local models immediately when no lease is active (or waits for active lease).
+     * Unloads all resident local models immediately when no lease is active.
      */
     suspend fun unloadAllNow() {
         stateLock.withLock {
-            if (activeLease != null) return
+            if (activeLeases.isNotEmpty()) return
             unloadSlotLocked(LocalModelSlot.GEMMA)
             unloadSlotLocked(LocalModelSlot.ASR)
             residentSlot = LocalModelSlot.EMPTY
@@ -218,33 +209,23 @@ class LocalInferenceScheduler(
      */
     suspend fun markUnloaded(slot: LocalModelSlot) {
         stateLock.withLock {
-            if (residentSlot == slot && activeLease == null) {
+            if (residentSlot == slot && activeLeases.isEmpty()) {
                 residentSlot = LocalModelSlot.EMPTY
             }
         }
     }
 
     private suspend fun prepareResidentLocked(lease: Lease): Lease {
-        try {
-            if (residentSlot != LocalModelSlot.EMPTY && residentSlot != lease.slot) {
-                unloadSlotLocked(residentSlot)
-                residentSlot = LocalModelSlot.EMPTY
-            }
-            // Skip memory headroom check when the requested model slot is already resident in RAM.
-            if (residentSlot != lease.slot && !canAdmit(lease.slot)) {
-                activeLease = null
-                wakeNextLocked()
-                throw InsufficientMemoryException("Not enough free memory to load ${lease.slot.name.lowercase()} model.")
-            }
-            residentSlot = lease.slot
-            return lease
-        } catch (t: Throwable) {
-            if (activeLease === lease) {
-                activeLease = null
-                wakeNextLocked()
-            }
-            throw t
+        if (residentSlot != LocalModelSlot.EMPTY && residentSlot != lease.slot) {
+            unloadSlotLocked(residentSlot)
+            residentSlot = LocalModelSlot.EMPTY
         }
+        // Both acquisition paths release their own lease if preparation fails.
+        if (residentSlot != lease.slot && !canAdmit(lease.slot)) {
+            throw InsufficientMemoryException("Not enough free memory to load ${lease.slot.name.lowercase()} model.")
+        }
+        residentSlot = lease.slot
+        return lease
     }
 
     private suspend fun unloadSlotLocked(slot: LocalModelSlot) {
@@ -257,20 +238,21 @@ class LocalInferenceScheduler(
 
     private suspend fun releaseLease(lease: Lease) {
         stateLock.withLock {
-            if (activeLease === lease) {
-                activeLease = null
-                wakeNextLocked()
-            }
+            if (activeLeases.remove(lease)) wakeNextLocked()
         }
     }
 
     private fun wakeNextLocked() {
-        if (activeLease != null) return
-        val next = waiters.poll() ?: return
-        val lease = Lease(next.slot, next.priority, next.onPreempt, ::releaseLease)
-        activeLease = lease
-        next.handedLease = lease
-        next.ready.complete(lease)
+        // Admit only the contiguous ASR group at the head of the priority/FIFO queue.
+        while (true) {
+            val next = waiters.peek() ?: return
+            if (activeSlot != null && (activeSlot != LocalModelSlot.ASR || next.slot != LocalModelSlot.ASR)) return
+            waiters.poll()
+            val lease = Lease(next.slot, next.priority, next.onPreempt, ::releaseLease)
+            activeLeases.add(lease)
+            next.handedLease = lease
+            next.ready.complete(lease)
+        }
     }
 
     class InsufficientMemoryException(message: String) : IllegalStateException(message)

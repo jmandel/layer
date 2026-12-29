@@ -167,6 +167,7 @@ internal class VirtualPeerTransport(
 
     // Keep both ASR clocks advancing even when the corresponding TTS sink is idle.
     private suspend fun inputClock(send: (ByteArray) -> Unit) {
+        val txMonitor = Monitor()
         var mic: AudioRecord? = null
         try {
             val input = loop.remote.rxIn
@@ -175,6 +176,7 @@ internal class VirtualPeerTransport(
                 val count = minOf(frame.size, input.available())
                 if (count > 0) input.read(frame, 0, count)
                 if (control.localMic) {
+                    txMonitor.close()
                     if (mic == null) {
                         mic = AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                             .setAudioFormat(format(AudioFormat.CHANNEL_IN_MONO)).build()
@@ -185,11 +187,15 @@ internal class VirtualPeerTransport(
                 } else {
                     mic?.release()
                     mic = null
+                    txMonitor.play(frame, frame.size)
                     delay(20)
                 }
                 send(frame)
             }
-        } finally { mic?.release() }
+        } finally {
+            txMonitor.close()
+            mic?.release()
+        }
     }
 
     private suspend fun runPeer(callId: String) = coroutineScope {

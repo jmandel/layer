@@ -45,6 +45,12 @@ class LayerPeerSpeechRecognizer(private val source: LiveSpeechSource) : PeerSpee
     }
 }
 
+internal fun isEmptyOrHoldFiller(text: String): Boolean =
+    when (text.lowercase().replace(Regex("""[\p{P}\s]+"""), " ").trim()) {
+        "", "one moment", "just a moment", "hold on", "one second" -> true
+        else -> false
+    }
+
 internal class ApexIvr {
     val greeting = "Thank you for calling Apex Health. For English, press 1. For Spanish, press 2."
     private val menu = "For prescriptions press 2, for appointments press 3, for insurance verification press 4."
@@ -192,10 +198,11 @@ internal class VirtualPeerRunner(
         remember(TranscriptSpeaker.AGENT, persona.openingLine)
         for (input in inputs) {
             val text = input.pcm?.let { attempt { recognizer?.recognize(it) } }.orEmpty()
+            if (input.pcm != null && isEmptyOrHoldFiller(text)) continue
             if (gated) {
                 val accepted = input.digit?.toString() == persona.ivrAcceptDigit && input.digit != null ||
                     input.pcm != null && (persona.ivrAcceptDigit == null || desk != null &&
-                        (text.isBlank() || "appointment" in text.lowercase() || "schedul" in text.lowercase()))
+                        ("appointment" in text.lowercase() || "schedul" in text.lowercase()))
                 if (!accepted) {
                     say(checkNotNull(persona.ivrPrompt))
                     continue
@@ -206,7 +213,7 @@ internal class VirtualPeerRunner(
             }
             if (input.pcm == null) continue
             val fallback = desk?.reply(text) ?: "Could you tell me a little more?"
-            val reply = if (text.isBlank() || llm == null) null else attempt {
+            val reply = if (llm == null) null else attempt {
                 val request = CallLlmRequest(brief, history.toList(), CallPhase.HUMAN, text, false)
                 val result = StringBuilder()
                 llm.stream(request).collect { result.append(it) }

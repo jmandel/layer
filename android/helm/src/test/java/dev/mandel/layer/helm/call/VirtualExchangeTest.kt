@@ -63,9 +63,17 @@ class VirtualExchangeTest {
         outside.hangup()
     }
 
+    @Test fun peerIgnoresOnlyBlankOrStandaloneHoldPhrases() {
+        for (text in listOf("  ", "...", "One moment.", "JUST a moment!", "Hold   on", "One, second…")) {
+            assertTrue(text, isEmptyOrHoldFiller(text))
+        }
+        assertFalse(isEmptyOrHoldFiller("One moment, I need an appointment."))
+        assertFalse(isEmptyOrHoldFiller("One second opinion"))
+    }
+
     @Test fun cedarSpeechFlowsThroughPeerRecognizerAndOfflineDesk() = runBlocking {
         val spoken = Channel<String>(Channel.UNLIMITED)
-        val utterances = ArrayDeque(listOf("schedule an appointment", "quick checkup"))
+        val utterances = ArrayDeque(listOf("", "schedule an appointment", "One moment.", "quick checkup"))
         val exchange = VirtualExchange({ TestSynth(spoken) }, PeerSpeechRecognizer { pcm ->
             check(pcm.rms() > .01f)
             utterances.removeFirst()
@@ -83,7 +91,9 @@ class VirtualExchangeTest {
                     InterruptibleAudioSink(pipes.txOut).use { sink ->
                         assertTrue(spoken.receive().contains("scheduling"))
                         for (expected in listOf("Maya", "30 minutes")) {
-                            sink.offer(AudioChunk(0, expected, pcm16k = ByteArray(9600) { 18 }))
+                            // An ignored turn, 500 ms of silence, then the actual request.
+                            val speech = ByteArray(9600) { 18 }
+                            sink.offer(AudioChunk(0, expected, pcm16k = speech + ByteArray(16000) + speech))
                             assertTrue(spoken.receive().contains(expected))
                         }
                     }

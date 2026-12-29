@@ -6,6 +6,7 @@ import dev.mandel.layer.inference.asr.ActiveTranscriptionHandle
 import dev.mandel.layer.inference.asr.ThermalGovernor
 import dev.mandel.layer.inference.asr.TranscriptionEngine
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -13,6 +14,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -23,9 +25,60 @@ import java.util.concurrent.atomic.AtomicLong
 class LocalInferenceSchedulerTest {
 
     @Test
-    fun concurrentAcquisitionAndCancellationNeverDoubleAdmitOrDeadlock() = runBlocking(Dispatchers.Default) {
+    fun sharedAsrBlocksGemmaUntilBothReleaseAndLaterAsrWaitsItsTurn() = runBlocking {
+        withTimeout(2_000L) {
+            val scheduler = LocalInferenceScheduler({}, {})
+            val priority = LocalWorkPriority.INTERACTIVE
+            val first = scheduler.acquire(LocalModelSlot.ASR, priority)
+            val second = async { scheduler.acquire(LocalModelSlot.ASR, priority) }.await()
+            assertEquals(2, scheduler.queuedAhead(priority))
+            val gemma = async(start = CoroutineStart.UNDISPATCHED) {
+                scheduler.acquire(LocalModelSlot.GEMMA, priority)
+            }
+            val later = async(start = CoroutineStart.UNDISPATCHED) {
+                scheduler.acquire(LocalModelSlot.ASR, priority)
+            }
+            assertFalse(gemma.isCompleted)
+            first.release()
+            yield()
+            assertEquals(3, scheduler.queuedAhead(priority))
+            assertTrue(scheduler.hasWaiting(priority))
+            assertFalse(scheduler.tryWithSlotIfIdle(LocalModelSlot.ASR) {})
+            scheduler.markUnloaded(LocalModelSlot.ASR)
+            assertEquals(LocalModelSlot.ASR, scheduler.currentResidentSlot())
+            assertFalse(gemma.isCompleted)
+            second.release()
+            val exclusive = gemma.await()
+            assertFalse(later.isCompleted)
+            assertEquals(LocalModelSlot.GEMMA, scheduler.currentResidentSlot())
+            exclusive.release()
+            later.await().release()
+        }
+    }
+
+    @Test
+    fun cancellingGemmaUnblocksAsrAndInteractiveWorkPreemptsAllBackgroundHolders() = runBlocking {
+        withTimeout(2_000L) {
+            val scheduler = LocalInferenceScheduler({}, {})
+            val holders = List(2) { scheduler.acquire(LocalModelSlot.ASR, LocalWorkPriority.BACKGROUND) }
+            val gemma = launch(start = CoroutineStart.UNDISPATCHED) {
+                scheduler.withSlot(LocalModelSlot.GEMMA, LocalWorkPriority.INTERACTIVE) { error("Unexpected admission") }
+            }
+            assertTrue(holders.all { it.isPreempted })
+            val peer = async(start = CoroutineStart.UNDISPATCHED) {
+                scheduler.acquire(LocalModelSlot.ASR, LocalWorkPriority.INTERACTIVE)
+            }
+            assertFalse(peer.isCompleted)
+            gemma.cancelAndJoin()
+            peer.await().release()
+            holders.forEach { it.release() }
+        }
+    }
+
+    @Test
+    fun concurrentAcquisitionAndCancellationPreserveGemmaExclusivity() = runBlocking(Dispatchers.Default) {
         val activeHolders = AtomicInteger(0)
-        val maxConcurrentHolders = AtomicInteger(0)
+        val gemmaActive = AtomicInteger(0)
         val gemmaUnloads = AtomicInteger(0)
         val asrUnloads = AtomicInteger(0)
 
@@ -51,11 +104,15 @@ class LocalInferenceSchedulerTest {
                     val lease = scheduler.acquire(slot, prio)
                     try {
                         val cur = activeHolders.incrementAndGet()
-                        maxConcurrentHolders.accumulateAndGet(cur) { a, b -> maxOf(a, b) }
-                        assertEquals("Double-admission detected!", 1, cur)
+                        if (slot == LocalModelSlot.GEMMA) {
+                            gemmaActive.incrementAndGet()
+                            assertEquals(1, cur)
+                        }
+                        assertEquals(if (slot == LocalModelSlot.GEMMA) 1 else 0, gemmaActive.get())
                         assertEquals(slot, scheduler.currentResidentSlot())
                         delay(2L)
                     } finally {
+                        if (slot == LocalModelSlot.GEMMA) gemmaActive.decrementAndGet()
                         activeHolders.decrementAndGet()
                         lease.release()
                     }
@@ -79,8 +136,6 @@ class LocalInferenceSchedulerTest {
             }
             finalAcquired.await()
         }
-
-        assertEquals("Never allow >1 concurrent active lease", 1, maxConcurrentHolders.get())
     }
 
     @Test
@@ -250,7 +305,7 @@ class LocalInferenceSchedulerTest {
             val bgQueued = CompletableDeferred<Unit>()
             val bgJob = launch {
                 bgQueued.complete(Unit)
-                scheduler.withSlot(LocalModelSlot.ASR, LocalWorkPriority.BACKGROUND) {}
+                scheduler.withSlot(LocalModelSlot.GEMMA, LocalWorkPriority.BACKGROUND) {}
             }
             bgQueued.await()
             delay(15L)

@@ -181,6 +181,14 @@ internal fun validatePaste(options: JSONObject) {
 internal fun ModelChoice.selector(): String =
     if (accountId != null && modelId != null) "$accountId/$modelId" else "auto"
 
+internal fun selectCallModel(models: List<ModelChoice>): ModelChoice? {
+    val cloud = models.filter { !it.onPhone && it.accountId != null && it.modelId != null }
+    val fast = listOf("flash", "mini", "haiku", "deepseek")
+    return cloud.firstOrNull { model ->
+        fast.any { model.modelId.orEmpty().contains(it, ignoreCase = true) || model.label.contains(it, ignoreCase = true) }
+    } ?: cloud.firstOrNull()
+}
+
 internal fun resolveModelChoice(models: List<ModelChoice>, query: String): ModelChoice {
     val q = query.trim()
     require(q.isNotEmpty()) { "Model name is required" }
@@ -499,11 +507,17 @@ class Agent(private val app: Context) {
     private fun interactiveWatch(id: String) = authority(id).manageAutomation
 
     internal val watches = WatchManager(app, scope, worker, store, ::interactiveWatch, disabled = { chat(it)?.off.orEmpty() }, linux = linux, installationOff = ::without)
+    private fun defaultCallModel(): ModelChoice? = selectCallModel(_models.value)
+
     internal val calls: CallManager = CallManager(app, chats.db, inference,
         modelCallFactory = { selector ->
-            val model = selector.takeUnless { it.isBlank() || it == "fast" || it == "fast-local" }?.let(::resolveModel)
-            LayerCallLlmClient(app, inference, model)
+            if (selector.isBlank() || selector == "fast" || selector == "fast-local") {
+                LayerCallLlmClient(app, inference, ::defaultCallModel)
+            } else {
+                LayerCallLlmClient(app, inference, resolveModel(selector))
+            }
         },
+        peerModelProvider = ::defaultCallModel,
         onWakeCoordinator = worker::wakeCall,
         onApproved = { RunService.start(app) },
         prepareCellular = { check(Phone.connect(app)) { "Phone bridge unavailable" } },

@@ -12,7 +12,7 @@ class CascadeDriver(
     sink: InterruptibleAudioSink,
     private val llm: CallLlmClient,
     private val fillersEnabled: Boolean = true,
-    private val fillerDelayMs: Long = 1200,
+    private val fillerDelayMs: Long = 2800,
 ) : ScriptDriver(source, synth, sink) {
     private data class Prediction(
         val id: Long?, val text: String, val tokens: Channel<String>, val producer: Job,

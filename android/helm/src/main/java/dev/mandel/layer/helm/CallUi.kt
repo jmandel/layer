@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -53,10 +54,19 @@ private fun CallBadge(label: String) {
     }
 }
 
+private fun driverRoleSummary(driver: DriverConfig): String = when (driver) {
+    is DriverConfig.Cascade ->
+        "On-device voice handles live turns; this chat stays in charge of lookups (ask_helm), whispers, and wrap-up."
+    DriverConfig.Script ->
+        "This chat drives every turn directly — each remote utterance wakes this chat to reply or press keypad tones."
+    is DriverConfig.GptLive, is DriverConfig.GeminiLive, is DriverConfig.OpenAiRealtime ->
+        "Cloud live voice handles speech; this chat stays in charge of tools, private lookups, whispers, and wrap-up."
+}
+
 @Composable
-internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
+internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expanded: Boolean = false) {
     val drivers = remember(row.driver) {
-        listOf("Cascade (Local)" to DriverConfig.Cascade("fast-local"), "Direct (Script)" to DriverConfig.Script,
+        listOf("Cascade" to DriverConfig.Cascade("fast-local"), "Direct (Script)" to DriverConfig.Script,
             "GPT-Live" to DriverConfig.GptLive("", ""), "Gemini Live" to DriverConfig.GeminiLive("", ""))
             .map { (label, config) -> label to if (config.kind == row.driver.kind) row.driver else config }
     }
@@ -65,35 +75,41 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
         delay((row.startedAt + DialPolicy.TTL_MS - System.currentTimeMillis()).coerceAtLeast(0))
         value = true
     }
+    val scheme = MaterialTheme.colorScheme
     Card(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 6.dp)) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Voice call approval", style = MaterialTheme.typography.titleMedium)
-                if (row.normalizedNumber.startsWith(TEST_PREFIX)) CallBadge("+999 Test Line")
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Voice call approval", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (row.normalizedNumber.startsWith(TEST_PREFIX)) CallBadge("+999 Test")
+                CallBadge("Max ${callTime(row.maxDurationSec.toLong())}")
             }
-            Text(row.displayLabel, style = MaterialTheme.typography.titleSmall)
-            Text(row.normalizedNumber, style = MaterialTheme.typography.bodyMedium)
-            Text(row.goal)
-            Text("Shared facts", style = MaterialTheme.typography.labelLarge)
-            if (row.sharedFacts.isEmpty()) Text("None", style = MaterialTheme.typography.bodySmall)
-            for (fact in row.sharedFacts) Text("• $fact", style = MaterialTheme.typography.bodyMedium)
-            Text("Maximum duration · ${callTime(row.maxDurationSec.toLong())}")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("${row.displayLabel} · ${row.normalizedNumber}", style = MaterialTheme.typography.titleSmall)
+            val detailsModifier = if (expanded) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(max = 110.dp).verticalScroll(rememberScrollState())
+            Column(detailsModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(row.goal, style = MaterialTheme.typography.bodyMedium)
+                if (row.sharedFacts.isNotEmpty()) {
+                    Text("Shared facts: " + row.sharedFacts.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                }
+                val cascade = selected as? DriverConfig.Cascade
+                if (cascade != null && cascade.systemPrompt.isNotBlank()) {
+                    Text("Instructions: ${cascade.systemPrompt}", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                }
+            }
+            HorizontalDivider()
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for ((name, config) in drivers) {
                     val label = if (config is DriverConfig.Cascade && config.modelSelector !in setOf("", "fast", "fast-local"))
-                        "Cascade" else name
+                        "Cascade (${config.modelSelector})" else name
                     FilterChip(selected == config, { selected = config }, { Text(label) })
                 }
             }
-            val cascade = selected as? DriverConfig.Cascade
-            if (cascade != null) {
-                if (cascade.modelSelector !in setOf("", "fast", "fast-local")) Text("Model · ${cascade.modelSelector}")
-                if (cascade.systemPrompt.isNotBlank()) Text("Instructions · ${cascade.systemPrompt}")
-            }
-            val available = cascade != null || selected == DriverConfig.Script
-            if (!available) Text("Cloud voice provider unavailable. Choose another driver.")
-            if (expired) Text("Approval expired. Request a new call.")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(driverRoleSummary(selected), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            val available = selected is DriverConfig.Cascade || selected == DriverConfig.Script
+            if (!available) Text("Cloud voice provider isn't wired yet — pick Cascade or Direct (Script).",
+                style = MaterialTheme.typography.bodySmall, color = scheme.error)
+            if (expired) Text("Approval expired. Ask the chat to request a new call.",
+                style = MaterialTheme.typography.bodySmall, color = scheme.error)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Button({
                     val driver = selected
                     agent.callAction { approveCall(row.id, driver) }
@@ -132,7 +148,8 @@ internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, back: (
             CallTranscript(state.entries, gutter, Modifier.weight(1f))
             HorizontalDivider()
             if (row.ongoing) CallControls(agent, row, gutter)
-            else Text(row.endReason ?: "Waiting for approval in chat", Modifier.padding(gutter),
+            else if (row.state == CallState.AWAITING_OWNER) CallConsentCard(agent, row, gutter, expanded = true)
+            else Text(row.endReason ?: "Call ended", Modifier.padding(gutter),
                 style = MaterialTheme.typography.bodyMedium)
         }
     }

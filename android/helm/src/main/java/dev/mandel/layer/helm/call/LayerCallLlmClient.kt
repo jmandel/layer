@@ -19,10 +19,14 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
 class LayerCallLlmClient(
-    private val ctx: Context, private val inference: LayerInference, private val model: ModelChoice? = null,
+    private val ctx: Context, private val inference: LayerInference, private val modelProvider: () -> ModelChoice?,
     private val peer: Boolean = false,
 ) : CallLlmClient {
+    constructor(ctx: Context, inference: LayerInference, model: ModelChoice? = null, peer: Boolean = false) :
+        this(ctx, inference, { model }, peer)
+
     override fun stream(request: CallLlmRequest): Flow<String> = flow {
+        val model = modelProvider()
         val brief = request.brief
         val system = buildString {
             appendLine("You are on a phone call. Speak naturally in short sentences. No markdown or stage directions.")
@@ -55,7 +59,7 @@ class LayerCallLlmClient(
             inference.generate(req).collect { event ->
                 when (event) {
                     is InferenceEvent.Delta -> emit(event.text)
-                    is InferenceEvent.Failed -> error("Voice inference failed")
+                    is InferenceEvent.Failed -> error("Voice inference failed: ${event.error.message}")
                     InferenceEvent.Cancelled -> throw CancellationException("Voice inference cancelled")
                     else -> Unit
                 }

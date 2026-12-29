@@ -19,6 +19,7 @@ class CallManager(
         }
         LayerCallLlmClient(ctx, inference, model)
     },
+    peerModelProvider: () -> ModelChoice? = { null },
     private val onWakeCoordinator: (String, String) -> Unit = { _, _ -> },
     private val onApproved: () -> Unit = {},
     private val prepareCellular: suspend () -> Unit = {},
@@ -27,7 +28,7 @@ class CallManager(
     private val synthFactory: (Float) -> SpeechSynthesizer = { AndroidTtsSynthesizer(ctx, it) },
 ) {
     val exchange = VirtualExchange({ synthFactory(1f) }, LayerPeerSpeechRecognizer(speech),
-        LayerCallLlmClient(ctx, inference, peer = true))
+        LayerCallLlmClient(ctx, inference, peerModelProvider, peer = true))
     private val sessions = ConcurrentHashMap<String, VoiceSession>()
     private val details = ConcurrentHashMap<String, MutableStateFlow<CallDetailState?>>()
     private val calls = MutableStateFlow<List<CallSummary>>(emptyList())
@@ -172,9 +173,18 @@ class CallManager(
         }
     }
 
-    private suspend fun VoiceSession.handle(event: DriverEvent) {
-        if (event is DriverEvent.CallEndRequested) return finish(event.reason)
-        if (event is DriverEvent.Error && event.fatal) return finish(event.message, failed = true)
+    private suspend fun VoiceSession.handle(input: DriverEvent) {
+        val event = when (input) {
+            is DriverEvent.CallEndRequested -> return finish(input.reason)
+            is DriverEvent.Error -> {
+                if (input.fatal) return finish(input.message, failed = true)
+                DriverEvent.TranscriptDelta(TranscriptEntry(
+                    UUID.randomUUID().toString(), 0, TranscriptSpeaker.SYSTEM, "Error: ${input.message}",
+                    TranscriptStatus.FINAL, System.currentTimeMillis(),
+                ))
+            }
+            else -> input
+        }
         var wake: String? = null
         lock.withLock {
             if (summary.state == CallState.ENDED) return

@@ -23,9 +23,10 @@ class CallManagerTest {
     private val wake = ConcurrentLinkedQueue<String>()
     private val spec = CallSpec("+9995550100", "test", driver = DriverConfig.Script, control = AudioControl(monitor = false))
 
-    private fun newManager(): CallManager {
+    private fun newManager(llm: CallLlmClient = CallLlmClient { emptyFlow() }): CallManager {
         val ctx = RuntimeEnvironment.getApplication()
         return CallManager(ctx, db, LayerInference(ctx),
+            modelCallFactory = { llm },
             onWakeCoordinator = { _, message -> wake.add(message) }, cellularFactory = { error("Unexpected cellular route") },
             speech = LiveSpeechSource { flow { emit(LiveAsrEvent.Ready("test", "test")); awaitCancellation() } },
             synthFactory = { TestSynth() })
@@ -65,6 +66,26 @@ class CallManagerTest {
             manager.hangupAllForChat("chat")
             manager.hangupAllForChat("other")
         }
+    }
+
+    @Test fun nonfatalCascadeErrorIsVisibleAndPersistedWhileCallStaysActive() = runBlocking {
+        val manager = newManager(CallLlmClient { flow { error("Voice inference failed: unavailable") } })
+        val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.Cascade("fast"))).id
+        try {
+            manager.approveCall(id)
+            manager.whisper(id, "Ask about scheduling", Urgency.WHEN_IDLE)
+            val detail = withTimeout(5000) {
+                manager.detail(id).filterNotNull().first { state ->
+                    state.entries.any { it.speaker == TranscriptSpeaker.SYSTEM }
+                }
+            }
+            val entry = detail.entries.single { it.speaker == TranscriptSpeaker.SYSTEM }
+            assertEquals("Error: Voice inference failed: unavailable", entry.text)
+            assertEquals(TranscriptStatus.FINAL, entry.status)
+            assertTrue(entry in db.listCallEntries(id))
+            assertEquals(CallState.ACTIVE, detail.summary.state)
+            assertTrue(wake.isEmpty())
+        } finally { manager.hangup(id) }
     }
 
     @Test fun watchdogEndsUnattendedCall() = runBlocking {

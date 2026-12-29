@@ -1596,7 +1596,7 @@ private fun ChatPane(
             val target = latest?.let { ChatDetail.Call(chat.id, it.id) }
             val pending = history.filter { it.state == CallState.AWAITING_OWNER }
             if (pending.isNotEmpty()) {
-                Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                     for (row in pending) key(row.id) { CallConsentCard(agent, row, gutter) }
                 }
             }
