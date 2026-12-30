@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,7 +24,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -33,7 +34,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.drawText
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.mandel.layer.design.LayerMotion
 import dev.mandel.layer.design.LocalLayerSignals
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -69,7 +71,16 @@ internal class SpineState {
     var origin by mutableIntStateOf(0)
     var gear by mutableStateOf(SpineGear.FULL)
     var guides by mutableStateOf(false)
+    /** Where the thumb is drawn, while there's one, so that a finger finds it where it's seen. */
+    var thumb: State<Float>? = null
     val targets = MutableSharedFlow<Int>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    fun onLeft(allowLeft: Boolean, allowRight: Boolean) = when {
+        !allowRight -> true
+        !allowLeft -> false
+        visible -> leftEdge
+        else -> false
+    }
 }
 
 @Composable
@@ -97,7 +108,7 @@ internal fun SpineHeader(
     spine: SpineState, index: ChatSpine, is24Hour: Boolean, gutter: Dp, header: @Composable () -> Unit,
 ) {
     // The original header alone determines the measured height, including worker subtitles.
-    val opacity by animateFloatAsState(if (spine.visible) 1f else 0f, tween(if (spine.visible) 90 else 180), label = "Masthead")
+    val opacity by animateFloatAsState(if (spine.visible) 1f else 0f, tween(if (spine.visible) LayerMotion.Quick else LayerMotion.Standard), label = "Masthead")
     val (measure, cutout) = rememberBarCutout()
     Box(measure) {
         header()
@@ -172,35 +183,26 @@ internal fun Modifier.spineAccent(spine: SpineState, index: ChatSpine, entry: In
 
 @Composable
 internal fun SpineOverlay(
-    index: ChatSpine, list: LazyListState, spine: SpineState, top: Dp,
-    allowLeft: Boolean = true, allowRight: Boolean = true, onArm: () -> Unit,
+    index: ChatSpine, list: LazyListState, spine: SpineState, allowLeft: Boolean = true, allowRight: Boolean = true,
 ) {
     if ((!allowLeft && !allowRight) || index.turns.size < 4 || !(list.canScrollBackward || list.canScrollForward)) return
-    SpineOverlay(index, list, spine, top, allowLeft, allowRight, onArm,
+    SpineOverlay(index, list, spine, allowLeft, allowRight,
         rail = { turn, left -> SpineRail(index, spine, turn, left) },
         dock = { modifier -> SpineDock(index, spine.turn, spine.gear, modifier) })
 }
 
+/** Only draws. What holds it and the list has the [spineGestures]. */
 @Composable
 internal fun SpineOverlay(
-    index: SpineIndex, list: LazyListState, spine: SpineState, top: Dp,
-    allowLeft: Boolean, allowRight: Boolean, onArm: () -> Unit,
+    index: SpineIndex, list: LazyListState, spine: SpineState, allowLeft: Boolean, allowRight: Boolean,
     rail: @Composable (Int, Boolean) -> Unit, dock: @Composable (Modifier) -> Unit,
 ) {
-    val railLeft = when {
-        !allowRight -> true
-        !allowLeft -> false
-        spine.visible -> spine.leftEdge
-        else -> false
-    }
+    val railLeft = spine.onLeft(allowLeft, allowRight)
     val current by remember(index, list, spine) {
         derivedStateOf { if (spine.visible) spine.turn else index.turnAt(list.firstVisibleItemIndex) }
     }
-    val view = LocalView.current
-    val latestIndex by rememberUpdatedState(index)
-    val arm by rememberUpdatedState(onArm)
     val colors = MaterialTheme.colorScheme
-    Box(Modifier.fillMaxSize().padding(top = top)) {
+    Box(Modifier.fillMaxSize()) {
         if (spine.armed && spine.guides) {
             Canvas(Modifier.matchParentSize()) {
                 for (lane in listOf(48.dp, 112.dp)) {
@@ -213,107 +215,140 @@ internal fun SpineOverlay(
             dock(Modifier.align(Alignment.BottomCenter))
         }
         rail(current, railLeft)
+    }
+}
 
-        fun Modifier.spineGestures(leftEdge: Boolean) = pointerInput(spine, view, leftEdge) {
-            val slop = viewConfiguration.touchSlop
-            val scale = density
-            var lastTick = -28L
-            fun haptic(code: Int) { view.performHapticFeedback(code) }
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                if (spine.armed) return@awaitEachGesture
-                val deadline = SystemClock.uptimeMillis() + 260L
-                var pos = down.position
-                // AwaitPointerEventScope's timeout also fires when the finger is completely still.
-                while (true) {
-                    val wait = deadline - SystemClock.uptimeMillis()
-                    if (wait <= 0) break
-                    val event = withTimeoutOrNull(wait) { awaitPointerEvent() } ?: break
-                    val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
-                    if (spine.armed || !change.pressed || change.isConsumed) return@awaitEachGesture
-                    pos = change.position
-                    val dx = abs(pos.x - down.position.x)
-                    val dy = abs(pos.y - down.position.y)
-                    if (dx > slop && dx >= dy) return@awaitEachGesture
-                    if (dy > slop) {
-                        change.consume()
-                        break
-                    }
-                }
-
-                // Freeze the map for this grab. Streaming text must not restart pointer input.
-                val map = latestIndex
-                if (spine.armed || map.size == 0) return@awaitEachGesture
-                val viewport = size.height / scale
-                val origin = if (spine.visible) spine.turn.coerceAtMost(map.size - 1)
-                    else map.turnAt(list.firstVisibleItemIndex)
-                val drag = SpineDrag(map, origin, height = (viewport - 32f).coerceAtLeast(1f), y = pos.y / scale, top = 16f)
-                arm()
-                spine.targets.tryEmit(-1) // Stop any fling without aligning the grabbed row.
-                spine.origin = origin
-                spine.turn = origin
-                spine.gear = SpineGear.FULL
-                spine.leftEdge = leftEdge
-                spine.armed = true
-                spine.visible = true
-                haptic(HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE)
-                var previous = SystemClock.uptimeMillis()
-                var edge = 0
-                var advanceAt = 0L
-                try {
+/**
+ * Scrubs from the thumb at once, or from the empty [gutter] once held there. It goes on what holds both the list
+ * and [SpineOverlay], and takes nothing from the list until it has begun, so what's written stays the list's to touch.
+ */
+@Composable
+internal fun Modifier.spineGestures(
+    index: SpineIndex, list: LazyListState, spine: SpineState, gutter: Dp,
+    allowLeft: Boolean, allowRight: Boolean, onArm: () -> Unit,
+): Modifier {
+    val view = LocalView.current
+    val latestIndex by rememberUpdatedState(index)
+    val margin by rememberUpdatedState(gutter)
+    val left by rememberUpdatedState(allowLeft)
+    val right by rememberUpdatedState(allowRight)
+    val arm by rememberUpdatedState(onArm)
+    return pointerInput(spine, list, view) {
+        val slop = viewConfiguration.touchSlop
+        val scale = density
+        var lastTick = -28L
+        fun haptic(code: Int) { view.performHapticFeedback(code) }
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val thumb = spine.thumb ?: return@awaitEachGesture
+            if (spine.armed) return@awaitEachGesture
+            val width = size.width
+            val leftEdge = down.position.x < width / 2f
+            var pos = down.position
+            var movedAt = down.uptimeMillis
+            when (spinePress(pos.x / scale, pos.y / scale, width / scale, size.height / scale, margin.value,
+                thumb.value, spine.onLeft(left, right), left, right)) {
+                SpinePress.Content -> return@awaitEachGesture
+                SpinePress.Thumb -> down.consume()
+                SpinePress.Gutter -> {
+                    val deadline = SystemClock.uptimeMillis() + 260L
+                    // AwaitPointerEventScope's timeout also fires when the finger is completely still.
                     while (true) {
-                        val wait = advanceAt - SystemClock.uptimeMillis()
-                        val event = when {
-                            edge == 0 -> awaitPointerEvent()
-                            wait <= 0 -> null
-                            else -> withTimeoutOrNull(wait) { awaitPointerEvent() }
-                        }
-                        val now = SystemClock.uptimeMillis()
-                        val wasLocked = drag.locked
-                        if (event == null) {
-                            drag.advance(edge, pos.y / scale)
-                            edge = drag.edge(pos.y / scale, viewport)
-                            advanceAt = now + 250L
-                        } else {
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            change.consume()
-                            if (!change.pressed) break
-                            val elapsed = (now - previous).coerceAtLeast(1L)
-                            val speed = abs(change.position.y - pos.y) / scale * 1000f / elapsed
-                            previous = now
-                            pos = change.position
-                            val pull = spinePull(down.position.x, pos.x, scale, leftEdge)
-                            drag.move(pos.y / scale, pull, speed)
-                            spine.guides = pull > 12f || drag.gear != SpineGear.FULL
-                            val direction = drag.edge(pos.y / scale, viewport)
-                            if (direction != edge) advanceAt = now + 250L
-                            edge = direction
-                        }
-                        val old = spine.turn
-                        if (drag.gear != spine.gear || drag.locked && !wasLocked || map.contextChange(old, drag.turn)) {
-                            haptic(HapticFeedbackConstants.CONTEXT_CLICK)
-                        } else if (old != drag.turn && now - lastTick >= 28L) {
-                            lastTick = now
-                            haptic(if (abs(old - drag.turn) > 1) HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
-                                else HapticFeedbackConstants.SEGMENT_TICK)
-                        }
-                        spine.gear = drag.gear
-                        if (old != drag.turn) {
-                            spine.turn = drag.turn
-                            spine.targets.tryEmit(map.entryAt(drag.turn))
-                        }
+                        val wait = deadline - SystemClock.uptimeMillis()
+                        if (wait <= 0) break
+                        val event = withTimeoutOrNull(wait) { awaitPointerEvent(PointerEventPass.Initial) } ?: break
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                        if (spine.armed || !change.pressed || event.changes.size > 1) return@awaitEachGesture
+                        pos = change.position
+                        movedAt = change.uptimeMillis
+                        if (spineStrayed(pos.x - down.position.x, pos.y - down.position.y, slop)) return@awaitEachGesture
+                        // A list caught in mid-fling follows the finger from the start.
+                        val after = awaitPointerEvent(PointerEventPass.Final).changes.firstOrNull { it.id == down.id }
+                        if (after == null || after.isConsumed) return@awaitEachGesture
                     }
-                } finally {
-                    spine.armed = false
-                    spine.guides = false
-                    haptic(HapticFeedbackConstants.GESTURE_END)
                 }
             }
-        }
 
-        val zone = Modifier.width(32.dp).fillMaxHeight()
-        if (allowLeft) Box(zone.align(AbsoluteAlignment.CenterLeft).spineGestures(leftEdge = true))
-        if (allowRight) Box(zone.align(AbsoluteAlignment.CenterRight).spineGestures(leftEdge = false))
+            // Freeze the map for this grab. Streaming text must not restart pointer input.
+            val map = latestIndex
+            if (spine.armed || spine.thumb == null || map.size == 0) return@awaitEachGesture
+            val viewport = size.height / scale
+            val origin = if (spine.visible) spine.turn.coerceAtMost(map.size - 1)
+                else map.turnAt(list.firstVisibleItemIndex)
+            val drag = SpineDrag(map, origin, height = (viewport - 2 * SPINE_PAD).coerceAtLeast(1f), y = pos.y / scale, top = SPINE_PAD)
+            arm()
+            spine.targets.tryEmit(-1) // Stop any fling without aligning the grabbed row.
+            spine.origin = origin
+            spine.turn = origin
+            spine.gear = SpineGear.FULL
+            spine.leftEdge = leftEdge
+            spine.armed = true
+            spine.visible = true
+            haptic(HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE)
+            var edge = 0
+            var advanceAt = 0L
+            var lifted = false
+            try {
+                while (true) {
+                    val wait = advanceAt - SystemClock.uptimeMillis()
+                    val event = when {
+                        edge == 0 -> awaitPointerEvent(PointerEventPass.Initial)
+                        wait <= 0 -> null
+                        else -> withTimeoutOrNull(wait) { awaitPointerEvent(PointerEventPass.Initial) }
+                    }
+                    event?.changes?.forEach { it.consume() }
+                    if (event != null && event.changes.none { it.pressed }) {
+                        lifted = true
+                        break
+                    }
+                    // The height changes as the bars around it come and go. Another width is another layout.
+                    if (spine.thumb == null || size.width != width || size.height == 0) break
+                    val now = SystemClock.uptimeMillis()
+                    val wasLocked = drag.locked
+                    if (event == null) {
+                        drag.advance(edge, pos.y / scale)
+                        edge = drag.edge(pos.y / scale, viewport)
+                        advanceAt = now + 250L
+                    } else {
+                        // A second finger ends it.
+                        val change = event.changes.singleOrNull()?.takeIf { it.id == down.id } ?: break
+                        val elapsed = (change.uptimeMillis - movedAt).coerceAtLeast(1L)
+                        val speed = abs(change.position.y - pos.y) / scale * 1000f / elapsed
+                        movedAt = change.uptimeMillis
+                        pos = change.position
+                        val pull = spinePull(down.position.x, pos.x, scale, leftEdge)
+                        drag.move(pos.y / scale, pull, speed)
+                        spine.guides = pull > 12f || drag.gear != SpineGear.FULL
+                        val direction = drag.edge(pos.y / scale, viewport)
+                        if (direction != edge) advanceAt = now + 250L
+                        edge = direction
+                    }
+                    val old = spine.turn
+                    if (drag.gear != spine.gear || drag.locked && !wasLocked || map.contextChange(old, drag.turn)) {
+                        haptic(HapticFeedbackConstants.CONTEXT_CLICK)
+                    } else if (old != drag.turn && now - lastTick >= 28L) {
+                        lastTick = now
+                        haptic(if (abs(old - drag.turn) > 1) HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+                            else HapticFeedbackConstants.SEGMENT_TICK)
+                    }
+                    spine.gear = drag.gear
+                    if (old != drag.turn) {
+                        spine.turn = drag.turn
+                        spine.targets.tryEmit(map.entryAt(drag.turn))
+                    }
+                }
+            } finally {
+                spine.armed = false
+                spine.guides = false
+                haptic(HapticFeedbackConstants.GESTURE_END)
+            }
+            // What's left of a touch that was cut short isn't a scroll or a tap either.
+            while (!lifted) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                event.changes.forEach { it.consume() }
+                lifted = event.changes.none { it.pressed }
+            }
+        }
     }
 }
 
@@ -336,11 +371,15 @@ internal fun SpineRail(
     val active = spine.visible
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 14.sp)
-    val fraction by animateFloatAsState(
+    val fraction = animateFloatAsState(
         fractionAt(turn),
-        tween(if (snap || spine.armed) 0 else 150), label = "Spine thumb",
+        tween(if (snap || spine.armed) 0 else LayerMotion.Standard), label = "Spine thumb",
     )
-    Box(Modifier.fillMaxSize().padding(vertical = 16.dp)) {
+    DisposableEffect(spine, fraction) {
+        spine.thumb = fraction
+        onDispose { spine.thumb = null }
+    }
+    Box(Modifier.fillMaxSize().padding(vertical = SPINE_PAD.dp)) {
         map()
         if (active) {
             Box(Modifier.matchParentSize().drawWithCache {
@@ -364,7 +403,7 @@ internal fun SpineRail(
             val w = if (active) 7.dp.toPx() else 4.dp.toPx()
             val h = if (active) 32.dp.toPx() else 24.dp.toPx()
             drawRoundRect(if (active) accent else muted.copy(alpha = .48f),
-                Offset(x - w / 2, fraction * size.height - h / 2), Size(w, h), CornerRadius(w / 2))
+                Offset(x - w / 2, fraction.value * size.height - h / 2), Size(w, h), CornerRadius(w / 2))
             if (active) {
                 val origin = Offset(x, size.height * fractionAt(spine.origin))
                 drawCircle(colors.surface, 4.dp.toPx(), origin)

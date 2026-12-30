@@ -33,7 +33,7 @@ internal class GeminiLiveBridge(
     private var handle: String? = null
 
     // Interleaving text with an outstanding tool response can stall Gemini's audio turns.
-    private val pendingToolCalls = linkedSetOf<String>()
+    private val pendingToolCalls = linkedMapOf<String, String>()
     private val deferredControls = ArrayDeque<JSONObject>()
 
     private fun flushControls() {
@@ -68,7 +68,23 @@ internal class GeminiLiveBridge(
         "outputAudioTranscription" to JSONObject(),
         "contextWindowCompression" to json("slidingWindow" to JSONObject()),
         "sessionResumption" to JSONObject().put("handle", handle),
-    ))
+    ).also { setup ->
+        applyOptions(config.optionsJson, setup) { key, value ->
+            when (key) {
+                "generationConfig", "generationConfig.thinkingConfig",
+                "realtimeInputConfig", "realtimeInputConfig.automaticActivityDetection" -> value is JSONObject
+                "generationConfig.thinkingConfig.thinkingLevel" ->
+                    value is String && value in setOf("MINIMAL", "LOW", "MEDIUM", "HIGH")
+                "realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity" ->
+                    value == "START_SENSITIVITY_HIGH" || value == "START_SENSITIVITY_LOW"
+                "realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity" ->
+                    value == "END_SENSITIVITY_HIGH" || value == "END_SENSITIVITY_LOW"
+                "realtimeInputConfig.automaticActivityDetection.prefixPaddingMs",
+                "realtimeInputConfig.automaticActivityDetection.silenceDurationMs" -> value is Int && value >= 0
+                else -> false
+            }
+        }
+    })
 
     override fun audio(pcm: ByteArray) = json("realtimeInput" to json("audio" to json(
         "mimeType" to "audio/pcm;rate=16000",
@@ -85,7 +101,6 @@ internal class GeminiLiveBridge(
             return fail()
         }
         if (o.has("setupComplete")) {
-            pendingToolCalls.clear()
             // Replay older controls before started() drains those queued during reconnect.
             flushControls()
             started(o.optJSONObject("setupComplete")?.optString("sessionId").orEmpty())
@@ -131,12 +146,12 @@ internal class GeminiLiveBridge(
             val args = call.optJSONObject("args") ?: JSONObject()
             val summary = args.firstText("prompt", "query", "summary", "digits", "reason").ifBlank { args.toString() }
             val id = call.getString("id")
-            pendingToolCalls.add(id)
+            pendingToolCalls[id] = name
             emit(LiveVoiceEvent.DelegationRequested(id, name, summary, args.toString()))
         }
         o.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
             val cancelled = List(ids.length()) { ids.getString(it) }
-            pendingToolCalls.removeAll(cancelled.toSet())
+            pendingToolCalls.keys.removeAll(cancelled.toSet())
             emit(LiveVoiceEvent.ToolCancelled(cancelled))
             flushControls()
         }
@@ -145,7 +160,18 @@ internal class GeminiLiveBridge(
             emit(LiveVoiceEvent.ResumptionToken(it))
         }
         if (o.has("goAway")) {
+            transcript("REMOTE", "", final = true)
+            transcript("AGENT", "", final = true)
+            if (hasTurnAudio) turnEnd()
+            resetOutputResampler()
+            // IDs belong to this socket. Helm retains lookups and tone playback across the refresh.
+            val endings = pendingToolCalls.filterValues { it == "end_call" }.keys.toList()
             pendingToolCalls.clear()
+            if (endings.isNotEmpty()) {
+                emit(LiveVoiceEvent.ToolCancelled(endings))
+                deferredControls.addLast(json("type" to "note", "urgency" to "INTERRUPT",
+                    "text" to "Connection refreshed before hangup. If the goodbye is finished, call end_call again."))
+            }
             reconnect()
         }
     }
@@ -166,6 +192,13 @@ internal class GeminiLiveBridge(
         when (type) {
             "resolve" -> {
                 val id = o.getString("requestId")
+                if (id !in pendingToolCalls) {
+                    if (o.getString("name") != "end_call") control(json(
+                        "type" to "note", "text" to o.getString("result"),
+                        "urgency" to if (urgency == "INTERRUPT") "WHEN_IDLE" else urgency,
+                    ))
+                    return
+                }
                 send(json("toolResponse" to json("functionResponses" to array(json(
                     "id" to id,
                     "name" to o.getString("name"),

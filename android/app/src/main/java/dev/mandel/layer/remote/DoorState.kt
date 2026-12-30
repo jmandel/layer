@@ -22,7 +22,11 @@ sealed interface HelperStatus {
     data object Stopped : HelperStatus
     data object Starting : HelperStatus
     data class Running(val port: Int, val version: Int) : HelperStatus
-    data class Error(val message: String) : HelperStatus
+    data class Error(
+        val message: String,
+        val kind: BootstrapFailureKind? = null,
+        val stage: String? = null,
+    ) : HelperStatus
 }
 
 sealed interface TunnelStatus {
@@ -57,6 +61,8 @@ data class DoorSnapshot(
     val layerJoined: Boolean = true,
     val localNetworkPermissionMissing: Boolean = false,
     val vpnActive: Boolean = true,
+    val wifiConnected: Boolean = true,
+    val autoStartHelper: Boolean = true,
     val lastClosedReason: DoorClosedReason? = null,
     val lastClosedAtMs: Long = 0L,
 ) {
@@ -64,6 +70,14 @@ data class DoorSnapshot(
 
     /** True if the user can immediately flip the door ON right now. */
     val canEnableDoor: Boolean get() = layerJoined && helperReady
+
+    /** True when the phone is paired, helper is down, and Android needs Wi-Fi to start it. */
+    val waitingForWifi: Boolean
+        get() = paired &&
+            !helperReady &&
+            !wifiConnected &&
+            (helperStatus is HelperStatus.Stopped ||
+                (helperStatus is HelperStatus.Error && helperStatus.kind == BootstrapFailureKind.NO_WIFI))
 
     /** True when the door was automatically closed because the uid 2000 helper died. */
     val autoClosed: Boolean

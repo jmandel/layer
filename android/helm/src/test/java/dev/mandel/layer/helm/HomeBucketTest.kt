@@ -104,4 +104,30 @@ class HomeBucketTest {
         assertEquals(SwipeOutcome.FullArchive, settleChatSwipe(full, 0f, reveal, full, fling, wasRevealed = false, armed = true))
         assertEquals(SwipeOutcome.FullArchive, settleChatSwipe(160f, 1100f, reveal, full, fling, wasRevealed = false, armed = false))
     }
+
+    @Test
+    fun flickingBackNeverArchives() {
+        val reveal = 116f
+        val full = fullSwipeThresholdPx(rowWidthPx = 412f, revealPx = reveal)
+        val fling = 800f
+        fun settle(drag: Float, velocity: Float) =
+            settleChatSwipe(drag, velocity, reveal, full, fling, wasRevealed = false, armed = true)
+        // Still armed by the hysteresis, and still past the whole threshold.
+        for (drag in listOf(full * 0.94f, full, full + 80f)) {
+            assertEquals(SwipeOutcome.Closed, settle(drag, -900f))
+            assertEquals(SwipeOutcome.Closed, settle(drag, -400f))
+            // Too slow to be a flick.
+            assertEquals(SwipeOutcome.FullArchive, settle(drag, -399f))
+        }
+    }
+
+    @Test
+    fun aRevealSettlesShortOfArchiveAtEveryWidth() {
+        val reveal = 116f
+        for (width in listOf(0f, 240f, 300f, 412f, 673f)) {
+            val full = fullSwipeThresholdPx(width, reveal)
+            val limit = revealLimitPx(60f, reveal, full)
+            assertEquals(true, limit > reveal && limit < full * 0.92f)
+        }
+    }
 }

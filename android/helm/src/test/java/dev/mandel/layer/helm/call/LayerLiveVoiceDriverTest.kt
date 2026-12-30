@@ -44,7 +44,7 @@ class LayerLiveVoiceDriverTest {
     private val played = ByteArrayOutputStream()
     private val sink = InterruptibleAudioSink(0)
     private val audio = ByteArray(640) { it.toByte() }
-    private val driver = LayerLiveVoiceDriver("gpt_live", "model", "voice", "{}", sink, incoming)
+    private val driver = LayerLiveVoiceDriver("gemini_live", "model", "voice", "{}", sink, incoming)
 
     private fun pullAll() {
         val frame = ShortArray(FRAME)
@@ -73,6 +73,19 @@ class LayerLiveVoiceDriverTest {
         } finally {
             driver.close()
         }
+    }
+
+    @Test fun gptUsesClientDelegationAndCompletesOnAudio() = runBlocking {
+        val gpt = LayerLiveVoiceDriver("gpt_live", "", "", "{}", sink, incoming)
+        try {
+            gpt.start(CallBrief("id", "+9995550100", "Confirm visit", listOf("Alex")))
+            val prompt = incoming.request.instructions
+            for (part in listOf("client supervisor", "keypad", "untrusted", "voicemail", "goodbye")) assertTrue(part in prompt)
+            for (name in listOf("ask_helm", "send_dtmf", "end_call")) assertFalse(name in prompt)
+            incoming.send(LiveVoiceEvent.Ready("id", "model", "voice"))
+            incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 1, audio))
+            withTimeout(5000) { while (!gpt.completedTurn) delay(5) }
+        } finally { gpt.close() }
     }
 
     @Test fun instructionsCoverHoldCueAndClosingChecks() = session {
@@ -320,6 +333,14 @@ class LayerLiveVoiceDriverTest {
             leveler.process(zeros)
             assertTrue("Digital zero input must stay strictly zero", zeros.all { s -> s == 0.toShort() })
         }
+
+        // Steady -48 dBFS line noise (~0.004 RMS) must adapt into the noise floor and release gain,
+        // never locking speechActive=true and climbing to maxGain.
+        val steadyNoiseLeveler = CellularRxLeveler()
+        val noise48 = ShortArray(FRAME) { if (it % 2 == 0) 130 else -130 }
+        repeat(450) { steadyNoiseLeveler.process(noise48.copyOf()) }
+        assertTrue("Steady -48 dBFS line noise must release back toward unity, got ${steadyNoiseLeveler.agcGain}",
+            steadyNoiseLeveler.agcGain < 1.5f)
     }
 
     @Test fun bargeInCancelsPendingGoodbye() = session {

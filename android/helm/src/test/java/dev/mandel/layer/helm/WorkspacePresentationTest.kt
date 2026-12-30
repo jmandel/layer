@@ -1,5 +1,13 @@
 package dev.mandel.layer.helm
 
+import androidx.compose.runtime.MonotonicFrameClock
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.unit.IntRect
+import kotlin.coroutines.CoroutineContext
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -108,14 +116,25 @@ class WorkspacePresentationTest {
         assertNull(collapsed.secondary)
         assertEquals(PaneRect(0f, 0f, 801f, 800f), collapsed.primary)
         assertEquals(PaneRect(0f, 0f, 0f, 800f), collapsed.divider)
-        val sliding = layout(801f, homeOnLeft = true, fraction = .10f)
-        assertEquals(80f, sliding.secondary!!.width, .001f)
-        assertEquals(720f, sliding.primary.width, .001f)
+        val sliding = layout(801f, homeOnLeft = true, fraction = HOME_RAIL).dragged(80f)
+        assertEquals("Only under the finger", 720f, sliding.primary.width, .001f)
         assertEquals(0f, snapHomeFraction(.10f, 800f), .001f)
         assertEquals(.35f, snapHomeFraction(.25f, 800f), .001f)
         assertEquals(.50f, snapHomeFraction(.50f, 800f), .001f)
         // Right-hand Detail pane still stays readable on both sides.
         assertEquals(280f, layout(801f, homeOnLeft = false, fraction = 0f).secondary!!.width, .001f)
+    }
+
+    @Test fun aHomeWidthKeptFromAWiderDisplayIsStillReadable() {
+        val rail = HomeRail().settled(.35f)
+        fun home(width: Float) = layout(width, homeOnLeft = true, fraction = rail.beside(true))
+        assertEquals(350f, home(1001f).secondary!!.width, .001f)
+        val narrow = home(664f)
+        assertEquals(240f, narrow.secondary!!.width, .001f)
+        assertEquals(423f, narrow.primary.width, .001f)
+        assertEquals("Unfolded again, it's as it was", 350f, home(1001f).secondary!!.width, .001f)
+        assertEquals("However little is asked for", 280f, layout(801f, homeOnLeft = true, fraction = .1f).secondary!!.width, .001f)
+        assertFalse("Only nothing hides it", layout(664f, homeOnLeft = true, fraction = 0f).split)
     }
 
     @Test fun besideAnOpenDestinationHomeIsTheNarrowOne() {
@@ -136,11 +155,10 @@ class WorkspacePresentationTest {
         assertEquals(0f, hidden.beside(true))
         assertEquals(HomeRail(.45f, .45f), hidden.toggled())
         assertEquals("The default comes back as the default", HOME_RAIL, HomeRail().toggled().toggled().beside(true)!!, 0f)
-        // Dragged shut, on the way passing every width there is.
-        val dragged = HomeRail(.45f, .45f).dragged(.2f).dragged(.05f).settled(0f)
+        val dragged = HomeRail(.45f, .45f).settled(0f)
         assertEquals(0f, dragged.beside(true))
         assertEquals(.45f, dragged.toggled().beside(true)!!, 0f)
-        assertEquals(.5f, HomeRail().dragged(.5f).settled(.5f).toggled().toggled().beside(true)!!, 0f)
+        assertEquals(.5f, HomeRail().settled(.5f).toggled().toggled().beside(true)!!, 0f)
     }
 
     @Test fun theToggleTellsOfOtherChatsOnly() {
@@ -150,5 +168,265 @@ class WorkspacePresentationTest {
         assertTrue(othersNeedOwner(heads, mapOf("b" to ChatLiveState(failed = true)), "a"))
         assertTrue(othersNeedOwner(heads, mapOf("b" to ChatLiveState(hasQuestion = true, needsAttention = true)), "a"))
         assertFalse(othersNeedOwner(heads, mapOf("b" to ChatLiveState(running = true)), "a"))
+    }
+
+    // ---- the strip ----
+
+    private val rest: Nav = Nav().open(ActiveDest.Chat("a"))
+    private val open: Nav = rest.showDetail(ChatDetail.Board)
+
+    private fun stripFor(width: Float = 673f, rail: Float? = HOME_RAIL, detail: Float? = null, fold: Posture? = null) =
+        stripBetween(layout(width, homeOnLeft = true, fraction = rail, fold = fold), layout(width, fraction = detail, fold = fold))
+
+    @Test fun theStripEndsExactlyOnBothLayouts() {
+        for (density in listOf(1f, 2.625f, 3f)) for ((rail, detail) in listOf(.38f to null, .45f to .62f, .5f to .4f)) {
+            val before = layout(homeOnLeft = true, fraction = rail)
+            val after = layout(fraction = detail)
+            val strip = requireNotNull(stripBetween(before, after))
+            val closed = before.arrange(rest.project(true), density)
+            val opened = after.arrange(open.project(true), density)
+            for (pane in listOf(Pane.Home, Pane.Active)) assertEquals(closed.panes[pane], strip.at(0f, density).panes[pane])
+            for (pane in listOf(Pane.Active, Pane.Detail)) assertEquals(opened.panes[pane], strip.at(1f, density).panes[pane])
+            assertTrue(closed.lines.single() in strip.at(0f, density).lines)
+            assertTrue(opened.lines.single() in strip.at(1f, density).lines)
+            assertTrue(strip.at(0f, density).panes.getValue(Pane.Detail).left >= (673 * density).roundToInt())
+            assertTrue(strip.at(1f, density).panes.getValue(Pane.Home).right <= 0)
+        }
+    }
+
+    @Test fun theStripFollowsItsEquationsAndNeverOpensASeam() {
+        val density = 2.625f
+        val strip = requireNotNull(stripFor(detail = .6f))
+        val h = .38f * 672f
+        val d = .6f * 672f
+        val ends = strip.at(0f, density)
+        for (step in 0..1000) {
+            val p = step / 1000f
+            val now = strip.at(p, density)
+            val (home, active, detail) = listOf(Pane.Home, Pane.Active, Pane.Detail).map(now.panes::getValue)
+            assertEquals((1 - p) * (h + 1) * density, active.left.toFloat(), 1f)
+            assertEquals((673f - p * (d + 1)) * density, active.right.toFloat(), 1f)
+            assertEquals(-p * (h + 1) * density, home.left.toFloat(), 1f)
+            assertEquals(listOf(IntRect(home.right, 0, active.left, 2100), IntRect(active.right, 0, detail.left, 2100)), now.lines)
+            // Home and the detail are only moved. Were they a pixel wider for a frame, they'd be laid out again.
+            assertEquals(ends.panes.getValue(Pane.Home).size, home.size)
+            assertEquals(ends.panes.getValue(Pane.Detail).size, detail.size)
+        }
+        assertEquals(strip.at(0f, density), strip.at(-.2f, density))
+        assertEquals(strip.at(1f, density), strip.at(1.2f, density))
+    }
+
+    @Test fun onlyAContinuousSplitWithHomeInViewHasAStrip() {
+        assertNotNull(stripFor())
+        assertNotNull("A flat crease off center", stripFor(720f, fold = crease))
+        assertNull("Folded", stripFor(360f))
+        assertNull("Home is hidden", stripFor(rail = 0f))
+        assertNull("Hinge", stripFor(fold = crease.copy(left = 330, right = 340, separating = true, occluding = true)))
+        assertNull("Half open", stripFor(fold = crease.copy(left = 336, right = 336, halfOpen = true)))
+        val tabletop = Posture(0, 400, 673, 400, horizontal = true, halfOpen = true, separating = true, occluding = false)
+        assertNull("Tabletop", stripFor(fold = tabletop))
+    }
+
+    @Test fun onlyADetailComingOrGoingBesideTheSameEntitySlides() {
+        assertTrue(rest.slidesTo(open) && open.slidesTo(rest))
+        assertTrue(rest.slidesTo(rest.showDetail(ChatDetail.Worker("w"))))
+        assertFalse("Drilling", open.slidesTo(rest.showDetail(ChatDetail.Worker("w"))))
+        assertFalse("Another chat", rest.slidesTo(Nav().open(ActiveDest.Chat("b", ChatDetail.Board))))
+        assertFalse(rest.slidesTo(rest.selectHome(HomeTab.SKILLS)))
+        assertFalse(Nav().slidesTo(open) || open.slidesTo(Nav()))
+    }
+
+    @Test fun theActivePaneIsComposedOnceAndWhatLeavesKeepsItsOwner() {
+        val wide = layout()
+        val beside = layout(homeOnLeft = true, fraction = HOME_RAIL)
+        val closing = paneSlots(rest, beside, other = open, otherLayout = wide)
+        assertEquals(listOf(Pane.Home, Pane.Active, Pane.Detail), closing.map { it.pane })
+        assertEquals(listOf(true, true, false), closing.map { it.live })
+        assertEquals(ChatDetail.Board, closing.last().nav.open?.active?.detail)
+        assertEquals(wide.secondary, closing.last().rect)
+        val opening = paneSlots(open, wide, other = rest, otherLayout = beside)
+        assertEquals(listOf(Pane.Home, Pane.Active, Pane.Detail), opening.map { it.pane })
+        assertEquals(listOf(false, true, true), opening.map { it.live })
+        assertEquals(listOf(Pane.Active, Pane.Detail), paneSlots(open, wide).map { it.pane })
+        assertEquals(listOf(Pane.Detail), paneSlots(open, layout(360f)).map { it.pane })
+    }
+
+    // ---- moving along it ----
+
+    private class Frames : MonotonicFrameClock {
+        var now = 0L
+        override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R {
+            yield()
+            now += 16_000_000
+            return onFrame(now)
+        }
+    }
+
+    private fun moving(context: CoroutineContext = Frames(), test: suspend kotlinx.coroutines.CoroutineScope.() -> Unit) = runBlocking(context, test)
+
+    @Test fun whatLeavesStaysUntilItIsOutOfSight() = moving {
+        val motion = PaneMotion(rest)
+        assertNull(motion.leaving(rest))
+        assertEquals("From the first frame", rest, motion.leaving(open))
+        val job = launch { motion.follow(open, motion.leaving(open)) }
+        repeat(6) { yield() }
+        assertTrue(motion.progress.value > 0f && motion.progress.value < 1f)
+        assertEquals(rest, motion.leaving(open))
+        job.join()
+        assertEquals(1f, motion.progress.value, 0f)
+        assertNull(motion.leaving(open))
+    }
+
+    @Test fun closingHalfwayTurnsBackFromWhereItWas() = moving {
+        val motion = PaneMotion(rest)
+        val opening = launch { motion.follow(open, motion.leaving(open)) }
+        repeat(12) { yield() }
+        val caught = motion.progress.value
+        assertTrue(caught > 0f && caught < 1f)
+        opening.cancel()
+        assertEquals("The detail leaves now", open, motion.leaving(rest))
+        val closing = launch { motion.follow(rest, motion.leaving(rest)) }
+        repeat(3) { yield() }
+        assertTrue(motion.progress.value > 0f && motion.progress.value <= caught)
+        // Another detail opens before the first is gone. Home leaves, and there's still one detail.
+        closing.cancel()
+        val worker = rest.showDetail(ChatDetail.Worker("w"))
+        assertEquals(rest, motion.leaving(worker))
+        motion.follow(worker, rest)
+        assertEquals(1f, motion.progress.value, 0f)
+        assertNull(motion.leaving(worker))
+    }
+
+    @Test fun goingElsewhereOrFoldingEndsTheSlideAtOnce() = moving {
+        val motion = PaneMotion(rest)
+        val job = launch { motion.follow(open, rest) }
+        repeat(6) { yield() }
+        job.cancel()
+        assertNull(motion.leaving(Nav().open(ActiveDest.Settings)))
+        // The layout has no strip any more, so nothing is said to leave.
+        motion.follow(open, null)
+        assertEquals(1f, motion.progress.value, 0f)
+        assertNull(motion.leaving(open))
+    }
+
+    @Test fun aCancelledBackSwipeGoesHomeAgainAndACommittedOneCarriesOn() = moving {
+        val motion = PaneMotion(open)
+        motion.peeking = true
+        motion.peek(.4f)
+        assertEquals(.6f, motion.progress.value, .001f)
+        assertNull("Nothing has been closed", motion.leaving(open))
+        motion.restore()
+        assertEquals(1f, motion.progress.value, 0f)
+        assertFalse(motion.peeking)
+        motion.peek(.4f)
+        assertEquals("No longer its swipe", 1f, motion.progress.value, 0f)
+
+        motion.peeking = true
+        motion.peek(.4f)
+        val job = launch { motion.follow(rest, motion.leaving(rest)) }
+        repeat(3) { yield() }
+        assertTrue(motion.progress.value in .3f.. .6f)
+        job.join()
+        assertEquals(0f, motion.progress.value, 0f)
+        assertFalse(motion.peeking)
+    }
+
+    @Test fun reducedMotionSlidesInOneFrame() {
+        val frames = Frames()
+        moving(frames + object : MotionDurationScale { override val scaleFactor = 0f }) {
+            val motion = PaneMotion(rest)
+            motion.follow(open, rest)
+            assertEquals(1f, motion.progress.value, 0f)
+            assertNull(motion.leaving(open))
+        }
+        assertTrue(frames.now <= 32_000_000L)
+    }
+
+    @Test fun backClosesADetailOnlyFromItsRoot() {
+        assertTrue(open.backClosesDetail)
+        assertFalse(rest.showDetail(ChatDetail.Worker("w")).backClosesDetail)
+        assertFalse(rest.backClosesDetail || Nav().backClosesDetail)
+        assertEquals(rest, open.back())
+        assertEquals(open, rest.showDetail(ChatDetail.Worker("w")).back())
+    }
+
+    // ---- the divider ----
+
+    @Test fun homeKeepsItsReadableWidthWhileItIsPushedOut() {
+        val wide = layout(801f, homeOnLeft = true, fraction = HOME_RAIL)
+        val pushed = wide.dragged(80f)
+        assertEquals(280f, pushed.secondary!!.width, .001f)
+        assertEquals("80 dp of it still show", 80f, pushed.secondary.x + pushed.secondary.width, .001f)
+        assertEquals(720f, pushed.primary.width, .001f)
+        assertEquals(81f, pushed.primary.x, .001f)
+        val out = wide.dragged(0f)
+        assertEquals(0f, out.secondary!!.x + out.secondary.width, .001f)
+        assertEquals(PaneRect(0f, 0f, 801f, 800f), out.primary)
+        assertEquals(400f, wide.dragged(400f).secondary!!.width, .001f)
+        val detail = layout(801f).dragged(300f)
+        assertEquals(500f, detail.primary.width, .001f)
+        assertEquals(501f, detail.secondary!!.x, .001f)
+        assertEquals(300f, detail.secondary.width, .001f)
+    }
+
+    @Test fun aDividerSettlesByWhereItIsAndHowItIsThrown() {
+        fun home(lane: Float, velocity: Float = 0f, crease: Float? = null) = settleDivider(lane, velocity, 800f, true, crease)
+        fun detail(lane: Float, velocity: Float = 0f, crease: Float? = null) = settleDivider(lane, velocity, 800f, false, crease)
+        assertEquals(.35f, home(200f), .001f)
+        assertEquals(0f, home(120f), 0f)
+        assertEquals("Thrown shut", 0f, home(270f, -900f), 0f)
+        assertEquals("Thrown open", .35f, home(60f, 900f), .001f)
+        assertEquals("Too wide to throw shut", .5f, home(400f, -3000f), .001f)
+        assertEquals("A detail is never thrown away", .35f, detail(280f, -5000f), .001f)
+        assertEquals(.44f, home(343f, crease = 352f), .001f)
+        assertEquals(.4125f, home(330f, crease = 352f), .001f)
+        assertEquals(.44f, detail(362f, crease = 352f), .001f)
+        assertEquals("No crease where a pane couldn't be read", .3875f, detail(310f, crease = 270f), .001f)
+    }
+
+    @Test fun theCreaseIsKnownForEitherLaneOnlyWhenFlat() {
+        assertEquals(351.5f, layout(720f, homeOnLeft = true, fraction = .4f, fold = crease).crease!!, .001f)
+        assertEquals(367.5f, layout(720f, fraction = .4f, fold = crease).crease!!, .001f)
+        assertNull(layout().crease)
+        assertNull(layout(720f, fold = crease.copy(separating = true)).crease)
+    }
+
+    @Test fun nothingIsKeptUntilTheDividerSettles() = moving {
+        val kept = mutableListOf<Float?>()
+        val drag = DividerDrag(home = true, room = 800f, density = 2f, crease = null) { kept += it }
+        drag.grab(304f)
+        assertFalse(drag.move(-100f))
+        assertEquals(254f, drag.lane, .001f)
+        assertTrue("Letting go would hide it now", drag.move(-300f))
+        assertFalse(drag.move(-20f))
+        assertTrue("And now not", drag.move(200f))
+        drag.move(-200f)
+        assertTrue(kept.isEmpty())
+        drag.release(this, 0f)
+        repeat(4) { yield() }
+        assertTrue(kept.isEmpty() && drag.active && !drag.held)
+        while (drag.active) yield()
+        assertEquals(listOf<Float?>(0f), kept)
+    }
+
+    @Test fun aCancelledDragKeepsNothingAndALetGoOneIsNotLost() = moving {
+        val kept = mutableListOf<Float?>()
+        val drag = DividerDrag(home = false, room = 800f, density = 1f, crease = null) { kept += it }
+        drag.grab(400f)
+        drag.move(-600f)
+        assertEquals("Neither pane gets narrower than it reads", 520f, drag.lane, .001f)
+        drag.move(100f)
+        assertEquals("The finger has to come back first", 520f, drag.lane, .001f)
+        drag.cancel()
+        drag.finish()
+        assertTrue(kept.isEmpty() && !drag.active)
+        drag.grab(400f)
+        drag.move(-50f)
+        drag.release(this, 0f)
+        // The window changes shape before it has settled.
+        drag.finish()
+        assertEquals(.5625f, kept.single()!!, .001f)
+        repeat(6) { yield() }
+        assertEquals(1, kept.size)
     }
 }

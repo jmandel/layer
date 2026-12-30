@@ -191,7 +191,6 @@ internal fun SkillDetailScreen(
     }
     val pane = modifier.navigationBarsPadding().imePadding()
     val item = detail
-    BackHandler(onBack = onBack)
     val loading = !loaded || (editing && names == null)
     if (loading || (!editing && item == null) || (loadFailed && !editing)) {
         Column(pane) {

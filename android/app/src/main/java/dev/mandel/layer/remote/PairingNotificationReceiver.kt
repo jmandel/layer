@@ -43,10 +43,25 @@ class PairingNotificationReceiver : BroadcastReceiver() {
         val pending = goAsync()
         try {
             RemoteDoorController.init(app)
-            RemoteDoorController.pairWithCode(app, code, portOverride) { r ->
+            val pairGen = HelperSupervisor.currentGeneration()
+            RemoteDoorController.pairWithCode(app, code, portOverride, autoStartAfterPair = false) { r ->
                 try {
                     r.onSuccess {
-                        show(app, "Paired", "Leave Wireless debugging on and tap here to start the helper.")
+                        show(app, "Paired", "Starting the local helper automatically…")
+                        // Enqueue durable Wi-Fi reconciliation before finishing the broadcast, then attempt immediate silent start.
+                        HelperSupervisor.scheduleWifiReconcile(app)
+                        HelperSupervisor.requestSilentStart(
+                            ctx = app,
+                            reason = "post_pair_notif",
+                            bypassCooldown = true,
+                            expectedGeneration = pairGen,
+                        ) { startRes ->
+                            if (startRes.isSuccess) {
+                                show(app, "Helper ready", "Layer is paired and the local helper is running.")
+                            } else if (HelperSupervisor.currentGeneration() == pairGen) {
+                                show(app, "Paired", "Leave Wireless debugging on and tap here to start the helper.")
+                            }
+                        }
                     }.onFailure { e ->
                         showPrompt(
                             app,

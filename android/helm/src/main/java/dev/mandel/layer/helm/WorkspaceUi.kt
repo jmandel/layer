@@ -1,34 +1,59 @@
 package dev.mandel.layer.helm
 
+import android.view.HapticFeedbackConstants
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.OnBackPressedDispatcherOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.toOffset
+import androidx.compose.ui.unit.toSize
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerMotion
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.TwoPaneMin
-
-internal fun PaneRect.modifier() = Modifier.absoluteOffset(x.dp, y.dp).size(width.dp, height.dp).clipToBounds()
+import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun BoxWithConstraintsScope.workspaceLayout(
@@ -40,59 +65,257 @@ internal fun BoxWithConstraintsScope.workspaceLayout(
         homeOnLeft, fraction, posture, density.density, inset)
 }
 
-/** [resize] follows the finger, and [settle] is where it ends, or null for the default. */
-@Composable
-internal fun WorkspaceDivider(layout: PaneLayout, resizable: Boolean, resize: (Float) -> Unit, settle: (Float?) -> Unit) {
-    val line = layout.divider ?: return
-    val colors = MaterialTheme.colorScheme
-    if (line.width > 0f) Box(line.modifier().background(colors.outlineVariant))
-    if (layout.fixed || !resizable) return
-    val side = layout.secondary
-    val collapsed = side == null
-    val room = (layout.primary.width + (side?.width ?: 0f) - (if (collapsed) 1f else 0f)).coerceAtLeast(1f)
-    val onLeft = collapsed || layout.primary.x > side.x
-    val pane = if (onLeft) "Home" else "detail"
-    val density = LocalDensity.current.density
-    val latestRoom by rememberUpdatedState(room)
-    var drag by remember(onLeft) { mutableStateOf<Float?>(null) }
-    // Hidden, Home comes back from the top bar. The handle stays only until the finger that hid it lifts.
-    if (collapsed && drag == null) return
-    val state = rememberDraggableState { delta ->
-        val r = latestRoom
-        val change = if (onLeft) delta else -delta
-        val base = drag ?: ((side?.width ?: 0f) / r)
-        val raw = base + change / (r * density)
-        val next = if (onLeft) homeFraction(raw, r) else detailFraction(raw, r)
-        drag = next
-        resize(next)
+/**
+ * A divider while it's held and until it settles. Only then does [commit] hear of a width, as a share of the [room],
+ * so nothing kept or read by the rest of the app changes on the way. Travel is the lane's width in pixels.
+ */
+@Stable
+internal class DividerDrag(
+    val home: Boolean, private val room: Float, private val density: Float, private val crease: Float?,
+    private val commit: (Float?) -> Unit,
+) {
+    private val travel = DragTravel()
+    private val within = (if (home) 0f else homeMinFraction(room) * room * density)..(1 - homeMinFraction(room)) * room * density
+    private var finger = 0f
+    private var hiding = false
+    private var decided: Float? = null
+    var held by mutableStateOf(false)
+        private set
+    /** Under the finger, or still on its way to where it was let go for. */
+    var active by mutableStateOf(false)
+        private set
+    val lane get() = travel.at / density
+
+    /** Takes the divider from [rest], its settled width in dp, or from wherever it's still moving. */
+    fun grab(rest: Float) {
+        if (active) travel.stop() else travel.move(rest * density)
+        finger = travel.at
+        decided = null
+        hiding = hides()
+        held = true
+        active = true
     }
-    val handleX = (line.x - 23.5f).coerceAtLeast(0f)
-    Box(
-        Modifier.absoluteOffset(handleX.dp, (line.height / 2 - 36).dp).size(TouchMin, 72.dp)
-            .draggable(state, Orientation.Horizontal, onDragStopped = {
-                val current = drag
-                drag = null
-                if (current != null) settle(if (onLeft) snapHomeFraction(current, latestRoom) else current)
-            })
-            .pointerInput(onLeft) {
-                detectTapGestures(onDoubleTap = { settle(null) })
-            }
-            .semantics {
-                contentDescription = "Resize $pane"
-                customActions = buildList {
-                    add(CustomAccessibilityAction("Reset panes") { settle(null); true })
-                    add(CustomAccessibilityAction("Widen $pane") { settle(.65f); true })
-                    add(CustomAccessibilityAction("Narrow $pane") { settle(.35f); true })
-                    if (onLeft) add(CustomAccessibilityAction("Hide Home") { settle(0f); true })
+
+    /** True when letting go now would do something else to Home than it would have before. */
+    fun move(dx: Float): Boolean {
+        finger += if (home) dx else -dx
+        travel.move(finger.coerceIn(within))
+        val was = hiding
+        hiding = hides()
+        return hiding != was
+    }
+
+    private fun hides() = home && snapHomeFraction(lane / room, room) == 0f
+
+    fun release(scope: CoroutineScope, velocityX: Float) {
+        val velocity = if (home) velocityX else -velocityX
+        val to = settleDivider(lane, velocity / density, room, home, crease)
+        held = false
+        decided = to
+        travel.settle(scope, to * room * density, velocity, within, then = ::finish)
+    }
+
+    /** Ends it here. A width that was already let go for still counts. */
+    fun finish() {
+        val to = decided
+        cancel()
+        if (to != null) commit(to)
+    }
+
+    /** Puts it back where it was. */
+    fun cancel() {
+        travel.stop()
+        decided = null
+        held = false
+        active = false
+    }
+}
+
+/**
+ * Takes the panes to where [navigation] is, along [strip] or at once without one. Returns the navigation at the strip's
+ * other end while both are in view: the one being left, or the one a Back swipe would go to.
+ */
+@Composable
+internal fun PaneMotion.other(navigation: OwnerNavigation, strip: PaneStrip?, close: () -> Unit): Nav? {
+    val nav = navigation.nav
+    val leaving = leaving(nav).takeIf { strip != null }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(nav, leaving != null) { follow(nav, leaving) }
+    // Closing a detail beside its owner can be watched under the finger. Nothing is closed until it's let go.
+    PredictiveBackHandler(strip != null && leaving == null && nav.backClosesDetail && !navigation.dirty) { events ->
+        try {
+            peeking = true
+            events.collect { peek(it.progress) }
+            if (navigation.nav == nav) close()
+            // An edit made meanwhile has it ask first.
+            if (navigation.nav == nav) restore()
+        } catch (e: CancellationException) {
+            scope.launch { restore() }
+            throw e
+        }
+    }
+    return leaving ?: if (peeking && strip != null && nav.backClosesDetail) nav.closeDetail() else null
+}
+
+@Composable
+internal fun rememberDividerDrag(layout: PaneLayout, home: Boolean, commit: (Float?) -> Unit): DividerDrag {
+    val density = LocalDensity.current.density
+    val drag = remember(home, layout.room, layout.crease, layout.fixed, density) {
+        DividerDrag(home, layout.room.coerceAtLeast(1f), density, layout.crease, commit)
+    }
+    DisposableEffect(drag) { onDispose { drag.finish() } }
+    return drag
+}
+
+/** This close to the line a touch is the divider's. In the rest of its target, only a sideways drag nobody else wants is. */
+private val GRIP = 8.dp
+private val HANDLE_HEIGHT = 72.dp
+
+/** On the parent of the panes, so what's beside the divider can still be tapped, held and scrolled. */
+@Composable
+private fun Modifier.dividerGestures(drag: DividerDrag, layout: PaneLayout, arrange: () -> PaneArrangement, reset: () -> Unit): Modifier {
+    val scope = rememberCoroutineScope()
+    val view = LocalView.current
+    val rest by rememberUpdatedState(layout.secondary?.width ?: 0f)
+    val now by rememberUpdatedState(arrange)
+    val latestReset by rememberUpdatedState(reset)
+    // Taken away for a slide or a Back swipe, this can't finish settling, and [drag] may outlive it.
+    DisposableEffect(drag) { onDispose { drag.finish() } }
+    return pointerInput(drag) {
+        var tappedAt: Long? = null
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val line = now().lines.singleOrNull() ?: return@awaitEachGesture
+            val across = abs(down.position.x - line.center.x)
+            if (across > TouchMin.toPx() / 2 || abs(down.position.y - line.center.y) > HANDLE_HEIGHT.toPx() / 2) return@awaitEachGesture
+            val gripped = across <= GRIP.toPx()
+            if (gripped) down.consume()
+            val slop = viewConfiguration.touchSlop
+            val speed = VelocityTracker().apply { addPointerInputChange(down) }
+            var x: Float
+            while (true) {
+                // Beside the grip the panes' own gestures see each move first.
+                val event = awaitPointerEvent(if (gripped) PointerEventPass.Initial else PointerEventPass.Main)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                // The press itself, which a button there has taken. Only a taken move is somebody else's drag.
+                if (!change.previousPressed) continue
+                if (event.changes.size > 1 || !gripped && change.isConsumed) return@awaitEachGesture
+                if (gripped) change.consume()
+                if (!change.pressed) {
+                    if (!gripped) return@awaitEachGesture
+                    val again = tappedAt?.let { change.uptimeMillis - it <= viewConfiguration.doubleTapTimeoutMillis } == true
+                    tappedAt = if (again) null else change.uptimeMillis
+                    if (again) latestReset()
+                    return@awaitEachGesture
                 }
-            },
+                speed.addPointerInputChange(change)
+                val moved = change.position - down.position
+                if (abs(moved.x) > slop && abs(moved.x) > abs(moved.y)) {
+                    change.consume()
+                    x = down.position.x + if (moved.x > 0) slop else -slop
+                    drag.grab(rest)
+                    if (drag.move(change.position.x - x)) view.performHapticFeedback(HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE)
+                    x = change.position.x
+                    break
+                }
+                if (!gripped && abs(moved.y) > slop) return@awaitEachGesture
+            }
+            tappedAt = null
+            var released = false
+            try {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    event.changes.forEach { it.consume() }
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    speed.addPointerInputChange(change)
+                    if (drag.move(change.position.x - x)) view.performHapticFeedback(HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE)
+                    x = change.position.x
+                    if (!change.pressed) {
+                        released = true
+                        drag.release(scope, speed.calculateVelocity().x)
+                        break
+                    }
+                }
+            } finally {
+                if (!released) drag.cancel()
+            }
+        }
+    }
+}
+
+/** What's seen of the divider, and all TalkBack needs of it. Touches go past it to [dividerGestures]. */
+@Composable
+private fun DividerHandle(drag: DividerDrag, settle: (Float?) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val pane = if (drag.home) "Home" else "detail"
+    Box(
+        Modifier.layoutId(HANDLE).semantics {
+            contentDescription = "Resize $pane"
+            customActions = buildList {
+                add(CustomAccessibilityAction("Reset panes") { settle(null); true })
+                add(CustomAccessibilityAction("Widen $pane") { settle(.65f); true })
+                add(CustomAccessibilityAction("Narrow $pane") { settle(.35f); true })
+                if (drag.home) add(CustomAccessibilityAction("Hide Home") { settle(0f); true })
+            }
+        },
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            Modifier
-                .size(4.dp, 36.dp)
-                .background(if (drag == null) colors.outline else colors.primary, CircleShape)
-        )
+        Box(Modifier.size(4.dp, 36.dp).background(if (drag.held) colors.primary else colors.outline, CircleShape))
+    }
+}
+
+private const val HANDLE = "divider"
+
+/**
+ * Moves the panes from one navigation to the next. [progress] is where the [PaneStrip] is. What's leaving is kept,
+ * with the navigation it was drawn from, until it's out of sight.
+ */
+@Stable
+internal class PaneMotion(nav: Nav) {
+    private var last by mutableStateOf(nav)
+    private var from by mutableStateOf<Nav?>(null)
+    val progress = Animatable(nav.stripEnd)
+    /** Back is being swiped, and Home is seen coming without anything having been closed. */
+    var peeking by mutableStateOf(false)
+
+    /** Known in the same composition [nav] first is, before [follow] has heard of it. */
+    fun leaving(nav: Nav): Nav? = when {
+        nav == last -> from
+        last.slidesTo(nav) -> last
+        else -> from?.takeIf { it.slidesTo(nav) }
+    }
+
+    suspend fun follow(nav: Nav, leaving: Nav?) {
+        last = nav
+        from = leaving
+        peeking = false
+        if (leaving == null) progress.snapTo(nav.stripEnd)
+        else {
+            progress.animateTo(nav.stripEnd, SLIDE)
+            from = null
+        }
+    }
+
+    suspend fun peek(closed: Float) {
+        if (peeking) progress.snapTo(1f - closed)
+    }
+
+    suspend fun restore() {
+        if (!peeking) return
+        progress.animateTo(1f, SLIDE)
+        peeking = false
+    }
+
+    /** Without the slide, for a pane whose state is being thrown away. */
+    fun skipTo(nav: Nav) {
+        last = nav
+        from = null
+        peeking = false
+    }
+
+    private companion object {
+        val SLIDE = tween<Float>(LayerMotion.Spatial, easing = LayerMotion.Easing)
+        val Nav.stripEnd get() = if (open?.active?.detail != null) 1f else 0f
     }
 }
 
@@ -130,7 +353,7 @@ internal class OwnerNavigation(initial: Nav, private val changed: (Nav) -> Unit)
     var nav by mutableStateOf(initial)
         private set
     val prefills = mutableMapOf<String, Pair<String, String>>()
-    var dirty = false
+    var dirty by mutableStateOf(false)
     var focusThread: String? = null
     var pending by mutableStateOf<(() -> Unit)?>(null)
         private set
@@ -168,52 +391,116 @@ internal class OwnerNavigation(initial: Nav, private val changed: (Nav) -> Unit)
 
 internal val LocalNavigation = staticCompositionLocalOf<OwnerNavigation> { error("Missing owner navigation") }
 
+/** Whether the pane is where the owner is, and not only seen on its way in or out. */
+internal val LocalPaneLive = compositionLocalOf { true }
+
 @Composable
 internal fun trackEditor(dirty: Boolean): OwnerNavigation {
     val navigation = LocalNavigation.current
-    SideEffect { navigation.dirty = dirty }
-    DisposableEffect(navigation) { onDispose { navigation.dirty = false } }
+    val live = LocalPaneLive.current
+    SideEffect { if (live) navigation.dirty = dirty }
+    DisposableEffect(navigation, live) { onDispose { if (live) navigation.dirty = false } }
     return navigation
 }
 
+/** Where a pane on its way out registers for Back, and never hears of it. */
+@Composable
+private fun rememberDeafBack(): OnBackPressedDispatcherOwner {
+    val owner = LocalLifecycleOwner.current
+    return remember(owner) {
+        object : OnBackPressedDispatcherOwner {
+            override val lifecycle = owner.lifecycle
+            override val onBackPressedDispatcher = OnBackPressedDispatcher()
+        }
+    }
+}
+
+/**
+ * Every pane has one place in one layout, whatever moves, so none is ever composed twice or loses what it holds.
+ * [arrange] is read only while measuring and drawing. [drag] is null where the divider can't be moved.
+ */
 @Composable
 internal fun WorkspacePanes(
-    nav: Nav, layout: PaneLayout, slots: SaveableStateHolder, raised: Boolean,
-    onFocus: (Boolean) -> Unit, close: () -> Unit, content: @Composable (Pane, PaneRect) -> Unit,
+    slots: List<PaneSlot>, layout: PaneLayout, states: SaveableStateHolder, arrange: () -> PaneArrangement,
+    drag: DividerDrag?, settle: (Float?) -> Unit,
+    onFocus: (Boolean) -> Unit, close: () -> Unit, content: @Composable (PaneSlot) -> Unit,
 ) {
-    val panes = nav.project(layout.split)
-    val active = nav.open?.active
-    val detail = active?.detail
-    for (pane in listOfNotNull(panes.primary, panes.secondary)) {
-        val primary = pane == panes.primary
-        if (!primary && raised) continue
-        key(pane) {
-            val rect = if (primary && !raised) layout.primary else requireNotNull(layout.secondary)
-            val bottom = (layout.primary.y + layout.primary.height - rect.y - rect.height).coerceAtLeast(0f)
-            val modifier = rect.modifier().consumeWindowInsets(PaddingValues(bottom = bottom.dp))
-                .then(if (primary) Modifier.onFocusChanged { onFocus(it.hasFocus) }.focusGroup() else Modifier)
-            val chrome = if (layout.split && detail != null)
-                PaneChrome(close, pane == Pane.Active, detail.up != null) else null
-            val stateKey = when (pane) {
-                Pane.Home -> "home"
-                Pane.Dashboard -> "dashboard"
-                Pane.Active -> requireNotNull(active).entityKey
-                Pane.Detail -> requireNotNull(detail).entityKey(requireNotNull(active))
+    val back = checkNotNull(LocalOnBackPressedDispatcherOwner.current)
+    val deaf = rememberDeafBack()
+    val colors = MaterialTheme.colorScheme
+    Layout(
+        modifier = Modifier.fillMaxSize().clipToBounds()
+            .drawBehind {
+                for (line in arrange().lines) drawRect(colors.outlineVariant, line.topLeft.toOffset(), line.size.toSize())
             }
-            val scroll = remember(stateKey) { PaneScroll() }
-            // Beside something, Home is the quieter surface. Whatever it draws on "surface" follows.
-            val colors = MaterialTheme.colorScheme
-            val rail = remember(colors) { colors.copy(surface = colors.surfaceContainerLow, background = colors.surfaceContainerLow) }
-            val scheme = if (pane == Pane.Home && layout.split) rail else colors
-            Box(modifier.background(scheme.surface).nestedScroll(scroll)) {
-                MaterialTheme(colorScheme = scheme) {
-                    CompositionLocalProvider(LocalPaneChrome provides chrome, LocalPaneScroll provides scroll) {
-                        slots.SaveableStateProvider(stateKey) {
-                            content(pane, rect)
+            .then(if (drag == null) Modifier else Modifier.dividerGestures(drag, layout, arrange) { settle(null) }),
+        content = {
+            for (slot in slots) key(slot.pane) {
+                val pane = slot.pane
+                val active = slot.nav.open?.active
+                val detail = active?.detail
+                val bottom = (layout.primary.y + layout.primary.height - slot.rect.y - slot.rect.height).coerceAtLeast(0f)
+                val chrome = if (layout.split && detail != null)
+                    PaneChrome(close, pane == Pane.Active, detail.up != null) else null
+                val stateKey = when (pane) {
+                    Pane.Home -> "home"
+                    Pane.Dashboard -> "dashboard"
+                    Pane.Active -> requireNotNull(active).entityKey
+                    Pane.Detail -> requireNotNull(detail).entityKey(requireNotNull(active))
+                }
+                val scroll = remember(stateKey) { PaneScroll() }
+                // Beside something, Home is the quieter surface. Whatever it draws on "surface" follows.
+                val rail = remember(colors) { colors.copy(surface = colors.surfaceContainerLow, background = colors.surfaceContainerLow) }
+                val scheme = if (pane == Pane.Home && layout.split) rail else colors
+                Box(
+                    Modifier.layoutId(pane).touchedOnlyWhile(slot.live).clipToBounds().consumeWindowInsets(PaddingValues(bottom = bottom.dp))
+                        .then(if (slot.primary) Modifier.onFocusChanged { onFocus(it.hasFocus) }.focusGroup() else Modifier)
+                        .then(if (slot.live) Modifier else Modifier.seenOnly())
+                        .background(scheme.surface).nestedScroll(scroll),
+                ) {
+                    MaterialTheme(colorScheme = scheme) {
+                        CompositionLocalProvider(
+                            LocalPaneChrome provides chrome, LocalPaneScroll provides scroll, LocalPaneLive provides slot.live,
+                            LocalOnBackPressedDispatcherOwner provides if (slot.live) back else deaf,
+                        ) {
+                            states.SaveableStateProvider(stateKey) { content(slot) }
                         }
                     }
                 }
             }
+            if (drag != null) DividerHandle(drag, settle)
+        },
+    ) { measurables, constraints ->
+        val now = arrange()
+        val placed = measurables.mapNotNull { child ->
+            val id = child.layoutId
+            val rect = if (id == HANDLE) now.lines.singleOrNull()?.let { line ->
+                val size = IntSize(TouchMin.roundToPx(), HANDLE_HEIGHT.roundToPx())
+                IntRect(IntOffset((line.center.x - size.width / 2).coerceAtLeast(0), line.center.y - size.height / 2), size)
+            } else now.panes[id]
+            rect?.let { child.measure(Constraints.fixed(it.width.coerceAtLeast(0), it.height.coerceAtLeast(0))) to it.topLeft }
+        }
+        layout(constraints.maxWidth, constraints.maxHeight) { placed.forEach { (child, at) -> child.place(at) } }
+    }
+}
+
+/**
+ * Takes every touch before the content sees it, unless [live]. Always there, because a finger already down only
+ * reaches what was there when it came down.
+ */
+@Composable
+private fun Modifier.touchedOnlyWhile(live: Boolean): Modifier {
+    val now by rememberUpdatedState(live)
+    return pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (!now) event.changes.forEach { it.consume() }
+            }
         }
     }
 }
+
+@OptIn(ExperimentalComposeUiApi::class)
+private fun Modifier.seenOnly() = clearAndSetSemantics {}
+    .focusProperties { canFocus = false; enter = { FocusRequester.Cancel } }.focusGroup()

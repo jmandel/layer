@@ -40,6 +40,9 @@ final class CallBridge {
     private final Context context;
     private final Supplier<IHelmListener> listener;
     private final LinkedHashSet<String> cancelledIds = new LinkedHashSet<>();
+    private final java.util.LinkedHashMap<String, String> completedSnapshots = new java.util.LinkedHashMap<String, String>(16, 0.75f, false) {
+        @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, String> eldest) { return size() > 8; }
+    };
     private Session current;
 
     CallBridge(Context context, Supplier<IHelmListener> listener) {
@@ -51,7 +54,7 @@ final class CallBridge {
         final String id;
         String state = "Preparing", detail = "";
         boolean placed, mic;
-        volatile boolean ended, listen = true, output = true;
+        volatile boolean ended, finished, listen = true, output = true;
         int rxRate, txRate;
         final Telemetry stats = new Telemetry();
         AudioRecord record;
@@ -147,6 +150,10 @@ final class CallBridge {
     }
 
     private synchronized String snapshot(String id) {
+        if (!matches(id)) {
+            String completed = completedSnapshots.get(id);
+            if (completed != null) return completed;
+        }
         Session s = matches(id) ? current : new Session(id);
         if (s != current) {
             s.state = "Ended";
@@ -193,7 +200,8 @@ final class CallBridge {
         Session s = new Session(id);
         ParcelFileDescriptor read = null, write = null;
         synchronized (this) {
-            if (id == null || id.isEmpty() || cancelledIds.remove(id) || (current != null && !current.ended)) return null;
+            if (id == null || id.isEmpty() || cancelledIds.remove(id) || (current != null && !current.finished)) return null;
+            completedSnapshots.remove(id);
             current = s;
         }
         try {
@@ -212,10 +220,21 @@ final class CallBridge {
                 update(s, "Dialing", "");
             }
             awaitActive(s, manager);
+            if (s.ended) throw new IOException("Call ended");
+            openAudio(s, manager, true);
+            s.trackLock.lock();
+            try {
+                boolean needOut;
+                synchronized (this) {
+                    if (s.ended) throw new IOException("Call ended");
+                    needOut = s.output;
+                }
+                if (needOut) openAudio(s, manager, false);
+            } finally {
+                s.trackLock.unlock();
+            }
             synchronized (this) {
                 if (s.ended) throw new IOException("Call ended");
-                openAudio(s, manager, true);
-                if (s.output) openAudio(s, manager, false);
                 ParcelFileDescriptor[] rx = ParcelFileDescriptor.createPipe();
                 read = rx[0];
                 s.rx = rx[1];
@@ -237,7 +256,9 @@ final class CallBridge {
         } catch (Exception e) {
             close(read);
             close(write);
-            synchronized (this) { finish(s, !s.mic, message(e)); }
+            boolean shouldHangup;
+            synchronized (this) { shouldHangup = !s.mic; }
+            finish(s, shouldHangup, message(e));
             return null;
         }
     }
@@ -297,100 +318,156 @@ final class CallBridge {
         }
     }
 
-    private static void openAudio(Session s, AudioManager manager, boolean capture) throws Exception {
+    private void openAudio(Session s, AudioManager manager, boolean capture) throws Exception {
         Exception failure = null;
         for (int rate : RATES) {
+            if (s.ended) throw new IOException("Call ended");
             AudioFormat format = new AudioFormat.Builder().setSampleRate(rate)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(capture ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_OUT_MONO)
                     .build();
             try {
                 if (capture) {
-                    s.record = (AudioRecord) AudioManager.class
+                    AudioRecord record = (AudioRecord) AudioManager.class
                             .getMethod("getCallDownlinkExtractionAudioRecord", AudioFormat.class)
                             .invoke(manager, format);
-                    s.record.startRecording();
-                    if (s.record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
-                        throw new IOException("Cannot start downlink");
-                    s.rxRate = rate;
-                    s.stats.record(s.record);
-                    s.rxResampler = new StreamingResampler(rate, 16000);
+                    boolean published = false;
+                    try {
+                        record.startRecording();
+                        if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
+                            throw new IOException("Cannot start downlink");
+                        StreamingResampler resampler = new StreamingResampler(rate, 16000);
+                        synchronized (this) {
+                            if (s.ended) throw new IOException("Call ended");
+                            s.rxRate = rate;
+                            s.stats.record(record);
+                            s.rxResampler = resampler;
+                            s.record = record;
+                            published = true;
+                        }
+                    } finally {
+                        if (!published) record.release();
+                    }
                 } else {
                     AudioTrack track = (AudioTrack) AudioManager.class
                             .getMethod("getCallUplinkInjectionAudioTrack", AudioFormat.class)
                             .invoke(manager, format);
+                    boolean published = false;
                     try {
                         int buffer = rate * 80 / 1000;
                         int result = track.setBufferSizeInFrames(buffer);
                         track.play();
-                        s.stats.track(track, buffer, result);
-                        s.txRate = rate;
-                        s.txResampler = new StreamingResampler(16000, rate);
-                        s.track = track;
-                    } catch (RuntimeException e) {
-                        track.release();
-                        throw e;
+                        StreamingResampler resampler = new StreamingResampler(16000, rate);
+                        synchronized (this) {
+                            if (s.ended) throw new IOException("Call ended");
+                            s.stats.track(track, buffer, result);
+                            s.txRate = rate;
+                            s.txResampler = resampler;
+                            s.track = track;
+                            published = true;
+                        }
+                    } finally {
+                        if (!published) track.release();
                     }
                 }
                 return;
             } catch (Exception e) {
                 failure = e;
-                if (capture && s.record != null) {
-                    s.record.release();
-                    s.record = null;
-                }
                 if (!capture) releaseTrack(s);
+                if (s.ended) break;
             }
         }
         throw failure;
     }
 
-    // These callers hold the session monitor. Wake a blocked write before waiting for trackLock.
-    private static void pauseWriter(Session s) {
-        s.pausing = true;
-        AudioTrack track = s.track;
+    // Wake a blocked AudioTrack.write() outside the bridge monitor before waiting for trackLock.
+    private void pauseWriter(Session s) {
+        AudioTrack track;
+        synchronized (this) {
+            s.pausing = true;
+            track = s.track;
+        }
         if (track != null) try { track.pause(); } catch (RuntimeException ignored) {}
     }
 
-    private static void releaseTrack(Session s) {
-        AudioTrack track = s.track;
-        s.track = null;
+    // Detach s.track under the bridge monitor, then release it outside the monitor so snapshot()
+    // never touches a released track and hangup() never blocks on AudioTrack teardown.
+    private void releaseTrack(Session s) {
+        AudioTrack track;
+        synchronized (this) {
+            track = s.track;
+            s.track = null;
+        }
         // A detached track cannot play its fade. Never carry it into a later takeover reversal.
         s.ring.silence();
         if (track != null) {
-            s.stats.releasedUnderruns += track.getUnderrunCount();
+            int underruns = track.getUnderrunCount();
+            synchronized (this) { s.stats.releasedUnderruns += underruns; }
             try { track.pause(); track.flush(); }
             finally { track.release(); }
         }
     }
 
-    synchronized String control(String id, boolean output, boolean listen, boolean mic) {
-        if (!matches(id) || current.ended) return snapshot(id);
-        Session s = current;
-        s.listen = listen;
-        if (!listen && s.discard != null) {
-            try {
-                byte[] stale = new byte[4096];
-                while (Os.read(s.discard, stale, 0, stale.length) > 0) { /* drain */ }
-            } catch (IOException | ErrnoException ignored) { /* empty or closed */ }
-        }
-        boolean wasOutput = s.output;
-        s.mic = mic;
-        boolean nextOutput = output && !mic;
-        if (wasOutput == nextOutput && (!nextOutput || s.track != null)) return snapshot(id);
-        if (wasOutput && !nextOutput) pauseWriter(s);
-        s.trackLock.lock();
-        s.output = nextOutput;
-        try {
-            if (wasOutput && !s.output) {
-                clearUplink(s);
-                releaseTrack(s);
-            } else if (s.output && s.track == null && s.record != null) {
-                drain(s, false);
-                openAudio(s, context.getSystemService(AudioManager.class), false);
+    String control(String id, boolean output, boolean listen, boolean mic) {
+        Session s;
+        boolean wasOutput, nextOutput, needTrackOp;
+        synchronized (this) {
+            if (!matches(id) || current.ended) return snapshot(id);
+            s = current;
+            s.listen = listen;
+            if (!listen && s.discard != null) {
+                try {
+                    byte[] stale = new byte[4096];
+                    while (Os.read(s.discard, stale, 0, stale.length) > 0) { /* drain */ }
+                } catch (IOException | ErrnoException ignored) { /* empty or closed */ }
             }
-        } catch (Exception e) { finish(s, !mic, message(e)); }
-        finally { s.pausing = false; s.trackLock.unlock(); }
+            wasOutput = s.output;
+            nextOutput = output && !mic;
+            needTrackOp = !(wasOutput == nextOutput && (!nextOutput || s.track != null));
+            if (!needTrackOp) {
+                s.mic = mic;
+                return snapshot(id);
+            }
+        }
+        if (wasOutput && !nextOutput) pauseWriter(s);
+        boolean locked = false;
+        String failure = null;
+        boolean keepPaused = false;
+        try {
+            locked = s.trackLock.tryLock(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!locked) {
+                keepPaused = true;
+                failure = "Uplink stalled";
+            } else {
+                boolean ended;
+                boolean hasRecord;
+                AudioTrack existingTrack;
+                synchronized (this) {
+                    ended = s.ended;
+                    hasRecord = s.record != null;
+                    existingTrack = s.track;
+                    if (!ended) {
+                        s.mic = mic;
+                        s.output = nextOutput;
+                    }
+                }
+                if (!ended) {
+                    if (wasOutput && !nextOutput) {
+                        clearUplink(s);
+                        releaseTrack(s);
+                    } else if (nextOutput && existingTrack == null && hasRecord) {
+                        drain(s, false);
+                        openAudio(s, context.getSystemService(AudioManager.class), false);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            failure = message(e);
+        } finally {
+            if (!keepPaused) s.pausing = false;
+            if (locked) s.trackLock.unlock();
+        }
+        if (failure != null) finish(s, !mic, failure);
         return snapshot(id);
     }
 
@@ -402,20 +479,47 @@ final class CallBridge {
         if (s.txResampler != null) s.txResampler.reset();
     }
 
-    synchronized String flush(String id, long epoch) {
-        if (!matches(id) || current.ended || epoch <= current.txEpoch) return snapshot(id);
-        Session s = current;
-        s.txEpoch = epoch;
+    String flush(String id, long epoch) {
+        Session s;
+        boolean micSnapshot;
+        synchronized (this) {
+            if (!matches(id) || current.ended || epoch <= current.txEpoch) return snapshot(id);
+            s = current;
+            micSnapshot = s.mic;
+        }
         pauseWriter(s);
-        s.trackLock.lock();
+        boolean locked = false;
+        String failure = null;
+        boolean keepPaused = false;
         try {
-            clearUplink(s);
-            if (s.track != null) {
-                s.track.flush();
-                s.track.play();
+            locked = s.trackLock.tryLock(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!locked) {
+                keepPaused = true;
+                failure = "Uplink stalled";
+            } else {
+                AudioTrack track;
+                boolean apply;
+                synchronized (this) {
+                    apply = !s.ended && epoch > s.txEpoch;
+                    if (apply) s.txEpoch = epoch;
+                    track = apply ? s.track : null;
+                    micSnapshot = s.mic;
+                }
+                if (apply) {
+                    clearUplink(s);
+                    if (track != null) {
+                        track.flush();
+                        track.play();
+                    }
+                }
             }
-        } catch (Exception e) { finish(s, !s.mic, message(e)); }
-        finally { s.pausing = false; s.trackLock.unlock(); }
+        } catch (Exception e) {
+            failure = message(e);
+        } finally {
+            if (!keepPaused) s.pausing = false;
+            if (locked) s.trackLock.unlock();
+        }
+        if (failure != null) finish(s, !micSnapshot, failure);
         return snapshot(id);
     }
 
@@ -425,7 +529,9 @@ final class CallBridge {
         new Thread(() -> {
             try { work.run(); }
             catch (Exception e) {
-                synchronized (this) { finish(s, !s.mic, message(e)); }
+                boolean shouldHangup;
+                synchronized (this) { shouldHangup = !s.mic; }
+                finish(s, shouldHangup, message(e));
             }
         }, "call-" + name).start();
     }
@@ -501,30 +607,53 @@ final class CallBridge {
         }
     }
 
-    private static void inject(Session s) throws Exception {
+    private void inject(Session s) throws Exception {
         short[] frame = new short[320];
-        while (!s.ended) {
-            // Fair lock gives a waiting flush priority over the next hardware pull.
+        try {
+            while (!s.ended) {
+                // Fair lock gives a waiting flush priority over the next hardware pull.
+                s.trackLock.lock();
+                try {
+                    if (s.ended) return;
+                    AudioTrack track = s.pausing ? null : s.track;
+                    drain(s, track != null);
+                    if (track != null) {
+                        s.ring.pull(frame);
+                        short[] samples = s.txResampler.convert(frame, frame.length);
+                        // Use WRITE_NON_BLOCKING with short 5 ms sleeps so pauseWriter()/hangup()
+                        // never stall behind a blocked write, while a 5 s no-progress budget tolerates
+                        // transient HAL startup or route-change pauses without hanging up the call.
+                        final long STALL_NS = 5_000_000_000L;
+                        long lastProgress = System.nanoTime();
+                        for (int pos = 0; !s.pausing && !s.ended && pos < samples.length;) {
+                            int n = track.write(samples, pos, samples.length - pos, AudioTrack.WRITE_NON_BLOCKING);
+                            if (s.pausing || s.ended) break;
+                            if (n < 0) throw new IOException("Uplink write: " + n);
+                            if (n == 0) {
+                                if (System.nanoTime() - lastProgress >= STALL_NS) throw new IOException("Uplink write stalled");
+                                Thread.sleep(5);
+                                continue;
+                            }
+                            lastProgress = System.nanoTime();
+                            pos += n;
+                            s.stats.txSamples += n;
+                        }
+                        s.stats.txFrames++;
+                        continue;
+                    }
+                } finally { s.trackLock.unlock(); }
+                Thread.sleep(20);
+            }
+        } finally {
+            // Guaranteed terminal cleanup if finish()'s bounded tryLock expired while write() was active.
             s.trackLock.lock();
             try {
-                if (s.ended) return;
-                AudioTrack track = s.pausing ? null : s.track;
-                drain(s, track != null);
-                if (track != null) {
-                    s.ring.pull(frame);
-                    short[] samples = s.txResampler.convert(frame, frame.length);
-                    for (int pos = 0; !s.pausing && pos < samples.length;) {
-                        int n = track.write(samples, pos, samples.length - pos, AudioTrack.WRITE_BLOCKING);
-                        if (s.pausing) break;
-                        if (n <= 0) throw new IOException("Uplink write: " + n);
-                        pos += n;
-                        s.stats.txSamples += n;
-                    }
-                    s.stats.txFrames++;
-                    continue;
+                if (s.ended) {
+                    close(s.tx);
+                    releaseTrack(s);
                 }
-            } finally { s.trackLock.unlock(); }
-            Thread.sleep(20);
+            } catch (RuntimeException ignored) {}
+            finally { s.trackLock.unlock(); }
         }
     }
 
@@ -649,44 +778,87 @@ final class CallBridge {
         }
     }
 
-    synchronized String hangup(String id) {
-        if (matches(id)) {
-            finish(current, true, "Hung up");
-        } else if (id != null && !id.isEmpty()) {
-            cancelledIds.add(id);
-            if (cancelledIds.size() > 32) cancelledIds.remove(cancelledIds.iterator().next());
+    String hangup(String id) {
+        Session target = null;
+        synchronized (this) {
+            if (matches(id)) {
+                target = current;
+            } else if (id != null && !id.isEmpty()) {
+                cancelledIds.add(id);
+                if (cancelledIds.size() > 32) cancelledIds.remove(cancelledIds.iterator().next());
+            }
         }
+        if (target != null) finish(target, true, "Hung up");
         return snapshot(id);
     }
 
-    synchronized void onHelmDied() {
-        if (current != null) finish(current, !current.mic, "Helm disconnected");
+    void onHelmDied() {
+        Session target;
+        boolean shouldHangup;
+        synchronized (this) {
+            target = current;
+            shouldHangup = target != null && !target.mic;
+        }
+        if (target != null) finish(target, shouldHangup, "Helm disconnected");
     }
 
     private static void close(ParcelFileDescriptor fd) {
         if (fd != null) try { fd.close(); } catch (IOException ignored) {}
     }
 
-    private synchronized void finish(Session s, boolean hangup, String detail) {
-        if (s.ended) return;
-        s.ended = true;
-        pauseWriter(s);
-        if (hangup && s.placed) {
+    private synchronized void finalizeSession(Session s, String detail) {
+        if (s.finished) return;
+        if (s.record != null) {
+            s.record.release();
+            s.record = null;
+        }
+        update(s, "Ended", detail);
+        s.finished = true;
+        completedSnapshots.put(s.id, snapshot(s.id));
+    }
+
+    private void finish(Session s, boolean hangup, String detail) {
+        boolean shouldEndCall;
+        synchronized (this) {
+            if (s.ended) return;
+            s.ended = true;
+            shouldEndCall = hangup && s.placed;
+        }
+        // Terminate cellular call first (before any native AudioTrack pause/release) so a stalled
+        // track.pause() can never delay hanging up the cellular call or the finalizer timeout.
+        if (shouldEndCall) {
             try {
                 Object ended = Class.forName(API).getMethod("endCall", String.class)
                         .invoke(HelmServer.service("telecom", API), SHELL);
                 if (Boolean.FALSE.equals(ended)) detail += " (endCall declined)";
             } catch (Exception e) { detail += ": " + message(e); }
         }
-        if (s.discard != null) try { Os.close(s.discard); } catch (ErrnoException ignored) {}
-        close(s.rx);
-        s.trackLock.lock();
+        synchronized (this) {
+            if (s.discard != null) try { Os.close(s.discard); } catch (ErrnoException ignored) {}
+            close(s.rx);
+        }
+        boolean locked = false;
         try {
+            locked = s.trackLock.tryLock(500, java.util.concurrent.TimeUnit.MILLISECONDS);
             close(s.tx);
-            releaseTrack(s);
-        } catch (RuntimeException ignored) {}
-        finally { s.trackLock.unlock(); }
-        if (s.record != null) s.record.release();
-        update(s, "Ended", detail);
+            if (locked) releaseTrack(s);
+        } catch (Exception ignored) {}
+        finally { if (locked) s.trackLock.unlock(); }
+        if (locked) {
+            finalizeSession(s, detail);
+        } else {
+            // Dedicated finalizer waits for whichever thread holds trackLock to finish native AudioTrack
+            // teardown before caching the final snapshot and opening the replacement-call gate.
+            final String finalDetail = detail;
+            new Thread(() -> {
+                s.trackLock.lock();
+                try {
+                    close(s.tx);
+                    releaseTrack(s);
+                } catch (RuntimeException ignored) {}
+                finally { s.trackLock.unlock(); }
+                finalizeSession(s, finalDetail);
+            }, "call-finalize").start();
+        }
     }
 }

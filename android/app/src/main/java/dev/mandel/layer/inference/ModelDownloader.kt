@@ -91,6 +91,23 @@ class ModelDownloader(
             return
         }
         if (isDownloadActive(appContext, modelId)) return
+        if (spec.id == ModelCatalog.ZONOS3_MINI_TTS_ID && !dev.mandel.layer.inference.tts.Zonos3Native.isAvailable()) {
+            val gen = nextGeneration(modelId)
+            publishIfCurrent(
+                store = store,
+                gen = gen,
+                record = ModelDownloadRecord(
+                    modelId = modelId,
+                    status = STATUS_ERROR,
+                    bytesDownloaded = 0L,
+                    totalBytes = spec.expectedBytes,
+                    etag = null,
+                    error = "ZONOS3-Mini requires an ARMv9 SME2 processor.",
+                    updatedAtMs = System.currentTimeMillis(),
+                ),
+            )
+            return
+        }
 
         val gen = nextGeneration(modelId)
         val existingBytes = currentStagedBytes(appContext, spec)
@@ -603,8 +620,8 @@ class ModelDownloader(
 
             for (asset in spec.assets) {
                 val doneFile = File(staging, asset.fileName)
-                val alreadyExtracted = isArchiveExtractedInStaging(staging, asset)
-                if (alreadyExtracted || (doneFile.exists() && doneFile.length() == asset.sizeBytes)) {
+                val alreadyReady = isArchiveExtractedInStaging(staging, asset) || isPostQuantizedInStaging(staging, asset)
+                if (alreadyReady || (doneFile.exists() && doneFile.length() == asset.sizeBytes)) {
                     completedPriorBytes += asset.sizeBytes
                 }
             }
@@ -613,6 +630,7 @@ class ModelDownloader(
                 currentCoroutineContext().ensureActive()
                 val doneFile = File(staging, asset.fileName)
                 if (isArchiveExtractedInStaging(staging, asset) ||
+                    isPostQuantizedInStaging(staging, asset) ||
                     (doneFile.exists() && doneFile.length() == asset.sizeBytes)
                 ) {
                     continue
@@ -746,6 +764,46 @@ class ModelDownloader(
                             }
                         }
                     }
+                } else if (asset.postQuantizeQ8 != null) {
+                    val targetSpec = asset.postQuantizeQ8
+                    val targetFile = File(staging, targetSpec.fileName)
+                    val stagedFile = File(staging, asset.fileName)
+                    if (stagedFile.exists()) {
+                        if (stagedFile.length() != asset.sizeBytes) {
+                            stagedFile.delete()
+                            throw IllegalStateException("Missing or truncated file ${asset.fileName}.")
+                        }
+                        val actualSha = computeSha256(stagedFile, ::emitVerifyDelta)
+                        if (!actualSha.equals(asset.sha256, ignoreCase = true)) {
+                            stagedFile.delete()
+                            throw IllegalStateException("Checksum mismatch on ${asset.fileName} — please retry.")
+                        }
+                        val tmpOut = File(staging, "${targetSpec.fileName}.tmp")
+                        runCatching { tmpOut.delete() }
+                        check(dev.mandel.layer.inference.tts.Zonos3Native.isAvailable()) {
+                            "ZONOS3-Mini requires an ARMv9 SME2 processor."
+                        }
+                        val ok = dev.mandel.layer.inference.tts.Zonos3Native.quantizeZacQ8(
+                            stagedFile.absolutePath,
+                            tmpOut.absolutePath,
+                        )
+                        if (!ok || !tmpOut.exists() || tmpOut.length() != targetSpec.sizeBytes) {
+                            runCatching { tmpOut.delete() }
+                            throw IllegalStateException("Failed to optimize ${asset.fileName} for this device.")
+                        }
+                        if (targetFile.exists()) targetFile.delete()
+                        if (!tmpOut.renameTo(targetFile)) {
+                            runCatching { tmpOut.delete() }
+                            throw IllegalStateException("Couldn't finalize ${targetSpec.fileName}.")
+                        }
+                        runCatching { stagedFile.delete() }
+                    } else {
+                        if (!targetFile.exists() || targetFile.length() != targetSpec.sizeBytes) {
+                            runCatching { targetFile.delete() }
+                            throw IllegalStateException("Missing or truncated optimized file ${targetSpec.fileName}.")
+                        }
+                        emitVerifyDelta(asset.sizeBytes)
+                    }
                 } else {
                     val stagedFile = File(staging, asset.fileName)
                     if (!stagedFile.exists() || stagedFile.length() != asset.sizeBytes) {
@@ -829,6 +887,12 @@ class ModelDownloader(
             }
         }
 
+        private fun isPostQuantizedInStaging(staging: File, asset: ModelAsset): Boolean {
+            val target = asset.postQuantizeQ8 ?: return false
+            val f = File(staging, target.fileName)
+            return f.exists() && f.length() == target.sizeBytes
+        }
+
         private fun pendingExtractionBytes(appContext: Context, spec: LocalModelSpec): Long {
             if (!spec.isMultiFile) return 0L
             val staging = ModelCatalog.stagingDir(appContext, spec.id)
@@ -836,6 +900,8 @@ class ModelDownloader(
             for (asset in spec.assets) {
                 if (asset.isTarBz2Archive && !isArchiveExtractedInStaging(staging, asset)) {
                     overhead += asset.archiveMembers.sumOf { it.sizeBytes }
+                } else if (asset.postQuantizeQ8 != null && !isPostQuantizedInStaging(staging, asset)) {
+                    overhead += asset.postQuantizeQ8.sizeBytes
                 }
             }
             return overhead
@@ -846,7 +912,7 @@ class ModelDownloader(
             if (!staging.exists()) return 0L
             var total = 0L
             for (asset in spec.assets) {
-                if (isArchiveExtractedInStaging(staging, asset)) {
+                if (isArchiveExtractedInStaging(staging, asset) || isPostQuantizedInStaging(staging, asset)) {
                     total += asset.sizeBytes
                     continue
                 }

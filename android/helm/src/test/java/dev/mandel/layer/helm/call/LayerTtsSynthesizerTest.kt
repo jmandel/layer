@@ -43,6 +43,41 @@ class LayerTtsSynthesizerTest {
     private suspend fun LayerTtsSynthesizer.say(text: String = "Hi") = speakToSink(text, sink.generation, "a", sink)
     private fun failure(code: InferenceErrorCode) = LiveTtsEvent.Failed(InferenceError(code, "failed"))
 
+    @Test fun explicitVoiceAndReferencePerRequestAndNoPreviewFallback() = runBlocking {
+        val requests = mutableListOf<LiveTtsRequest>()
+        val directory = java.nio.file.Files.createTempDirectory("voice-test").toFile()
+        val bytes = ByteArray(96000) { it.toByte() }
+        val clip = VoiceClip.create(directory, bytes)
+        assertTrue(directory.delete()) // Already unlinked, even while the clip is usable.
+        fun engine(speech: ApprovedSpeech, version: Int = 8) = LayerTtsSynthesizer({ req ->
+            flow {
+                req.referencePcm16kFd?.let {
+                    assertArrayEquals(bytes, java.io.FileInputStream(it.fileDescriptor).readBytes())
+                }
+                requests += req
+                emit(failure(InferenceErrorCode.ENGINE_FAILED))
+            }
+        }, fallback, speech = speech, ttsProtocolVersion = version, allowFallback = false, createPipe = ::fifo,
+            duplicateReference = clip::dup)
+        val saved = ApprovedSpeech("z", LiveTtsVoice.SAVED_CLONE, "fingerprint")
+        assertFalse(engine(saved, 7).say())
+        assertTrue(requests.isEmpty())
+        assertFalse(engine(saved).say())
+        assertEquals("z", requests.single().modelId)
+        assertEquals("fingerprint", requests.single().savedVoiceId)
+        assertEquals(LiveTtsVoice.SAVED_CLONE, requests.single().voice)
+        val recorded = engine(ApprovedSpeech("z", LiveTtsVoice.REFERENCE, clipId = "test"))
+        clip.use {
+            repeat(2) { assertTrue(runCatching { recorded.preview("Hello") {} }.isFailure) }
+        }
+        assertTrue(runCatching { clip.dup().close() }.isFailure)
+        assertEquals(LiveTtsVoice.REFERENCE, requests.last().voice)
+        assertNotSame(requests[1].referencePcm16kFd, requests[2].referencePcm16kFd)
+        assertFalse(requests[1].referencePcm16kFd!!.fileDescriptor.valid())
+        assertFalse(fallback.isInitialized())
+        assertFalse(recorded.usedFallback)
+    }
+
     @Test fun streamsAlignedSamplesBeforeCompletionAndMarksOnlyTheLastTail() = runBlocking {
         val requests = mutableListOf<String>()
         val engine = synth { req ->
@@ -84,6 +119,7 @@ class LayerTtsSynthesizerTest {
         engine.warmUp()
         assertEquals(1, warmed)
         assertTrue(engine.say())
+        assertTrue(engine.usedFallback)
         assertEquals(9, delegated)
         engine.close()
         assertEquals(1, closed)
@@ -153,5 +189,72 @@ class LayerTtsSynthesizerTest {
         repeat(4) { assertTrue(engine.say()) }
         assertEquals(4, attempts)
         assertEquals(2, delegated)
+    }
+
+    @Test fun slowModelLoadWithinReadyTimeoutDoesNotFallBack() = runBlocking {
+        val engine = LayerTtsSynthesizer(
+            synthesize = { req ->
+                flow {
+                    delay(180)
+                    emit(LiveTtsEvent.Ready("zonos3-mini", "ZONOS3-Mini"))
+                    delay(40)
+                    ParcelFileDescriptor.AutoCloseOutputStream(req.pcm16kFd).use { out ->
+                        out.write(byteArrayOf(1, 2, 3, 4))
+                    }
+                    emit(LiveTtsEvent.Completed(2, 220))
+                }
+            },
+            fallback = fallback,
+            firstAudioTimeoutMs = 120L,
+            readyTimeoutMs = 500L,
+            createPipe = ::fifo,
+        )
+        assertTrue(engine.say("Hi there"))
+        assertFalse(fallback.isInitialized())
+    }
+
+    @Test fun postReadyAudioTimeoutStillTriggersFallback() = runBlocking {
+        val engine = LayerTtsSynthesizer(
+            synthesize = {
+                flow {
+                    emit(LiveTtsEvent.Ready("zonos3-mini", "ZONOS3-Mini"))
+                    awaitCancellation()
+                }
+            },
+            fallback = fallback,
+            firstAudioTimeoutMs = 80L,
+            readyTimeoutMs = 500L,
+            createPipe = ::fifo,
+        )
+        assertTrue(engine.say("Hi there"))
+        assertEquals(1, delegated)
+    }
+
+    @Test fun backpressuresLongStreamWithoutOverflowingSink() = runBlocking {
+        // Stream 125 seconds (> 120 s sink cap) while a consumer drains in parallel; zero samples should overflow.
+        val totalSamples = 2_000_000
+        val chunkBytes = ByteArray(16_000) { 1 } // 8,000 samples (0.5 s) per write
+        val engine = synth { req ->
+            ParcelFileDescriptor.AutoCloseOutputStream(req.pcm16kFd).use { out ->
+                var remaining = totalSamples
+                while (remaining > 0) {
+                    val toWrite = minOf(remaining * 2, chunkBytes.size)
+                    out.write(chunkBytes, 0, toWrite)
+                    remaining -= toWrite / 2
+                }
+            }
+            emit(LiveTtsEvent.Completed(totalSamples.toLong(), 50))
+        }
+        val consumer = launch(Dispatchers.Default) {
+            val frame = ShortArray(FRAME)
+            var pulled = 0
+            while (pulled < totalSamples) {
+                if (sink.pull(frame)) pulled += FRAME else delay(1)
+            }
+        }
+        assertTrue(engine.say("Very long synthesis"))
+        withTimeout(10_000) { consumer.join() }
+        assertEquals(0L, sink.stats.overflowSamples)
+        assertEquals(totalSamples.toDouble() / 16.0, sink.offeredMs("a"), 0.5)
     }
 }

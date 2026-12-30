@@ -33,6 +33,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerMotion
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.TouchMin
 
@@ -64,7 +65,7 @@ internal fun LiveDock(
 ) {
     AnimatedVisibility(
         visible = segments.isNotEmpty() || newest != null, modifier = modifier,
-        enter = expandVertically(tween(180)), exit = shrinkVertically(tween(180)),
+        enter = expandVertically(tween(LayerMotion.Standard)), exit = shrinkVertically(tween(LayerMotion.Standard)),
     ) {
         // What was last here stays drawn while it leaves, with nothing to press.
         var previous by remember { mutableStateOf(segments) }
@@ -90,9 +91,9 @@ private fun NewestButton(onClick: () -> Unit) = Box(
 }
 
 private val PILL_GAP = 6.dp
-private val PILL_CHROME_DP = 52f // 12 start + 20 mark + 8 gap + 12 end
+private val PILL_CHROME_DP = 53f // 12 start + 20 mark + 8 gap + 12 end, and 1 for rounding to pixels
 private val PILL_MAX_FULL_DP = 220f
-private val PILL_MAX_COMPACT_DP = 168f
+private val PILL_FLOOR_DP = 96f
 
 /** 40 dp visual pill inside a 48 dp touch target. */
 private fun Modifier.pillSurface(fill: androidx.compose.ui.graphics.Color, border: androidx.compose.ui.graphics.Color) =
@@ -120,33 +121,27 @@ private fun ActivityPillBar(
     val density = LocalDensity.current
     BoxWithConstraints(modifier) {
         val available = maxWidth.value
-        fun measureWidth(label: String, maxDp: Float): Float {
+        fun measureWidth(label: String): Float {
             val textDp = with(density) { measurer.measure(label, style, maxLines = 1).size.width.toDp().value }
-            return (textDp + PILL_CHROME_DP).coerceIn(TouchMin.value, maxDp)
+            return (textDp + PILL_CHROME_DP).coerceAtLeast(TouchMin.value)
         }
-        val fullWidths = items.map { measureWidth(it.full, PILL_MAX_FULL_DP) }
+        val fullWidths = items.map { measureWidth(it.full).coerceAtMost(PILL_MAX_FULL_DP) }
         val allFullFit = fullWidths.sum() + PILL_GAP.value * (items.size - 1) <= available
         val overflowWidth = with(density) {
             (measurer.measure("+${items.size}", style, maxLines = 1).size.width.toDp().value + 24f).coerceAtLeast(TouchMin.value)
         }
-        val (useFull, shown) = if (allFullFit) {
-            true to items.size
-        } else {
-            val compactWidths = items.map { measureWidth(it.compact, PILL_MAX_COMPACT_DP) }
-            false to fitActivityPills(available, compactWidths, PILL_GAP.value, overflowWidth)
-        }
-        val hidden = items.size - shown
+        val widths = if (allFullFit) fullWidths
+            else fitActivityPills(available, items.map { measureWidth(it.compact) }, PILL_GAP.value, overflowWidth, PILL_FLOOR_DP)
+        val hidden = items.size - widths.size
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(PILL_GAP), Alignment.CenterVertically) {
-            if (shown == 1 && hidden > 0) {
+            if (widths.size == 1) {
                 val item = items.first()
                 ActivityPill(item, item.full, showChevron = false, enabled = enabled,
                     modifier = Modifier.weight(1f), onClick = { onOpen(item) })
             } else {
-                val cap = if (useFull) PILL_MAX_FULL_DP.dp else PILL_MAX_COMPACT_DP.dp
-                for (i in 0 until shown) {
-                    val item = items[i]
-                    ActivityPill(item, if (useFull) item.full else item.compact, showChevron = false, enabled = enabled,
-                        modifier = Modifier.widthIn(max = cap), onClick = { onOpen(item) })
+                for ((item, width) in items.zip(widths)) {
+                    ActivityPill(item, if (allFullFit) item.full else item.compact, showChevron = false, enabled = enabled,
+                        modifier = Modifier.widthIn(max = width.dp), onClick = { onOpen(item) })
                 }
             }
             if (hidden > 0) OverflowPill(hidden, enabled, onMore)

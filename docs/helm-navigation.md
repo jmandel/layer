@@ -24,21 +24,28 @@ Navigation state is completely posture-free. Layout projects the exact same stat
 
 ## 2. Chrome & Control Contract
 
-Four controls have distinct, non-overlapping meanings:
+Three controls have distinct, non-overlapping meanings:
 
 | Control | Placement | Effect |
 |---|---|---|
-| **`◧` Expand Context** | Top-left of Active (unfolded, only when Detail is open) | `closeDetail()` — clears entire Detail chain and re-expands Home Context (`[ Home \| Active ]`). Never consumes `cameFrom`. |
 | **`<` Up** | Top-left of Detail (when `detail.up != null`, or always when folded) | Pops exactly one Detail level (`detail = detail.up`). When unfolded at Detail root (`detail.up == null`), show only `⇥` Collapse so two adjacent buttons never do the exact same thing. |
-| **`⇥` Collapse Detail** | Top-left of Detail (unfolded) | `closeDetail()` — clears entire Detail chain and re-expands Home Context (`[ Home \| Active ]`). |
-| **System Back** | Owned exclusively by the deepest visible pane | Dismisses IME / dialog / full-screen viewer → local pane mode (search/edit) → `detail.up` → `cameFrom` return slot → rest (`open = null`) → Home filters/tab → exit. |
+| **`⇥` Collapse Detail** | Top-left of Detail (unfolded) | `closeDetail()` — clears entire Detail chain and re-expands Home Context (`[ Home \| Active ]`). Never consumes `cameFrom`. Active has no leading control while Detail is open. |
+| **System Back** | Decided at the root, for the deepest pane | Dismisses IME / dialog / full-screen viewer / local edit mode / an open swipe tray → `detail.up` → closes Detail → `cameFrom` return slot → rest (`open = null`) → Home search, filters, tab → exit. A pane registers for Back only while something transient is open in it. Home's search beside an open destination waits its turn. |
 
 ### Divider & Geometry Rules
-- Default split is **50/50** across the hinge (`1 dp` `outlineVariant` divider with a subtle centered `5 × 36 dp` grip and generous touch target).
-- On a continuous display, the owner may freely resize `[ Active | Detail ]` within readable minimums (e.g., up to ~35/65 when reading wide Markdown/HTML artifacts) and double-tap to equalize.
-- Remember the owner's preferred Detail fraction independently of Context width; clamp to available width without overwriting the preference.
+- Defaults: `[ Home | Dashboard ]` and `[ Active | Detail ]` are **50/50** (on the crease when there is one), `[ Home | Active ]` is **38/62**. The divider is a `1 dp` `outlineVariant` line with a centered `4 × 36 dp` grip.
+- On a continuous display, the owner may freely resize within readable minimums (`max(35%, 240 dp)`), and double-tap the grip to go back to that divider's own default. Released within `12 dp` of a flat crease, it goes to the crease.
+- Home can also be pushed shut, or thrown shut or open once it's under its minimum. Until then it keeps its minimum width and slides out past the edge. The header's button brings it back as wide as it was. **Detail is never dismissed by its divider.**
+- Home's and Detail's widths are two separate preferences. Clamp both to the readable minimums without overwriting either (only `0` hides Home), and write one only when the divider has settled.
+- The divider's target is `48 × 72 dp`, but only `8 dp` to either side of the line takes a touch outright. In the rest, taps, holds and scrolls stay the content's, and a sideways drag nobody else wants moves the divider. TalkBack gets the same as actions.
 - On a separating/obstructing hinge, the split is fixed at the hinge.
 - **Resizing never changes navigation** (no drag-to-close side effects that accidentally dismiss an artifact while widening it).
+
+### Motion
+- When Detail opens or closes beside the same Active, `[ Home | Active | Detail ]` moves as one opaque strip for `240 ms` (`LayerMotion.Spatial`). Home and Detail only move. Active also changes width.
+- Everything else changes places at once: compact and tabletop layouts, fixed hinges, a hidden Home, drilling inside Detail, another Active, restoration, discarding an edit, and anything under a full-screen viewer.
+- Active is composed once throughout, and a pane on its way out is drawn from the navigation it had. It takes no touch, focus, accessibility or Back, and its saved state is dropped only when it's out of sight.
+- **Predictive Back** drives the same strip from a Detail root, where the strip exists and no editor is dirty. Navigation changes only when the swipe is completed. Cancelled, the strip goes back.
 
 ## 3. Bottom Context Expandables (Zero Auto-Open)
 
@@ -47,7 +54,7 @@ Background runtime events (**swarms, live screens, live previews, background tas
 | Pill | Opens in Detail | Notes |
 |---|---|---|
 | `2 working` / `8 agents` | `Board` | Live worker count & board activity |
-| `Screen live` | `Screen(sourceChatId, sessionId)` | If multiple screens exist, opens `Board` |
+| `Screen live` | `Screen(sourceChatId)` | Follows new sessions of the same chat. If multiple screens exist, opens `Board` |
 | `Transcode · 12m` / `Live :8137` / `N tasks` | `Tasks(sourceChatId, focusedId)` | One pill for background Linux tasks and previews. Shows elapsed time, live log tails, **Stop**, preview expiry, **Open in browser**, **Close preview** and recent exits. |
 | Plan / Watch | Existing bottom sheets | Lightweight transient overlays, not Detail |
 
@@ -121,7 +128,7 @@ internal sealed interface ChatDetail : DetailDest {
     ) : OpensArtifact, OpensScreen
     data class Screen(
         val sourceChatId: String,
-        val sessionId: Long? = null,
+        val sessionId: Long? = null, // null = whichever session the chat has now
         override val up: OpensScreen? = null,
     ) : ChatDetail
     data class Artifact(
@@ -162,16 +169,16 @@ internal sealed interface RoutineDetail : DetailDest {
    - Key `SaveableStateHolder` entries purely by entity identity (`chat/{rootId}`, `worker/{rootId}/{workerId}`, `board/{rootId}`, `files/{sourceChatId}/{folder}`, `side/{sourceChatId}/{threadId}`, `artifact/{sourceChatId}/{targetId}`, `routine/{id}/file/{path}`), never by posture, column, or split fraction.
    - Clear non-chat entity state once absent from `active`, its `detail` chain, and `cameFrom`.
 3. **Single dirty-editor guard at the navigation boundary:**
-   - Route every owner navigation intent (Home tap, pill tap, `◧`/`⇥`, Back, notification, share) through one dispatcher that checks whether an active dirty editor (`Skill`, `NewSkill`, `RoutineDetail.Playbook`, `RoutineDetail.File`, `NewFile`) is being exited, holds the pending intent across confirmation, and commits cleanly once confirmed. Folding and resizing never trigger discard prompts.
+   - Route every owner navigation intent (Home tap, pill tap, `⇥`, Back, notification, share) through one dispatcher that checks whether an active dirty editor (`Skill`, `NewSkill`, `RoutineDetail.Playbook`, `RoutineDetail.File`, `NewFile`) is being exited, holds the pending intent across confirmation, and commits cleanly once confirmed. Folding and resizing never trigger discard prompts.
 4. **Deep links & notifications:**
    - Every deep link sets exact parents with `cameFrom = null`:
      - Chat finished/notice → `Chat(rootId)`
      - Board notification → `Chat(rootId, Board)`
      - Worker notification → `Chat(rootId, Worker(workerId))`
      - Trigger notification → `Routine(jobId, Trigger(triggerId))`
-     - `openedByOwner` (one-shot, dropped on next owner nav or missing run) → `Chat(rootId, Screen(chatId, sessionId))`
+     - `openedByOwner` (one-shot, dropped on next owner nav or missing run) → `Chat(rootId, Screen(chatId))`
 5. **Endings stay put:**
-   - When a live screen ends, `Screen(sourceChatId, sessionId)` renders `"Screen ended"` (and offers an explicit action if a new screen session starts). Expired previews, removed workers, or deleted artifacts render `"No longer available"` until the owner leaves.
+   - When a live screen ends, `Screen(sourceChatId)` renders `"Screen ended"`, and shows the chat's next screen session by itself once one starts. Only a `Screen` bound to a `sessionId` stays ended and offers `"Open new screen"` instead. Expired previews, removed workers, or deleted artifacts render `"No longer available"` until the owner leaves.
 6. **Virtual display sizing:**
    - `agent.stage` always computes from the Detail pane bounds (even while Detail is closed) so a newly launched screen starts at the exact right aspect ratio.
 7. **Reserved seam for Phase 5 — Artifact inline comments:**

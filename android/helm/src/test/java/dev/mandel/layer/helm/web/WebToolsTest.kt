@@ -9,6 +9,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WebToolsTest {
+    @Test fun sweepOnlySelectsUnleasedEphemeralProfiles() {
+        val names = listOf(PERSISTENT_PROFILE, "Default", "helm_eph_0", "helm_eph_old", "helm_eph_live")
+        assertEquals(listOf("helm_eph_0", "helm_eph_old"), orphanProfiles(names, listOf("helm_eph_live")))
+    }
+
+    @Test fun ownerControlledPopupsShareRootBudget() {
+        val root = BrowserTabSummary("root", "chat", ownerControl = true)
+        val child = root.copy(id = "child", openerId = root.id)
+        val nested = root.copy(id = "nested", openerId = child.id)
+        val other = root.copy(id = "other")
+        val tabs = listOf(root, child, nested, other)
+        for (tab in listOf(root, child, nested)) assertFalse(canOpenPopup(tab, tabs))
+        assertTrue(canOpenPopup(other, tabs))
+        assertTrue(canOpenPopup(child, tabs - nested))
+    }
+
+    @Test fun onlyTheChatsOwnGuestTabsCanUseTheSavedBrowser() {
+        val own = BrowserTabSummary("tab", "chat", ownerControl = true, ephemeral = true)
+        assertTrue(canUseSavedBrowser(own, "chat"))
+        assertFalse(canUseSavedBrowser(own.copy(chatId = "subagent"), "chat"))
+        assertFalse(canUseSavedBrowser(own.copy(ephemeral = false), "chat"))
+    }
+
     @Test fun ownerLocationIsPrivateUntilReturn() {
         val tab = BrowserTabSummary("tab", "chat", "https://example.org/?code=private", "Private",
             ownerControl = true, handoffReason = "Sign in")
@@ -32,6 +55,7 @@ class WebToolsTest {
         assertFalse(canEvict(false, true, null, false))
         assertFalse(canEvict(false, false, Job(), false))
         assertFalse(canEvict(false, false, null, true))
+        assertFalse(canEvict(false, false, null, false, opening = true))
     }
 
     @Test fun staleContainerCannotDetachNewViewport() {
@@ -128,8 +152,8 @@ class WebToolsTest {
         assertTrue(runCatching { go("javascript:void(0)") }.isFailure)
         suspend fun batch(urls: List<String>) = WebTools.dispatch(backend, owner,
             json("action" to "open", "urls" to org.json.JSONArray(urls), "ephemeral" to true)) as org.json.JSONArray
-        val urls = listOf("https://a.test", "https://b.test")
-        for (invalid in listOf(emptyList(), urls + "file:///bad", urls + urls + urls))
+        val urls = List(6) { "https://site$it.test" }
+        for (invalid in listOf(emptyList(), urls + "file:///bad"))
             assertTrue(runCatching { batch(invalid) }.isFailure)
         assertTrue(seen.isEmpty())
         val result = kotlinx.coroutines.withTimeout(2000) { batch(urls) }
@@ -173,5 +197,73 @@ class WebToolsTest {
         assertFalse(matchesEphemeralLease("chat", "chat2:run1", runsOnly = true))
         assertTrue(matchesEphemeralLease("chat", "chat", runsOnly = false))
         assertTrue(matchesEphemeralLease("chat", "chat:run1", runsOnly = false))
+    }
+
+    @Test fun openBatchPreservesCompletedTabsOnCancellationAndBoundsConcurrency() = runBlocking {
+        class FakeTab(val name: String, var ownerControl: Boolean = false, var reserved: Boolean = true)
+        val permits = kotlinx.coroutines.sync.Semaphore(2)
+        val tabs = List(4) { FakeTab("t$it") }
+        val closed = mutableListOf<String>()
+        var inFlight = 0
+        var peak = 0
+        val thirdStarted = CompletableDeferred<Unit>()
+        val job = launch {
+            openBatch(
+                items = tabs.mapIndexed { i, t -> t to "https://example.org/$i" },
+                multiUrl = true,
+                permits = permits,
+                isOwnerControlled = { it.ownerControl },
+                closeTab = { closed += it.name },
+                releaseReservation = { it.reserved = false },
+            ) { tab, url ->
+                inFlight++
+                if (inFlight > peak) peak = inFlight
+                try {
+                    when (tab.name) {
+                        "t0", "t1" -> {
+                            yield()
+                            json("tab" to tab.name, "url" to url)
+                        }
+                        "t2" -> {
+                            tab.ownerControl = true
+                            thirdStarted.complete(Unit)
+                            awaitCancellation()
+                        }
+                        else -> awaitCancellation()
+                    }
+                } finally {
+                    inFlight--
+                }
+            }
+        }
+        withTimeout(2_000) { thirdStarted.await() }
+        job.cancelAndJoin()
+        assertTrue("Expected peak concurrency <= 2, got $peak", peak <= 2)
+        // t0 and t1 finished cleanly; t2 was taken over by owner; only unfinished agent tab t3 closes.
+        assertEquals(listOf("t3"), closed)
+        assertTrue("All batch reservations must be released on cancel", tabs.none { it.reserved })
+    }
+
+    @Test fun openBatchKeepsSuccessfulSiblingsOnPerUrlFailureInOrder() = runBlocking {
+        val permits = kotlinx.coroutines.sync.Semaphore(2)
+        val closed = mutableListOf<String>()
+        val released = mutableListOf<String>()
+        val result = openBatch(
+            items = listOf("a" to "https://a.test", "b" to "https://b.test", "c" to "https://c.test"),
+            multiUrl = true,
+            permits = permits,
+            isOwnerControlled = { false },
+            closeTab = { closed += it },
+            releaseReservation = { released += it },
+        ) { tab, url ->
+            if (tab == "b") throw IllegalStateException("timeout")
+            json("tab" to tab, "url" to url)
+        }
+        assertEquals(3, result.length())
+        assertEquals("a", result.getJSONObject(0).getString("tab"))
+        assertEquals("timeout", result.getJSONObject(1).getString("error"))
+        assertEquals("c", result.getJSONObject(2).getString("tab"))
+        assertEquals(listOf("b"), closed)
+        assertEquals(listOf("a", "b", "c"), released)
     }
 }

@@ -66,12 +66,49 @@ class ScrollAwayStateTest {
         assertEquals(0f, state.offsetPx, 0f)
     }
 
-    @Test fun settlesAtHalfHeightUnlessThatWouldExposeTopPadding() {
-        move(-49f)
+    @Test fun goingAwayFinishesFromAThirdUnlessThatWouldExposeTopPadding() {
+        move(-34f)
         assertEquals(0f, state.target(false))
-        move(-1f)
+        move(-2f)
         assertEquals(-100f, state.target(false))
         assertEquals(0f, state.target(true))
+    }
+
+    @Test fun comingBackFinishesFromAThird() {
+        move(-100f)
+        move(34f)
+        assertEquals(-100f, state.target(false))
+        move(2f)
+        assertEquals(0f, state.target(false))
+    }
+
+    @Test fun withoutAClearDirectionHalfHeightDecides() {
+        repeat(49) { move(-0.99f) }
+        assertEquals(0f, state.target(false))
+        repeat(2) { move(-0.99f) }
+        assertEquals(-100f, state.target(false))
+    }
+
+    @Test fun aTinyReversalDoesNotChangeTheDirection() {
+        move(-40f)
+        move(0.9f)
+        assertEquals(-100f, state.target(false))
+        move(1f)
+        assertEquals(0f, state.target(false))
+    }
+
+    @Test fun showingAndSettlingForgetTheDirection() {
+        fun drift(steps: Int) = repeat(steps) { move(-0.99f) }
+        move(-40f)
+        state.show()
+        drift(40)
+        assertEquals(0f, state.target(false))
+        state.show()
+        move(-30f)
+        runBlocking(Frames()) { state.settle(this, false) }
+        assertEquals(0f, state.offsetPx)
+        drift(40)
+        assertEquals(0f, state.target(false))
     }
 
     private class Frames : MonotonicFrameClock {
@@ -84,7 +121,7 @@ class ScrollAwayStateTest {
     }
 
     @Test fun settleRunsToEitherEnd() {
-        move(-40f)
+        move(-30f)
         runBlocking(Frames()) { state.settle(this, false) }
         assertEquals(0f, state.offsetPx)
         move(-60f)

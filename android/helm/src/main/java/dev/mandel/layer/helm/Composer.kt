@@ -95,6 +95,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerMotion
 import dev.mandel.layer.design.LocalLayerSignals
 import dev.mandel.layer.design.SearchShape
 import dev.mandel.layer.design.TileShape
@@ -398,7 +399,7 @@ fun Composer(
         )
     }
     Surface(modifier.fillMaxWidth(), shape = SearchShape, color = scheme.surfaceContainer, border = BorderStroke(1.dp, scheme.outlineVariant)) {
-        Column(Modifier.animateContentSize(tween(160))) {
+        Column(Modifier.animateContentSize(tween(LayerMotion.Standard))) {
             draft.editing?.let {
                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("Editing", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = scheme.primary)

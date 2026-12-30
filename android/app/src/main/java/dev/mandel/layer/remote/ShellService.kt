@@ -27,11 +27,11 @@ class ShellService : Service() {
 
         override fun state(): Int {
             checkCaller()
-            return when {
-                !allowed(this@ShellService) -> ILayerShell.NOT_ALLOWED
-                HelperBootstrap.pingConfirmed(this@ShellService) == null -> ILayerShell.HELPER_STOPPED
-                else -> ILayerShell.READY
-            }
+            if (!allowed(this@ShellService)) return ILayerShell.NOT_ALLOWED
+            if (HelperBootstrap.pingConfirmed(this@ShellService) != null) return ILayerShell.READY
+            // Authorized Helm call while helper is down: silently reconcile if Wi-Fi is available.
+            HelperSupervisor.requestSilentStart(applicationContext, reason = "helm_shell")
+            return ILayerShell.HELPER_STOPPED
         }
 
         override fun start(command: String): Boolean {

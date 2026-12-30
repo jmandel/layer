@@ -265,10 +265,12 @@ internal class VirtualPeerRunner(
         persona: VirtualPeerSpec.Persona, provider: String, transport: LiveVoiceTransport,
     ): Boolean {
         val voice = if (provider == "gemini_live") "Kore" else "cedar"
+        val closing = if (provider == "gemini_live") "Call end_call after saying goodbye."
+            else "After saying goodbye, stay quiet and let the caller hang up. Do not delegate."
         val prompt = persona.systemPrompt + "\n\n" + """
             Speak naturally on the phone in short turns. Listen and yield immediately if interrupted.
             Handle questions yourself using office policy. Never ask Helm for help.
-            Call end_call only after stating any confirmation code clearly and saying goodbye.
+            State any confirmation code clearly before saying goodbye. $closing
         """.trimIndent()
         val driver = LayerLiveVoiceDriver(provider, "", voice, "{}", sink, transport,
             rawInstructions = true, closeSink = false)

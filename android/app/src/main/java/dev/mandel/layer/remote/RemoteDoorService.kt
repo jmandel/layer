@@ -161,7 +161,7 @@ class RemoteDoorService : Service() {
             deviceId = Layer.deviceId(),
             signRequest = { method, target, whenMs -> Layer.node().signRequest(method, target, whenMs, ByteArray(0)) },
             helperEndpoint = {
-                HelperBootstrap.savedPort(app).takeIf { it > 0 }?.let { it to HelperBootstrap.token(app) }
+                HelperBootstrap.currentEndpoint(app)?.let { it.port to it.token }
             },
             checkHelperAlive = { HelperBootstrap.pingConfirmed(app) != null },
             expiresAtMs = { RemoteDoorController.state.value.expiresAtMs },
@@ -195,6 +195,7 @@ class RemoteDoorService : Service() {
 
                 override fun onAvailable(network: Network) {
                     RemoteDoorController.updateVpnActive(isVpnActive(this@RemoteDoorService))
+                    RemoteDoorController.updateWifiConnected(HelperBootstrap.hasWifi(this@RemoteDoorService))
                     if (seen) session?.tunnel?.reconnectNow(resetBackoff = true)
                     seen = true
                 }
@@ -202,6 +203,7 @@ class RemoteDoorService : Service() {
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                     val hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                     RemoteDoorController.updateVpnActive(hasVpn || isVpnActive(this@RemoteDoorService))
+                    RemoteDoorController.updateWifiConnected(HelperBootstrap.hasWifi(this@RemoteDoorService))
                     val now = "$network vpn=$hasVpn wifi=${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}" +
                         " cell=${caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}"
                     if (now == last) return
@@ -213,6 +215,7 @@ class RemoteDoorService : Service() {
                 override fun onLost(network: Network) {
                     last = null
                     RemoteDoorController.updateVpnActive(isVpnActive(this@RemoteDoorService))
+                    RemoteDoorController.updateWifiConnected(HelperBootstrap.hasWifi(this@RemoteDoorService))
                     session?.tunnel?.reconnectNow(resetBackoff = true)
                 }
             }
@@ -455,11 +458,11 @@ class RemoteDoorService : Service() {
         }
 
         fun isVpnActive(ctx: Context): Boolean = runCatching {
-            val cm = ctx.applicationContext.getSystemService(ConnectivityManager::class.java)
+            val cm = ctx.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return false
             cm.allNetworks.any { net ->
                 cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
             }
-        }.getOrDefault(true)
+        }.getOrDefault(false)
 
         private fun onMain(action: (RemoteDoorService) -> Unit) {
             val s = live ?: return

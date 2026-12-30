@@ -1,5 +1,10 @@
 package dev.mandel.layer.inference.tts
 
+import android.os.ParcelFileDescriptor
+import dev.mandel.layer.client.inference.LiveTtsVoice
+import java.io.File
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import android.system.ErrnoException
 import android.system.OsConstants
 import dev.mandel.layer.client.inference.InferenceErrorCode
@@ -48,7 +53,7 @@ class TtsEngineTest {
         loads++
         object : TtsSynthesizerSession {
             override val sampleRate = rate
-            override fun generate(text: String, request: WireRequest, callback: (FloatArray) -> Int) =
+            override fun generate(text: String, request: WireRequest, embedding: FloatArray?, callback: (FloatArray) -> Int) =
                 generate(text, callback)
             override fun close() { closes++ }
         }
@@ -234,5 +239,207 @@ class TtsEngineTest {
         assertTrue(job.isCancelled)
         assertTrue(events.single() is LiveTtsEvent.Ready)
         assertEquals(0, scheduler.queuedAhead(LocalWorkPriority.INTERACTIVE))
+    }
+
+    @Test
+    fun switchingTtsModelUnloadsPreviousAndChecksRequestedModelHeadroom() = runBlocking {
+        val admitted = mutableListOf<String>()
+        var closedSupertonic = false
+        val engine = TtsEngine(
+            scheduler = scheduler,
+            installed = { true },
+            preferredTtsModelIdProvider = { ModelCatalog.SUPERTONIC_TTS_INT8_ID },
+            canAdmitModel = { id ->
+                admitted += id
+                id != ModelCatalog.ZONOS3_MINI_TTS_ID
+            },
+            load = { id ->
+                object : TtsSynthesizerSession {
+                    override val sampleRate = 16_000
+                    override fun generate(text: String, request: WireRequest, embedding: FloatArray?, callback: (FloatArray) -> Int) {
+                        callback(floatArrayOf(0.5f))
+                    }
+                    override fun close() {
+                        if (id == ModelCatalog.SUPERTONIC_TTS_INT8_ID) closedSupertonic = true
+                    }
+                }
+            },
+        )
+        engine.synthesize(request.copy(modelId = ModelCatalog.SUPERTONIC_TTS_INT8_ID), Output()) { events += it }
+        assertTrue(events.last() is LiveTtsEvent.Completed)
+        events.clear()
+
+        // Switching to explicit ZONOS3-Mini must unload Supertonic first, then reject via ZONOS3 admission check.
+        engine.synthesize(request.copy(modelId = ModelCatalog.ZONOS3_MINI_TTS_ID), Output()) { events += it }
+        assertTrue(closedSupertonic)
+        assertEquals(listOf(ModelCatalog.SUPERTONIC_TTS_INT8_ID, ModelCatalog.ZONOS3_MINI_TTS_ID), admitted)
+        assertEquals(InferenceErrorCode.BUSY, (events.single() as LiveTtsEvent.Failed).error.code)
+        assertFalse(LocalModelSlot.TTS in scheduler.currentResidentSlots())
+    }
+
+    @Test
+    fun incompatibleZonosFallsBackOnImplicitRequestAndFailsExplicitRequest() = runBlocking {
+        val loadedIds = mutableListOf<String>()
+        val engine = TtsEngine(
+            scheduler = scheduler,
+            installed = { true },
+            preferredTtsModelIdProvider = { ModelCatalog.ZONOS3_MINI_TTS_ID },
+            available = { id -> id != ModelCatalog.ZONOS3_MINI_TTS_ID },
+            load = { id ->
+                loadedIds += id
+                object : TtsSynthesizerSession {
+                    override val sampleRate = 16_000
+                    override fun generate(text: String, request: WireRequest, embedding: FloatArray?, callback: (FloatArray) -> Int) {
+                        callback(floatArrayOf(0.5f))
+                    }
+                    override fun close() {}
+                }
+            },
+        )
+        // Implicit request (modelId == null) falls back to compatible installed Supertonic model.
+        engine.synthesize(request.copy(modelId = null), Output()) { events += it }
+        assertTrue(events.last() is LiveTtsEvent.Completed)
+        assertEquals(listOf(ModelCatalog.SUPERTONIC_TTS_INT8_ID), loadedIds)
+        events.clear()
+
+        // Explicit ZONOS3 request returns VERSION_UNSUPPORTED without loading.
+        engine.synthesize(request.copy(modelId = ModelCatalog.ZONOS3_MINI_TTS_ID), Output()) { events += it }
+        assertEquals(InferenceErrorCode.VERSION_UNSUPPORTED, (events.single() as LiveTtsEvent.Failed).error.code)
+    }
+
+    @Test
+    fun explicitVoiceAndQueuedRevocation() = runBlocking {
+        val observed = mutableListOf<Boolean>()
+        var profile: Pair<String, FloatArray>? = "one" to floatArrayOf(1f)
+        var reads = 0
+        val engine = TtsEngine(
+            scheduler = scheduler,
+            saved = { reads++; profile },
+            installed = { true },
+            load = {
+                object : TtsSynthesizerSession {
+                    override val sampleRate = 16_000
+                    override fun generate(text: String, request: WireRequest, embedding: FloatArray?, callback: (FloatArray) -> Int) {
+                        observed += embedding != null
+                        callback(floatArrayOf(0.5f))
+                    }
+                    override fun close() {}
+                }
+            },
+        )
+        val stock = request.copy(modelId = ModelCatalog.ZONOS3_MINI_TTS_ID)
+        engine.synthesize(stock, Output()) { events += it }
+        assertEquals(0, reads)
+        val clone = stock.copy(voice = LiveTtsVoice.SAVED_CLONE, savedVoiceId = "one")
+        engine.synthesize(clone, Output()) { events += it }
+        for (replacement in listOf("changed" to floatArrayOf(2f), null)) {
+            profile = replacement
+            events.clear()
+            engine.synthesize(clone, Output()) { events += it }
+            assertTrue(events.single() is LiveTtsEvent.Failed)
+        }
+        assertEquals(listOf(false, true), observed)
+
+        // Revoking local access while queued behind Gemma must fail with ACCESS_REQUIRED without generating.
+        events.clear()
+        var granted = true
+        val gemma2 = scheduler.acquire(LocalModelSlot.GEMMA, LocalWorkPriority.INTERACTIVE)
+        val revokedJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            engine.synthesize(request, Output(), checkAccess = { granted }) { events += it }
+        }
+        assertTrue(scheduler.hasWaiting())
+        granted = false
+        gemma2.release()
+        revokedJob.join()
+        assertEquals(InferenceErrorCode.ACCESS_REQUIRED, (events.single() as LiveTtsEvent.Failed).error.code)
+        assertEquals(2, observed.size)
+    }
+
+    @Test fun savedFingerprintTracksEmbeddingEvenUnderSameName() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        try {
+            val values = FloatArray(192) { it / 192f }
+            VoiceCloneStore.saveEmbedding(ctx, "Test", values)
+            val first = VoiceCloneStore.getMetadata(ctx)!!.savedVoiceId
+            assertEquals(64, first.length)
+            assertEquals(first, VoiceCloneStore.snapshot(ctx)!!.first)
+            VoiceCloneStore.saveEmbedding(ctx, "Renamed", values)
+            assertEquals(first, VoiceCloneStore.getMetadata(ctx)!!.savedVoiceId)
+            values[0] = 1f
+            VoiceCloneStore.saveEmbedding(ctx, "Renamed", values)
+            assertFalse(first == VoiceCloneStore.getMetadata(ctx)!!.savedVoiceId)
+        } finally {
+            VoiceCloneStore.clear(ctx)
+        }
+    }
+
+    // Robolectric fstat(FileDescriptor) always returns stat(null). Supply the real file size
+    // while retaining Android Os.pread and the production validation/read loop.
+    @org.robolectric.annotation.Implements(android.system.Os::class)
+    class DescriptorStat {
+        companion object {
+            @JvmStatic @org.robolectric.annotation.Implementation
+            fun fstat(fd: java.io.FileDescriptor): android.system.StructStat =
+                android.system.StructStat(0L, 0L, OsConstants.S_IFREG, 1L, 0, 0, 0L,
+                    java.io.FileInputStream(fd).channel.size(), 0L, 0L, 0L, 0L, 0L)
+        }
+    }
+
+    @org.robolectric.annotation.Config(sdk = [34], shadows = [DescriptorStat::class])
+    @Test fun concurrentReadsAndReferenceCache() = runBlocking {
+        val bytes = ByteArray(96000) { it.toByte() }
+        val file = File.createTempFile("voice", ".pcm")
+        val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE)
+        try {
+            for (size in listOf(95998, 96001, 320002)) {
+                file.writeBytes(ByteArray(size))
+                assertTrue(runCatching { readReference(fd) }.exceptionOrNull() is IllegalArgumentException)
+            }
+            file.writeBytes(ByteArray(0))
+            // Robolectric dup reopens the path. Put every copy at EOF too.
+            java.io.FileOutputStream(fd.fileDescriptor).write(bytes)
+            fun duplicate() = fd.dup().also {
+                java.io.FileInputStream(it.fileDescriptor).channel.position(bytes.size.toLong())
+            }
+            List(4) { async(Dispatchers.IO) {
+                duplicate().use { assertTrue(readReference(it).contentEquals(bytes)) }
+            } }.awaitAll()
+            assertEquals(bytes.size.toLong(), java.io.FileInputStream(fd.fileDescriptor).channel.position())
+            var count = 0
+            val engine = TtsEngine(scheduler, { true }, extract = {
+                assertTrue(events.isEmpty())
+                assertTrue(it.contentEquals(bytes))
+                count++
+                FloatArray(192)
+            }) {
+                object : TtsSynthesizerSession {
+                    override val sampleRate = 16000
+                    override fun generate(text: String, request: WireRequest, embedding: FloatArray?, callback: (FloatArray) -> Int) {
+                        assertTrue(events.single() is LiveTtsEvent.Ready)
+                        assertEquals(192, embedding!!.size)
+                        callback(floatArrayOf(.5f))
+                    }
+                    override fun close() {}
+                }
+            }
+            repeat(4) { i ->
+                if (i == 2) {
+                    bytes[0] = 42
+                    file.writeBytes(bytes)
+                }
+                if (i == 3) engine.unloadNow()
+                events.clear()
+                duplicate().use {
+                    engine.synthesize(request.copy(modelId = ModelCatalog.ZONOS3_MINI_TTS_ID,
+                        voice = LiveTtsVoice.REFERENCE, referencePcm16kFd = it), Output()) { events += it }
+                }
+                assertTrue(events.last() is LiveTtsEvent.Completed)
+                assertEquals(listOf(1, 1, 2, 3)[i], count)
+            }
+        } finally {
+            fd.close()
+            file.delete()
+        }
+        Unit
     }
 }

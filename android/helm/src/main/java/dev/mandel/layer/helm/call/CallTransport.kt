@@ -1,6 +1,10 @@
 package dev.mandel.layer.helm.call
 
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import dev.mandel.layer.helm.Phone
 import dev.mandel.layer.helm.server.IHelmServer
 import java.io.DataInputStream
@@ -30,6 +34,8 @@ interface CallLine {
     suspend fun open(callId: String, number: String, port: FramePort)
     suspend fun setControl(control: AudioControl)
     suspend fun flush(epoch: Long) {}
+    /** Serializes after any in-flight uplink tick write so the last frame has entered the pipe. */
+    suspend fun awaitUplinkWritten() {}
     /** Counters from the phone's audio path, if the line has one. Also valid just after the call. */
     suspend fun bridgeState(): JSONObject? = null
     suspend fun hangup()
@@ -94,6 +100,10 @@ internal class CellularRxLeveler(
                 agcGain += decayRate * (1.0f - agcGain)
             }
         } else {
+            // Also track floor slowly upward while active so steady -48 dBFS line noise releases
+            // instead of locking speechActive=true and climbing to maxGain forever.
+            val activeFloorAlpha = if (rms < noiseFloor) 0.15f else 0.002f
+            noiseFloor = (noiseFloor + activeFloorAlpha * (rms - noiseFloor)).coerceIn(0.0003f, 0.015f)
             quietFrames = 0
             val desired = (targetRms / rms).coerceIn(1.0f, maxGain)
             if (!freezeUp || desired < agcGain) {
@@ -129,7 +139,7 @@ class CellularCallTransport : CallLine {
     private lateinit var server: IHelmServer
     private lateinit var id: String
     private var observer: Job? = null
-    private var control: AudioControl? = null
+    @Volatile private var control: AudioControl? = null
     private val uplink = Mutex()
     private var rxIn: DataInputStream? = null
     private var txOut: ParcelFileDescriptor.AutoCloseOutputStream? = null
@@ -141,12 +151,17 @@ class CellularCallTransport : CallLine {
     }
 
     override suspend fun open(callId: String, number: String, port: FramePort) {
-        check(status.value == CallState.PREPARING)
         val normalized = DialPolicy.normalize(number)
         require(!normalized.startsWith(TEST_PREFIX)) { "Virtual lines require the test exchange" }
-        server = checkNotNull(Phone.server.value) { "HelmServer unavailable" }
-        id = callId
-        status.value = CallState.DIALING
+        val srv = checkNotNull(Phone.server.value) { "HelmServer unavailable" }
+        // Atomically bind identity and transition PREPARING -> DIALING under the same monitor as hangup()
+        // so a concurrent hangup can never be overwritten back to DIALING.
+        synchronized(this) {
+            check(status.value == CallState.PREPARING) { "Call already ${status.value.name.lowercase()}" }
+            server = srv
+            id = callId
+            status.value = CallState.DIALING
+        }
         observer = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.UNDISPATCHED) {
             launch(start = CoroutineStart.UNDISPATCHED) {
                 Phone.callEvents.collect { if (it.callId == id) update(it.state) }
@@ -162,6 +177,45 @@ class CellularCallTransport : CallLine {
                 val output = ParcelFileDescriptor.AutoCloseOutputStream(pair[1])
                 rxIn = input
                 txOut = output
+                // Require non-blocking uplink writes so a stalled bridge pipe can never wedge the
+                // uplink mutex and break barge-in flush ordering or hangup responsiveness.
+                val txFd = pair[1].fileDescriptor
+                try {
+                    val flags = Os.fcntlInt(txFd, OsConstants.F_GETFL, 0)
+                    Os.fcntlInt(txFd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+                } catch (e: ErrnoException) {
+                    throw IOException("Failed to configure nonblocking uplink pipe", e)
+                }
+                val txPoll = arrayOf(StructPollfd().apply {
+                    fd = txFd
+                    events = OsConstants.POLLOUT.toShort()
+                })
+                fun writeUplinkFrame(frameBytes: ByteArray): Boolean {
+                    // 640 B <= PIPE_BUF (4096 B), so each non-blocking pipe write is atomic (all or EAGAIN).
+                    val deadlineNs = System.nanoTime() + 25_000_000L
+                    while (true) {
+                        try {
+                            Os.write(txFd, frameBytes, 0, frameBytes.size)
+                            return true
+                        } catch (e: ErrnoException) {
+                            if (e.errno == OsConstants.EINTR) continue
+                            if (e.errno != OsConstants.EAGAIN) throw IOException("Uplink write failed", e)
+                            val remMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+                            if (remMs <= 0) return false // Drop stale 20 ms frame instead of wedging uplink mutex.
+                            val ready = try {
+                                Os.poll(txPoll, remMs)
+                            } catch (pe: ErrnoException) {
+                                if (pe.errno == OsConstants.EINTR) continue
+                                throw IOException("Uplink poll failed", pe)
+                            }
+                            if (ready <= 0) return false
+                            val revents = txPoll[0].revents.toInt()
+                            if (revents and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL) != 0) {
+                                throw IOException("Uplink pipe closed")
+                            }
+                        }
+                    }
+                }
                 val snapshot = JSONObject(server.callState(id))
                 update(snapshot.getString("state"))
                 check(status.value == CallState.ACTIVE) { snapshot.getString("detail") }
@@ -170,6 +224,7 @@ class CellularCallTransport : CallLine {
                     val rawRx = ShortArray(FRAME)
                     val rx = ShortArray(FRAME)
                     val tx = ShortArray(FRAME)
+                    val silence = ShortArray(FRAME)
                     val rxLeveler = CellularRxLeveler()
                     var lastTxRms = 0f
                     var wasListening = false
@@ -200,12 +255,13 @@ class CellularCallTransport : CallLine {
                                 val leveledRxRms = rx.rms()
                                 val rawRxRms = rawRx.rms()
                                 val txRms = tx.rms()
-                                lastTxRms = txRms
-                                port.levels(leveledRxRms, txRms)
                                 tx.encode(bytes)
-                                output.write(bytes)
-                                // Keep raw RX in diagnostic recordings for direct cross-call comparison.
-                                port.sent(seq++, rawRx, tx, rawRxRms, txRms)
+                                val sent = writeUplinkFrame(bytes)
+                                val actualTxRms = if (sent) txRms else 0f
+                                lastTxRms = actualTxRms
+                                port.levels(leveledRxRms, actualTxRms)
+                                // Keep raw RX in diagnostic recordings; never record dropped TX frames as sent.
+                                port.sent(seq++, rawRx, if (sent) tx else silence, rawRxRms, actualTxRms)
                             }
                         }
                     } catch (_: IOException) {
@@ -232,9 +288,14 @@ class CellularCallTransport : CallLine {
 
     override suspend fun flush(epoch: Long) = withContext(Dispatchers.IO) {
         // Order the cut after any in-flight tick/write, before the next sink pull.
+        // Non-blocking uplink writes guarantee uplink.withLock is never wedged by a stalled pipe.
         uplink.withLock {
             if (status.value == CallState.ACTIVE) update(JSONObject(server.callFlush(id, epoch)).getString("state"))
         }
+    }
+
+    override suspend fun awaitUplinkWritten() = withContext(Dispatchers.IO) {
+        uplink.withLock { }
     }
 
     // Never waits for the uplink, so polling cannot delay a frame or a flush.
@@ -243,10 +304,14 @@ class CellularCallTransport : CallLine {
     }
 
     override suspend fun hangup() = withContext(Dispatchers.IO) {
-        try {
-            if (::server.isInitialized && status.value != CallState.ENDED) server.callHangup(id)
-        } finally {
+        val target: Pair<IHelmServer, String>? = synchronized(this@CellularCallTransport) {
+            val wasEnded = status.value == CallState.ENDED
             update("Ended")
+            if (!wasEnded && ::server.isInitialized) server to id else null
+        }
+        try {
+            target?.let { (srv, callId) -> srv.callHangup(callId) }
+        } finally {
             try { rxIn?.close() } finally { txOut?.close() }
         }
         Unit

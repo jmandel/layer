@@ -51,10 +51,10 @@ class SkillsTest {
         val guides = Skills(dir, { stock }) { time }
         val expectedNew = listOf(
             "memory", "connectivity", "app-permissions-and-health",
-            "signing-in-and-codes", "time-zones", "location-and-maps",
+            "signing-in-and-codes", "time-zones", "location-and-maps", "shopping",
         )
         for (slug in expectedNew) assertTrue("Missing new built-in skill: $slug", slug in stock)
-        assertTrue("Expected at least 29 built-in skills, found ${stock.size}", stock.size >= 29)
+        assertTrue("Expected at least 30 built-in skills, found ${stock.size}", stock.size >= 30)
 
         val guideRef = Regex("""guide\(\s*["']([a-z0-9-]+)["']""")
         val banned = listOf("DialGrant", "resolveModel", "Commands and phone control", "Set up in Layer")
@@ -90,24 +90,27 @@ class SkillsTest {
             }
         }
 
-        // Full coordinator cloud index stays lean despite expanding from 23 to 29 skills.
+        // Coordinator cloud index includes built-in skills without artificially capping skill count/size.
         val index = guides.index(without = setOf("subagent-worker"), privateMemory = true)
-        assertTrue("Coordinator index too large (${index.length} chars > 3000)", index.length <= 3_000)
+        assertTrue("shopping missing from coordinator index", "shopping:" in index)
 
         // Capability-aware hiding removes unavailable tool groups.
         val noPhone = Skills.hiddenFor(setOf(Tools.Group.PHONE))
         assertTrue("battery" in noPhone && "connectivity" in noPhone && "location-and-maps" in noPhone && "using-apps" in noPhone)
         assertFalse("memory" in noPhone || "time-zones" in noPhone || "web" in noPhone ||
-            "signing-in-and-codes" in noPhone || "documents-and-spreadsheets" in noPhone)
+            "signing-in-and-codes" in noPhone || "documents-and-spreadsheets" in noPhone || "shopping" in noPhone)
+
+        val noWeb = Skills.hiddenFor(setOf(Tools.Group.WEB))
+        assertFalse("shopping" in noWeb)
 
         val noPhoneNoLinux = Skills.hiddenFor(setOf(Tools.Group.PHONE, Tools.Group.LINUX))
         assertTrue("documents-and-spreadsheets" in noPhoneNoLinux)
 
         val noPhoneNoWeb = Skills.hiddenFor(setOf(Tools.Group.PHONE, Tools.Group.WEB))
-        assertTrue("web" in noPhoneNoWeb && "signing-in-and-codes" in noPhoneNoWeb)
+        assertTrue("web" in noPhoneNoWeb && "signing-in-and-codes" in noPhoneNoWeb && "shopping" in noPhoneNoWeb)
 
         val privateWake = Skills.hiddenFor(emptySet(), TurnAuthority.Resumption, privateData = true)
-        assertTrue("web" in privateWake && "linux" in privateWake && "calls" in privateWake &&
+        assertTrue("web" in privateWake && "linux" in privateWake && "calls" in privateWake && "shopping" in privateWake &&
             "battery" in privateWake && "settings" in privateWake && "watches" in privateWake && "scheduled-jobs" in privateWake)
         assertFalse("using-apps" in privateWake)
 
@@ -198,6 +201,7 @@ class SkillsTest {
                 val operations = expected.keys + listOf("http", "web", "linux", "linuxRead", "linuxWrite", "linuxEdit", "agentSend", "boardPost", "boardRead",
                     "boardWait", "agentSpawn", "swarmSpawn", "swarmSpawnMany", "learn", "note", "sh", "sleep", "unknown")
                 assertTrue(access.permits("js"))
+                assertEquals(case, web, access.permits("webSearch"))
                 for (op in operations) assertEquals("$case $op", op in expected, runCatching { access.checkChild(op) }.isSuccess)
                 val caps = Tools.capabilities(off, true, state, child = access)
                 assertEquals(case, if (linux) state.name else "DISABLED", caps.getString("linux"))

@@ -16,10 +16,10 @@ class HelperBootstrapPairingTest {
         assertNull(HelperBootstrap.parseOptionalPort("   "))
         assertEquals(36949, HelperBootstrap.parseOptionalPort("36949"))
         assertEquals(36949, HelperBootstrap.parseOptionalPort("  36949  "))
-        assertEquals(36949, HelperBootstrap.parseOptionalPort("100.92.187.79:36949"))
+        assertEquals(36949, HelperBootstrap.parseOptionalPort("192.0.2.10:36949"))
         assertEquals(41823, HelperBootstrap.parseOptionalPort("127.0.0.1:41823"))
 
-        for (bad in listOf("0", "65536", "abc", "100.92.187.79:99999", "-5")) {
+        for (bad in listOf("0", "65536", "abc", "192.0.2.10:99999", "-5")) {
             try {
                 HelperBootstrap.parseOptionalPort(bad)
                 fail("Expected IllegalArgumentException for '$bad'")

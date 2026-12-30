@@ -186,6 +186,11 @@ data class SynthesisCapability(
     val availability: Availability,
     val voiceCount: Int,
     val languages: Set<String> = emptySet(),
+    val family: String = "",
+    val isDefault: Boolean = false,
+    val supportsCloning: Boolean = false,
+    val savedVoiceName: String? = null,
+    val savedVoiceId: String? = null,
 )
 
 data class Capabilities(
@@ -198,6 +203,8 @@ data class Capabilities(
     val transcription: List<TranscriptionCapability> = emptyList(),
     val liveVoiceProviders: Set<String> = emptySet(),
     val synthesis: List<SynthesisCapability> = emptyList(),
+    val ttsProtocolVersion: Int = 7,
+    val searchProviders: Set<String> = emptySet(),
 )
 
 data class Route(
@@ -338,8 +345,9 @@ data class CloudModelOfferResult(
  * Binary attachments travel out-of-band in the `ParcelFileDescriptor[]` array on AIDL `submit`.
  */
 object InferenceWire {
-    const val PROTOCOL_VERSION = 7
-    const val TTS_PROTOCOL_VERSION = 7
+    const val PROTOCOL_VERSION = 9
+    const val SEARCH_PROTOCOL_VERSION = 9
+    const val TTS_PROTOCOL_VERSION = 8
     const val MODEL_PRESETS_PROTOCOL_VERSION = 6
     const val MODEL_CATALOG_PROTOCOL_VERSION = 5
     const val PREWARM_PROTOCOL_VERSION = 4
@@ -525,15 +533,22 @@ object InferenceWire {
             .put("localGranted", caps.localGranted)
             .put("cloudGranted", caps.cloudGranted)
             .put("transcription", transcription)
+            .put("ttsProtocolVersion", caps.ttsProtocolVersion)
             .put("synthesis", JSONArray(caps.synthesis.map {
                 JSONObject()
                     .put("modelId", it.modelId)
                     .put("label", it.label)
                     .put("availability", it.availability.wire)
                     .put("voiceCount", it.voiceCount)
+                    .put("family", it.family)
+                    .put("isDefault", it.isDefault)
+                    .put("supportsCloning", it.supportsCloning)
+                    .put("savedVoiceName", it.savedVoiceName)
+                    .put("savedVoiceId", it.savedVoiceId)
                     .put("languages", JSONArray(it.languages))
             }))
             .put("liveVoiceProviders", JSONArray(caps.liveVoiceProviders))
+            .put("searchProviders", JSONArray(caps.searchProviders))
             .toString()
     }
 
@@ -626,6 +641,7 @@ object InferenceWire {
             localGranted = root.optBoolean("localGranted", false),
             cloudGranted = root.optBoolean("cloudGranted", false),
             transcription = transcription,
+            ttsProtocolVersion = root.optInt("ttsProtocolVersion", 7),
             synthesis = buildList {
                 val entries = root.optJSONArray("synthesis") ?: return@buildList
                 for (i in 0 until entries.length()) {
@@ -636,8 +652,18 @@ object InferenceWire {
                         label = item.getString("label"),
                         availability = Availability.fromWire(item.optString("availability")),
                         voiceCount = item.getInt("voiceCount"),
+                        family = item.optString("family", ""),
+                        isDefault = item.optBoolean("isDefault"),
+                        supportsCloning = item.optBoolean("supportsCloning"),
+                        savedVoiceName = item.opt("savedVoiceName") as? String,
+                        savedVoiceId = item.opt("savedVoiceId") as? String,
                         languages = List(languages.length()) { languages.getString(it) }.toSet(),
                     ))
+                }
+            },
+            searchProviders = buildSet {
+                root.optJSONArray("searchProviders")?.let { ids ->
+                    for (i in 0 until ids.length()) (ids.opt(i) as? String)?.takeIf { it.isNotBlank() }?.let(::add)
                 }
             },
             liveVoiceProviders = buildSet {

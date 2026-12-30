@@ -36,9 +36,9 @@ stateDiagram-v2
         end note
         --
         [*] --> Idle
-        Idle --> Waiting : new remote text
+        Idle --> Waiting : new remote speech or text
         Waiting --> Idle : agent acts or nudge blocked
-        Waiting --> Nudged : 12 s quiet, playout empty
+        Waiting --> Nudged : 3 s quiet, playout empty
         Nudged --> Waiting : new remote utterance
     }
 ```
@@ -59,11 +59,11 @@ The diagram shows the usual path. A setup failure or hangup can also end the cal
 - An explicit hangup or the remote party hanging up still ends the call.
 
 **Mutual-silence watchdog (Gemini Live and GPT-Live only)**
-- Each change to the remote text, including partials, restarts the 12 s timer.
-- If agent audio is still queued, the watchdog waits for it to play, then requires another full 12 s of quiet.
+- A change to remote text, including a partial, restarts the 3 s timer. A speech burst of at least 300 ms can arm it even before a transcript arrives.
+- If agent audio is still queued, the watchdog waits for it to play, then requires another full 3 s of quiet.
 - It sends at most one `INTERRUPT` nudge per remote utterance.
 - Nudges require the `HUMAN` phase, a `READY` driver, agent output and listening on, no owner control and no pending `ask_helm`.
-- `RECONNECTING → READY` re-arms it if the remote party is still unanswered. Unmuting or leaving `HOLD` doesn't; that takes new remote text.
+- `RECONNECTING → READY` re-arms it if the remote party is still unanswered. Unmuting or leaving `HOLD` doesn't; that takes new remote speech.
 
 **Remote hangup**
 - Helm sends `AUDIO_IN_EOF` and waits up to 2 s for final transcripts. Layer closes its side within 1.5 s.
@@ -136,23 +136,33 @@ Each barge-in starts a new **epoch**. Helm ignores audio from older epochs.
 | **Speech** | `realtimeInput.audio` | `input_audio.append` | On-device Silero, Parakeet and TTS | Same on-device speech stack |
 | **Lookups** | `NON_BLOCKING` tools | Client `delegation` | `[ASK_HELM: …]` directive | Uses its own tools |
 | **Lookup answer** | `toolResponse` with `scheduling` set to the urgency | `commentary.append`, or `thinking.append` if `SILENT` | Added to the next LLM reply | Not needed |
-| **`INTERRUPT` note** | `clientContent(turnComplete:true)` | `commentary.append` | Cuts speech, then replies | Cuts speech, adds context |
-| **`WHEN_IDLE` note** | `realtimeInput.text` | `commentary.append` | Replies when idle | Adds context |
+| **`INTERRUPT` note** | `clientContent(turnComplete:true)` | `instructions.append` | Cuts speech, then replies | Cuts speech, adds context |
+| **`WHEN_IDLE` note** | `realtimeInput.text` | `instructions.append` | Replies when idle | Adds context |
 | **`SILENT` note** | `realtimeInput.text` | `thinking.append` | Adds context | Adds context |
 | **Phase change** | `realtimeInput.text` | `instructions.append`, plus mute or unmute for `HOLD` | Local; `HOLD` stops replies | Local |
 
 - Gemini gets the same message for `WHEN_IDLE` and `SILENT` notes. GPT-Live gets the same command for `INTERRUPT` and `WHEN_IDLE`.
 - On cellular, the Gemini and GPT-Live drivers start connecting before the call is dialed.
 
+**Live provider options**
+
+- GPT-Live accepts only `"low"`, `"medium"` or `"high"` for `driver.options.speech_eagerness`. Audio format and voice stay under Layer's control.
+- Gemini Live accepts `generationConfig.thinkingConfig.thinkingLevel` and `realtimeInputConfig.automaticActivityDetection` with `startOfSpeechSensitivity`, `endOfSpeechSensitivity`, `prefixPaddingMs` and `silenceDurationMs` inside `driver.options`. Layer reapplies these on reconnect. It logs ignored option names without values.
+- GPT captions accumulate independently. A timestamped handoff or a gap of at least one second in the same speaker's deltas closes a caption. Audio alone never closes it. Helm finalizes remaining partials at teardown. GPT supplies no equivalent of Gemini's explicit interruption and turn boundary here.
+- A Gemini `goAway` ends the open audio turn without flushing queued speech or tones. Pending lookups stay visible. Late answers and keypad results become notes on the new connection. A pending goodbye is cancelled and Gemini is asked to retry if it finished speaking.
+
 **Supervision**
 - **`ask_helm`** wakes the chat, which replies with `call.answer`.
+- GPT-Live delegates to the client. A request without a prompt includes up to six recent untrusted conversation entries in the wake. Check the approved brief and transcript before acting. Non-silent answers are for speech. Steering notes use instructions. Layer splits long notes and answers into chunks of at most 1,200 UTF-8 bytes, preserving the delegation ID across chunks.
+- Gemini has native keypad and hangup tools. For GPT, use `call.dtmf(id, digits)`, check `ok` and `interrupted`, then close the request with a `SILENT` answer describing the outcome. A supervisor turn can outlast a menu timeout. Prefer `gemini-live` or `direct` for keypad-heavy calls.
+- After a complete goodbye, the supervisor can use `call.hangup(id)`. It drains queued speech before the cellular fence and refuses with `caller_speaking` if the caller intervenes or `playback_pending` if playback cannot finish safely. The owner's hangup button bypasses these waits.
 - **`wakeOnRemoteFinal`** wakes the chat on each final remote utterance, so it can send an unprompted `call.note`. It is on by default for `direct` and off for the other drivers.
 - **Quiet completion:** the chat may finish a remote-speech wake with no text. An `ask_helm` wake can end silently only after a tool call. The call-ended wake needs a written response.
 - **Cancelled lookups:** if the provider cancels an `ask_helm`, a late answer is still accepted, but `INTERRUPT` is lowered to `WHEN_IDLE`.
 
 ## 3. A live call, end to end
 
-This example uses a cloud voice driver on a cellular call.
+This example uses Gemini Live on a cellular call.
 
 ```mermaid
 sequenceDiagram
@@ -165,7 +175,7 @@ sequenceDiagram
     R->>H: "Do you have the member ID?"
     H->>L: AUDIO_IN
     L-->>H: REMOTE transcript
-    H->>M: New remote text, start 12 s watchdog
+    H->>M: New remote text, start 3 s watchdog
     L-->>H: AUDIO_OUT hold cue
     H-->>R: "One moment while I check that."
     L-->>H: ask_helm request
@@ -193,7 +203,7 @@ sequenceDiagram
     Note over R,M: Clean goodbye
     L-->>H: AUDIO_OUT goodbye, then end_call
     H-->>R: Goodbye plays out
-    H->>H: Wait for drain + 250 ms
+    H->>H: Wait for drain + 800 ms
     alt Nobody cut in
         H->>M: CallEndRequested
         M->>R: Hang up
@@ -203,9 +213,9 @@ sequenceDiagram
     end
 ```
 
-- **Hold cue:** cloud drivers are *instructed* to say one before `ask_helm`; the runtime doesn't enforce it. Fast Voice says "One moment." if its reply takes longer than 2.8 s.
+- **Hold cue:** cloud drivers are *instructed* to say one before a lookup in a human conversation; the runtime doesn't enforce it. Fast Voice says "One moment." if its reply takes longer than 2.8 s.
 - **Barge-in clears two buffers:** `sink.cut` empties Helm's queue, and `callFlush` clears audio already sent to the cellular bridge. `+999` lines need only the first.
-- **Goodbye:** the extra 250 ms lets the last audio cross the cellular path. A clean goodbye goes straight to `ENDED`; `DRAINING` is only for remote hangups.
+- **Goodbye:** Helm waits for the queue to drain and 800 ms of quiet, then separately waits for the cellular uplink and playback tail. A clean goodbye goes straight to `ENDED`; `DRAINING` is only for remote hangups.
 
 ### Silence and `CallSpine` gaps
 
@@ -224,7 +234,7 @@ A gap counts as a lookup if an `ask_helm` is still unanswered when the gap ends.
 
 **There are two silence clocks:**
 - **`CallSpine` gaps** measure what the caller hears. Supervision never resets them.
-- **The watchdog** measures whether the agent side has acted. Notes, whispers and lookup answers do clear it, and it stays clear until new remote text arrives.
+- **The watchdog** measures whether the agent side has acted. Notes, whispers and lookup answers do clear it, and it stays clear until new remote speech arrives.
 
 **Timing fields in `metaJson`**
 

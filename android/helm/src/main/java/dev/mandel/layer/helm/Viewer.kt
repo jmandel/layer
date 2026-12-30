@@ -7,7 +7,6 @@ import android.os.ParcelFileDescriptor
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationState
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateDecay
@@ -81,6 +80,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -163,12 +163,12 @@ fun Viewer(viewing: Viewing, onClosed: () -> Unit) {
         if (targetAt == Rect.Zero) {
             onClosed()
         } else {
-            scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() }
+            scope.launch { open.animateTo(0f, tween(LayerMotion.Spatial, easing = LayerMotion.Easing)); onClosed() }
         }
     }
     LaunchedEffect(Unit) {
         if (ime.getBottom(density) > 0) keyboard?.hide()
-        if (animated) open.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+        if (animated) open.animateTo(1f, tween(LayerMotion.Spatial, easing = LayerMotion.Easing))
     }
     BackHandler { close() }
 
@@ -263,7 +263,7 @@ private fun Page(shot: Shot, window: Size, here: Boolean, open: () -> Float, tur
                     val from = zoom
                     val to = if (from.scale > 1f) Zoom() else from.pinched(NEAR, p - window.center, Offset.Zero, most).within(window, fit)
                     motion?.cancel()
-                    motion = scope.launch { animate(0f, 1f, animationSpec = tween(220, easing = FastOutSlowInEasing)) { k, _ -> zoom = from.toward(to, k) } }
+                    motion = scope.launch { animate(0f, 1f, animationSpec = tween(LayerMotion.Spatial, easing = LayerMotion.Easing)) { k, _ -> zoom = from.toward(to, k) } }
                 })
             },
     ) {

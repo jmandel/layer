@@ -115,7 +115,7 @@ class Reading(elements: List<El>) {
         if (own.isNotBlank()) parts += own
         fun flush() {
             if (passive.isEmpty()) return
-            parts.addAll(if (condense) compact(passive) else passive)
+            parts.addAll(if (condense) compactLongDuplicates(compact(passive)) else passive)
             passive.clear()
         }
         fun add(x: El, said: List<String>) {
@@ -206,6 +206,20 @@ class Reading(elements: List<El>) {
                     add(parts[i++])
                 }
             }
+        }
+
+        /** Collapse exact adjacent duplicates of long phrases (>= 24 chars) inside a control segment. */
+        fun compactLongDuplicates(parts: List<String>): List<String> {
+            if (parts.size < 2) return parts
+            val out = ArrayList<String>(parts.size)
+            var prevKey: String? = null
+            for (part in parts) {
+                val key = part.replace(SPACES, " ").trim().lowercase()
+                if (key.length >= 24 && key == prevKey) continue
+                out += part
+                prevKey = key
+            }
+            return out
         }
 
         /** Whether [part] is in [whole] as words of its own: "5" isn't in "15 left". */

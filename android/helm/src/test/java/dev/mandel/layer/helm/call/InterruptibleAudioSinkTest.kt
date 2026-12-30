@@ -106,4 +106,11 @@ class InterruptibleAudioSinkTest {
         assertEquals(320L, sink.stats.overflowSamples)
         assertEquals(1_920_000, sink.stats.bufferedSamples)
     }
+
+    @Test fun customPrebufferWaitsUpToPrebufferTicksBeforePartialRelease() {
+        val sink = InterruptibleAudioSink(prebufferFrames = 8)
+        sink.offer(AudioChunk(0, "a", pcm16k = ByteArray(640))) // 1 frame (< 8)
+        repeat(8) { assertFalse("Should wait on tick $it", sink.pull(frame)) }
+        assertTrue("Should release after 8 ticks", sink.pull(frame))
+    }
 }

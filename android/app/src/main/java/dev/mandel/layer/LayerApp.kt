@@ -27,5 +27,13 @@ class LayerApp : Application() {
             Layer.schedulePeriodic()
             Nightly.schedule(this)
         }
+        // Watch physical Wi-Fi in Layer's main process so the uid 2000 helper starts silently on trusted Wi-Fi.
+        dev.mandel.layer.remote.HelperSupervisor.installWifiWatcher(this)
+        if (dev.mandel.layer.remote.HelperBootstrap.isPaired(this) &&
+            dev.mandel.layer.remote.HelperSupervisor.isAutoStartEnabled(this)
+        ) {
+            dev.mandel.layer.remote.HelperSupervisor.scheduleWifiReconcile(this)
+            dev.mandel.layer.remote.HelperSupervisor.requestSilentStart(this, reason = "app_create")
+        }
     }
 }

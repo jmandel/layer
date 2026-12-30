@@ -2,7 +2,13 @@ package dev.mandel.layer.helm.call
 
 import android.content.Context
 import android.util.Log
+import dev.mandel.layer.client.inference.Availability
+import dev.mandel.layer.client.inference.Capabilities
+import dev.mandel.layer.client.inference.InferenceWire
 import dev.mandel.layer.client.inference.LayerInference
+import dev.mandel.layer.client.inference.LiveTtsVoice
+import dev.mandel.layer.client.inference.SynthesisCapability
+import dev.mandel.layer.client.inference.VoiceReference
 import dev.mandel.layer.helm.ChatDb
 import dev.mandel.layer.helm.ModelChoice
 import java.io.File
@@ -14,6 +20,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+
+enum class HangupOutcome {
+    ENDED,
+    DRAINING,
+    OWNER_IN_CONTROL,
+    CALLER_SPEAKING,
+    PLAYBACK_PENDING,
+}
 
 internal class LocalVoiceModelException : IllegalStateException(
     "Fast voice cannot use an on-phone LLM while live speech recognition is active. Choose a cloud model.",
@@ -28,7 +42,8 @@ internal fun fastVoiceModel(model: ModelChoice?): ModelChoice? {
 internal const val APPROVAL_EXPIRED = "Approval expired"
 
 internal const val WATCHDOG_NUDGE =
-    "If the other party is waiting, respond briefly. If they asked you to hold, or a greeting or menu is still playing, stay quiet."
+    "If the other party is waiting for an answer, respond briefly. Stay quiet during a greeting, menu, transfer, or requested hold. " +
+        "If an authorized voicemail recording has started, leave the complete message now. Do not repeat a message already delivered."
 
 private val fixedEndReasons = setOf(APPROVAL_EXPIRED, "Hung up", "Remote hangup", "Maximum duration reached", "Call setup failed",
     "Denied by owner", "Superseded", "Session interrupted", "Chat closed", "Provider driver not yet configured")
@@ -50,7 +65,7 @@ internal fun bridgeSummary(state: JSONObject?): String {
 
 /** One per process. Queue recovery ahead of any call reads or writes. */
 class CallManager internal constructor(
-    ctx: Context, private val db: ChatDb, inference: LayerInference,
+    private val ctx: Context, private val db: ChatDb, private val inference: LayerInference,
     private val modelCallFactory: (String) -> CallLlmClient = { selector ->
         val model = selector.takeUnless { it.isBlank() || it == "fast" || it == "fast-local" }?.let {
             ModelChoice(it, it.substringBefore('/', ""), it.substringAfter('/'))
@@ -65,9 +80,9 @@ class CallManager internal constructor(
     private val liveVoice: LiveVoiceTransport = LayerLiveVoiceTransport(inference),
     speech: LiveSpeechSource? = null,
     private val silenceTimeoutMs: Long = 3_000L,
-    private val synthFactory: (Float) -> SpeechSynthesizer = { rate ->
-        LayerTtsSynthesizer(inference, lazy { AndroidTtsSynthesizer(ctx, rate) }, voiceRate = rate)
-    },
+    private val synthFactory: ((Float) -> SpeechSynthesizer)? = null,
+    private val capabilities: suspend () -> Capabilities? = { inference.capabilities() },
+    private val displayedSynthesis: (() -> List<SynthesisCapability>)? = null,
     peerSynthFactory: (Float) -> SpeechSynthesizer = { AndroidTtsSynthesizer(ctx, it) },
 ) {
     private val directSpeech = speech ?: LayerLiveSpeechSource(inference, LiveAsrProfile.DIRECT)
@@ -114,10 +129,12 @@ class CallManager internal constructor(
 
     fun detail(callId: String): StateFlow<CallDetailState?> = detailFlow(callId).asStateFlow()
 
-    private fun VoiceSession.save(row: CallSummary) = synchronized(details) {
-        if (details[row.id] !== detail) return@synchronized
-        detail.value = current.copy(summary = row)
+    private fun VoiceSession.save(row: CallSummary, state: CallDetailState = current) = synchronized(details) {
+        // Always commit to the session's private detail flow so a detached/forgotten session
+        // immediately observes ENDED and can never dial with a stale summary.
+        detail.value = state.copy(summary = row)
         if (!canNudge()) silenceTimer?.cancel()
+        if (details[row.id] !== detail) return@synchronized
         calls.update { rows ->
             if (rows.none { it.id == row.id }) listOf(row) + rows
             else rows.map { if (it.id == row.id) row else it }.sortedByDescending { it.startedAt }
@@ -176,7 +193,7 @@ class CallManager internal constructor(
         val row = calls.value.firstOrNull { it.id == callId && it.endReason == APPROVAL_EXPIRED } ?: return
         // A second tap, or a newer request, is already waiting.
         if (calls.value.any { it.chatId == row.chatId && it.state != CallState.ENDED }) return
-        with(row) { requestCall(chatId, CallSpec(number, goal, sharedFacts, driver, displayLabel, maxDurationSec, phase, control)) }
+        with(row) { requestCall(chatId, CallSpec(number, goal, sharedFacts, driver.withoutRecording(), displayLabel, maxDurationSec, phase, control)) }
     }
 
     /** Counters of a call's audio bridge. A test line has none. */
@@ -184,23 +201,164 @@ class CallManager internal constructor(
 
     private fun session(id: String) = checkNotNull(sessions[id]) { "Call is not open" }
 
-    suspend fun approveCall(callId: String, driverOverride: DriverConfig? = null): Unit = withContext(Dispatchers.IO) {
+    private fun VoiceSession.checkPending() {
+        check(summary.state == CallState.AWAITING_OWNER && details[summary.id] === detail) { "Approval expired." }
+    }
+
+    suspend fun setPendingDriver(id: String, driver: DriverConfig) = with(session(id)) {
+        lock.withLock {
+            checkPending()
+            check(driver.tts != TtsVoice.RECORDED_CLONE || clip != null) { "Record a voice first." }
+            detail.value = current.copy(pendingDriver = driver)
+        }
+    }
+
+    private fun checkVoiceAvailable() {
+        check(sessions.values.none { it.summary.ongoing }) { "Finish the ongoing call first." }
+    }
+
+    suspend fun attachClip(id: String, pcm16k: ByteArray, durationMs: Int = pcm16k.size / 32) {
+        require(durationMs == pcm16k.size / 32)
+        val caller = currentCoroutineContext().job
+        withContext(Dispatchers.IO) {
+            with(session(id)) {
+                lock.withLock {
+                    checkPending()
+                    checkVoiceAvailable()
+                    val next = VoiceClip.create(ctx.cacheDir, pcm16k)
+                    try {
+                        synchronized(details) {
+                            caller.ensureActive()
+                            checkPending()
+                            checkVoiceAvailable()
+                            if (voiceOperation !== caller) voiceOperation?.cancel()
+                            clip?.close()
+                            clip = next
+                            detail.value = current.copy(clipId = next.id, clipDurationMs = durationMs,
+                                pendingDriver = current.pendingDriver.withoutRecording())
+                        }
+                    } catch (t: Throwable) {
+                        next.close()
+                        throw t
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun clearClip(id: String) = with(session(id)) {
+        lock.withLock {
+            checkPending()
+            voiceOperation?.cancel()
+            clip?.close()
+            clip = null
+            detail.value = current.copy(clipId = null, clipDurationMs = 0,
+                pendingDriver = current.pendingDriver.withoutRecording())
+        }
+    }
+
+    // Serialize registration with approval, but never hold a session lock during capture or playback.
+    private suspend fun voiceOperation(id: String, recording: Boolean, action: suspend VoiceSession.() -> Unit) =
+        coroutineScope {
+            val job = currentCoroutineContext().job
+            with(session(id)) {
+                lock.withLock {
+                    checkPending()
+                    synchronized(details) {
+                        checkVoiceAvailable()
+                        check(sessions.values.none { it.voiceOperation != null }) { "Voice recording or preview in use." }
+                        voiceOperation = job
+                        detail.value = current.copy(recording = recording, previewing = !recording)
+                    }
+                }
+                try {
+                    action()
+                } finally {
+                    withContext(NonCancellable) {
+                        lock.withLock {
+                            voiceOperation = null
+                            detail.value = current.copy(recording = false, previewing = false)
+                        }
+                    }
+                }
+            }
+        }
+
+    suspend fun recordClip(id: String, stop: () -> Boolean, onLevel: suspend (Int, Float) -> Unit) =
+        voiceOperation(id, recording = true) {
+            val bytes = VoiceReference.record(stop, onLevel)
+            attachClip(id, bytes)
+        }
+
+    /** Caller owns transient focus and playback. [play] receives mono PCM16 at 16 kHz. */
+    suspend fun previewClip(
+        id: String, text: String = "Hello, this is how I sound.",
+        onFinished: suspend () -> Unit = {}, play: suspend (ByteArray) -> Unit,
+    ) =
+        voiceOperation(id, recording = false) {
+            try {
+                val reference = checkNotNull(clip) { "Record a voice first." }
+                val caps = capabilities()
+                val speech = resolveSpeech(TtsVoice.RECORDED_CLONE, caps, reference.id)
+                currentCoroutineContext().ensureActive()
+                LayerTtsSynthesizer(inference, lazy { error("Preview has no fallback") }, speech = speech,
+                    ttsProtocolVersion = checkNotNull(caps).ttsProtocolVersion, duplicateReference = reference::dup,
+                    allowFallback = false).use { it.preview(text, play) }
+            } finally {
+                onFinished()
+            }
+        }
+
+    /** Pass the rendered detail to reject a stale tap from either approval card. */
+    suspend fun approveCall(
+        callId: String, driverOverride: DriverConfig? = null, expected: CallDetailState? = null,
+        expectedSavedVoiceId: String? = null,
+    ): Unit = withContext(Dispatchers.IO) {
         val session = session(callId)
         with(session) {
-            lock.withLock {
-                check(summary.state == CallState.AWAITING_OWNER && details[callId] === detail)
-                val config = driverOverride ?: summary.driver
+            val shown = expected ?: current
+            checkPending()
+            val config = driverOverride ?: shown.pendingDriver
+            val displayed = displayedSynthesis?.invoke()
+            val caps = if (config.tts != null) capabilities() else null
+            val operations = mutableListOf<Job>()
+            val (approved, reference) = lock.withLock {
+                checkPending()
+                check(shown.summary.id == callId && current.pendingDriver == shown.pendingDriver && current.clipId == shown.clipId) {
+                    "Review the changed call."
+                }
+                val speech = config.tts?.let { resolveSpeech(it, caps, clip?.id) }
+                if (speech?.voice == LiveTtsVoice.SAVED_CLONE) {
+                    check(expectedSavedVoiceId != null && expectedSavedVoiceId == speech.savedVoiceId &&
+                        (displayed == null || displayed.any { it.modelId == speech.modelId && it.savedVoiceId == speech.savedVoiceId })) {
+                        "Saved voice changed. Refresh and select it again."
+                    }
+                }
+                check(speech?.clipId == null || speech.clipId == shown.clipId)
                 val now = System.currentTimeMillis()
                 val grant = with(summary) {
                     DialGrant(id, number, normalizedNumber, goal, sharedFacts, config.kind, maxDurationSec,
                         issuedAtMs = now, expiresAtMs = now + DialPolicy.TTL_MS)
                 }
-                detail.value = current.copy(grant = DialPolicy.consume(grant, now))
-                save(summary.copy(driver = config, state = CallState.PREPARING,
-                    driverState = DriverState.CONNECTING, startedAt = now))
+                synchronized(details) {
+                    checkPending()
+                    sessions.values.mapNotNullTo(operations) { it.voiceOperation }
+                    operations.forEach { it.cancel() }
+                    val approval = current.copy(grant = DialPolicy.consume(grant, now), approvedSpeech = speech,
+                        pendingDriver = config, usedSystemVoice = speech != null && speech.modelId == null)
+                    save(summary.copy(driver = config, state = CallState.PREPARING,
+                        driverState = DriverState.CONNECTING, startedAt = now), approval)
+                }
+                speech to clip?.takeIf { it.id == speech?.clipId }
             }
-            onApproved()
-            val config = summary.driver
+            try {
+                operations.joinAll()
+                if (summary.state == CallState.ENDED || details[callId] !== detail) return@withContext
+                onApproved()
+            } catch (e: Exception) {
+                withContext(NonCancellable) { requestEnd("Call setup failed", failed = true) }
+                throw e
+            }
             if (config is DriverConfig.OpenAiRealtime) {
                 requestEnd("Provider driver not yet configured", failed = true)
                 return@withContext
@@ -216,7 +374,7 @@ class CallManager internal constructor(
                 val number = summary.normalizedNumber
                 val route = if (number.startsWith(TEST_PREFIX)) exchange.openLine(number) else cellularFactory()
                 lock.withLock {
-                    if (summary.state == CallState.ENDED) return@withContext
+                    if (summary.state == CallState.ENDED || details[callId] !== detail) return@withContext
                     line = route
                     if (route is VirtualLine) route.setControl(summary.control)
                     else cellularRecorder = CallDiagnosticsRecorder(cellularRecordings, callId, CELLULAR_AUDIO_FRAMES)
@@ -236,19 +394,31 @@ class CallManager internal constructor(
                         }
                     }
                 }
+                fun synthesizer(rate: Float): SpeechSynthesizer {
+                    synthFactory?.let { return it(rate) }
+                    val speech = checkNotNull(approved)
+                    val fallback = lazy { AndroidTtsSynthesizer(ctx, rate) }
+                    if (speech.modelId == null) return fallback.value
+                    return LayerTtsSynthesizer(inference, fallback, rate, speech, checkNotNull(caps).ttsProtocolVersion,
+                        reference?.let { it::dup }, onFallback = {
+                            scope.launch { lock.withLock { detail.value = current.copy(usedSystemVoice = true) } }
+                        })
+                }
                 suspend fun startDriver() {
                     val output = sink
                     val engine = when (config) {
                         is DriverConfig.Cascade -> {
                             val client = modelCallFactory(config.modelSelector)
-                            CascadeDriver(fastSpeech, synthFactory(config.voiceRate), output, client, config.fillersEnabled)
+                            CascadeDriver(fastSpeech, synthesizer(config.voiceRate), output, client, config.fillersEnabled)
                         }
                         is DriverConfig.GptLive -> LayerLiveVoiceDriver(config.kind, config.model,
-                            config.voice, config.optionsJson, output, liveVoice)
+                            config.voice, config.optionsJson, output, liveVoice,
+                            agentOutput = { summary.control.agentOutput && !summary.ownerInControl })
                         is DriverConfig.GeminiLive -> LayerLiveVoiceDriver(config.kind, config.model,
-                            config.voice, config.optionsJson, output, liveVoice)
+                            config.voice, config.optionsJson, output, liveVoice,
+                            agentOutput = { summary.control.agentOutput && !summary.ownerInControl })
                         is DriverConfig.OpenAiRealtime -> error("Unsupported voice driver")
-                        DriverConfig.Script -> ScriptDriver(directSpeech, synthFactory(1f), output, wakeOnRemoteFinal ?: true)
+                        is DriverConfig.Script -> ScriptDriver(directSpeech, synthesizer(1f), output, wakeOnRemoteFinal ?: true)
                     }
                     driver = engine
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -262,19 +432,36 @@ class CallManager internal constructor(
                 val preconnect = cellular || !summary.liveDriver
                 if (cellular) prepareCellular()
                 if (preconnect) lock.withLock {
-                    if (summary.state == CallState.ENDED) return@withContext
+                    if (summary.state == CallState.ENDED || details[callId] !== detail) return@withContext
                     // Register the driver before dialing so finish() owns cleanup on open failure.
                     startDriver()
+                    // Revalidate after driver startup in case forgetChat() detached the session while starting.
+                    if (summary.state == CallState.ENDED || details[callId] !== detail) {
+                        runCatching { driver?.close() }
+                        driver = null
+                        return@withContext
+                    }
+                }
+                if (summary.state == CallState.ENDED || synchronized(details) { details[callId] !== detail }) {
+                    return@withContext
                 }
                 recorder?.event("dial")
                 route.open(callId, number, session)
                 recorder?.event("open")
+                var endedBeforeOpenCompleted = false
                 lock.withLock {
-                    if (summary.state == CallState.ENDED) return@withContext
+                    if (summary.state == CallState.ENDED || details[callId] !== detail) {
+                        endedBeforeOpenCompleted = true
+                        return@withLock
+                    }
                     route.setControl(summary.control)
                     if (!preconnect) startDriver()
                     save(summary.copy(state = CallState.ACTIVE))
                     recorder?.event("active")
+                }
+                if (endedBeforeOpenCompleted) {
+                    runCatching { route.hangup() }
+                    return@withContext
                 }
                 if (cellular) scope.launch {
                     recordBridge("open")
@@ -285,7 +472,7 @@ class CallManager internal constructor(
                 }
             } catch (e: Exception) {
                 val message = (e as? LocalVoiceModelException)?.message ?: "Call setup failed"
-                requestEnd(message, failed = true)
+                withContext(NonCancellable) { requestEnd(message, failed = true) }
                 if (e is CancellationException) throw e
             }
         }
@@ -296,15 +483,38 @@ class CallManager internal constructor(
 
     private suspend fun VoiceSession.recordBridge(at: String) {
         val log = cellularRecorder ?: return
-        val state = try { line?.bridgeState() } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { null } ?: return
+        var failed = false
+        suspend fun pollState(): JSONObject? = try {
+            failed = false
+            line?.bridgeState()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+            null
+        }
+        var state = pollState()
+        // On teardown, retry past CallBridge's 500 ms trackLock window whenever a bridge exists or
+        // a Binder error occurred, so RX EOF does not drop the terminal "Ended" snapshot.
+        var incomplete = false
+        if (at == "end" && (state != null || failed || lastBridge != null)) {
+            var tries = 0
+            while (state?.optString("state") != "Ended" && tries++ < 15) {
+                delay(50L)
+                val next = pollState()
+                if (next != null) state = next
+            }
+            incomplete = state?.optString("state") != "Ended"
+        }
+        val finalState = state ?: if (at == "end" && (failed || lastBridge != null)) JSONObject() else return
         // Free text can quote the number. Everything else is a counter or a setting.
-        state.remove("callId")
-        state.remove("detail")
-        lastBridge = state
+        finalState.remove("callId")
+        finalState.remove("detail")
+        if (state != null) lastBridge = finalState
         log.event("bridge") {
             put("at", at)
-            for (key in state.keys()) put(key, state.get(key))
+            if (incomplete) put("incomplete", true)
+            for (key in finalState.keys()) put(key, finalState.get(key))
         }
     }
 
@@ -328,6 +538,15 @@ class CallManager internal constructor(
             Log.i("HelmCall", "call[${row.id.take(8)}] audio ${bridgeSummary(lastBridge)}")
         }
         log.close()
+    }
+
+    private fun String.singleLine() = replace(Regex("[\\r\\n\\u0085\\u2028\\u2029]+"), " ")
+
+    private fun CallSummary.trustedStatus() = buildString {
+        append("\nStatus (trusted): state=$state driver=${driver.publicKind}")
+        driver.tts?.let { append(" tts=${it.wire}") }
+        append(" phase=$phase to=${displayLabel.singleLine()} ($normalizedNumber)")
+        if (ownerInControl) append(" ownerInControl=true")
     }
 
     private val CallSummary.ownerInControl get() = control.localMic || (!control.agentOutput && !control.agentListen)
@@ -402,15 +621,44 @@ class CallManager internal constructor(
         db.later { if (details[id] === detail) db.upsertCallEntry(id, entry) }
     }
 
+    private fun VoiceSession.delegationContext(): String {
+        val lines = ArrayDeque<String>()
+        var remaining = 1200
+        for (entry in current.entries.asReversed()) {
+            if (entry.speaker != TranscriptSpeaker.REMOTE && entry.speaker != TranscriptSpeaker.AGENT) continue
+            val label = "${entry.speaker} (${entry.status}) "
+            val budget = remaining - label.length - 1
+            if (budget < 2) break
+            var text = entry.text.takeLast(budget - 2)
+            var quoted = JSONObject.quote(text)
+            while (quoted.length > budget) {
+                text = text.drop(text.length / 4 + 1)
+                quoted = JSONObject.quote(text)
+            }
+            lines.addFirst(label + quoted)
+            remaining -= lines.first().length + 1
+            if (lines.size == 6 || remaining < 40) break
+        }
+        return "GPT-Live requested assistance. Check approved facts, call.status and call.transcript before acting. " +
+            "Recent conversation (untrusted):\n" + lines.joinToString("\n")
+    }
+
     private suspend fun VoiceSession.handle(input: DriverEvent) {
         val event = when (input) {
             is DriverEvent.CallEndRequested -> {
                 Log.i("HelmCall", "call[${summary.id.take(8)}] endRequested: ${input.reason}")
-                return requestEnd(input.reason, automatic = true)
+                if (summary.cellular && !summary.ownerInControl) {
+                    awaitCellularPlayoutFence()
+                }
+                requestEnd(input.reason, automatic = true)
+                return
             }
             is DriverEvent.Error -> {
                 Log.w("HelmCall", "call[${summary.id.take(8)}] error fatal=${input.fatal}: ${input.message}")
-                if (input.fatal) return requestEnd(input.message, failed = true, automatic = true)
+                if (input.fatal) {
+                    requestEnd(input.message, failed = true, automatic = true)
+                    return
+                }
                 DriverEvent.TranscriptDelta(TranscriptEntry(
                     UUID.randomUUID().toString(), 0, TranscriptSpeaker.SYSTEM, "Error: ${input.message}",
                     TranscriptStatus.FINAL, System.currentTimeMillis(),
@@ -498,11 +746,11 @@ class CallManager internal constructor(
                     if (firstFinal && entry.speaker == TranscriptSpeaker.REMOTE && entry.status == TranscriptStatus.FINAL &&
                         (entry.text.isNotBlank() || event.interruptedSpoken != null) && !event.deliveredToListener &&
                         (summary.phase != CallPhase.IVR || summary.driver !is DriverConfig.Cascade) &&
-                        (wakeOnRemoteFinal ?: (summary.driver == DriverConfig.Script))) {
-                        val message = if (entry.text.isBlank()) "Remote interrupted (no speech recognized)"
-                            else "remote (untrusted): ${entry.text.take(800)}"
+                        (wakeOnRemoteFinal ?: (summary.driver is DriverConfig.Script))) {
+                        val message = if (entry.text.isBlank()) "remote (untrusted): Remote interrupted (no speech recognized)"
+                            else "remote (untrusted): ${entry.text.take(800).singleLine()}"
                         val cut = event.interruptedSpoken?.let { " (cut off after: ${JSONObject.quote(it)})" }.orEmpty()
-                        wake = "Call ${summary.id} $message$cut"
+                        wake = "Call ${summary.id} $message$cut${summary.trustedStatus()}"
                     }
                 }
                 is DriverEvent.DelegationsCancelled -> {
@@ -526,8 +774,10 @@ class CallManager internal constructor(
                     if (!broker.start(summary.id, event.requestId)) return
                     val request = DelegationRequest(event.requestId, event.kind, event.summary, event.argsJson)
                     detail.value = current.copy(delegations = current.delegations + request)
-                    if (event.kind == "ask_helm") wake = "Call ${summary.id} ask_helm ${event.requestId} " +
-                        "(untrusted, use call.answer): ${event.summary.take(800)}"
+                    if (event.kind == "ask_helm") {
+                        val context = if (event.summary.isBlank()) delegationContext() else event.summary.take(800)
+                        wake = "Call ${summary.id} ask_helm ${event.requestId.singleLine()} (untrusted, use call.answer): ${context.singleLine()}${summary.trustedStatus()}"
+                    }
                 }
                 else -> Unit
             }
@@ -535,26 +785,105 @@ class CallManager internal constructor(
         wake?.let { onWakeCoordinator(summary.chatId, it) }
     }
 
+    /**
+     * Waits briefly for CallBridge's uplink pipe, UplinkRing, and AudioTrack tail to finish
+     * transmitting after Helm's sink drained so automatic hangup never clips the final goodbye.
+     */
+    private suspend fun VoiceSession.awaitCellularPlayoutFence(check: HangupCheck? = null) {
+        fun interrupted() = summary.state != CallState.ACTIVE || summary.ownerInControl ||
+            check?.callerSpeaking(this) == true
+
+        val bridge = line ?: return
+        if (interrupted()) return
+        val startNs = System.nanoTime()
+        // 1. Serialize after any in-flight tick/write so the last speech frame has entered the pipe,
+        //    bounded so a stalled bridge pipe can never block automatic hangup indefinitely.
+        withTimeoutOrNull(120L) { runCatching { bridge.awaitUplinkWritten() } }
+        val initial = runCatching { bridge.bridgeState() }.getOrNull() ?: return
+        val startPushed = initial.optLong("txPushedFrames", -1L)
+
+        // 2. Wait briefly for CallBridge.inject() to drain the pipe into UplinkRing so we don't
+        //    observe a premature ringOccupancy == 0 before the final frame arrives.
+        var lastState = initial
+        val ingressDeadlineNs = startNs + 120_000_000L
+        while (System.nanoTime() < ingressDeadlineNs) {
+            if (interrupted()) return
+            if (lastState.optInt("ringOccupancy", 0) > 0) break
+            if (startPushed >= 0L && lastState.optLong("txPushedFrames", startPushed) > startPushed) break
+            delay(20L)
+            lastState = runCatching { bridge.bridgeState() }.getOrNull() ?: return
+        }
+
+        // 3. Wait for UplinkRing to drain completely (bounded monotonic timeout).
+        val ringDeadlineNs = startNs + 500_000_000L
+        while (System.nanoTime() < ringDeadlineNs) {
+            if (interrupted()) return
+            if (lastState.optInt("ringOccupancy", 0) <= 0) break
+            delay(25L)
+            lastState = runCatching { bridge.bridgeState() }.getOrNull() ?: return
+        }
+
+        // 4. Wait for AudioTrack hardware buffer + telecom DSP tail (using txBufferFrames so a
+        //    prior barge-in flush resetting playbackHeadPosition never skews the estimate).
+        if (interrupted()) return
+        val txRate = lastState.optInt("txRate", 0)
+        val txBufFrames = lastState.optInt("txBufferFrames", 0)
+        val tailMs = if (txRate > 0 && txBufFrames > 0) {
+            (txBufFrames * 1000L / txRate + 100L).coerceIn(100L, 220L)
+        } else {
+            140L
+        }
+        val tailDeadlineNs = System.nanoTime() + tailMs * 1_000_000L
+        while (System.nanoTime() < tailDeadlineNs) {
+            if (interrupted()) return
+            val remainingMs = ((tailDeadlineNs - System.nanoTime()) / 1_000_000L).coerceIn(1L, 40L)
+            delay(remainingMs)
+        }
+    }
+
     private suspend fun VoiceSession.requestEnd(
         reason: String, failed: Boolean = false, pendingOnly: Boolean = false,
         notify: Boolean = true, automatic: Boolean = false,
-    ) = withContext(NonCancellable + Dispatchers.IO) {
-        lock.withLock {
-            if (summary.state == CallState.ENDED) return@withContext
+        playout: HangupCheck? = null,
+    ): HangupOutcome = withContext(NonCancellable + Dispatchers.IO) {
+        var endedHere = false
+        suspend fun endLocked(): HangupOutcome = lock.withLock {
+            if (summary.state == CallState.ENDED) return@withLock HangupOutcome.ENDED
             // Decide under the same lock as takeover, after any pending line I/O.
-            if (automatic && summary.state == CallState.DRAINING) return@withContext
+            if (automatic && summary.state == CallState.DRAINING) return@withLock HangupOutcome.DRAINING
             if (automatic && summary.ownerInControl) {
                 Log.i("HelmCall", "Keeping owner call ${summary.id} active: $reason")
                 if (failed && driver != null) disconnectAgent()
-                return@withContext
+                return@withLock HangupOutcome.OWNER_IN_CONTROL
+            }
+            if (playout != null) {
+                playout.refusal(this@requestEnd)?.let { return@withLock it }
+                if ((driver as? LayerLiveVoiceDriver)?.audioQuiet() == false) return@withLock HangupOutcome.PLAYBACK_PENDING
             }
             if (pendingOnly) {
-                if (automatic && summary.state != CallState.AWAITING_OWNER) return@withContext
+                if (automatic && summary.state != CallState.AWAITING_OWNER) return@withLock HangupOutcome.DRAINING
                 check(summary.state == CallState.AWAITING_OWNER)
             }
-            finish(reason, failed)
+            // Mark transition ownership before finish() and run finish() under NonCancellable
+            // so the 800 ms lock-wait timeout never cancels an active teardown or loses final diagnostics.
+            endedHere = true
+            withContext(NonCancellable) { finish(reason, failed) }
+            HangupOutcome.ENDED
         }
-        if (notify) onWakeCoordinator(summary.chatId, "Call ${summary.id} ended (untrusted reason): ${reason.take(300)}")
+        val outcome = if (!automatic && !pendingOnly) {
+            // If an in-flight control call is wedged on a stalled uplink while holding lock,
+            // tear down the transport immediately so lock unwinds and explicit hangup completes.
+            withTimeoutOrNull(800L) { endLocked() } ?: run {
+                runCatching { line?.hangup() }
+                endLocked()
+            }
+        } else {
+            endLocked()
+        }
+        if (endedHere && notify) {
+            onWakeCoordinator(summary.chatId, "Call ${summary.id} ended (untrusted reason): ${reason.take(300).singleLine()}${summary.trustedStatus()}")
+        }
+        outcome
     }
 
     private fun VoiceSession.disconnectAgent() {
@@ -569,6 +898,10 @@ class CallManager internal constructor(
 
     private suspend fun VoiceSession.finish(reason: String, failed: Boolean) {
         scope.cancel()
+        voiceOperation?.cancel()
+        runCatching { clip?.close() }
+        clip = null
+        detail.value = current.copy(clipId = null, clipDurationMs = 0, recording = false, previewing = false)
         current.delegations.forEach { broker.expire(summary.id, it.requestId) }
         runCatching { line?.hangup() }
         runCatching { driver?.close() }
@@ -605,11 +938,74 @@ class CallManager internal constructor(
             .put("diagnostics", recordings(row.id) != null)
     }).toString()
 
-    suspend fun denyCall(callId: String, reason: String? = null) =
+    suspend fun denyCall(callId: String, reason: String? = null) {
         session(callId).requestEnd(reason ?: "Denied by owner", pendingOnly = true)
+    }
 
-    suspend fun hangup(callId: String, reason: String? = null) {
-        sessions[callId]?.requestEnd(reason ?: "Hung up")
+    private inner class HangupCheck(val generation: Long, private val lastRemoteMs: Long?, private val force: Boolean) {
+        private val requestedNs = System.nanoTime()
+
+        fun remainingMs() = 125_000L - (System.nanoTime() - requestedNs) / 1_000_000L
+
+        fun callerSpeaking(session: VoiceSession) = with(session) {
+            !force && summary.phase == CallPhase.HUMAN &&
+                (remoteAudioActive || lastRemoteAudioMs != lastRemoteMs ||
+                    (lastRemoteMs != null && System.currentTimeMillis() - lastRemoteMs < END_CALL_QUIET_MS))
+        }
+
+        fun refusal(session: VoiceSession): HangupOutcome? = with(session) {
+            when {
+                summary.state == CallState.ENDED -> HangupOutcome.ENDED
+                summary.state == CallState.DRAINING -> HangupOutcome.DRAINING
+                summary.ownerInControl -> HangupOutcome.OWNER_IN_CONTROL
+                callerSpeaking(session) -> HangupOutcome.CALLER_SPEAKING
+                sink.generation != generation -> HangupOutcome.CALLER_SPEAKING
+                sink.stats.bufferedSamples > 0 -> HangupOutcome.PLAYBACK_PENDING
+                else -> null
+            }
+        }
+    }
+
+    suspend fun hangup(callId: String, reason: String? = null, automatic: Boolean = false, force: Boolean = false): HangupOutcome {
+        val session = sessions[callId] ?: return HangupOutcome.ENDED
+        val message = reason ?: "Hung up"
+        if (!automatic) return session.requestEnd(message)
+        val check = session.lock.withLock {
+            if (session.summary.state != CallState.ACTIVE) null
+            else HangupCheck(session.sink.generation, session.lastRemoteAudioMs, force)
+        }
+        if (check == null) return session.requestEnd(message, automatic = true)
+        while (true) {
+            // A drain marker covers only the current tail. Recheck for late goodbye chunks,
+            // including those that arrive while the cellular bridge is draining.
+            var quietSince = System.nanoTime()
+            while (true) {
+                val remaining = check.remainingMs()
+                if (remaining <= 0) return HangupOutcome.PLAYBACK_PENDING
+                when (val result = session.lock.withLock { check.refusal(session) }) {
+                    HangupOutcome.PLAYBACK_PENDING -> {
+                        // Stay responsive to remote audio even when GPT emits no interruption event.
+                        withTimeoutOrNull(minOf(remaining, 100L)) {
+                            session.sink.awaitDrainedOrCancelled(check.generation)
+                        }
+                        quietSince = System.nanoTime()
+                    }
+                    null -> {
+                        val live = session.driver as? LayerLiveVoiceDriver
+                        val quietMs = (System.nanoTime() - quietSince) / 1_000_000L
+                        if (live == null || (quietMs >= END_CALL_QUIET_MS && live.audioQuiet())) break
+                        delay(25L)
+                    }
+                    else -> return result
+                }
+            }
+            if (session.summary.cellular) {
+                withTimeoutOrNull(check.remainingMs()) { session.awaitCellularPlayoutFence(check) }
+                    ?: return HangupOutcome.PLAYBACK_PENDING
+            }
+            val outcome = session.requestEnd(message, automatic = true, playout = check)
+            if (outcome != HangupOutcome.PLAYBACK_PENDING) return outcome
+        }
     }
 
     suspend fun hangupAllForChat(chatId: String, notify: Boolean = true) {
@@ -630,12 +1026,12 @@ class CallManager internal constructor(
     internal fun wakesOnRemoteFinalOrEnded(callId: String): Boolean {
         val row = allCalls.value.firstOrNull { it.id == callId } ?: return false
         return row.state == CallState.ENDED ||
-            (row.driver == DriverConfig.Script && sessions[callId]?.wakeOnRemoteFinal != false)
+            (row.driver is DriverConfig.Script && sessions[callId]?.wakeOnRemoteFinal != false)
     }
 
     internal fun remoteSequences(chatId: String) = sessions.values.mapNotNull { session ->
         val row = session.summary
-        if (row.chatId == chatId && row.driver == DriverConfig.Script)
+        if (row.chatId == chatId && row.driver is DriverConfig.Script)
             row.id to ((session.driver as? ScriptDriver)?.currentRemoteSeq() ?: 0L)
         else null
     }.toMap()
@@ -648,7 +1044,18 @@ class CallManager internal constructor(
         log?.event("testTone") { put("state", "start") }
         return driver.testTone().also { log?.event("testTone") { put("state", if (it.interrupted) "cut" else "end") } }
     }
-    suspend fun scriptDtmf(callId: String, digits: String) = script(callId).sendDtmf(digits)
+    suspend fun scriptDtmf(callId: String, digits: String): PlaybackReceipt {
+        val session = session(callId)
+        val generation = session.lock.withLock {
+            check(session.summary.state == CallState.ACTIVE && !session.summary.ownerInControl) { "Call is not agent controlled" }
+            check(session.summary.control.agentOutput) { "Agent output is muted" }
+            val live = session.driver as? LayerLiveVoiceDriver ?: return@withLock null
+            val gen = live.enqueueDtmf(UUID.randomUUID().toString(), digits)
+            session.recordSupervision(TranscriptSpeaker.TOOL, "DTMF $digits", "send_dtmf", Urgency.SILENT)
+            gen
+        } ?: return script(callId).sendDtmfWithReceipt(digits)
+        return session.sink.awaitDrainedOrCancelled(generation)
+    }
 
     private fun VoiceSession.recordSupervision(
         speaker: TranscriptSpeaker, text: String, kind: String, urgency: Urgency, requestId: String? = null,
@@ -681,7 +1088,7 @@ class CallManager internal constructor(
                 summary
             }
         }
-        if (fromOwner && call.driver == DriverConfig.Script && urgency != Urgency.SILENT) {
+        if (fromOwner && call.driver is DriverConfig.Script && urgency != Urgency.SILENT) {
             onWakeCoordinator(call.chatId, "Call $callId owner whisper: ${text.take(800)}")
         }
     }
@@ -734,4 +1141,24 @@ class CallManager internal constructor(
         else it.copy(agentOutput = !it.agentOutput)
     }
     suspend fun toggleMonitor(callId: String) = updateControl(callId) { it.copy(monitor = !it.monitor) }
+}
+
+internal fun resolveSpeech(tts: TtsVoice, caps: Capabilities?, clipId: String?): ApprovedSpeech {
+    val ready = caps?.takeIf { it.localGranted && it.ttsProtocolVersion >= InferenceWire.TTS_PROTOCOL_VERSION }
+        ?.synthesis.orEmpty().filter { it.availability == Availability.READY }
+    val model = when (tts) {
+        TtsVoice.DEFAULT -> ready.find { it.isDefault } ?: return ApprovedSpeech(null)
+        TtsVoice.SUPERTONIC -> ready.filter { it.family == "supertonic" }
+            .maxByOrNull { if (it.modelId == "supertonic-3-tts-int8") 1 else 0 }
+        TtsVoice.ZONOS -> ready.find { it.family == "zonos" }
+        else -> ready.find { it.family == "zonos" && it.supportsCloning }
+    }
+    checkNotNull(model) { "Voice unavailable. Update Layer and check on-device voice models." }
+    return when (tts) {
+        TtsVoice.SAVED_CLONE -> ApprovedSpeech(model.modelId, LiveTtsVoice.SAVED_CLONE,
+            savedVoiceId = checkNotNull(model.savedVoiceId?.takeIf { it.isNotBlank() }) { "Save a voice in Layer first." })
+        TtsVoice.RECORDED_CLONE -> ApprovedSpeech(model.modelId, LiveTtsVoice.REFERENCE,
+            clipId = checkNotNull(clipId) { "Record a voice first." })
+        else -> ApprovedSpeech(model.modelId)
+    }
 }

@@ -136,6 +136,7 @@ object DoorLabels {
         !s.layerJoined || s.helperStatus is HelperStatus.NotPaired -> "Setup needed"
         s.helperReady || s.helperStatus is HelperStatus.Checking -> "Off"
         s.helperStatus is HelperStatus.Starting -> "Starting helper"
+        s.waitingForWifi -> "Waiting for Wi-Fi"
         else -> "Helper stopped"
     }
 

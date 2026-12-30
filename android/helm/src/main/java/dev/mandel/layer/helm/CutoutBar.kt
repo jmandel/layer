@@ -123,19 +123,13 @@ internal fun CutoutTopBar(
 ) {
     val home = LocalHomeToggle.current
     val chrome = LocalPaneChrome.current?.takeIf { leadingIcon == LayerIcons.Back }
-    val replace = chrome != null && (chrome.active || !chrome.hasUp)
-    val icon = when {
-        !replace -> leadingIcon
-        chrome.active -> LayerIcons.ExpandContext
-        else -> LayerIcons.Close
-    }
-    val description = when {
-        !replace -> leadingDescription
-        chrome.active -> "Expand context"
-        else -> "Collapse detail"
-    }
-    val click = if (replace) chrome.collapse else onLeadingClick
-    val extra: (@Composable () -> Unit)? = if (chrome != null && !replace) {
+    // Beside its detail, what's open has nothing to go back to. The detail's own bar closes it.
+    val bare = chrome?.active == true
+    val replace = chrome != null && !chrome.active && !chrome.hasUp
+    val icon = if (bare) null else if (replace) LayerIcons.Close else leadingIcon
+    val description = if (replace) "Collapse detail" else leadingDescription
+    val click = if (bare) null else if (replace) chrome.collapse else onLeadingClick
+    val extra: (@Composable () -> Unit)? = if (chrome != null && !chrome.active && chrome.hasUp) {
         { LayerIconButton(LayerIcons.Close, "Collapse detail", chrome.collapse) }
     } else if (home?.shown == false && leadingIcon == LayerIcons.Back) {
         { HomeToggleButton(home) }
@@ -188,7 +182,7 @@ internal fun CutoutTopBar(
             }
             is CutoutLayout.Center -> {
                 val barHeight = maxOf(height, cutout.heightDp.dp)
-                val startPad = if (onLeadingClick != null) (gutter - 12.dp).coerceAtLeast(4.dp) else gutter
+                val startPad = if (click != null) (gutter - 12.dp).coerceAtLeast(4.dp) else gutter
                 val endPad = if (trailing != null) (gutter - 12.dp).coerceAtLeast(4.dp) else gutter
                 Row(
                     Modifier
@@ -216,7 +210,7 @@ internal fun CutoutTopBar(
                             }
                         }
                         extra?.invoke()
-                        Column(Modifier.weight(1f).padding(start = if (leadingIcon != null) 4.dp else 0.dp)) {
+                        Column(Modifier.weight(1f).padding(start = if (icon != null) 4.dp else 0.dp)) {
                             Text(
                                 title,
                                 style = MaterialTheme.typography.titleLarge,

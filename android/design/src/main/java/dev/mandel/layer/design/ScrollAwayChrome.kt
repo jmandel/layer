@@ -34,6 +34,8 @@ import androidx.compose.ui.unit.Dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.sign
 
 /** One per scrolling pane. Call [show] to reveal the header immediately, e.g. on a tab switch. */
 @Stable
@@ -43,6 +45,8 @@ class ScrollAwayState {
     internal var heightPx = 0f
         private set
     private var settling: Job? = null
+    /** Which way it was last clearly going: below 0 away, above 0 back, and 0 once it has come to rest. */
+    private var direction = 0f
     internal var pinned = false
         set(value) {
             field = value
@@ -52,6 +56,7 @@ class ScrollAwayState {
     fun show() {
         settling?.cancel()
         offsetPx = 0f
+        direction = 0f
     }
 
     internal fun resize(height: Int) {
@@ -67,22 +72,31 @@ class ScrollAwayState {
         override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
             if (!pinned && consumed.y != 0f && heightPx > 0f) {
                 settling?.cancel()
+                // Less than a pixel may only be a finger resting.
+                if (abs(consumed.y) >= 1f) direction = sign(consumed.y)
                 offsetPx = (offsetPx + consumed.y).coerceIn(-heightPx, 0f)
             }
             return Offset.Zero
         }
     }
 
-    internal fun target(nearTop: Boolean): Float =
-        if (pinned || nearTop || heightPx == 0f || -offsetPx < heightPx / 2) 0f else -heightPx
+    /** It finishes what it was doing from about a third of the way. */
+    internal fun target(nearTop: Boolean): Float {
+        val cut = if (direction < 0f) 0.35f else if (direction > 0f) 0.65f else 0.5f
+        return if (pinned || nearTop || heightPx == 0f || -offsetPx < heightPx * cut) 0f else -heightPx
+    }
 
     internal fun settle(scope: CoroutineScope, nearTop: Boolean) {
         settling?.cancel()
         val end = target(nearTop)
-        if (offsetPx == end) return
+        if (offsetPx == end) {
+            direction = 0f
+            return
+        }
         settling = scope.launch {
             // Compose's frame clock applies the system motion duration scale, including zero.
-            animate(offsetPx, end, animationSpec = tween(160)) { value, _ -> offsetPx = value }
+            animate(offsetPx, end, animationSpec = tween(LayerMotion.Standard)) { value, _ -> offsetPx = value }
+            direction = 0f
         }
     }
 }

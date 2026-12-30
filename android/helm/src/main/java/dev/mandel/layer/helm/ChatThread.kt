@@ -51,6 +51,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -96,6 +97,7 @@ import dev.mandel.layer.helm.call.APPROVAL_EXPIRED
 import dev.mandel.layer.helm.call.CallState
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -153,14 +155,24 @@ internal fun ChatPane(
 
     // Stay with the newest line while it grows, unless the owner has scrolled up to read.
     var follow by rememberSaveable(chat.id) { mutableStateOf(true) }
-    LaunchedEffect(state) {
-        snapshotFlow { state.isScrollInProgress to state.canScrollForward }.collect { (moving, more) ->
-            if (spine.visible) return@collect
-            if (!more && state.layoutInfo.totalItemsCount > 0) follow = true else if (moving) follow = false
+    val scrollScope = rememberCoroutineScope()
+    // On its way to the newest line. Until it's there, nothing else scrolls and its own movement isn't the owner's.
+    var newestJob by remember(chat.id) { mutableStateOf<Job?>(null) }
+    fun stopNewest() {
+        newestJob?.cancel()
+        newestJob = null
+    }
+    DisposableEffect(chat.id) { onDispose { stopNewest() } }
+    LaunchedEffect(state, spine.visible) {
+        if (spine.visible) return@LaunchedEffect
+        snapshotFlow { Triple(state.isScrollInProgress, state.canScrollForward, newestJob != null) }.collect { (moving, more, going) ->
+            if (going) return@collect
+            if (atNewest(more, state.layoutInfo.totalItemsCount)) follow = true else if (moving) follow = false
         }
     }
     /** Has the entry there at the top, taken out of a folded run if it's in one. */
     suspend fun bring(index: Int) {
+        stopNewest()
         follow = false
         runs.getOrNull(index)?.key?.takeIf { it !in openRuns }?.let {
             openRuns = openRuns + it
@@ -198,6 +210,7 @@ internal fun ChatPane(
     } ?: 0
     val interrupting = run?.status == "Interrupting"
     LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
+        if (newestJob != null) return@LaunchedEffect
         if (active != null) {
             if (follow || (active.focusHeading && !spine.visible)) state.scrollToItem(end)
         } else if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2)
@@ -206,8 +219,25 @@ internal fun ChatPane(
     val last by rememberUpdatedState(end)
     LaunchedEffect(state, active) {
         if (active == null) snapshotFlow { state.layoutInfo.viewportSize.height }.collect {
-            if (follow) state.scrollToItem(last, Int.MAX_VALUE / 2)
+            if (follow && newestJob == null) state.scrollToItem(last, Int.MAX_VALUE / 2)
         }
+    }
+    val asking by rememberUpdatedState(active != null)
+    fun toNewest() {
+        stopNewest()
+        // A finger on the list outranks this scroll, and cancels it.
+        val job = scrollScope.launch {
+            do {
+                val aim = last
+                state.animateScrollToItem(aim, Int.MAX_VALUE / 2)
+            } while (aim != last)
+            // The last line may have grown on the way, or become a question, which is read from its top.
+            state.scrollToItem(last, if (asking) 0 else Int.MAX_VALUE / 2)
+            // A tall question leaves some of itself below.
+            follow = atNewest(state.canScrollForward, state.layoutInfo.totalItemsCount)
+        }
+        newestJob = job
+        job.invokeOnCompletion { if (newestJob === job) newestJob = null }
     }
 
     Column(modifier.navigationBarsPadding().imePadding()) {
@@ -220,7 +250,10 @@ internal fun ChatPane(
                         leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
                         trailing = { WorkerSideMenu(chat.id) })
                 } }
-                Box(Modifier.weight(1f)) {
+                Box(Modifier.weight(1f).spineGestures(spineIndex, state, spine, gutter, spineLeft, spineRight) {
+                    stopNewest()
+                    follow = false
+                }) {
                     CompositionLocalProvider(LocalSelectionClear provides selectionClear) {
                     LazyColumn(
                         Modifier.fillMaxSize(), state,
@@ -361,7 +394,7 @@ internal fun ChatPane(
                             }
                         }
                     }
-                    SpineOverlay(spineIndex, state, spine, 0.dp, allowLeft = spineLeft, allowRight = spineRight) { follow = false }
+                    SpineOverlay(spineIndex, state, spine, allowLeft = spineLeft, allowRight = spineRight)
                 }
                 // By the box they came from, and out of the way of what's being read.
                 key(chat.id) {
@@ -375,7 +408,6 @@ internal fun ChatPane(
                 }
             }
         }
-        val scrollScope = androidx.compose.runtime.rememberCoroutineScope()
         if (form != null) {
             val visible by remember(state, form) {
                 androidx.compose.runtime.derivedStateOf {
@@ -426,6 +458,7 @@ internal fun ChatPane(
                 usageOpen = false
                 val id = path.getOrNull(index)?.id
                 if (id != null && id !in expandedCompactions) expandedCompactions = expandedCompactions + id
+                stopNewest()
                 follow = false
                 scrollScope.launch { state.scrollToItem(index) }
             }
@@ -451,7 +484,7 @@ internal fun ChatPane(
             }
             else if (link == null && latest?.endReason == APPROVAL_EXPIRED && chat.updatedAt <= (latest.endedAt ?: 0)) ExpiredApproval(agent, latest, gutter)
             val browserTabs by agent.browser.tabs.collectAsState()
-            val chatBrowserTabs = browserTabs.filter { it.chatId == chat.id }
+            val chatBrowserTabs = browserTabs.filter { it.chatId == chat.id || agent.rootFor(it.chatId) == chat.id }
             val now by produceState(System.currentTimeMillis(), mine) {
                 while (mine.any { it.active }) {
                     value = System.currentTimeMillis()
@@ -479,12 +512,12 @@ internal fun ChatPane(
                     ActivityKind.Tasks -> toggle(ChatDetail.Tasks(chat.id, (live.map { it.id } + mine.filter { it.active }.map { it.id }).singleOrNull()))
                     ActivityKind.Browser -> toggle(ChatDetail.Browser(chat.id,
                         (chatBrowserTabs.firstOrNull { it.handoffReason != null } ?: chatBrowserTabs.firstOrNull())?.id))
-                    ActivityKind.Screen -> toggle(screens.singleOrNull()?.let { ChatDetail.Screen(it.chatId, it.displaySession) } ?: ChatDetail.Board)
+                    ActivityKind.Screen -> toggle(screens.singleOrNull()?.let { ChatDetail.Screen(it.chatId) } ?: ChatDetail.Board)
                 }
             }
-            val behind = active == null && !spine.visible && !follow && state.canScrollForward
+            val behind = active == null && !spine.visible && !follow && newestJob == null && state.canScrollForward
             LiveDock(segments, ::openActivity, { detail = ActivityDetail.All },
-                newest = if (behind) ({ follow = true; scrollScope.launch { state.animateScrollToItem(end, Int.MAX_VALUE / 2) } }) else null,
+                newest = if (behind) ::toNewest else null,
                 modifier = Modifier.padding(horizontal = gutter).reading())
             if (detail == ActivityDetail.All) ActivitySheet(segments, notice, ::openActivity,
                 onRestart = {
@@ -527,6 +560,9 @@ internal fun ChatPane(
         }
     }
 }
+
+/** Whether a list is at its end. An empty one hasn't been laid out yet, and isn't anywhere. */
+internal fun atNewest(moreBelow: Boolean, items: Int) = !moreBelow && items > 0
 
 /** What it's doing before what it runs on. */
 internal fun chatSubtitle(model: String, startedAt: Long?, needsYou: Boolean, now: Long): String {

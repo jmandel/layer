@@ -64,11 +64,34 @@ class RemoteDoorTileService : TileService() {
             s.helperReady || s.helperStatus is HelperStatus.Checking -> {
                 RemoteDoorController.enableDoor(this, s.duration) { opened ->
                     if (!opened) {
-                        main.post { runCatching { openScreen() } }
+                        tryAutoStartAndOpen(s.duration)
                     }
                 }
             }
+            s.paired && HelperBootstrap.hasWifi(this) -> {
+                tryAutoStartAndOpen(s.duration)
+            }
             else -> openScreen()
+        }
+    }
+
+    private fun tryAutoStartAndOpen(duration: DoorDuration) {
+        if (!HelperBootstrap.hasWifi(this)) {
+            main.post { runCatching { openScreen() } }
+            return
+        }
+        val doorGen = RemoteDoorController.currentDoorGeneration()
+        RemoteDoorController.startHelper(this) { res ->
+            if (RemoteDoorController.currentDoorGeneration() != doorGen) return@startHelper
+            if (res.isSuccess) {
+                RemoteDoorController.enableDoor(this, duration, expectedDoorGeneration = doorGen) { opened ->
+                    if (!opened && RemoteDoorController.currentDoorGeneration() == doorGen) {
+                        main.post { runCatching { openScreen() } }
+                    }
+                }
+            } else {
+                main.post { runCatching { openScreen() } }
+            }
         }
     }
 

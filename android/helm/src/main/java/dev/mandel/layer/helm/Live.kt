@@ -8,8 +8,6 @@ import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -27,6 +25,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
@@ -63,13 +62,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -98,7 +97,9 @@ import dev.mandel.layer.design.BusyLine
 import dev.mandel.layer.design.SearchShape
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerMotion
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -303,6 +304,7 @@ fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier, 
     var text by remember(screen) { mutableStateOf<TextFieldValue?>(null) }
     var typedAt by remember(screen) { mutableLongStateOf(0L) }
     val focus = remember { FocusRequester() }
+    val live = LocalPaneLive.current
     // One at a time, newest last, so the field always ends up with what's in the box.
     val puts = remember(screen) { Channel<Pair<String, Boolean>>(Channel.CONFLATED) }
     LaunchedEffect(screen) {
@@ -313,8 +315,9 @@ fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier, 
         puts.trySend(t to enter)
     }
     // Each touch may have moved the cursor into a field, or out of one.
-    LaunchedEffect(use.longValue) {
-        if (use.longValue == 0L || use.longValue == typedAt) return@LaunchedEffect
+    // A pane on its way out stops asking, so that it can't take the keyboard from where the owner went.
+    LaunchedEffect(use.longValue, live) {
+        if (!live || use.longValue == 0L || use.longValue == typedAt) return@LaunchedEffect
         var now: String? = null
         for (i in 1..6) {
             delay(500)
@@ -326,7 +329,7 @@ fun FieldBox(screen: Int, use: MutableLongState, modifier: Modifier = Modifier, 
     }
     if (onField != null) LaunchedEffect(text == null) { onField(text != null, null) }
     val t = text ?: return
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(live) { if (live) focus.requestFocus() }
     TextField(
         t, { v ->
             val changed = v.text != t.text
@@ -387,6 +390,15 @@ private val APP_BAR = 80.dp
 private val BESIDE = 200.dp
 
 /**
+ * Where the picture can grow from, or null when it should fade in instead. One that wasn't measured, is out of the
+ * window, or was cut off by a pane's edge would send it off in the wrong shape.
+ */
+internal fun growthOrigin(from: Rect, width: Int, height: Int, ratio: Float): Rect? = from.takeIf {
+    it.isFinite && it.width > 0f && it.height > 0f && it.overlaps(Rect(0f, 0f, width.toFloat(), height.toFloat())) &&
+        abs(it.width / it.height / ratio - 1f) <= 0.05f
+}
+
+/**
  * The screen grown from [from] to fill the window, edge to edge. Its controls
  * float over it, or beside it where its shape leaves room. Pull them down, or
  * go back, to shrink it; push them up to see what's under them.
@@ -411,21 +423,28 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
         return
     }
     Immersive()
-    val open = remember(screen) { Animatable(0f) }
+    // One line of travel. At 0 the screen fills the window. Above it the controls are pushed up, and [pull] below it, it's back where it came from.
+    val pull = with(LocalDensity.current) { PULL.toPx() }
+    val fling = with(LocalDensity.current) { LayerMotion.Fling.toPx() }
+    val travel = remember(screen, pull) { DragTravel(pull) }
+    fun open() = 1 - maxOf(travel.at, 0f) / pull
     val scope = rememberCoroutineScope()
     val use = remember(screen) { mutableLongStateOf(0L) }
     var field by remember(screen) { mutableStateOf<android.graphics.Rect?>(null) }
     var typing by remember(screen) { mutableStateOf(false) }
+    val grow = tween<Float>(LayerMotion.Spatial, easing = LayerMotion.Easing)
     fun close() {
         agent.handBack()
-        scope.launch { open.animateTo(0f, tween(220, easing = FastOutSlowInEasing)); onClosed() }
+        travel.settle(scope, pull, spec = grow, then = onClosed)
     }
-    LaunchedEffect(screen) { open.animateTo(1f, tween(260, easing = FastOutSlowInEasing)) }
+    // Closing belongs to the one that was asked to. Whatever replaces it starts open.
+    DisposableEffect(travel) { onDispose { travel.stop() } }
+    LaunchedEffect(travel) { travel.settle(scope, 0f, spec = grow) }
     BackHandler { close() }
 
     BoxWithConstraints(
         // Black in either theme, so what's lit is the app. A touch there isn't for the app: Helm can carry on.
-        Modifier.fillMaxSize().drawBehind { drawRect(Color.Black, alpha = open.value) }.pointerInput(agent) { detectTapGestures { agent.handBack() } },
+        Modifier.fillMaxSize().drawBehind { drawRect(Color.Black, alpha = open()) }.pointerInput(agent) { detectTapGestures { agent.handBack() } },
     ) {
         val density = LocalDensity.current
         val dir = LocalLayoutDirection.current
@@ -434,6 +453,7 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
         val fit = minOf(w.toFloat() / run.shape.width, h.toFloat() / run.shape.height)
         val across = (run.shape.width * fit).roundToInt()
         val down = (run.shape.height * fit).roundToInt()
+        val origin = remember(from, w, h, run.shape) { growthOrigin(from, w, h, run.shape.ratio) }
         val beside = with(density) { (w - across).toDp() } >= BESIDE
         // What its shape leaves over keeps it clear of the camera; the rest is for the controls.
         val left = if (beside) minOf(w - across, WindowInsets.displayCutout.getLeft(density, dir)) else (w - across) / 2
@@ -451,16 +471,17 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
         )
         DrivenScreen(
             screen, run.shape,
-            Modifier.offset { IntOffset(left, top - lift) }.requiredSize(with(density) { across.toDp() }, with(density) { down.toDp() })
+            // [from] is measured from the window's left whichever way the words run, so this is placed from there too.
+            Modifier.align(AbsoluteAlignment.TopLeft).absoluteOffset { IntOffset(left, top - lift) }.requiredSize(with(density) { across.toDp() }, with(density) { down.toDp() })
                 .graphicsLayer {
-                    val k = open.value
+                    val k = open()
                     transformOrigin = TransformOrigin(0f, 0f)
-                    if (from != Rect.Zero) {
-                        val s = from.width / across
+                    if (origin != null) {
+                        val s = origin.width / across
                         scaleX = s + (1 - s) * k
                         scaleY = scaleX
-                        translationX = (from.left - left) * (1 - k)
-                        translationY = (from.top - top + lift) * (1 - k)
+                        translationX = (origin.left - left) * (1 - k)
+                        translationY = (origin.top - top + lift) * (1 - k)
                         clip = k < 1f
                         shape = RoundedCornerShape(12.dp.toPx() / s * (1 - k))
                     } else alpha = k
@@ -469,12 +490,10 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
             preview = run.preview,
         )
 
-        val pull = with(density) { PULL.toPx() }
-        var raised by remember { mutableFloatStateOf(0f) } // 0 or less: how far the owner pushed the controls up
         val safeTop = WindowInsets.displayCutout.union(WindowInsets.statusBars).getTop(density)
         fun highest() = minOf(0f, (safeTop + controls - h).toFloat())
         Column(
-            Modifier.align(Alignment.BottomEnd).then(if (beside) Modifier.width(with(density) { (w - across - left).toDp() }) else Modifier.fillMaxWidth())
+            Modifier.align(AbsoluteAlignment.BottomRight).then(if (beside) Modifier.width(with(density) { (w - across - left).toDp() }) else Modifier.fillMaxWidth())
                 .onSizeChanged { controls = it.height }
                 .padding(
                     bottom = 8.dp + with(density) { maxOf(keyboard, edge).toDp() }
@@ -486,19 +505,20 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
             Row(
                 // Over the picture they keep to the start, since a round button of the app's own is at the end.
                 Modifier.align(if (beside) Alignment.End else Alignment.Start)
-                    .offset { IntOffset(0, (maxOf(raised, highest()) + (1 - open.value) * pull).roundToInt()) }
-                    .graphicsLayer { alpha = open.value }
+                    .offset { IntOffset(0, maxOf(travel.at, highest()).roundToInt()) }
+                    .graphicsLayer { alpha = open() }
                     .draggable(
                         rememberDraggableState { d ->
-                            scope.launch {
-                                // One line of travel: up from their place and back down to it moves them, further down shrinks the screen.
-                                val at = (raised - (open.value - 1) * pull + d).coerceIn(highest(), pull)
-                                raised = minOf(at, 0f)
-                                open.snapTo(1 - maxOf(at, 0f) / pull)
-                            }
+                            travel.move((maxOf(travel.at, highest()) + d).coerceIn(highest(), pull))
                         },
                         Orientation.Vertical,
-                        onDragStopped = { v -> if (open.value < 0.8f || open.value < 1f && v > 900f) close() else open.animateTo(1f) },
+                        onDragStarted = { travel.stop() },
+                        onDragStopped = { v ->
+                            if (open() < 0.8f || open() < 1f && v > fling) {
+                                agent.handBack()
+                                travel.settle(scope, pull, v, within = 0f..pull, then = onClosed)
+                            } else if (travel.at > 0f) travel.settle(scope, 0f, v, within = 0f..pull)
+                        },
                     )
                     .widthIn(max = 320.dp).heightIn(min = 48.dp).clip(CircleShape).background(PILL).padding(start = 20.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,

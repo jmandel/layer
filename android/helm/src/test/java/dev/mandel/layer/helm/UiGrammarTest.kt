@@ -134,4 +134,23 @@ class UiGrammarTest {
         assertTrue("remember(tab," in home)
         assertTrue("Search" in source("HomeUi").substringAfter("fun HomeHeader("))
     }
+
+    /** The root decides where Back goes. A pane that always takes it would take it from a deeper one. */
+    @Test fun panesTakeBackOnlyForWhatIsTransient() {
+        assertFalse("BackHandler(" in source("CallUi"))
+        val skill = source("SkillsUi")
+        assertFalse("BackHandler" in skill.substringAfter("fun SkillDetailScreen(").substringBefore("private fun SkillEditor("))
+        val ui = source("Ui")
+        val root = ui.indexOf("BackHandler(active != null)")
+        assertTrue(root in 0 until ui.indexOf("motion.other("))
+        assertTrue(ui.indexOf("motion.other(") < ui.indexOf("WorkspacePanes("))
+        assertTrue("BackHandler(LocalNavigation.current.nav.open == null && " in ui)
+    }
+
+    /** Two of them would register the same saved state twice, and lose the scroll and focus of what stays. */
+    @Test fun theWorkspaceIsComposedOnce() {
+        assertTrue(Regex("""\bWorkspacePanes\(""").findAll(source("Ui")).count() == 1)
+        for (name in listOf("Ui", "WorkspaceUi")) assertFalse(name, "AnimatedContent" in source(name))
+        assertTrue(Regex("""SaveableStateProvider\(""").findAll(source("WorkspaceUi")).count() == 1)
+    }
 }

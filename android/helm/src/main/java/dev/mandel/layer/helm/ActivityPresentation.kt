@@ -27,30 +27,31 @@ internal data class ActivitySegment(
 )
 
 /**
- * How many leading activity pills fit side-by-side in [availableWidthDp].
- * Shows all items when they fit with zero overflow; otherwise reserves space for a `+N` pill
- * and packs as many leading items as fit (at least 1).
+ * The widths of the leading activity pills to show side-by-side in [availableWidthDp], widest trimmed first and none
+ * trimmed below [floorDp]. Any left out have room kept for a `+N` pill. There's always at least one.
  */
 internal fun fitActivityPills(
     availableWidthDp: Float,
     itemWidthsDp: List<Float>,
     gapDp: Float,
     overflowWidthDp: Float,
-): Int {
-    if (itemWidthsDp.isEmpty()) return 0
-    if (itemWidthsDp.size == 1) return 1
-    val total = itemWidthsDp.sum() + gapDp * (itemWidthsDp.size - 1)
-    if (total <= availableWidthDp) return itemWidthsDp.size
-    val budget = (availableWidthDp - overflowWidthDp - gapDp).coerceAtLeast(0f)
-    var used = 0f
-    var count = 0
-    for (w in itemWidthsDp) {
-        val next = if (count == 0) w else used + gapDp + w
-        if (count > 0 && next > budget) break
-        used = next
-        count++
+    floorDp: Float,
+): List<Float> {
+    fun room(count: Int) =
+        availableWidthDp - gapDp * (count - 1) - if (count < itemWidthsDp.size) gapDp + overflowWidthDp else 0f
+    val count = (itemWidthsDp.size downTo 2).firstOrNull { n ->
+        itemWidthsDp.take(n).map { minOf(it, floorDp) }.sum() <= room(n)
+    } ?: 1
+    val shown = itemWidthsDp.take(count)
+    // Narrow pills leave what they don't need to the wider ones, which share it evenly.
+    var left = room(count).coerceAtLeast(0f)
+    var cap = Float.MAX_VALUE
+    shown.sorted().forEachIndexed { i, width ->
+        val share = left / (shown.size - i)
+        if (width > share) cap = minOf(cap, share)
+        left -= minOf(width, share)
     }
-    return count.coerceAtLeast(1)
+    return shown.map { minOf(it, cap) }
 }
 
 /** The time between two checks. */
@@ -149,21 +150,22 @@ internal fun activitySegments(
     if (browserTabs.isNotEmpty() || browserSelected) {
         val waiting = browserTabs.firstOrNull { it.handoffReason != null }
         val needsYou = browserTabs.any { it.handoffReason != null || it.ownerControl }
+        val host = browserTabs.singleOrNull()?.hostOrTitle?.removePrefix("www.")?.ifBlank { "Browser" }
         val label = when {
             needsYou -> "Browser · Needs you"
-            browserTabs.size == 1 -> "Browser · ${browserTabs.single().hostOrTitle}"
+            host != null -> "Browser · $host"
             browserTabs.isNotEmpty() -> "Browser · ${browserTabs.size} tabs"
             else -> "Browser ended"
         }
         val presence = when {
             needsYou -> Presence.NeedsYou
             // A page that's only open isn't work.
-            browserTabs.isNotEmpty() && (!idle || browserTabs.any { it.loading }) -> Presence.Running
+            browserTabs.any { it.loading } -> Presence.Running
             else -> Presence.Idle
         }
         val short = when {
             needsYou -> "Browser · Needs you"
-            browserTabs.size == 1 -> browserTabs.single().hostOrTitle.ifBlank { "Browser" }
+            host != null -> host
             browserTabs.isNotEmpty() -> "${browserTabs.size} tabs"
             else -> "Browser ended"
         }

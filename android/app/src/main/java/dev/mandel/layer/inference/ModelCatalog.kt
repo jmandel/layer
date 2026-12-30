@@ -355,6 +355,8 @@ data class ModelAsset(
     val sizeBytes: Long,
     val sha256: String,
     val archiveMembers: List<ArchiveMember> = emptyList(),
+    /** Optional on-device post-download Q8_0 GGUF quantization target (replaces downloaded F16/F32 file). */
+    val postQuantizeQ8: InstalledAssetSpec? = null,
 ) {
     val isTarBz2Archive: Boolean
         get() = archiveMembers.isNotEmpty()
@@ -378,6 +380,8 @@ data class LocalModelSpec(
     val wordTimestamps: Boolean = false,
     val architecture: AsrArchitecture = AsrArchitecture.NONE,
     val parallelWorkersCap: Int = 1,
+    val family: String = "",
+    val supportsCloning: Boolean = false,
 ) {
     val isMultiFile: Boolean
         get() = assets.isNotEmpty()
@@ -385,12 +389,12 @@ data class LocalModelSpec(
     /** Final verified files expected inside `installedDir` once downloads/extractions complete. */
     val installedAssets: List<InstalledAssetSpec>
         get() = assets.flatMap { asset ->
-            if (asset.isTarBz2Archive) {
-                asset.archiveMembers.map { m ->
+            when {
+                asset.isTarBz2Archive -> asset.archiveMembers.map { m ->
                     InstalledAssetSpec(fileName = m.fileName, sizeBytes = m.sizeBytes, sha256 = m.sha256)
                 }
-            } else {
-                listOf(InstalledAssetSpec(fileName = asset.fileName, sizeBytes = asset.sizeBytes, sha256 = asset.sha256))
+                asset.postQuantizeQ8 != null -> listOf(asset.postQuantizeQ8)
+                else -> listOf(InstalledAssetSpec(fileName = asset.fileName, sizeBytes = asset.sizeBytes, sha256 = asset.sha256))
             }
         }
 }
@@ -647,6 +651,38 @@ object ModelCatalog {
         ),
     )
 
+    const val ZONOS3_MINI_TTS_ID = "zonos3-mini-tts"
+    const val ZONOS3_BACKBONE_FILE = "backbone-ptq.gguf"
+    const val ZONOS3_ZAC_Q8_FILE = "zac-keep2-q8_0.gguf"
+    const val ZONOS3_SPK_ENCODER_FILE = "spk-encoder.gguf"
+
+    private const val ZONOS3_HF_BASE = "https://huggingface.co/Zyphra/ZONOS3-Mini/resolve/main/gguf"
+    private val ZONOS3_ASSETS = listOf(
+        ModelAsset(
+            fileName = ZONOS3_BACKBONE_FILE,
+            url = "$ZONOS3_HF_BASE/backbone-ptq.gguf",
+            sizeBytes = 663_150_624L,
+            sha256 = "66fceb6d73a8c30bde80249e4112bb308380ab7f3384fa11c8e4048115e4ceec",
+        ),
+        ModelAsset(
+            fileName = "zac-keep2.gguf",
+            url = "$ZONOS3_HF_BASE/zac-keep2.gguf",
+            sizeBytes = 452_325_440L,
+            sha256 = "834e5b70b88294afc3c702a478487e0664dcc6b574c16fc6167d72444aabeafd",
+            postQuantizeQ8 = InstalledAssetSpec(
+                fileName = ZONOS3_ZAC_Q8_FILE,
+                sizeBytes = 236_625_184L,
+                sha256 = "",
+            ),
+        ),
+        ModelAsset(
+            fileName = ZONOS3_SPK_ENCODER_FILE,
+            url = "$ZONOS3_HF_BASE/spk-encoder.gguf",
+            sizeBytes = 45_385_728L,
+            sha256 = "9539f340b70be246005403b9c254732e180e85e0b3c57fb1973f0d6bc6c59bdc",
+        ),
+    )
+
     val TTS_MODELS: List<LocalModelSpec> = listOf(
         LocalModelSpec(
             id = SUPERTONIC_TTS_INT8_ID,
@@ -657,6 +693,7 @@ object ModelCatalog {
             sha256 = SUPERTONIC_ARCHIVE.sha256,
             inputs = setOf(InputModality.TEXT),
             contextTokens = 0,
+            family = "supertonic",
             kind = ModelKind.SYNTHESIS,
             revision = SUPERTONIC_TTS_INT8_REVISION,
             languages = setOf("en", "ko", "es", "pt", "fr"),
@@ -672,11 +709,29 @@ object ModelCatalog {
             sha256 = SUPERTONIC_3_ARCHIVE.sha256,
             inputs = setOf(InputModality.TEXT),
             contextTokens = 0,
+            family = "supertonic",
             kind = ModelKind.SYNTHESIS,
             revision = "r1",
             languages = setOf("en", "ko", "es", "pt", "fr"),
             assets = listOf(SUPERTONIC_3_ARCHIVE),
             attribution = "Weights: Supertone Supertonic 3 (OpenRAIL-M). ONNX export & runtime: Sherpa-ONNX (Apache 2.0).",
+        ),
+        LocalModelSpec(
+            id = ZONOS3_MINI_TTS_ID,
+            label = "ZONOS3-Mini Voice Clone",
+            subtitle = "Natural on-device voice + cloning · ~900 MB kept",
+            downloadUrl = ZONOS3_ASSETS.first().url,
+            expectedBytes = ZONOS3_ASSETS.sumOf { it.sizeBytes },
+            sha256 = "",
+            inputs = setOf(InputModality.TEXT),
+            contextTokens = 0,
+            family = "zonos",
+            supportsCloning = true,
+            kind = ModelKind.SYNTHESIS,
+            revision = "r1",
+            languages = setOf("en"),
+            assets = ZONOS3_ASSETS,
+            attribution = "Weights & runtime: Zyphra ZONOS3-Mini (Apache 2.0), GGML & Arm KleidiAI.",
         ),
     )
 

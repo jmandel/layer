@@ -40,14 +40,17 @@ internal class ScreenReport {
         if (popped.isNotEmpty()) append(popped)
     }
 
-    fun output(said: String, before: String, now: String, still: Boolean, popped: String): String {
-        val heading = when {
-            still -> "Your screen reads the same as before:"
-            before == now -> "The words are the same as before, but the picture changed."
-            else -> "Your screen now:"
-        }
-        return "${prefix(said, popped)}\n\n$heading\n$now".trim()
+    fun output(said: String, before: String, now: String, still: Boolean, popped: String): String =
+        outputWithHeading(said, heading(before, now, still), now, popped)
+
+    private fun heading(before: String, now: String, still: Boolean): String = when {
+        still -> "Your screen reads the same as before:"
+        before == now -> "The words are the same as before, but the picture changed."
+        else -> "Your screen now:"
     }
+
+    private fun outputWithHeading(said: String, heading: String, body: String, popped: String): String =
+        "${prefix(said, popped)}\n\n$heading\n$body".trim()
 
     /** Null means use the stored output unchanged. */
     fun receipt(said: String, before: String, now: String, still: Boolean, popped: String, failed: Boolean): String? {
@@ -59,31 +62,60 @@ internal class ScreenReport {
             if (mode == "summary" && before != now) {
                 val previous = before.lines().toSet()
                 val changes = now.lineSequence().filter { it.isNotBlank() && it !in previous }
-                    .take(8).joinToString("\n", transform = ::clipField)
+                    .take(8).joinToString("\n") { clipLine(it, clipLongControls = true) }
                 val heading = if (before.isBlank()) "Screen summary" else "Screen changed"
                 val summary = "$heading. Use ui.see() for the full view.\n$changes".take(800).dropLastWhile { it.isHighSurrogate() }
                 if (summary.length < now.length) return "$lead\n\n$summary".trim()
             }
         }
-        if (HOLDS !in now) return null
-        val clipped = now.lineSequence().joinToString("\n", transform = ::clipField)
-        return if (clipped == now) null else output(said, before, clipped, still, popped)
+        val clipLongControls = !required && mode != "full"
+        val clipped = now.lineSequence().joinToString("\n") { clipLine(it, clipLongControls) }
+        return if (clipped == now) null else outputWithHeading(said, heading(before, now, still), clipped, popped)
     }
 
     companion object {
         private const val HOLDS = " holds \""
+        private const val MAX_CONTROL_LINE = 500
+        private const val CONTROL_HEAD = 320
+        private const val CONTROL_TAIL = 120
         private val sentenceBreak = Regex("""[.!?]\s+\w""")
-        private val field = Regex("""^\s*\[\d+] """)
+        private val field = Regex("""^\s*\[\d+] field """)
         private val control = Regex("""^\[\d+] (button|on|off) """)
+        private val clippable = Regex("""^\[\d+] button """)
         private val sensitive = Regex("""(?i)\b(error|failed|confirm|confirmation|allow|deny|permission|are you sure|cancel|approve|delete|pay|purchase|place order)\b""")
+        private val longAction = Regex("""(?i)(?:^|\b)(confirm(?:ation)?|place order|buy now|pay \$|approve|delete|allow access)(?:\b|$)""")
         private val prompt = Regex("""(?i)^(?:(?:alert|dialog)[: ]+)?(?:are you sure|confirm(?:ation)?|allow|permission|approve|delete|pay|purchase(?=\?|$| confirmation)|do you want to|would you like to|(?:.+ )?wants to access)\b""")
 
         private fun hasSensitiveControl(now: String) = now.lineSequence().any {
-            val label = it.substringBefore(HOLDS).trim()
-            label.length <= 160 && !label.endsWith(" (disabled)") && !sentenceBreak.containsMatchIn(label) && when {
-                control.containsMatchIn(label) -> sensitive.containsMatchIn(label)
-                else -> prompt.containsMatchIn(label)
+            val isField = field.containsMatchIn(it)
+            val label = (if (isField) it.substringBefore(HOLDS) else it).trim()
+            if (label.endsWith(" (disabled)")) return@any false
+            if (label.length <= 160 && !sentenceBreak.containsMatchIn(label)) {
+                return@any when {
+                    control.containsMatchIn(label) -> sensitive.containsMatchIn(label)
+                    else -> prompt.containsMatchIn(label)
+                }
             }
+            // Protect oversized confirmation/checkout buttons even when > 160 chars (including any
+            // literal ` holds "` text), without false-triggering on long product-card prose.
+            if (control.containsMatchIn(label)) {
+                val body = control.find(label)?.let { m -> label.substring(m.range.last + 1) }.orEmpty()
+                val parts = body.split(" · ")
+                val edgeParts = listOfNotNull(parts.firstOrNull(), parts.lastOrNull())
+                longAction.matchesAt(body, 0) || edgeParts.any { seg ->
+                    seg.length <= 80 && !sentenceBreak.containsMatchIn(seg) && longAction.containsMatchIn(seg)
+                }
+            } else false
+        }
+
+        private fun clipLine(line: String, clipLongControls: Boolean): String {
+            val fieldClipped = clipField(line)
+            if (fieldClipped !== line) return fieldClipped
+            if (!clipLongControls || line.length <= MAX_CONTROL_LINE || !clippable.containsMatchIn(line)) return line
+            val head = line.take(CONTROL_HEAD).dropLastWhile { it.isHighSurrogate() }
+            val tail = line.takeLast(CONTROL_TAIL).dropWhile { it.isLowSurrogate() }
+            val omitted = (line.length - head.length - tail.length).coerceAtLeast(1)
+            return "$head… ($omitted chars omitted; use ui.see() to read full) …$tail"
         }
 
         // Reading leaves embedded quotes unescaped and appends focus/selection after the closing quote.

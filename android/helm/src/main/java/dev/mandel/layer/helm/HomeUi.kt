@@ -4,10 +4,7 @@ import android.os.Build
 import android.view.HapticFeedbackConstants
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -43,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,6 +56,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -70,13 +69,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.lerp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerMotion
 import dev.mandel.layer.design.PillSearch
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.TouchMin
@@ -266,14 +266,22 @@ internal fun settleChatSwipe(
     wasRevealed: Boolean,
     armed: Boolean,
 ): SwipeOutcome {
+    // Throwing it back is a change of mind, however far it had got.
+    if (velocityPxPerSec <= -flingPxPerSec * 0.5f) return SwipeOutcome.Closed
     if (armed || dragPx >= fullThresholdPx || (velocityPxPerSec >= flingPxPerSec && dragPx >= revealPx * 1.25f)) {
         return SwipeOutcome.FullArchive
     }
-    if (velocityPxPerSec <= -flingPxPerSec * 0.5f) return SwipeOutcome.Closed
     if (velocityPxPerSec >= flingPxPerSec * 0.5f && dragPx > 0f) return SwipeOutcome.Revealed
     val openCut = if (wasRevealed) revealPx * 0.72f else revealPx * 0.42f
     return if (dragPx >= openCut) SwipeOutcome.Revealed else SwipeOutcome.Closed
 }
+
+/**
+ * How far a row let go at [dragPx] may swing on its way to the open tray. Always short of arming Archive, so catching
+ * it on the way can't archive anything the finger didn't go for.
+ */
+internal fun revealLimitPx(dragPx: Float, revealPx: Float, fullThresholdPx: Float): Float =
+    maxOf(dragPx, (revealPx + fullThresholdPx) / 2)
 
 /** Holding it opens what can be done to the chat; dragging end-to-start reveals Edit and Archive, or arms Archive on full drag. */
 @Composable
@@ -344,14 +352,14 @@ private fun SwipeChatRow(
     onRequestArchive: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val offset = remember { Animatable(0f) }
+    val travel = remember { DragTravel() } // 0 or less, toward the start
     var dragging by remember { mutableStateOf(false) }
     var armed by remember { mutableStateOf(false) }
     var startedRevealed by remember { mutableStateOf(false) }
     LaunchedEffect(settled) {
         armed = false
         dragging = false
-        offset.snapTo(0f)
+        travel.move(0f)
     }
     if (!enabled) return content()
     val scope = rememberCoroutineScope()
@@ -361,37 +369,39 @@ private fun SwipeChatRow(
     val latestEdit by rememberUpdatedState(onEdit)
     val latestArchive by rememberUpdatedState(onRequestArchive)
     val latestRevealChange by rememberUpdatedState(onRevealedChange)
-    var width by remember { mutableStateOf(0) }
+    var width by remember { mutableIntStateOf(0) }
     val revealPx = with(density) { SWIPE_REVEAL.toPx() }
     val fullThresholdPx = fullSwipeThresholdPx(width.toFloat(), revealPx)
-    val flingPx = with(density) { 800.dp.toPx() }
+    val flingPx = with(density) { LayerMotion.Fling.toPx() }
     val inset = (gutter - 8.dp).coerceAtLeast(0.dp)
     val insetPx = with(density) { inset.toPx() }
-    val springSpec = remember { spring<Float>(stiffness = Spring.StiffnessMediumLow) }
+    fun settle(to: Float, velocity: Float = 0f, limit: Float = width.toFloat()) =
+        travel.settle(scope, to, velocity, within = -limit..0f)
 
     LaunchedEffect(revealed) {
-        if (!revealed && !dragging && offset.value != 0f) {
+        // Closing it by hand already has it on its way, at the finger's speed.
+        if (!revealed && !dragging && travel.target != 0f) {
             armed = false
-            offset.animateTo(0f, springSpec)
+            settle(0f)
         }
     }
 
-    val dragPx by remember { derivedStateOf { (-offset.value).coerceAtLeast(0f) } }
-    val moved by remember { derivedStateOf { dragPx > 0.5f } }
-    val armedFraction by animateFloatAsState(if (armed) 1f else 0f, springSpec, label = "swipe-archive-armed")
+    val moved by remember { derivedStateOf { travel.at < -0.5f } }
+    val armedFraction = animateFloatAsState(if (armed) 1f else 0f, LayerMotion.settle(), label = "swipe-archive-armed")
+    val unarmed by remember { derivedStateOf { armedFraction.value < 0.99f } }
     val scheme = MaterialTheme.colorScheme
-    val archiveBg by animateColorAsState(if (armed) scheme.error else scheme.errorContainer, label = "swipe-archive-bg")
-    val archiveFg by animateColorAsState(if (armed) scheme.onError else scheme.onErrorContainer, label = "swipe-archive-fg")
+    val archiveBg by animateColorAsState(if (armed) scheme.error else scheme.errorContainer, LayerMotion.settle(), label = "swipe-archive-bg")
+    val archiveFg by animateColorAsState(if (armed) scheme.onError else scheme.onErrorContainer, LayerMotion.settle(), label = "swipe-archive-fg")
 
     fun closeAnd(action: () -> Unit) {
         armed = false
         latestRevealChange(false)
         action()
-        scope.launch { offset.animateTo(0f, springSpec) }
+        settle(0f)
     }
 
     val drag = rememberDraggableState { delta ->
-        val next = (offset.value + delta).coerceIn(-width.toFloat(), 0f)
+        val next = (travel.at + delta).coerceIn(-width.toFloat(), 0f)
         val nextArmed = isFullSwipeArmed(-next, armed, fullThresholdPx)
         if (nextArmed != armed) {
             armed = nextArmed
@@ -401,28 +411,30 @@ private fun SwipeChatRow(
                 view.performHapticFeedback(constant)
             }
         }
-        scope.launch { offset.snapTo(next) }
+        travel.move(next)
     }
 
     Box(Modifier.fillMaxWidth().onSizeChanged { width = it.width }) {
         if (moved) {
-            val maxTrayPx = (width - insetPx * 2f).coerceAtLeast(0f)
-            val exposedDp = with(density) { (dragPx - SWIPE_TRAY_GAP.toPx()).coerceIn(0f, maxTrayPx).toDp() }
-            val archiveUnarmed = maxOf(SWIPE_BUTTON, exposedDp - SWIPE_BUTTON - SWIPE_GAP)
-            val archiveArmed = maxOf(SWIPE_BUTTON, exposedDp)
-            val archiveWidth = lerp(archiveUnarmed, archiveArmed, armedFraction)
-            val editAlpha = (1f - armedFraction).coerceIn(0f, 1f)
+            // Read only while measuring and placing, so following the finger composes nothing.
+            val buttonPx = with(density) { SWIPE_BUTTON.toPx() }
+            val gapPx = with(density) { SWIPE_GAP.toPx() }
+            val trayGapPx = with(density) { SWIPE_TRAY_GAP.toPx() }
+            fun exposedPx() = (-travel.at - trayGapPx).coerceIn(0f, (width - insetPx * 2f).coerceAtLeast(0f))
+            fun besideEditPx() = maxOf(buttonPx, exposedPx() - buttonPx - gapPx)
+            fun archivePx() = besideEditPx().let { it + (maxOf(buttonPx, exposedPx()) - it) * armedFraction.value }
+            val named by remember(density, insetPx) { derivedStateOf { archivePx() >= with(density) { 120.dp.toPx() } } }
             Box(
                 Modifier.matchParentSize().padding(horizontal = inset, vertical = 2.dp),
                 contentAlignment = Alignment.CenterEnd,
             ) {
-                if (editAlpha > 0.01f) {
+                if (unarmed) {
                     Box(
                         Modifier
-                            .padding(end = archiveUnarmed + SWIPE_GAP)
+                            .offset { IntOffset(-(besideEditPx() + gapPx).roundToInt(), 0) }
                             .width(SWIPE_BUTTON)
                             .fillMaxHeight()
-                            .graphicsLayer { alpha = editAlpha }
+                            .graphicsLayer { alpha = 1f - armedFraction.value }
                             .clip(SWIPE_ACTION_SHAPE)
                             .background(scheme.surfaceContainerHigh)
                             .clickable(enabled = !armed && !dragging, role = Role.Button, onClickLabel = "Rename chat") {
@@ -435,8 +447,11 @@ private fun SwipeChatRow(
                 }
                 Box(
                     Modifier
-                        .width(archiveWidth)
-                        .fillMaxHeight()
+                        .layout { measurable, constraints ->
+                            val tray = measurable.measure(Constraints.fixed(
+                                archivePx().roundToInt().coerceAtMost(constraints.maxWidth), constraints.maxHeight))
+                            layout(tray.width, tray.height) { tray.place(0, 0) }
+                        }
                         .clip(SWIPE_ACTION_SHAPE)
                         .background(archiveBg)
                         .clickable(enabled = !dragging, role = Role.Button, onClickLabel = "Archive chat") {
@@ -450,7 +465,7 @@ private fun SwipeChatRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(painterResource(LayerIcons.Archive), "Archive chat", Modifier.size(20.dp), tint = archiveFg)
-                        if (armed && archiveWidth >= 120.dp) {
+                        if (armed && named) {
                             Text("Archive", style = MaterialTheme.typography.labelLarge, color = archiveFg, maxLines = 1)
                         }
                     }
@@ -460,7 +475,7 @@ private fun SwipeChatRow(
         val surface = scheme.surface
         Box(
             Modifier
-                .offset { IntOffset(offset.value.roundToInt(), 0) }
+                .offset { IntOffset(travel.at.roundToInt(), 0) }
                 .drawBehind {
                     if (moved) {
                         val left = if (layoutDirection == LayoutDirection.Rtl) insetPx else 0f
@@ -473,13 +488,14 @@ private fun SwipeChatRow(
                     reverseDirection = layoutDirection == LayoutDirection.Rtl,
                     onDragStarted = {
                         dragging = true
+                        travel.stop()
                         startedRevealed = revealed
                         latestRevealChange(true)
                     },
                     onDragStopped = { velocity ->
                         dragging = false
                         val outcome = settleChatSwipe(
-                            dragPx = -offset.value,
+                            dragPx = -travel.at,
                             velocityPxPerSec = -velocity,
                             revealPx = revealPx,
                             fullThresholdPx = fullThresholdPx,
@@ -492,15 +508,15 @@ private fun SwipeChatRow(
                             SwipeOutcome.FullArchive -> {
                                 latestRevealChange(false)
                                 latestArchive()
-                                offset.animateTo(0f, springSpec)
+                                settle(0f, velocity)
                             }
                             SwipeOutcome.Revealed -> {
                                 latestRevealChange(true)
-                                offset.animateTo(-revealPx, springSpec)
+                                settle(-revealPx, velocity, revealLimitPx(-travel.at, revealPx, fullThresholdPx))
                             }
                             SwipeOutcome.Closed -> {
                                 latestRevealChange(false)
-                                offset.animateTo(0f, springSpec)
+                                settle(0f, velocity)
                             }
                         }
                     },

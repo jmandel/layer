@@ -20,10 +20,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -274,13 +276,26 @@ class LayerInference(context: Context) {
         closeInputFdAfterSubmit: Boolean = true,
     ): Flow<LiveTtsEvent> = liveSession(
         label = "on-device speech synthesis",
-        ownedFds = if (closeInputFdAfterSubmit) arrayOf(request.pcm16kFd) else emptyArray(),
+        ownedFds = if (closeInputFdAfterSubmit) listOfNotNull(request.pcm16kFd, request.referencePcm16kFd).toTypedArray() else emptyArray(),
         encode = { LiveTtsWire.encodeRequest(request) },
         decode = LiveTtsWire::decodeEvent,
         failed = { LiveTtsEvent.Failed(it) },
         isTerminal = { it is LiveTtsEvent.Completed || it is LiveTtsEvent.Failed || it is LiveTtsEvent.Cancelled },
         minProtocol = InferenceWire.TTS_PROTOCOL_VERSION,
     )
+
+    suspend fun search(request: SearchRequest, timeoutMs: Long = 25_000L): SearchResult =
+        withTimeoutOrNull(timeoutMs) {
+            liveSession<SearchResult>(
+                label = "web search",
+                ownedFds = emptyArray(),
+                encode = { SearchWire.encodeRequest(request) to emptyArray() },
+                decode = SearchWire::decodeResult,
+                failed = { SearchResult.Failed(it) },
+                isTerminal = { true },
+                minProtocol = InferenceWire.SEARCH_PROTOCOL_VERSION,
+            ).first()
+        } ?: SearchResult.Failed(InferenceError(InferenceErrorCode.NETWORK, "Search timed out."))
 
     private fun <E : Any> liveSession(
         label: String,

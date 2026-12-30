@@ -311,6 +311,7 @@ rows, and right-aligned `tnum` figures in columns that hold only numbers.
 ### Motion & zero-dip transitions
 
 - **Ordinary screen navigation:** `0 ms` (`EnterTransition.None togetherWith ExitTransition.None`) with opaque destination `Surface` — never crossfade whole screens ([UX_MANIFESTO.md §3](UX_MANIFESTO.md)).
+- **A workspace changing its panes:** The one exception. Where the panes stay in view and only their arrangement changes, as when Helm opens a detail beside a chat, they move as one opaque strip for `240 ms` (`LayerMotion.Spatial`). No fades, and no slide on compact screens or across a hinge ([helm-navigation.md](helm-navigation.md)).
 - **Micro-transitions:** Press feedback `<16 ms` (next frame); selection tint `100 ms`; icon state toggle `120 ms`; segmented pill slide `160 ms`; status-line expand/collapse `180 ms`; modal sheets `240 ms`. Use standard Material easing; zero elastic overshoot; honor system reduced-motion settings.
 
 ---

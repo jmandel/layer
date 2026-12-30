@@ -58,6 +58,12 @@
 -dontwarn javax.annotation.**
 
 # Sherpa-ONNX JNI bridge (sherpa-onnx-2.0.4.aar) — native libsherpa-onnx-jni.so accesses classes via JNI.
+# ZONOS3-Mini JNI bridge (zonos3-android.aar) — native libzonos3-jni.so invokes Zonos3AudioCallback.onAudioChunk.
+-keep class dev.mandel.layer.inference.tts.Zonos3Native { *; }
+-keep interface dev.mandel.layer.inference.tts.Zonos3AudioCallback { *; }
+-keep class * implements dev.mandel.layer.inference.tts.Zonos3AudioCallback {
+    public int onAudioChunk(float[]);
+}
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -dontwarn com.k2fsa.sherpa.onnx.**
 

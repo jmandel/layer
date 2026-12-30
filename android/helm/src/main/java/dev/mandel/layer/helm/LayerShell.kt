@@ -38,7 +38,15 @@ object LayerShell {
                 state.value = State.OLD_LAYER
                 return false
             }
-            state.value = when (runCatching { shell.state() }.getOrNull()) {
+            var rawState = runCatching { shell.state() }.getOrNull()
+            // If Layer's HelperSupervisor is silently starting the helper on Wi-Fi, give it a brief
+            // bounded window to come up so Helm's virtual displays & calls heal on the first attempt.
+            var tries = 0
+            while (rawState == ILayerShell.HELPER_STOPPED && tries++ < 4) {
+                kotlinx.coroutines.delay(1_000)
+                rawState = runCatching { shell.state() }.getOrNull()
+            }
+            state.value = when (rawState) {
                 ILayerShell.READY -> State.READY
                 ILayerShell.NOT_ALLOWED -> State.NOT_ALLOWED
                 ILayerShell.HELPER_STOPPED -> State.HELPER_STOPPED

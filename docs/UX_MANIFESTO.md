@@ -434,7 +434,8 @@ thumb.
       medium screens. No app-local copies of the scroll connection.
 - [ ] Keep chrome visible with touch exploration or when the content fits.
       Reveal it immediately on return to the top. Let partial drags settle
-      in 160 ms with system motion scaling. Streaming output and programmatic
+      in 180 ms with system motion scaling, toward where they were going once
+      35% of the way there. Streaming output and programmatic
       jumps to the newest message must never hide the header.
 - [ ] **Stay pinned when actively typing**: while a search field is focused or
       non-empty, keep the search chrome visible so the user never loses their
@@ -475,10 +476,10 @@ Three semantic columns — **Context → Active → Detail** — are seen throug
 
 - [ ] **Only the owner navigates:** Taps, Back, notification taps, and explicit app opens count. Runs, swarms, screens, previews, background tasks, sync, and timers never open, close, replace, or move a pane; they update indicators and the contents of panes already open.
 - [ ] **One state, no posture:** One serializable value holds the location. Navigation functions never take fold, width, or tabletop as input. Folding and unfolding change nothing in navigation state.
-- [ ] **Detail belongs to its Active:** Detail open shows `[Active | Detail]` (collapsing Context, with a one-tap `◧` affordance on Active to re-expand Context). Detail closed shows `[Context | Active]` (with an Overview/Dashboard filling Active at rest). Re-expanding Context closes Detail; nothing hibernates off screen.
+- [ ] **Detail belongs to its Active:** Detail open shows `[Active | Detail]` (collapsing Context; the one Collapse control is on Detail, and Active has no leading control). Detail closed shows `[Context | Active]` (with an Overview/Dashboard filling Active at rest). Re-expanding Context closes Detail; nothing hibernates off screen.
 - [ ] **Drill right, stay right:** Going deeper inside Detail (`Files → Artifact`, `Board → Worker`) replaces only the Detail column. Active changes only when the owner opens a different entity.
-- [ ] **Distinguish Up (`<`), Collapse (`⇥` / `◧`), and Back:** `<` pops one Detail level; `⇥` (on Detail) and `◧` (on Active) clear the entire Detail chain and re-expand Context; system Back dismisses transient UI and otherwise unwinds one navigation level (`detail.up` → return slot → rest → Home filters → exit).
-- [ ] **Geometry is presentation state:** Opening Detail preserves Active's width by default (50/50 at the hinge). On a continuous display, the owner may resize the split smoothly within readable minimums (e.g. 35/65 for wide artifacts); a separating hinge fixes the split. Resizing never changes navigation.
+- [ ] **Distinguish Up (`<`), Collapse, and Back:** `<` pops one Detail level; Collapse (on Detail) clears the entire Detail chain and re-expands Context; system Back dismisses transient UI and otherwise unwinds one navigation level (`detail.up` → close Detail → return slot → rest → Home filters → exit). The root decides this. A pane takes Back only while something transient is open in it.
+- [ ] **Geometry is presentation state:** Context and Detail each keep their own preferred width beside Active (38/62 and 50/50 by default), so Active's width changes when Detail opens. On a continuous display, the owner may resize either split within readable minimums, and push Context shut; a separating hinge fixes the split. A width is kept only once the divider settles, and resizing never changes navigation.
 - [ ] **Bottom context expandables:** Live chat context (agents/Board, live screen, live previews, background tasks) surfaces as bottom expandable pills above the composer (48 dp targets). Unfolded, tapping opens Detail (collapsing Context) and highlights the active pill; folded, tapping pushes full-screen Detail.
 - [ ] **Deterministic folding & enduring endings:** Folded always renders the deepest destination (`Detail ?: Active ?: Context`), never last-touched pane. When an open screen, preview, worker, or artifact ends or vanishes, its pane stays put showing an ended/unavailable state until the owner leaves.
 - [ ] **Leaving never loses work:** Every exit from a dirty editor — including Home taps, bottom pills, Collapse, Back, and notifications — passes through one navigation guard.

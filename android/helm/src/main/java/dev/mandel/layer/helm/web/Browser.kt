@@ -11,7 +11,9 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -39,8 +41,39 @@ internal data class BrowserTabSummary(
     }
 }
 
-internal fun canEvict(ownerControl: Boolean, locked: Boolean, work: Job?, attachedToUi: Boolean) =
-    !ownerControl && !locked && work == null && !attachedToUi
+internal fun canEvict(ownerControl: Boolean, locked: Boolean, work: Job?, attachedToUi: Boolean, opening: Boolean = false) =
+    !ownerControl && !locked && work == null && !attachedToUi && !opening
+
+internal suspend fun <T> openBatch(
+    items: List<Pair<T, String>>,
+    multiUrl: Boolean,
+    permits: Semaphore,
+    isOwnerControlled: (T) -> Boolean,
+    closeTab: (T) -> Unit,
+    releaseReservation: (T) -> Unit,
+    openOne: suspend (T, String) -> JSONObject,
+): JSONArray {
+    val unfinished = items.map { it.first }.toMutableSet()
+    return try {
+        openParallel(items, onFailure = { (tab, url), e ->
+            if (!multiUrl) throw e
+            if (!isOwnerControlled(tab)) closeTab(tab)
+            unfinished.remove(tab)
+            json("url" to url, "error" to (e.message ?: "Unable to open tab"))
+        }) { (tab, url) ->
+            permits.withPermit {
+                val summary = openOne(tab, url)
+                unfinished.remove(tab)
+                summary
+            }
+        }
+    } catch (e: Throwable) {
+        unfinished.filterNot(isOwnerControlled).forEach(closeTab)
+        throw e
+    } finally {
+        items.forEach { (tab, _) -> releaseReservation(tab) }
+    }
+}
 
 internal fun ownsContainer(attached: Any?, parent: Any?, container: Any) =
     attached === container && parent === container
@@ -61,6 +94,19 @@ internal suspend fun <T> browserOperation(id: String, ownerControl: () -> Boolea
 internal fun matchesEphemeralLease(chatId: String, key: String, runsOnly: Boolean = false) =
     key.startsWith("$chatId:") || (!runsOnly && key == chatId)
 
+internal fun orphanProfiles(names: Collection<String>, leased: Collection<String>) =
+    names.filter { it.startsWith(EPHEMERAL_PREFIX) && it !in leased }
+
+internal fun canOpenPopup(opener: BrowserTabSummary, tabs: Collection<BrowserTabSummary>): Boolean {
+    val byId = tabs.associateBy { it.id }
+    fun root(tab: BrowserTabSummary): String {
+        var current = tab
+        while (true) current = byId[current.openerId] ?: return current.id
+    }
+    val rootId = root(opener)
+    return tabs.count { it.id != rootId && root(it) == rootId } < 2
+}
+
 /** One process-wide host. Tab state and WebViews are confined to Main. */
 internal class Browser private constructor(app: Context) : WebBrowserBackend {
     companion object {
@@ -77,6 +123,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     private val history = linkedMapOf<String, Pair<BrowserOwner, BrowserTabSummary>>()
     private val leases = mutableMapOf<String, String>()
     private val lifecycle = Mutex()
+    private var sweptOrphanProfiles = false
+    private val openPermits = Semaphore(2)
     private val summaries = MutableStateFlow<List<BrowserTabSummary>>(emptyList())
     val tabs = summaries.asStateFlow()
     private var clearing = false
@@ -89,7 +137,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 delay(5 * 60_000L)
                 val cutoff = System.nanoTime() - 20L * 60 * 1_000_000_000L
                 live.values.filter {
-                    it.used < cutoff && canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi)
+                    it.used < cutoff && canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi, it.opening)
                 }.toList().forEach { dispose(it, "Closed after 20 min idle") }
             }
             idleSweeper = null
@@ -110,6 +158,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         var page: WebPage? = null
         var targetId: String? = null
         var work: Job? = null
+        var opening = false
         var attachedContainer: ViewGroup? = null
         val attachedToUi get() = attachedContainer != null
         override val isAttachedToActivity get() = attachedToUi && view.isAttachedToWindow && view.parent === attachedContainer
@@ -130,8 +179,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         }
 
         override fun popup(): WebView? {
-            if (clearing || live.size >= MAX_TABS || live[id] !== this) return null
-            if (live.values.count { it.info.openerId == id } >= 2) return null
+            if (clearing || live[id] !== this) return null
+            if (!canOpenPopup(info, live.values.map { it.info })) return null
             val popup = runCatching { create(owner, profile, openerId = id) }.getOrNull() ?: return null
             if (ownerControl) popup.control(true)
             scope.launch {
@@ -226,7 +275,6 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     }
 
     private fun create(owner: BrowserOwner, profile: String, bootstrap: String? = null, openerId: String? = null): Tab {
-        check(live.size < MAX_TABS) { "Four browser tabs already open" }
         val tab = Tab(owner, profile, bootstrap, openerId)
         if (live.isEmpty()) WebView.setWebContentsDebuggingEnabled(true)
         try {
@@ -267,19 +315,16 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             idleSweeper = null
         }
         publish()
-        // Interactive guest profiles last only while the chat has guest tabs.
-        if (tab.info.ephemeral && tab.owner.access == BrowserAccess.PERSISTENT)
-            releaseGuestIfIdle(tab.owner.ownerKey)
+        if (tab.info.ephemeral) releaseProfileIfIdle(tab.owner.ownerKey)
     }
 
-    private fun releaseGuestIfIdle(key: String) {
+    private fun releaseProfileIfIdle(key: String) {
         scope.launch {
             lifecycle.withLock {
                 val profile = leases[key] ?: return@withLock
                 if (live.values.none { it.profile == profile }) {
                     leases.remove(key)
-                    // Allocation also clears the profile before anyone can reuse it.
-                    runCatching { host.clearProfileData(profile) }
+                    runCatching { host.deleteEphemeral(profile) }
                 }
             }
         }
@@ -291,30 +336,39 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         val batch = mutableListOf<Tab>()
         try {
             lifecycle.withLock {
-                val needed = live.size + urls.size - MAX_TABS
-                if (needed > 0) {
-                    val idle = live.values.filter { canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi) }
-                        .sortedBy { it.used }
-                    check(idle.size >= needed) { "At most four browser tabs" }
-                    idle.take(needed).forEach { dispose(it, "Evicted to open a new tab") }
-                }
-                val profile = if (!ephemeral) PERSISTENT_PROFILE else leases[owner.ownerKey] ?: run {
-                    val name = EPHEMERAL_PROFILES.firstOrNull { it !in leases.values } ?: error("No free browser profiles")
-                    host.clearProfileData(name)
-                    currentCoroutineContext().ensureActive()
-                    check(live.size + urls.size <= MAX_TABS) { "At most four browser tabs" }
-                    leases[owner.ownerKey] = name
-                    name
-                }
                 check(owner.accessCheck() == owner.access && !clearing) { "Browser access revoked" }
-                // Reserve the entire batch before suspending for discovery or navigation.
-                repeat(urls.size) { batch += create(owner, profile, "https://${UUID.randomUUID()}.invalid/") }
+                if (ephemeral && !sweptOrphanProfiles) {
+                    host.sweepOrphans(leases.values)
+                    sweptOrphanProfiles = true
+                }
+                val profile = if (!ephemeral) PERSISTENT_PROFILE else leases.getOrPut(owner.ownerKey) {
+                    "$EPHEMERAL_PREFIX${UUID.randomUUID()}"
+                }
+                // Reserve the entire batch before suspending for discovery or navigation, and protect
+                // queued tabs from eviction until the batch finishes or cancels.
+                try {
+                    repeat(urls.size) {
+                        val tab = create(owner, profile, "https://${UUID.randomUUID()}.invalid/")
+                        tab.opening = true
+                        batch += tab
+                    }
+                } catch (e: Throwable) {
+                    batch.forEach { tab ->
+                        tab.opening = false
+                        if (!tab.ownerControl) tab.close(false)
+                    }
+                    batch.clear()
+                    throw e
+                }
             }
-            val results = openParallel(batch.zip(urls), onFailure = { (tab, url), e ->
-                if (!args.has("urls")) throw e
-                if (!tab.ownerControl) tab.close(false)
-                json("url" to url, "error" to (e.message ?: "Unable to open tab"))
-            }) { (tab, url) ->
+            val results = openBatch(
+                items = batch.zip(urls),
+                multiUrl = args.has("urls"),
+                permits = openPermits,
+                isOwnerControlled = { it.ownerControl },
+                closeTab = { it.close(false) },
+                releaseReservation = { it.opening = false },
+            ) { tab, url ->
                 tab.operate {
                     val bootstrap = checkNotNull(tab.bootstrap)
                     tab.view.loadUrl(bootstrap)
@@ -327,9 +381,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             }
             return if (args.has("urls")) results else results.getJSONObject(0)
         } catch (e: Throwable) {
-            batch.filterNot { it.ownerControl }.forEach { it.close(false) }
-            if (batch.isEmpty() && ephemeral && owner.access == BrowserAccess.PERSISTENT)
-                releaseGuestIfIdle(owner.ownerKey)
+            if (batch.isEmpty() && ephemeral)
+                releaseProfileIfIdle(owner.ownerKey)
             throw e
         }
     }
@@ -476,7 +529,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             history.entries.removeAll { matches(it.value.first.ownerKey) && it.value.second.ephemeral }
             leases.keys.removeAll(profiles.keys)
             publish()
-            for (profile in profiles.values) runCatching { host.clearProfileData(profile) }
+            for (profile in profiles.values) runCatching { host.deleteEphemeral(profile) }
         }
     }
 
@@ -488,7 +541,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 history.clear()
                 leases.clear()
                 publish()
-                for (profile in EPHEMERAL_PROFILES + PERSISTENT_PROFILE) host.clearProfileData(profile)
+                host.clearAllProfiles()
             } finally {
                 clearing = false
             }
@@ -497,7 +550,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
 
     fun onTrimMemory() {
         scope.launch {
-            live.values.filter { canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi) }
+            live.values.filter { canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi, it.opening) }
                 .minByOrNull { it.used }?.let { dispose(it, "Evicted for low memory") }
         }
     }

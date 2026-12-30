@@ -2,6 +2,10 @@ package dev.mandel.layer.client.inference
 
 import android.os.ParcelFileDescriptor
 
+enum class LiveTtsVoice(val wire: String) {
+    BUILT_IN("built_in"), SAVED_CLONE("saved_clone"), REFERENCE("reference")
+}
+
 /** Write end of a mono, signed little-endian 16-bit PCM pipe at 16 kHz. */
 data class LiveTtsRequest(
     val pcm16kFd: ParcelFileDescriptor,
@@ -12,6 +16,9 @@ data class LiveTtsRequest(
     val numSteps: Int = 6,
     val language: String = "en",
     val warmUp: Boolean = false,
+    val voice: LiveTtsVoice = LiveTtsVoice.BUILT_IN,
+    val savedVoiceId: String? = null,
+    val referencePcm16kFd: ParcelFileDescriptor? = null,
 )
 
 sealed interface LiveTtsEvent {

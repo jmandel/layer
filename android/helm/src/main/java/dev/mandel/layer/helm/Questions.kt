@@ -61,7 +61,7 @@ internal data class Questions(val items: List<Question>) {
         const val RECEIPT = "Question presented. The owner's reply will come as a new message."
         const val OTHER_LIMIT = 2000
         val TOOL = ToolDef(NAME,
-            "Ask the owner to choose between meaningful alternatives when their answer changes what you should do. This ends the run. Their reply comes as a new message. Call this tool alone. Don't ask permission, ask trivial yes/no questions, or ask for information you can find yourself. Use ordinary text for open-ended questions.",
+            "Ask the owner to choose between meaningful alternatives or confirm a required attestation, commitment, or action before proceeding (such as hazmat/legal acknowledgments, purchases, or bookings). This ends the run. Their reply comes as a new message. Call this tool alone. Don't ask about routine steps or information you can find yourself. Use ordinary text for open-ended questions.",
             """
             {
               "type":"object","additionalProperties":false,"required":["questions"],

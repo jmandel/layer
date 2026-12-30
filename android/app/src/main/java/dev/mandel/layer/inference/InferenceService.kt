@@ -23,6 +23,8 @@ import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.LiveAsrEvent
 import dev.mandel.layer.client.inference.LiveAsrWire
 import dev.mandel.layer.client.inference.LiveTtsEvent
+import dev.mandel.layer.client.inference.LiveTtsVoice
+import dev.mandel.layer.inference.tts.VoiceCloneStore
 import dev.mandel.layer.client.inference.LiveTtsWire
 import dev.mandel.layer.client.inference.SynthesisCapability
 import dev.mandel.layer.inference.tts.TtsEngine
@@ -34,6 +36,8 @@ import dev.mandel.layer.client.inference.Part
 import dev.mandel.layer.client.inference.Privacy
 import dev.mandel.layer.client.inference.Profile
 import dev.mandel.layer.client.inference.Provider
+import dev.mandel.layer.client.inference.SearchResult
+import dev.mandel.layer.client.inference.SearchWire
 import dev.mandel.layer.client.inference.Target
 import dev.mandel.layer.client.inference.Tier
 import dev.mandel.layer.client.inference.Usage
@@ -51,6 +55,7 @@ import dev.mandel.layer.inference.providers.ChatGptAuth
 import dev.mandel.layer.inference.providers.GemmaEngine
 import dev.mandel.layer.inference.providers.OpenAiResponsesEngine
 import dev.mandel.layer.inference.providers.OpenRouterEngine
+import dev.mandel.layer.inference.search.SearchProviders
 import dev.mandel.layer.inference.providers.ResolvedConversation
 import dev.mandel.layer.inference.providers.ResolvedInputPart
 import kotlinx.coroutines.CancellationException
@@ -124,7 +129,12 @@ class InferenceService : Service() {
             unloadTts = { ttsEngine.unloadNow() },
             canAdmit = ::hasSafeMemoryHeadroom,
         )
-        ttsEngine = TtsEngine(this, localScheduler) { store.getPreferredTtsModelId() }
+        ttsEngine = TtsEngine(
+            context = this,
+            scheduler = localScheduler,
+            preferredTtsModelIdProvider = { store.getPreferredTtsModelId() },
+            canAdmitModel = ::hasSafeTtsMemoryHeadroom,
+        )
         liveAsrEngine = LiveAsrEngine(this, localScheduler, parakeet)
         transcriptionEngine = TranscriptionEngine(
             context = this,
@@ -175,7 +185,9 @@ class InferenceService : Service() {
                     gemma.unloadIfIdle(SOFT_TRIM_IDLE_MS)
                     if (!gemma.isLoaded) localScheduler.markUnloaded(LocalModelSlot.GEMMA)
                     transcriptionEngine.unloadIfIdle(SOFT_TRIM_IDLE_MS)
-                    localScheduler.unloadIfIdle(LocalModelSlot.TTS) { ttsEngine.unloadIfIdle(SOFT_TRIM_IDLE_MS) }
+                    localScheduler.unloadIfIdle(LocalModelSlot.TTS, skipDuringLiveAsr = true) {
+                        ttsEngine.unloadIfIdle(SOFT_TRIM_IDLE_MS)
+                    }
                 }
             }
         }
@@ -247,6 +259,11 @@ class InferenceService : Service() {
                     isTranscribe = isTranscribe,
                     error = InferenceError(InferenceErrorCode.UNSUPPORTED_INPUT, "Invalid request ID."),
                 )
+                return
+            }
+
+            if (runCatching { SearchWire.isSearchRequest(request) }.getOrDefault(false)) {
+                submitSearch("$uid:$requestId", callerPkg, request, fds, callback)
                 return
             }
 
@@ -764,7 +781,7 @@ class InferenceService : Service() {
         // The shared job registry handles cancelScoped and service shutdown, including idle pipes.
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                if (!store.getGrant(callerPkg).localAllowed) {
+                if (callerPkg != packageName && !store.getGrant(callerPkg).localAllowed) {
                     fail(InferenceErrorCode.ACCESS_REQUIRED, "Allow on-device AI access in Layer → AI & Models.")
                     return@launch
                 }
@@ -786,6 +803,8 @@ class InferenceService : Service() {
         }
         registerLiveJob(scopedId, job, fds, callback, LiveAsrWire.encodeEvent(LiveAsrEvent.Cancelled), ::fail)
     }
+
+    private fun canUseClone(caller: String?) = caller == packageName || caller == HELM_PACKAGE
 
     private fun submitLiveTts(
         scopedId: String,
@@ -810,11 +829,18 @@ class InferenceService : Service() {
         // The shared job registry handles cancelScoped and service shutdown, including idle pipes.
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                if (!store.getGrant(callerPkg).localAllowed) {
-                    fail(InferenceErrorCode.ACCESS_REQUIRED, "Allow on-device AI access in Layer → AI & Models.")
+                val checkAccess = {
+                    (req.voice == LiveTtsVoice.BUILT_IN || canUseClone(callerPkg)) && store.getGrant(callerPkg).localAllowed
+                }
+                if (!checkAccess()) {
+                    fail(InferenceErrorCode.ACCESS_REQUIRED, "On-device speech access required.")
                     return@launch
                 }
-                ttsEngine.synthesize(req, fd) { event ->
+                if (callerPkg != packageName && req.voice == LiveTtsVoice.SAVED_CLONE && req.savedVoiceId.isNullOrBlank()) {
+                    fail(InferenceErrorCode.UNSUPPORTED_INPUT, "Saved voice ID required.")
+                    return@launch
+                }
+                ttsEngine.synthesize(req, fd, checkAccess = checkAccess) { event ->
                     callback.onEvent(LiveTtsWire.encodeEvent(event))
                 }
             } catch (ce: CancellationException) {
@@ -827,6 +853,44 @@ class InferenceService : Service() {
         registerLiveJob(scopedId, job, fds, callback, LiveTtsWire.encodeEvent(LiveTtsEvent.Cancelled), ::fail)
     }
 
+    private val searches by lazy { SearchProviders(store) }
+
+    private fun submitSearch(
+        scopedId: String, callerPkg: String, request: Bundle,
+        fds: Array<ParcelFileDescriptor>?, callback: IInferenceCallback,
+    ) {
+        fun fail(code: InferenceErrorCode, message: String) {
+            runCatching { callback.onEvent(SearchWire.encodeResult(SearchResult.Failed(InferenceError(code, message)))) }
+        }
+        val parsed = runCatching {
+            require(fds.isNullOrEmpty() && !request.hasFileDescriptors())
+            SearchWire.decodeRequest(request)
+        }.getOrNull()
+        if (parsed == null) {
+            closeAll(fds)
+            return fail(InferenceErrorCode.UNSUPPORTED_INPUT, "Invalid search request.")
+        }
+        val sent = java.util.concurrent.atomic.AtomicBoolean()
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val event = try {
+                SearchWire.encodeResult(searches.search(parsed) {
+                    ensureActive()
+                    !InferenceStore.isCloudProhibited(callerPkg) && store.getGrant(callerPkg).cloudAllowed
+                })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                SearchWire.encodeResult(SearchResult.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Search failed.")))
+            }
+            ensureActive()
+            sent.set(true)
+            runCatching { callback.onEvent(event) }
+        }
+        // A cancelled job can also complete just after the terminal callback.
+        registerLiveJob(scopedId, job, fds, callback, InferenceWire.encodeEvent(InferenceEvent.Cancelled), ::fail,
+            cancellationPending = { !sent.get() })
+    }
+
     private fun registerLiveJob(
         scopedId: String,
         job: Job,
@@ -834,6 +898,7 @@ class InferenceService : Service() {
         callback: IInferenceCallback,
         cancelled: Bundle,
         fail: (InferenceErrorCode, String) -> Unit,
+        cancellationPending: () -> Boolean = { true },
     ) {
         if (activeJobs.putIfAbsent(scopedId, job) != null) {
             job.cancel()
@@ -846,14 +911,14 @@ class InferenceService : Service() {
         val deathRecipient = IBinder.DeathRecipient { job.cancel() }
         try {
             binder.linkToDeath(deathRecipient, 0)
-        } catch (_: RemoteException) {
+        } catch (_: Exception) {
             job.cancel()
         }
         job.invokeOnCompletion { cause ->
             closeAll(fds)
             activeJobs.remove(scopedId, job)
             runCatching { binder.unlinkToDeath(deathRecipient, 0) }
-            if (cause is CancellationException) {
+            if (cause is CancellationException && cancellationPending()) {
                 runCatching { callback.onEvent(cancelled) }
             }
         }
@@ -1563,7 +1628,12 @@ class InferenceService : Service() {
             }
         }
 
+        val defaultTts = if (!grant.localAllowed) null else ModelCatalog.resolvePreferredTts(store.getPreferredTtsModelId()) { id ->
+            ModelCatalog.isInstalled(this, id) &&
+                (id != ModelCatalog.ZONOS3_MINI_TTS_ID || dev.mandel.layer.inference.tts.Zonos3Native.isAvailable())
+        }
         return Capabilities(
+            ttsProtocolVersion = InferenceWire.TTS_PROTOCOL_VERSION,
             protocolVersion = InferenceWire.PROTOCOL_VERSION,
             models = models,
             profiles = profiles,
@@ -1571,16 +1641,35 @@ class InferenceService : Service() {
             localGranted = grant.localAllowed,
             cloudGranted = canSeeCloud && grant.cloudAllowed,
             transcription = transcriptionCaps,
-            synthesis = if (!grant.localAllowed) emptyList() else ModelCatalog.TTS_MODELS.map { spec ->
-                val availability = when {
-                    ModelCatalog.isInstalled(this, spec.id) -> Availability.READY
-                    isActivelyDownloading(dlStates[spec.id], nowMs) -> Availability.DOWNLOADING
-                    else -> Availability.DOWNLOADABLE
-                }
-                SynthesisCapability(spec.id, spec.label, availability, voiceCount = 10, languages = spec.languages)
-            },
+            synthesis = if (!grant.localAllowed) emptyList() else ModelCatalog.TTS_MODELS
+                .filter { it.id != ModelCatalog.ZONOS3_MINI_TTS_ID || dev.mandel.layer.inference.tts.Zonos3Native.isAvailable() }
+                .map { spec ->
+                    val availability = when {
+                        ModelCatalog.isInstalled(this, spec.id) -> Availability.READY
+                        isActivelyDownloading(dlStates[spec.id], nowMs) -> Availability.DOWNLOADING
+                        else -> Availability.DOWNLOADABLE
+                    }
+                    val saved = if (spec.supportsCloning && canUseClone(callerPkg)) VoiceCloneStore.getMetadata(this) else null
+                    SynthesisCapability(spec.id, spec.label, availability, voiceCount = 10, languages = spec.languages,
+                        family = spec.family, isDefault = defaultTts?.id == spec.id, supportsCloning = spec.supportsCloning,
+                        savedVoiceName = saved?.name, savedVoiceId = saved?.savedVoiceId)
+                },
             liveVoiceProviders = liveVoiceProviders,
+            searchProviders = if (canSeeCloud) searches.capabilities() else emptySet(),
         )
+    }
+
+    private fun hasSafeTtsMemoryHeadroom(modelId: String): Boolean {
+        val am = getSystemService(ActivityManager::class.java) ?: return true
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        if (info.lowMemory) return false
+        val requiredHeadroom = if (modelId == ModelCatalog.ZONOS3_MINI_TTS_ID) {
+            ZONOS3_MIN_FREE_BYTES
+        } else {
+            TTS_MIN_FREE_BYTES
+        }
+        return info.availMem >= info.threshold + requiredHeadroom
     }
 
     private fun hasSafeMemoryHeadroom(slot: LocalModelSlot): Boolean {
@@ -1589,6 +1678,8 @@ class InferenceService : Service() {
         am.getMemoryInfo(info)
         if (info.lowMemory) return false
         val requiredHeadroom = when (slot) {
+            // Per-model TTS headroom (Supertonic vs ZONOS3-Mini) is enforced in TtsEngine for the
+            // resolved requested model after any outgoing TTS model is unloaded.
             LocalModelSlot.TTS -> TTS_MIN_FREE_BYTES
             LocalModelSlot.ASR -> MIN_ASR_HEADROOM_BYTES
             LocalModelSlot.GEMMA -> MIN_GEMMA_HEADROOM_BYTES
@@ -1692,9 +1783,10 @@ class InferenceService : Service() {
         private const val MAX_REQUEST_ID_LEN = 128
         const val MAX_PARTS = 12
         private const val CATALOG_TTL_MS = 15 * 60_000L
+        private const val HELM_PACKAGE = "dev.mandel.layer.helm"
         private val MODEL_MANAGEMENT_PACKAGES = setOf(
             "dev.mandel.layer",
-            "dev.mandel.layer.helm",
+            HELM_PACKAGE,
         )
         private const val MAX_INLINE_TEXT_CHARS = 200_000
         private const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
@@ -1703,6 +1795,7 @@ class InferenceService : Service() {
         const val MAX_TOTAL_BYTES = 24L * 1024L * 1024L
         private const val PART_READ_TIMEOUT_MS = 10_000L
         private const val TTS_MIN_FREE_BYTES = 256L * 1024L * 1024L
+        private const val ZONOS3_MIN_FREE_BYTES = 1_400L * 1024L * 1024L
         private const val MIN_ASR_HEADROOM_BYTES = 768L * 1024L * 1024L
         private const val MIN_GEMMA_HEADROOM_BYTES = 512L * 1024L * 1024L
 

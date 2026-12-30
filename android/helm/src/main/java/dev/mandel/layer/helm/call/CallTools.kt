@@ -22,11 +22,18 @@ private fun JSONObject.driver(): DriverConfig {
     val d = if (has("driver")) getJSONObject("driver") else JSONObject()
     val prompt = d.optString("systemPrompt").ifBlank { d.optString("instructions") }
     val options = d.opt("options")?.toString() ?: "{}"
-    return when (d.optString("kind", "cascade").replace('_', '-')) {
+    val kind = d.optString("kind", "cascade").replace('_', '-')
+    val tts = if (!d.has("tts")) TtsVoice.DEFAULT else {
+        require(kind in setOf("fast-voice", "cascade", "direct", "this-chat", "script")) { "Live drivers cannot set tts" }
+        requireNotNull(TtsVoice.entries.find { it != TtsVoice.RECORDED_CLONE && it.wire == d.opt("tts") }) {
+            "Expected tts default, supertonic, zonos or saved-clone"
+        }
+    }
+    return when (kind) {
         "fast-voice", "cascade" -> DriverConfig.Cascade(d.optString("modelSelector", ""),
             d.optDouble("voiceRate", 1.0).toFloat().also { require(it.isFinite() && it > 0) },
-            prompt, d.flag("fillersEnabled") ?: true)
-        "direct", "this-chat", "script" -> DriverConfig.Script
+            prompt, d.flag("fillersEnabled") ?: true, tts)
+        "direct", "this-chat", "script" -> DriverConfig.Script(tts)
         "gpt-live" -> DriverConfig.GptLive(d.optString("model"), d.optString("voice"), options, prompt)
         "gemini-live" -> DriverConfig.GeminiLive(d.optString("model"), d.optString("voice"), options, prompt)
         else -> error("Unknown call driver")
@@ -54,13 +61,16 @@ private fun JSONObject.peer(): VirtualPeerSpec = when (optString("kind", "script
 
 private fun VirtualLineInfo.info() = JSONObject().put("number", number).put("label", label).put("builtIn", builtIn)
 
+internal val DriverConfig.publicKind get() = when (this) {
+    is DriverConfig.Script -> "direct"
+    is DriverConfig.Cascade -> "fast-voice"
+    else -> kind.replace('_', '-')
+}
+
 private fun CallSummary.info() = JSONObject().put("id", id).put("state", state.name)
     .put("number", normalizedNumber).put("displayLabel", displayLabel).put("goal", goal)
-    .put("driver", JSONObject().put("kind", when (driver) {
-        DriverConfig.Script -> "direct"
-        is DriverConfig.Cascade -> "fast-voice"
-        else -> driver.kind.replace('_', '-')
-    })).put("driverState", driverState.name)
+    .put("driver", JSONObject().put("kind", driver.publicKind).put("tts", driver.tts?.wire))
+    .put("driverState", driverState.name)
     .put("phase", phase.name).put("startedAt", startedAt).put("endedAt", endedAt).put("endReason", endReason)
     .put("maxDurationSec", maxDurationSec).put("control", JSONObject(control.json()))
 
@@ -86,8 +96,12 @@ internal class CallTurn(sequences: Map<String, Long>) {
                 """{"ok":false,"interrupted":true,"reason":"previous_say_interrupted"}"""
             else execute()
             // Only inspect structured host receipts, never the program's printed text.
-            val receipt = if (op in allowed && result.startsWith("{")) JSONObject(result) else null
-            val recorded = RecordedCallOp(op, id, receipt?.optBoolean("ok") == true,
+            val receipt = if ((op in allowed || op == "callStatus") && result.startsWith("{")) JSONObject(result) else null
+            val ok = if (op == "callStatus") {
+                id.isNotBlank() && receipt?.optString("id") == id && receipt.optString("state") == "ACTIVE" &&
+                    !receipt.has("error") && receipt.optBoolean("ok", true)
+            } else receipt?.optBoolean("ok") == true
+            val recorded = RecordedCallOp(op, id, ok,
                 receipt?.optBoolean("interrupted") == true)
             if (op == "callSay" && (!recorded.ok || recorded.interrupted)) blocked.add(id)
             if (op == "callListen") blocked.remove(id)
@@ -103,10 +117,17 @@ internal class CallTurn(sequences: Map<String, Long>) {
         if (!eligible) return false
         val ops = entries.flatMap {
             if (it.tool?.state != ToolRun.State.DONE) return false
-            operations[it.id] ?: return false
+            val block = operations[it.id] ?: return false
+            if (block.any { op -> op.op == "callStatus" }) {
+                val id = block.first().callId
+                if (block.any { op -> op.callId != id } ||
+                    block.indexOfLast { op -> op.op == "callStatus" } >= block.indexOfFirst { op -> op.op == "callSay" })
+                    return false
+            }
+            block
         }
         return ops.any { it.op == "callSay" || it.op == "callDtmf" } &&
-            ops.all { it.op in allowed && it.ok && wakes(it.callId) }
+            ops.all { (it.op in allowed || it.op == "callStatus") && it.ok && !it.interrupted && wakes(it.callId) }
     }
 }
 
@@ -147,7 +168,13 @@ internal suspend fun CallManager.dispatchCall(
         "callNote" -> whisper(id, a.text("text"), urgency(), fromOwner = false)
         "callAnswer" -> answerDelegation(id, a.text("requestId"), a.text("text"), urgency())
         "callSetPhase" -> setPhase(id, CallPhase.valueOf(a.text("phase").uppercase()))
-        "callHangup" -> hangup(id)
+        "callHangup" -> return when (hangup(id, automatic = true, force = a.opt("force") == true)) {
+            HangupOutcome.ENDED -> """{"ok":true}"""
+            HangupOutcome.DRAINING -> """{"ok":true,"reason":"already_ending"}"""
+            HangupOutcome.CALLER_SPEAKING -> """{"ok":false,"reason":"caller_speaking","hint":"If a delegation is pending, resolve it with a SILENT call.answer and let the live voice continue. For continuous hold music or line noise only, use call.hangup(id, {force:true})."}"""
+            HangupOutcome.PLAYBACK_PENDING -> """{"ok":false,"reason":"playback_pending"}"""
+            HangupOutcome.OWNER_IN_CONTROL -> """{"ok":false,"reason":"owner_in_control"}"""
+        }
         "callListen" -> {
             val timeout = if (a.has("timeoutMs")) a.number("timeoutMs", 1, 3_600_000) else 15_000L
             return scriptListen(id, timeout) { turn?.heard(id, it) }?.let { JSONObject.quote(it) } ?: "null"
@@ -161,7 +188,11 @@ internal suspend fun CallManager.dispatchCall(
             val r = testTone(id)
             return JSONObject().put("ok", r.ok).put("interrupted", r.interrupted).put("reason", r.reason).toString()
         }
-        "callDtmf" -> scriptDtmf(id, a.text("digits").also { require(it.length <= 128) })
+        "callDtmf" -> {
+            val receipt = scriptDtmf(id, a.text("digits").also { require(it.length <= 128) })
+            return JSONObject().put("ok", !receipt.truncated).put("interrupted", receipt.truncated)
+                .put("reason", receipt.reason?.name).toString()
+        }
         else -> error("Unknown call operation")
     }
     return """{"ok":true}"""

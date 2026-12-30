@@ -41,7 +41,7 @@ const call = !_coordinator ? undefined : Object.freeze({
   note: (id, text, {urgency} = {}) => JSON.parse(_op('callNote', {id, text, urgency})),
   answer: (id, requestId, text, {urgency} = {}) => JSON.parse(_op('callAnswer', {id, requestId, text, urgency})),
   setPhase: (id, phase) => JSON.parse(_op('callSetPhase', {id, phase})),
-  hangup: id => JSON.parse(_op('callHangup', {id})),
+  hangup: (id, options) => JSON.parse(_op('callHangup', {id, force: options?.force === true})),
   listen: (id, {timeoutMs} = {}) => JSON.parse(_op('callListen', {id, timeoutMs})),
   say: (id, text) => JSON.parse(_op('callSay', {id, text})),
   dtmf: (id, digits) => JSON.parse(_op('callDtmf', {id, digits})),
@@ -240,6 +240,12 @@ const _normTarget = v => {
   return v;
 };
 const web = Object.freeze({
+  search: (query, opts = {}) => {
+    if (typeof query !== "string") throw new Error("web.search expects a query string");
+    if (!opts || typeof opts !== "object" || Array.isArray(opts) || "query" in opts)
+      throw new Error("web.search expects an options object without query");
+    return JSON.parse(_op("webSearch", {...opts, query}));
+  },
   open: (url, opts = {}) => _web(Array.isArray(url)
     ? {action:'open', urls:url.map(String), ..._normTarget(opts)}
     : {action:'open', url:String(url), ..._normTarget(opts)}),

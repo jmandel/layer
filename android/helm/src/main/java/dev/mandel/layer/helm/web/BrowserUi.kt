@@ -81,13 +81,16 @@ internal fun compactTabLabel(tab: BrowserTabSummary): String {
     return host.ifBlank { "New tab" }
 }
 
+/** A subagent's tabs show here too, but only the chat's own can move to the saved browser. */
+internal fun canUseSavedBrowser(tab: BrowserTabSummary, chatId: String) = tab.ephemeral && tab.chatId == chatId
+
 private val BAR = 52.dp
 
 @Composable
 internal fun BrowserPane(agent: Agent, detail: ChatDetail.Browser, gutter: Dp, unfolded: Boolean, back: () -> Unit) {
     val browser = agent.browser
     val all by browser.tabs.collectAsState()
-    val tabs = all.filter { it.chatId == detail.sourceChatId }
+    val tabs = all.filter { it.chatId == detail.sourceChatId || agent.rootFor(it.chatId) == detail.sourceChatId }
     var selected by rememberSaveable(detail) { mutableStateOf(detail.tabId) }
     val tab = tabs.find { it.id == selected } ?: tabs.firstOrNull { it.handoffReason != null }
         ?: tabs.firstOrNull { !it.crashed } ?: tabs.firstOrNull()
@@ -129,9 +132,9 @@ internal fun BrowserPane(agent: Agent, detail: ChatDetail.Browser, gutter: Dp, u
                 }
             } else Column(Modifier.weight(1f).fillMaxWidth().ownershipFrame(driver, RectangleShape)) {
                 if (driver == Driver.NeedsYou) OwnershipReason("Helm needs you: ${tab.handoffReason}")
-                if (tab.ephemeral && driver == Driver.You) GuestNote {
+                if (tab.ephemeral && driver == Driver.You) GuestNote(if (!canUseSavedBrowser(tab, detail.sourceChatId)) null else ({
                     scope.launch { runCatching { browser.openInSavedBrowserFromUi(tab.id) }.onSuccess { selected = it } }
-                }
+                }))
                 // Working on the page is taking it.
                 val touched = if (driver != Driver.NeedsYou) Modifier else Modifier.pointerInput(tab.id) {
                     awaitEachGesture {
@@ -146,13 +149,13 @@ internal fun BrowserPane(agent: Agent, detail: ChatDetail.Browser, gutter: Dp, u
 }
 
 @Composable
-private fun GuestNote(openSaved: () -> Unit) = Row(
-    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(start = 16.dp, end = 4.dp),
+private fun GuestNote(openSaved: (() -> Unit)?) = Row(
+    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).heightIn(min = TouchMin).padding(start = 16.dp, end = 4.dp),
     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
 ) {
     Text("Guest tab. Sign-ins won’t be saved.", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
-    TextButton(openSaved, Modifier.heightIn(min = TouchMin)) { Text("Use saved browser") }
+    if (openSaved != null) TextButton(openSaved, Modifier.heightIn(min = TouchMin)) { Text("Use saved browser") }
 }
 
 /** Every open tab in view, where there's the width for it. */

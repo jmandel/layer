@@ -114,14 +114,16 @@ class InterruptibleAudioSink(private val prebufferFrames: Int = 3) : Closeable {
         read = 0
     }
 
+    fun availableSamples(): Int = synchronized(lock) { MAX_SAMPLES - buffered }
+
     fun offer(chunk: AudioChunk): Long = synchronized(lock) {
         if (closed || chunk.generation != generation) return generation
         require(chunk.sampleRateHz > 0 && chunk.pcm16k.size % 2 == 0)
         val item = items.getOrPut(chunk.itemId) { Item(chunk.itemId) }
         val bytes = item.resampler.convert(chunk.pcm16k, chunk.sampleRateHz)
         val count = bytes.size / 2
-        item.offered += count
         val n = minOf(count, MAX_SAMPLES - buffered)
+        item.offered += n
         if (buffered + n > pcm.size) grow(buffered + n)
         if (n < count) {
             if (overflow == 0L) java.util.logging.Logger.getLogger("HelmCall")
@@ -171,7 +173,7 @@ class InterruptibleAudioSink(private val prebufferFrames: Int = 3) : Closeable {
             fade = 0
         } else {
             if (buffered > 0 && !playing &&
-                (buffered >= prebufferFrames * FRAME || tail?.end == true || waited++ >= 3)) {
+                (buffered >= prebufferFrames * FRAME || tail?.end == true || waited++ >= prebufferFrames)) {
                 playing = true
                 waited = 0
             }

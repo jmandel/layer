@@ -23,11 +23,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.mandel.layer.design.LayerMotion
 
 @Composable
 internal fun CallSpineHeader(spine: SpineState, index: CallSpine, gutter: Dp, header: @Composable () -> Unit) {
     val opacity by animateFloatAsState(if (spine.visible) 1f else 0f,
-        tween(if (spine.visible) 90 else 180), label = "Call masthead")
+        tween(if (spine.visible) LayerMotion.Quick else LayerMotion.Standard), label = "Call masthead")
     val (measure, cutout) = rememberBarCutout()
     Box(measure) {
         Column { header() }
@@ -68,10 +69,10 @@ internal fun Modifier.callSpineAccent(spine: SpineState, index: CallSpine, item:
 
 @Composable
 internal fun CallSpineOverlay(
-    index: CallSpine, list: LazyListState, spine: SpineState, left: Boolean, right: Boolean, onArm: () -> Unit,
+    index: CallSpine, list: LazyListState, spine: SpineState, left: Boolean, right: Boolean,
 ) {
     if ((!left && !right) || index.size < 4 || !(list.canScrollBackward || list.canScrollForward)) return
-    SpineOverlay(index, list, spine, 0.dp, left, right, onArm,
+    SpineOverlay(index, list, spine, left, right,
         rail = { turn, edge -> CallSpineRail(index, spine, turn, edge) },
         dock = { modifier -> CallSpineDock(index, spine, modifier) })
 }

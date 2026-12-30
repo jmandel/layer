@@ -49,7 +49,7 @@ class VoiceSoakReceiver : BroadcastReceiver() {
                 require(number.startsWith(TEST_PREFIX)) { "Only +999 test lines are allowed" }
                 DialPolicy.normalize(number)
                 val driver = when (arg("driver")) {
-                    "direct" -> DriverConfig.Script
+                    "direct" -> DriverConfig.Script()
                     "fast-voice" -> DriverConfig.Cascade("fast-local")
                     "gemini-live" -> DriverConfig.GeminiLive("", "")
                     else -> error("Unknown driver")

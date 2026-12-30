@@ -220,7 +220,7 @@ class CallSyncSoakTest {
         val frame = ShortArray(FRAME)
         fun tick(seq: Long) = line.port.tick(seq, ShortArray(FRAME), frame)
         try {
-            callId = manager.requestCall("direct", CallSpec("+12125550100", "Test", driver = DriverConfig.Script,
+            callId = manager.requestCall("direct", CallSpec("+12125550100", "Test", driver = DriverConfig.Script(),
                 control = AudioControl(monitor = false))).id
             manager.approveCall(callId)
             asr.send(LiveAsrEvent.Final(1, 1, "Hello", 0, 100, 1))

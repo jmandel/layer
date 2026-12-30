@@ -46,8 +46,6 @@ internal fun interface WebBrowserBackend {
     suspend fun execute(owner: BrowserOwner, action: WebAction, args: JSONObject): Any
 }
 
-internal const val MAX_TABS = 4
-
 internal fun BrowserOwner.canAccess(original: BrowserOwner, ephemeral: Boolean) =
     if (ephemeral) access != BrowserAccess.NONE && ownerKey == original.ownerKey
     else access == BrowserAccess.PERSISTENT && chatId == original.chatId
@@ -56,7 +54,7 @@ internal fun openUrls(args: JSONObject): List<String> {
     if (!args.has("urls")) return listOf(validateHttpUrl(args.getString("url")))
     require(!args.has("url"))
     val urls = args.getJSONArray("urls")
-    require(urls.length() in 1..MAX_TABS) { "Open one to four tabs" }
+    require(urls.length() > 0) { "Open at least one tab" }
     return List(urls.length()) { validateHttpUrl(urls.getString(it)) }
 }
 

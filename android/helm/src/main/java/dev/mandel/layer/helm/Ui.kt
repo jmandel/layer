@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -76,6 +75,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -94,6 +95,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerMotion
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.TileShape
@@ -170,12 +172,15 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     var rail by rememberSaveable { mutableStateOf(HomeRail()) }
     var fraction by rememberSaveable { mutableStateOf<Float?>(null) }
     val slots = rememberSaveableStateHolder()
+    val motion = remember { PaneMotion(nav) }
+    // Kept loaded and saved until it's out of sight. Whether it slides there is up to the layout.
+    val outgoing = motion.leaving(nav)
     val retained = remember { mutableSetOf<String>() }
-    val ids = remember(nav) { nav.chatIds() }
+    val ids = remember(nav, outgoing) { nav.chatIds() + outgoing?.chatIds().orEmpty() }
     LaunchedEffect(agent, ids, list == null) { agent.pinVisible(ids) }
     DisposableEffect(agent) { onDispose { agent.pinVisible(emptySet()); agent.stage = null } }
-    val keys = remember(nav) {
-        nav.destinations.flatMap { owner ->
+    val keys = remember(nav, outgoing) {
+        (nav.destinations + outgoing?.destinations.orEmpty()).flatMap { owner ->
             listOf(owner.entityKey) + owner.chain.map { it.entityKey(owner) }
         }.toSet()
     }
@@ -197,6 +202,8 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     fun openScreen(id: String) {
         runs[id]?.takeIf { it.screen != null }?.let { open(it.screenDestination()) }
     }
+    // Registered before everything else, so it's the last to be asked. Only what's transient (an overlay, a dialog,
+    // a local edit) registers for Back in a pane. Going up, closing and leaving are all decided here.
     BackHandler(active != null) { back() }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val screen = detail as? ChatDetail.Screen
@@ -204,9 +211,16 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
             it.screen != null && it.transfer == null && (screen.sessionId == null || it.displaySession == screen.sessionId)
         }
         var expanded by remember(screen, live?.displaySession) { mutableStateOf(false) }
+        // Where the picture was when it was asked to fill the window. In another window or shape, it's nowhere.
+        var grownFrom by remember(screen, live?.displaySession, live?.screen, live?.shape, constraints) { mutableStateOf(Rect.Zero) }
         val stage = workspaceLayout(posture, false, fraction)
-        val layout = if (detail != null) stage else workspaceLayout(posture, active != null, rail.beside(active != null))
+        val rest = workspaceLayout(posture, active != null, rail.beside(active != null))
+        val layout = if (detail != null) stage else rest
         val density = LocalDensity.current
+        val covered = viewing != null || expanded
+        val strip = if (active == null || covered) null else stripBetween(rest, stage)
+        val other = motion.other(navigation, strip, ::close)
+        val sliding = strip.takeIf { other != null }
         val bars = if (stage.tabletop) 0f else WindowInsets.navigationBars.getBottom(density) / density.density
         val bounds = stage.secondary ?: stage.primary
         val room = Shape.filling((bounds.width - 32 - 3).coerceAtLeast(1f),
@@ -216,21 +230,32 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         val raised = layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, focused)
         val width = maxWidth.value
         val gutter = if (layout.split) 16.dp else screenGutter(layout.primary.width.dp)
+        val settleDivider: (Float?) -> Unit = if (detail != null) ({ fraction = it }) else ({ rail = rail.settled(it) })
+        val divider = rememberDividerDrag(layout, home = detail == null, settleDivider)
         val reveals = remember(active?.entityKey) { mutableStateMapOf<String, String>() }
         // Where a hinge fixes the panes, there's nothing to hide.
         val home = if (active == null || detail != null || layout.fixed || layout.divider == null) null else {
             val attention = !layout.split && hiddenAttention(agent, list.orEmpty(), runs, openChatId)
-            HomeToggle(layout.split, attention) { focus.clearFocus(); rail = rail.toggled() }
+            HomeToggle(layout.split, attention) { focus.clearFocus(); divider.cancel(); rail = rail.toggled() }
+        }
+        val projection = nav.project(layout.split)
+        val arrange = {
+            sliding?.at(motion.progress.value, density.density)
+                ?: (if (divider.active) layout.dragged(divider.lane) else layout).arrange(projection, density.density, raised)
         }
         var focusNewChat by remember { mutableIntStateOf(0) }
         // The status bar over Home is part of it.
-        if (layout.split && !layout.tabletop && detail == null) Box(
-            Modifier.fillMaxHeight().width((if (active == null) layout.primary else requireNotNull(layout.secondary)).width.dp)
-                .background(MaterialTheme.colorScheme.surfaceContainerLow))
+        val quiet = MaterialTheme.colorScheme.surfaceContainerLow
+        if (layout.split && !layout.tabletop) Box(Modifier.fillMaxSize().drawBehind {
+            arrange().panes[Pane.Home]?.let { drawRect(quiet, size = Size(it.right.coerceAtLeast(0).toFloat(), size.height)) }
+        })
         Box(Modifier.fillMaxSize().statusBarsPadding().then(if (viewing == null && !expanded) Modifier else Modifier.clearAndSetSemantics {})) {
             CompositionLocalProvider(LocalNavigation provides navigation, LocalHomeToggle provides home) {
-                WorkspacePanes(nav, layout, slots, raised, { focused = it }, ::close) { pane, rect ->
+                WorkspacePanes(paneSlots(nav, layout, raised, other, if (detail != null) rest else stage), layout, slots, arrange,
+                    divider.takeIf { active != null && layout.split && !layout.fixed && sliding == null }, settleDivider,
+                    { focused = it }, ::close) { slot ->
                     val fill = Modifier.fillMaxSize()
+                    val pane = slot.pane
                     when (pane) {
                         Pane.Home -> Home(host, list, runs, nav.home, { go(nav.selectHome(it)) },
                             gutter, fill, split = layout.split, openChat = openChatId, held = heldUnread,
@@ -245,15 +270,16 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                             onOpenBoard = { open(ActiveDest.Chat(it, ChatDetail.Board)) },
                             onRoutine = ::open, onOpenTab = { homeQuery = ""; go(nav.selectHome(it)) },
                             onOpenSettings = { open(ActiveDest.Settings) })
-                        Pane.Active, Pane.Detail -> when (active) {
-                            is ActiveDest.Chat -> ChatColumn(host, drafts, active, pane == Pane.Detail,
-                                gutter, rect, width, reveals, { viewing = it }, expanded, { expanded = true })
+                        // A detail on its way out is still the one its owner had.
+                        Pane.Active, Pane.Detail -> when (val owner = slot.nav.open?.active) {
+                            is ActiveDest.Chat -> ChatColumn(host, drafts, owner, pane == Pane.Detail,
+                                gutter, slot.rect, width, reveals, { viewing = it }, expanded, { grownFrom = it; expanded = true })
                             is ActiveDest.Routine -> if (pane == Pane.Detail) {
-                                val inspector = requireNotNull(active.detail)
-                                RoutineInspector(active.id, inspector, gutter, fill, ::back,
+                                val inspector = requireNotNull(owner.detail)
+                                RoutineInspector(owner.id, inspector, gutter, fill, ::back,
                                     { follow(ActiveDest.Chat(it, replyToTriggerId = (inspector as? RoutineDetail.Trigger)?.id)) },
                                     ::show)
-                            } else RoutinePane(active.id, gutter, fill, ::back, ::show,
+                            } else RoutinePane(owner.id, gutter, fill, ::back, ::show,
                                 { follow(ActiveDest.Chat(it)) }) { name, body ->
                                 if (navigation.nav == nav) {
                                     val draft = newId()
@@ -262,10 +288,10 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                                 }
                             }
                             is ActiveDest.Skill, is ActiveDest.NewSkill -> {
-                                val prefill = (active as? ActiveDest.NewSkill)?.let { navigation.prefills[it.draftId] }
-                                SkillDetailScreen((active as? ActiveDest.Skill)?.slug, gutter, fill,
+                                val prefill = (owner as? ActiveDest.NewSkill)?.let { navigation.prefills[it.draftId] }
+                                SkillDetailScreen((owner as? ActiveDest.Skill)?.slug, gutter, fill,
                                     prefill?.first.orEmpty(), prefill?.second.orEmpty(), host.copy,
-                                    onSaved = { go(nav.copy(open = Open(ActiveDest.Skill(it), nav.open.cameFrom))) },
+                                    onSaved = { go(nav.copy(open = Open(ActiveDest.Skill(it), nav.open?.cameFrom))) },
                                     onBack = ::back)
                             }
                             ActiveDest.Settings -> SettingsScreen(host, gutter, fill, ::back)
@@ -274,11 +300,8 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                     }
                 }
             }
-            if (!raised) WorkspaceDivider(layout, resizable = active != null,
-                resize = { if (detail != null) fraction = it else rail = rail.dragged(it) },
-                settle = { if (detail != null) fraction = it else rail = rail.settled(it) })
         }
-        if (expanded && live != null) Expanded(live, Rect.Zero) { expanded = false }
+        if (expanded && live != null) Expanded(live, grownFrom) { expanded = false }
         viewing?.let { v -> Viewer(v) { viewing = null } }
     }
     if (navigation.pending != null) androidx.compose.material3.AlertDialog(
@@ -287,6 +310,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         confirmButton = {
             TextButton({
                 navigation.confirm(true)
+                motion.skipTo(navigation.nav)
                 // A cross-entity link can retain the editor in cameFrom. Discard its saved draft too.
                 if (active != null && navigation.nav.open?.active != active) {
                     slots.removeState(detail?.entityKey(active) ?: active.entityKey)
@@ -301,7 +325,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
 private fun ChatColumn(
     host: Host, drafts: BoardDrafts, owner: ActiveDest.Chat, inspector: Boolean, gutter: Dp,
     rect: PaneRect, width: Float, reveals: MutableMap<String, String>, view: (Viewing) -> Unit,
-    expanded: Boolean, expand: () -> Unit,
+    expanded: Boolean, expand: (Rect) -> Unit,
 ) {
     val navigation = LocalNavigation.current
     val nav = navigation.nav
@@ -339,7 +363,7 @@ private fun ChatColumn(
             }
         }
     }
-    fun screen(target: Run) = show(ChatDetail.Screen(target.chatId, target.displaySession, detail as? ChatDetail.OpensScreen))
+    fun screen(target: Run) = show(ChatDetail.Screen(target.chatId, null, detail as? ChatDetail.OpensScreen))
     val fill = Modifier.fillMaxSize()
     val (left, right) = rect.screenEdges(width)
     CompositionLocalProvider(LocalSideChat provides ::side, LocalOpenArtifact provides ::artifact) {
@@ -348,7 +372,10 @@ private fun ChatColumn(
                 show(if (id == root) null else ChatDetail.Worker(id))
             }
             detail is ChatDetail.Screen -> if (!expanded) {
-                ScreenPane(detail, run, gutter, ::back, expand) { show(detail.copy(sessionId = it.displaySession)) }
+                ScreenPane(detail, run, gutter, ::back, expand) {
+                    // Follow without clearing focus so typing in the adjacent chat composer isn't interrupted.
+                    navigation.dispatch(nav.showDetail(detail.copy(sessionId = it.displaySession)))
+                }
             }
             detail is ChatDetail.Browser -> BrowserPane(agent, detail, gutter, width >= 600f, ::back)
             detail is ChatDetail.Call -> CallPane(agent, detail, gutter, left, right, ::back)
@@ -416,17 +443,18 @@ private fun MarkSeen(agent: Agent, chat: Chat) {
 
 @Composable
 private fun ScreenPane(
-    detail: ChatDetail.Screen, run: Run?, gutter: Dp, back: () -> Unit, expand: () -> Unit, replace: (Run) -> Unit,
+    detail: ChatDetail.Screen, run: Run?, gutter: Dp, back: () -> Unit, expand: (Rect) -> Unit, replace: (Run) -> Unit,
 ) {
     val display = run?.screen
     val live = display != null && (detail.sessionId == null || detail.sessionId == run.displaySession)
+    var at by remember(run?.displaySession, display, run?.shape, run?.preview) { mutableStateOf(Rect.Zero) }
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
         DetailBar(if (live) "Live screen" else "Screen ended", gutter, null, back,
-            actions = if (live && run.transfer == null) listOf("Full screen" to expand) else emptyList())
+            actions = if (live && run.transfer == null) listOf("Full screen" to { expand(at) }) else emptyList())
         if (live) {
             val use = remember(display) { androidx.compose.runtime.mutableLongStateOf(0L) }
             if (run.transfer == null) PreviewLifetime(display, use)
-            Box(Modifier.weight(1f).padding(horizontal = gutter, vertical = 8.dp)) { StageScreen(run, use) }
+            Box(Modifier.weight(1f).padding(horizontal = gutter, vertical = 8.dp)) { StageScreen(run, use) { at = it } }
         } else if (display != null) {
             TextButton({ replace(run) }) { Text("Open new screen") }
         }
@@ -443,6 +471,7 @@ private fun onPaneTouch(protectSelection: Boolean = false, onTouch: () -> Unit):
     return Modifier.pointerInput(protectSelection) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (down.isConsumed) return@awaitEachGesture // The divider's.
             if (protectSelection) {
                 // Header overflow and long-press selection can open an aside. Neither yields ownership.
                 if (down.position.y <= 56.dp.toPx()) return@awaitEachGesture
@@ -459,8 +488,9 @@ private fun onPaneTouch(protectSelection: Boolean = false, onTouch: () -> Unit):
     }
 }
 
+/** [onPlaced] hears where the picture itself is, without the bars around it. */
 @Composable
-private fun StageScreen(run: Run, use: androidx.compose.runtime.MutableLongState) {
+private fun StageScreen(run: Run, use: androidx.compose.runtime.MutableLongState, onPlaced: (Rect) -> Unit) {
     val screen = run.screen ?: return
     val agent = LocalContext.current.agent
     val driver = when {
@@ -499,6 +529,7 @@ private fun StageScreen(run: Run, use: androidx.compose.runtime.MutableLongState
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 val fit = if (visible) Modifier.aspectRatio(run.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > run.shape.ratio)
+                    .onGloballyPositioned { onPlaced(it.boundsInRoot()) }
                 else Modifier.fillMaxSize()
                 DrivenScreen(screen, run.shape, fit, use, run.preview, manageLifetime = false)
             }
@@ -633,7 +664,8 @@ private fun Home(
         closeSearch()
         onTab(next)
     }
-    BackHandler(searchOpen || LocalNavigation.current.nav.open == null && tab != HomeTab.CHATS) {
+    // Beside something open, Back is that one's.
+    BackHandler(LocalNavigation.current.nav.open == null && (searchOpen || tab != HomeTab.CHATS)) {
         if (searchOpen) closeSearch() else onTab(HomeTab.CHATS)
     }
 
@@ -688,6 +720,8 @@ private fun Home(
     LaunchedEffect(state.isScrollInProgress, tab, searchOpen) {
         if (state.isScrollInProgress || tab != HomeTab.CHATS) revealedChat = null
     }
+    // An open tray is transient, so it goes first. One that's no longer listed can't be seen to close.
+    BackHandler(revealedChat != null && groups.any { group -> group.chats.any { it.id == revealedChat } }) { revealedChat = null }
     val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active } }
     val skillConflicts = library?.conflicts?.size ?: 0
     val undo by jobs.undo.collectAsState()
@@ -921,7 +955,7 @@ internal fun <T> SegPill(
     ) {
         for (o in options) {
             val sel = o == selected
-            val bg by animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(100), label = "seg")
+            val bg = animateColorAsState(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, tween(LayerMotion.Quick), label = "seg")
             Box(
                 (if (fill) Modifier.weight(1f) else Modifier.widthIn(min = 48.dp))
                     .heightIn(min = 48.dp)
@@ -934,7 +968,7 @@ internal fun <T> SegPill(
                     (if (fill) Modifier.fillMaxWidth() else Modifier)
                         .heightIn(min = 36.dp)
                         .clip(CircleShape)
-                        .background(bg)
+                        .drawBehind { drawRect(bg.value) }
                         .padding(horizontal = 4.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,

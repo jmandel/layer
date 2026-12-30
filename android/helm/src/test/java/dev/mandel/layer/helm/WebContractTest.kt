@@ -66,7 +66,7 @@ class WebContractTest {
 
     @Test fun routesAndMethodsRespectAuthorityAndAvailability() {
         assertFalse(Tools.Group.WEB.needsLayer)
-        assertEquals(setOf("http", "web"), Tools.Group.WEB.calls)
+        assertEquals(setOf("http", "web", "webSearch"), Tools.Group.WEB.calls)
         for (role in TurnAuthority.entries) for (mask in 0..7) {
             val off = if (mask and 1 == 0) emptySet() else setOf(Tools.Group.WEB)
             val privateData = mask and 2 != 0

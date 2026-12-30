@@ -93,6 +93,39 @@ class ChatSpineTest {
         assertFalse(labels.last().highlighted)
     }
 
+    private fun press(
+        x: Float, y: Float, fraction: Float = .5f, thumbLeft: Boolean = false, left: Boolean = true, right: Boolean = true,
+    ) = spinePress(x, y, 360f, 432f, 16f, fraction, thumbLeft, left, right)
+
+    @Test fun onlyTheMarginsAreTheSpines() {
+        // Up to the text, on either side. The rest of the old 32 dp strip is the list's.
+        for (x in listOf(0f, 15.9f, 344.1f, 360f)) assertEquals(SpinePress.Gutter, press(x, 60f))
+        for (x in listOf(16f, 31f, 180f, 329f, 344f)) {
+            assertEquals(SpinePress.Content, press(x, 60f))
+            assertEquals(SpinePress.Content, press(x, 216f))
+        }
+        assertEquals(SpinePress.Content, press(4f, 60f, left = false))
+        assertEquals(SpinePress.Content, press(356f, 216f, right = false))
+    }
+
+    @Test fun theThumbIsWhereItIsDrawn() {
+        for ((fraction, y) in listOf(0f to 16f, .5f to 216f, 1f to 416f)) {
+            for (dy in listOf(-24f, 0f, 24f)) {
+                assertEquals(SpinePress.Thumb, press(354f, y + dy, fraction))
+                assertEquals(SpinePress.Thumb, press(6f, y + dy, fraction, thumbLeft = true))
+            }
+            assertEquals(SpinePress.Gutter, press(6f, y, fraction))
+            assertEquals(SpinePress.Gutter, press(354f, y + 25f, fraction))
+            assertEquals(SpinePress.Gutter, press(354f, y - 25f, fraction))
+        }
+    }
+
+    @Test fun movingEitherWayBeforeTheHoldIsNotAScrub() {
+        assertFalse(spineStrayed(8f, -8f, 8f))
+        assertTrue(spineStrayed(-8.1f, 0f, 8f))
+        assertTrue(spineStrayed(0f, 8.1f, 8f))
+    }
+
     @Test fun railAndGearLanesMirrorAcrossTheViewport() {
         for (inset in listOf(6f, 54f, 118f)) {
             assertEquals(inset, spineX(360f, inset, leftEdge = true), 0f)
@@ -308,5 +341,12 @@ class ChatSpineTest {
         drag.move(16f, 0f, 0f)
         assertEquals(175, drag.turn)
         assertEquals(0, drag.edge(16f, 432f))
+    }
+
+    @Test fun followingNeedsTheListToBeAtItsEnd() {
+        assertTrue(atNewest(moreBelow = false, items = 3))
+        // A question taller than the screen is read from its top.
+        assertFalse(atNewest(moreBelow = true, items = 3))
+        assertFalse(atNewest(moreBelow = false, items = 0))
     }
 }

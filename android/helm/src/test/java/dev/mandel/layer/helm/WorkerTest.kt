@@ -88,7 +88,7 @@ class WorkerTest {
     @Test fun callNotificationOpensItsLiveTranscriptPrivately() {
         val app = RuntimeEnvironment.getApplication()
         fun posted(id: String) = RunService.callNotification(app, dev.mandel.layer.helm.call.CallSummary(id, C, "+12125550100",
-            "+12125550100", "Cedar Street Dental", "goal", emptyList(), dev.mandel.layer.helm.call.DriverConfig.Script,
+            "+12125550100", "Cedar Street Dental", "goal", emptyList(), dev.mandel.layer.helm.call.DriverConfig.Script(),
             dev.mandel.layer.helm.call.CallState.ACTIVE, dev.mandel.layer.helm.call.DriverState.READY,
             dev.mandel.layer.helm.call.CallPhase.HUMAN, dev.mandel.layer.helm.call.AudioControl(), 1, null, null, 60), C)
         val first = posted("one")

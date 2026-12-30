@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import dev.mandel.layer.client.inference.SynthesisCapability
 import dev.mandel.layer.client.inference.Availability
 import dev.mandel.layer.client.inference.InputModality
 import dev.mandel.layer.client.inference.Capabilities
@@ -22,6 +23,7 @@ import dev.mandel.layer.client.inference.InferenceRequest
 import dev.mandel.layer.client.inference.InferenceWire
 import dev.mandel.layer.client.inference.LayerInference
 import dev.mandel.layer.client.inference.Part
+import dev.mandel.layer.client.inference.SearchResult
 import dev.mandel.layer.client.inference.Tier
 import dev.mandel.layer.client.inference.ToolDef
 import dev.mandel.layer.helm.call.CallManager
@@ -458,6 +460,11 @@ class Agent(private val app: Context) {
         }
     }
 
+    private val _synthesisCapabilities = MutableStateFlow<List<SynthesisCapability>>(emptyList())
+    val synthesisCapabilities = _synthesisCapabilities.asStateFlow()
+    private val _ttsProtocolVersion = MutableStateFlow(7)
+    val ttsProtocolVersion = _ttsProtocolVersion.asStateFlow()
+    @Volatile private var searchProviders: Set<String> = emptySet()
     private val _liveVoiceProviders = MutableStateFlow<Set<String>>(emptySet())
     val liveVoiceProviders: StateFlow<Set<String>> = _liveVoiceProviders.asStateFlow()
     private val _models = MutableStateFlow<List<ModelChoice>>(emptyList())
@@ -584,6 +591,7 @@ class Agent(private val app: Context) {
             LayerCallLlmClient(app, inference, fastVoiceModel(model))
         },
         liveVoiceProviders = { liveVoiceProviders.value },
+        displayedSynthesis = { synthesisCapabilities.value },
         onWakeCoordinator = worker::wakeCall,
         onApproved = { RunService.start(app) },
         prepareCellular = { check(Phone.connect(app)) { "Phone bridge unavailable" } },
@@ -805,11 +813,15 @@ class Agent(private val app: Context) {
     private fun supportsModelCatalog(): Boolean =
         cloudGranted && layerProtocolVersion >= InferenceWire.MODEL_CATALOG_PROTOCOL_VERSION
 
+    fun refreshCapabilities() = refreshModels()
+
     fun refreshModels() = scope.launch { refreshModelsNow() }
 
     internal suspend fun refreshModelsNow(onlyIfEmpty: Boolean = false) = refreshMutex.withLock {
         if (onlyIfEmpty && _models.value.isNotEmpty()) return@withLock
         val caps: Capabilities = inference.capabilities() ?: return@withLock
+        _synthesisCapabilities.value = caps.synthesis
+        _ttsProtocolVersion.value = caps.ttsProtocolVersion
         _liveVoiceProviders.value = caps.liveVoiceProviders
         layerProtocolVersion = caps.protocolVersion
         cloudGranted = caps.cloudGranted
@@ -875,7 +887,10 @@ class Agent(private val app: Context) {
         upstreamModelIds = nextUpstream
         modelOptions = nextOptions
         modelEffectiveOptions = nextEffective
-        if (limits != nextLimits || blind != nextBlind) {
+        val nextSearch = if (caps.cloudGranted && caps.protocolVersion >= InferenceWire.SEARCH_PROTOCOL_VERSION)
+            caps.searchProviders else emptySet()
+        if (limits != nextLimits || blind != nextBlind || searchProviders != nextSearch) {
+            searchProviders = nextSearch
             limits = nextLimits
             blind = nextBlind
             capabilityRevision.update { it + 1 }
@@ -1022,6 +1037,9 @@ class Agent(private val app: Context) {
     }
 
     fun accessIntent(): Intent = inference.requestAccessIntent()
+
+    /** Layer's AI & Models screen, where voices are installed and saved. */
+    internal fun layerSettingsIntent(): Intent = inference.settingsIntent()
 
     // ---- chats ----
 
@@ -1878,8 +1896,8 @@ class Agent(private val app: Context) {
         val local = (job?.model ?: chat(id)?.model)?.onPhone == true
         worker.child(id)?.let { link ->
             val access = worker.agents.access(chat(id), link, browser.isSupported)
-            val tools = if (local) Tools.localOffered(access.off, child = access, browser = browser.isSupported)
-                else Tools.offered(access.off, child = access, browser = browser.isSupported)
+            val tools = if (local) Tools.localOffered(access.off, authority, child = access, privateData = privateData, browser = browser.isSupported, searchProviders = searchProviders)
+                else Tools.offered(access.off, authority, child = access, privateData = privateData, browser = browser.isSupported, searchProviders = searchProviders)
             return Tools.childSystem(link.name, access) to tools
         }
         val interactive = authority.manageAutomation
@@ -1915,8 +1933,8 @@ class Agent(private val app: Context) {
         }
         val toolOff = without(id) + if (phone) emptySet() else NEED_PHONE
         return system to buildList {
-            addAll(if (local) Tools.localOffered(toolOff, authority, hasWorkspace, job?.phased == true, privateData = privateData, browser = browser.isSupported)
-                else Tools.offered(toolOff, authority, hasWorkspace, job?.phased == true, privateData = privateData, browser = browser.isSupported))
+            addAll(if (local) Tools.localOffered(toolOff, authority, hasWorkspace, job?.phased == true, privateData = privateData, browser = browser.isSupported, searchProviders = searchProviders)
+                else Tools.offered(toolOff, authority, hasWorkspace, job?.phased == true, privateData = privateData, browser = browser.isSupported, searchProviders = searchProviders))
             if (compacts(id)) add(Compactor.TOOL)
             if (canAskUser(id)) add(Questions.TOOL)
         }
@@ -1946,6 +1964,7 @@ class Agent(private val app: Context) {
         val notes = if (privateMemory(id)) emptyList() else chats.notes()
         val device = "${Build.MODEL}, Android ${Build.VERSION.RELEASE}"
         val missing = missing() + if (phone) emptySet() else NEED_PHONE
+        val availableSearch = if (searchAllowed(authority(id), unavailable, privateData)) searchProviders else emptySet()
         return if (local) Tools.localSystem(
             guideNames = skills.names(hide, privateMemory = private),
             notes = notes,
@@ -1953,6 +1972,7 @@ class Agent(private val app: Context) {
             off = disabled(id),
             missing = missing,
             browser = browserAccessFor(id) != BrowserAccess.NONE,
+            searchProviders = availableSearch,
             pinned = pinned,
             privateData = privateData,
         ) else Tools.system(
@@ -1964,6 +1984,7 @@ class Agent(private val app: Context) {
             off = disabled(id),
             missing = missing,
             browser = browserAccessFor(id) != BrowserAccess.NONE,
+            searchProviders = availableSearch,
         )
     }
 
@@ -2373,6 +2394,11 @@ class Agent(private val app: Context) {
             return skills.childGuide(access, a.text("name"), what == "guideInfo", a.opt("section") as? String)
         }
         val authority = authority(id)
+        if (what == "webSearch") {
+            if (!searchAllowed(authority, disabled(id), worker.restrictions(id)?.privateData == true))
+                return "error: Web search is unavailable in this run."
+            if (searchProviders.isEmpty()) return "error: Connect a search provider and allow cloud access in Layer."
+        }
         if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
         if (authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true)
             check(what !in setOf("sh", "shs", "read", "write", "http", "web", "copy") && what !in Tools.LINUX_COMMANDS)
@@ -2523,7 +2549,7 @@ class Agent(private val app: Context) {
             if (what == "open") desk.actedOnScreen = false
             desk.report.action(what, a.optString("name"), a.optString("action"))
             if (what !in setOf("nodes", "item", "again", "look", "ocr", "scale", "see")) desk.clearObservation()
-        } else if (what in Tools.LINUX_COMMANDS || what in setOf("sh", "shs", "http", "web", "routineLinux")) {
+        } else if (what in Tools.LINUX_COMMANDS || what in setOf("sh", "shs", "http", "web", "webSearch", "routineLinux")) {
             desk.clearObservation()
         }
         if (what == "capabilities") {
@@ -2531,7 +2557,7 @@ class Agent(private val app: Context) {
             if (Tools.Group.LINUX !in off) linux.refresh()
             return Tools.capabilities(off, server?.asBinder()?.isBinderAlive == true, linux.state.value,
                 scheduled(id), guests.containsKey(id), scripts.containsKey(id), id, models = modelsJson(),
-                modelCatalog = supportsModelCatalog() && !trials.containsKey(id), phase = execution(id)?.activePhase, authority = authority, privateData = worker.restrictions(id)?.privateData == true, child = childAccess(id), browser = browser.isSupported).toString()
+                modelCatalog = supportsModelCatalog() && !trials.containsKey(id), phase = execution(id)?.activePhase, authority = authority, privateData = worker.restrictions(id)?.privateData == true, child = childAccess(id), browser = browser.isSupported, searchProviders = searchProviders).toString()
         }
         if (what == "lookAt") {
             val path = a.getString("path")
@@ -2557,6 +2583,16 @@ class Agent(private val app: Context) {
 
     /** Those of [NO_PHONE]. */
     private suspend fun act(id: String, desk: Desk, what: String, a: JSONObject): String = when (what) {
+        "webSearch" -> searchWeb(a) { request ->
+            inference.search(request).also { result ->
+                if (result is SearchResult.Failed &&
+                    result.error.code in setOf(InferenceErrorCode.ACCESS_REQUIRED, InferenceErrorCode.SIGN_IN_REQUIRED,
+                        InferenceErrorCode.ACCOUNT_LOCKED, InferenceErrorCode.VERSION_UNSUPPORTED)) {
+                    searchProviders = emptySet()
+                    capabilityRevision.update { it + 1 }
+                }
+            }
+        }
         "http" -> http(a, browserAccessFor(id) != BrowserAccess.NONE)
         "web" -> {
             val owner = BrowserOwner(id, browserKey(id), browserAccessFor(id)) { browserAccessFor(id) }
@@ -3230,7 +3266,7 @@ class Agent(private val app: Context) {
         @Volatile private var packageReplaced = false
         internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
-        private val NO_PHONE = setOf("http", "web", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
+        private val NO_PHONE = setOf("http", "web", "webSearch", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
         private val EXTERNAL_TRIAL_OPS = setOf("llmAsk", "llmAskAll", "http", "web", "sh", "shs", "read", "write", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS + Tools.LINUX_COMMANDS.keys
         private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)
@@ -3327,4 +3363,4 @@ internal fun AgentRuntime.boardPost(id: String, args: JSONObject): JSONObject {
 
 
 internal fun Run.screenDestination() =
-    ActiveDest.Chat(rootId, ChatDetail.Screen(chatId, displaySession))
+    ActiveDest.Chat(rootId, ChatDetail.Screen(chatId))

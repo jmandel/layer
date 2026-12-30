@@ -25,8 +25,12 @@ object LiveTtsWire {
         val privacy: Privacy = Privacy.LOCAL_ONLY,
         val fdIndex: Int = 0,
         val sampleRateHz: Int = 16_000,
+        val voice: LiveTtsVoice = LiveTtsVoice.BUILT_IN,
+        val savedVoiceId: String? = null,
+        val referencePcm16kFd: ParcelFileDescriptor? = null,
     ) {
         init {
+            require(savedVoiceId == null || voice == LiveTtsVoice.SAVED_CLONE)
             require(privacy == Privacy.LOCAL_ONLY) { "Speech synthesis runs strictly on device." }
             require(fdIndex == 0 && sampleRateHz == 16_000)
             require(text.length <= MAX_TEXT_CHARS && (warmUp || text.isNotBlank()))
@@ -44,16 +48,22 @@ object LiveTtsWire {
     }
 
     fun encodeRequest(req: LiveTtsRequest): Pair<Bundle, Array<ParcelFileDescriptor>> {
-        val wire = WireRequest(req.text, req.modelId, req.speakerId, req.speed, req.numSteps, req.language, req.warmUp)
+        val wire = WireRequest(req.text, req.modelId, req.speakerId, req.speed, req.numSteps, req.language, req.warmUp,
+            voice = req.voice, savedVoiceId = req.savedVoiceId, referencePcm16kFd = req.referencePcm16kFd)
+        require((req.voice == LiveTtsVoice.REFERENCE) == (req.referencePcm16kFd != null))
         return Bundle().apply {
             putString(KEY_TASK, TASK_LIVE_TTS)
             putString(InferenceWire.KEY_JSON, encodeRequestJson(wire))
-        } to arrayOf(req.pcm16kFd)
+        } to listOfNotNull(req.pcm16kFd, req.referencePcm16kFd).toTypedArray()
     }
 
-    fun decodeRequest(bundle: Bundle, fds: Array<ParcelFileDescriptor>?): Pair<WireRequest, ParcelFileDescriptor> {
+    fun decodeRequest(bundle: Bundle, fds: Array<out ParcelFileDescriptor?>?): Pair<WireRequest, ParcelFileDescriptor> {
         val json = requireNotNull(bundle.getString(InferenceWire.KEY_JSON))
-        return decodeRequestJson(json) to requireNotNull(fds?.singleOrNull()) { "Expected one PCM output descriptor." }
+        val req = decodeRequestJson(json)
+        val count = if (req.voice == LiveTtsVoice.REFERENCE) 2 else 1
+        require(fds != null && fds.size == count) { "Expected $count PCM descriptors." }
+        val reference = if (count == 2) requireNotNull(fds[1]) else null
+        return req.copy(referencePcm16kFd = reference) to requireNotNull(fds[0])
     }
 
     fun encodeRequestJson(req: WireRequest): String = JSONObject()
@@ -69,6 +79,8 @@ object LiveTtsWire {
         .put("numSteps", req.numSteps)
         .put("language", req.language)
         .put("warmUp", req.warmUp)
+        .put("voice", req.voice.wire)
+        .put("savedVoiceId", req.savedVoiceId)
         .toString().also { require(it.toByteArray().size <= TranscriptionWire.MAX_METADATA_BYTES) }
 
     fun decodeRequestJson(json: String): WireRequest {
@@ -77,6 +89,9 @@ object LiveTtsWire {
         require(root.getString(KEY_TASK) == TASK_LIVE_TTS)
         require(root.optString("privacy") == Privacy.LOCAL_ONLY.wire)
         return WireRequest(
+            voice = if (!root.has("voice")) LiveTtsVoice.BUILT_IN else
+                requireNotNull(LiveTtsVoice.entries.find { it.wire == root.opt("voice") }) { "Unknown speech voice." },
+            savedVoiceId = if (root.isNull("savedVoiceId")) null else root.getString("savedVoiceId"),
             text = root.get("text") as String,
             modelId = if (root.isNull("modelId")) null else root.getString("modelId"),
             speakerId = root.getInt("speakerId"),

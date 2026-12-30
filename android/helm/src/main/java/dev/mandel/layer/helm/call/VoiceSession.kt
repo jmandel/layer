@@ -35,6 +35,13 @@ data class DelegationRequest(val requestId: String, val kind: String, val summar
 data class CallDetailState(
     val summary: CallSummary, val grant: DialGrant? = null,
     val entries: List<TranscriptEntry> = emptyList(), val delegations: List<DelegationRequest> = emptyList(),
+    val pendingDriver: DriverConfig = summary.driver,
+    val clipId: String? = null,
+    val clipDurationMs: Int = 0,
+    val recording: Boolean = false,
+    val previewing: Boolean = false,
+    val approvedSpeech: ApprovedSpeech? = null,
+    val usedSystemVoice: Boolean = false,
 )
 
 data class CallMeters(
@@ -43,7 +50,7 @@ data class CallMeters(
 )
 
 internal val DriverConfig.kind get() = when (this) {
-    DriverConfig.Script -> "script"
+    is DriverConfig.Script -> "script"
     is DriverConfig.Cascade -> "cascade"
     is DriverConfig.GptLive -> "gpt_live"
     is DriverConfig.GeminiLive -> "gemini_live"
@@ -54,20 +61,24 @@ internal fun DriverConfig.json(): String {
     fun live(model: String, voice: String, options: String) =
         JSONObject().put("model", model).put("voice", voice).put("options", options)
     return when (this) {
-        DriverConfig.Script -> JSONObject()
+        is DriverConfig.Script -> JSONObject()
         is DriverConfig.Cascade -> JSONObject().put("modelSelector", modelSelector)
             .put("voiceRate", voiceRate.toDouble()).put("fillers", fillersEnabled)
         is DriverConfig.GptLive -> live(model, voice, optionsJson)
         is DriverConfig.GeminiLive -> live(model, voice, optionsJson)
         is DriverConfig.OpenAiRealtime -> live(model, voice, optionsJson)
-    }.apply { if (systemPrompt.isNotEmpty()) put("systemPrompt", systemPrompt) }.toString()
+    }.apply {
+        if (systemPrompt.isNotEmpty()) put("systemPrompt", systemPrompt)
+        tts?.let { put("tts", it.wire) }
+    }.toString()
 }
 
 internal fun decodeDriver(kind: String, json: String): DriverConfig = with(JSONObject(json)) {
+    val tts = TtsVoice.entries.find { it.wire == opt("tts") } ?: TtsVoice.DEFAULT
     when (kind) {
-        "script" -> DriverConfig.Script
+        "script" -> DriverConfig.Script(tts)
         "cascade" -> DriverConfig.Cascade(getString("modelSelector"), getDouble("voiceRate").toFloat(),
-            optString("systemPrompt"), getBoolean("fillers"))
+            optString("systemPrompt"), getBoolean("fillers"), tts)
         "gpt_live" -> DriverConfig.GptLive(getString("model"), getString("voice"), getString("options"), optString("systemPrompt"))
         "gemini_live" -> DriverConfig.GeminiLive(getString("model"), getString("voice"), getString("options"), optString("systemPrompt"))
         "openai_realtime" -> DriverConfig.OpenAiRealtime(getString("model"), getString("voice"), getString("options"), optString("systemPrompt"))
@@ -91,6 +102,8 @@ internal class VoiceSession(
     private val onRemoteAudioBurstEnded: VoiceSession.(Long, Long) -> Unit,
 ) : FramePort {
     val lock = Mutex()
+    var clip: VoiceClip? = null
+    @Volatile var voiceOperation: Job? = null
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile var consumedBurstStartMs: Long? = null
     var lastRemoteUtteranceId: String? = null
@@ -157,6 +170,7 @@ internal class VoiceSession(
     private var beforeBurst: RemoteBurst? = null
     private var lastTxMs = 0L
     private var remoteBurstMs = 0L
+    val lastRemoteAudioMs get() = remoteTurn?.endMs
     val remoteAudioActive get() = activeBurst != null
 
     fun transcriptBurst(old: TranscriptEntry?, now: Long): RemoteBurst? {
@@ -211,4 +225,10 @@ internal class VoiceSession(
             timeout()
         }
     }
+}
+
+internal fun DriverConfig.withoutRecording(): DriverConfig = when {
+    tts != TtsVoice.RECORDED_CLONE -> this
+    this is DriverConfig.Cascade -> copy(tts = TtsVoice.DEFAULT)
+    else -> DriverConfig.Script()
 }

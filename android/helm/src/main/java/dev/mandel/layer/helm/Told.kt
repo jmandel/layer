@@ -23,6 +23,7 @@ internal object Told {
 
     /** Never echo typed text, URLs, commands or other arguments into a receipt. */
     fun step(what: String, a: JSONObject): String? = when (what) {
+        "webSearch" -> "web.search"
         "web" -> dev.mandel.layer.helm.web.WebTools.stepLabel(a)
         "schedule" -> when (val action = a.optString("action")) {
             "add", "pause", "resume", "remove", "runNow", "wait", "cancelWait" -> "schedule.$action"

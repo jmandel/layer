@@ -1,10 +1,12 @@
 package dev.mandel.layer.helm.call
 
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import dev.mandel.layer.client.inference.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.selects.select
 
 class LayerTtsSynthesizer internal constructor(
@@ -14,16 +16,34 @@ class LayerTtsSynthesizer internal constructor(
     private val speakerId: Int = 3,
     private val numSteps: Int = 6,
     private val firstAudioTimeoutMs: Long = 1_500L,
+    private val readyTimeoutMs: Long = if (firstAudioTimeoutMs < 500L) firstAudioTimeoutMs else 4_000L,
+    private val speech: ApprovedSpeech = ApprovedSpeech(null),
+    private val ttsProtocolVersion: Int = InferenceWire.TTS_PROTOCOL_VERSION,
+    private val duplicateReference: (() -> ParcelFileDescriptor)? = null,
+    private val allowFallback: Boolean = true,
+    private val onFallback: () -> Unit = {},
     private val createPipe: () -> Array<ParcelFileDescriptor> = { ParcelFileDescriptor.createPipe() },
 ) : SpeechSynthesizer {
     constructor(
         inference: LayerInference, fallback: Lazy<SpeechSynthesizer>, voiceRate: Float = 1f,
-        speakerId: Int = 3, numSteps: Int = 6,
-    ) : this({ inference.synthesizeSpeech(it) }, fallback, voiceRate, speakerId, numSteps)
+        speech: ApprovedSpeech, ttsProtocolVersion: Int,
+        duplicateReference: (() -> ParcelFileDescriptor)? = null,
+        allowFallback: Boolean = true, onFallback: () -> Unit = {},
+    ) : this({ inference.synthesizeSpeech(it) }, fallback, voiceRate, speech = speech,
+        ttsProtocolVersion = ttsProtocolVersion, duplicateReference = duplicateReference,
+        allowFallback = allowFallback, onFallback = onFallback)
 
     private val effectiveSpeed = (1.25f * voiceRate).coerceIn(0.5f, 2f)
     @Volatile private var useFallbackOnly = false
+    @Volatile var usedFallback = false
+        private set
     private var failures = 0
+
+    /** Preview streams to the owner's player without ever consulting Android TTS. */
+    internal suspend fun preview(text: String, play: suspend (ByteArray) -> Unit) {
+        check(!allowFallback)
+        request(text, false, play)
+    }
 
     private fun segments(text: String) = sequence {
         var start = 0
@@ -39,15 +59,24 @@ class LayerTtsSynthesizer internal constructor(
         if (start < text.length) yield(text.substring(start))
     }
 
-    private suspend fun request(text: String, warm: Boolean, offer: (ByteArray) -> Unit) = coroutineScope {
+    private suspend fun request(text: String, warm: Boolean, offer: suspend (ByteArray) -> Unit) = coroutineScope {
+        check(ttsProtocolVersion >= InferenceWire.TTS_PROTOCOL_VERSION) { "Update Layer for explicit voice selection." }
         val pipe = createPipe()
+        val ready = CompletableDeferred<Unit>()
         val first = CompletableDeferred<Unit>()
         try {
             val terminal = async(Dispatchers.IO) {
                 try {
-                    synthesize(LiveTtsRequest(pipe[1], text, speakerId = speakerId, speed = effectiveSpeed,
-                        numSteps = numSteps, warmUp = warm)).first { it !is LiveTtsEvent.Ready }
+                    val reference = if (speech.voice == LiveTtsVoice.REFERENCE) checkNotNull(duplicateReference).invoke() else null
+                    reference.use {
+                        synthesize(LiveTtsRequest(pipe[1], text, modelId = speech.modelId, speakerId = speakerId,
+                            speed = effectiveSpeed, numSteps = numSteps, warmUp = warm, voice = speech.voice,
+                            savedVoiceId = speech.savedVoiceId, referencePcm16kFd = reference))
+                            .onEach { if (it is LiveTtsEvent.Ready) ready.complete(Unit) }
+                            .first { it !is LiveTtsEvent.Ready }
+                    }
                 } finally {
+                    ready.complete(Unit)
                     pipe[1].close()
                 }
             }
@@ -77,9 +106,12 @@ class LayerTtsSynthesizer internal constructor(
                 when (val event = terminal.await()) {
                     is LiveTtsEvent.Completed -> {
                         val bytes = reader.await()
-                        check(bytes % 2 == 0L && bytes / 2 == event.samples && (warm || bytes > 0))
+                        check(bytes % 2 == 0L && bytes / 2 == event.samples && (warm || bytes > 0)) {
+                            "Incomplete Layer TTS stream (bytes=$bytes expectedSamples=${event.samples} warm=$warm)"
+                        }
                     }
                     is LiveTtsEvent.Failed -> {
+                        Log.w("HelmCall", "Layer TTS failed code=${event.error.code} msg=${event.error.message}")
                         if (event.error.code in permanent) useFallbackOnly = true
                         error(event.error.message)
                     }
@@ -88,13 +120,24 @@ class LayerTtsSynthesizer internal constructor(
                 }
             }
             if (!warm) {
-                val started = withTimeoutOrNull(firstAudioTimeoutMs) {
+                // Separate model load/admission wait (readyTimeoutMs) from post-Ready first-audio deadline.
+                val gotReadyOrAudio = withTimeoutOrNull(readyTimeoutMs) {
                     select {
+                        ready.onAwait { true }
                         first.onAwait { true }
                         done.onAwait { true }
                     }
                 }
-                check(started == true) { "Timed out waiting for speech" }
+                check(gotReadyOrAudio == true) { "Timed out waiting for Layer TTS model ready" }
+                if (!first.isCompleted && !done.isCompleted) {
+                    val started = withTimeoutOrNull(firstAudioTimeoutMs) {
+                        select {
+                            first.onAwait { true }
+                            done.onAwait { true }
+                        }
+                    }
+                    check(started == true) { "Timed out waiting for speech" }
+                }
             }
             done.await()
         } finally {
@@ -113,7 +156,7 @@ class LayerTtsSynthesizer internal constructor(
             }
         }
         currentCoroutineContext().ensureActive()
-        if (useFallbackOnly) fallback.value.warmUp()
+        if (allowFallback && useFallbackOnly) fallback.value.warmUp()
     }
 
     override suspend fun speakToSink(
@@ -127,6 +170,11 @@ class LayerTtsSynthesizer internal constructor(
                 for (part in segments(text)) {
                     if (generation != sink.generation) return false
                     request(part, false) { bytes ->
+                        val samples = bytes.size / 2
+                        while (sink.generation == generation && sink.availableSamples() < samples) {
+                            currentCoroutineContext().ensureActive()
+                            delay(20L)
+                        }
                         if (sink.offer(AudioChunk(generation, itemId, pcm16k = bytes)) != generation)
                             throw CancellationException("Playback cut")
                         offered = true
@@ -139,13 +187,20 @@ class LayerTtsSynthesizer internal constructor(
                 currentCoroutineContext().ensureActive()
                 if (generation != sink.generation) return false
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 if (generation != sink.generation) return false
-                if (++failures >= 2) useFallbackOnly = true
+                Log.w("HelmCall", "Layer TTS attempt failed (failures=${failures + 1}, offered=$offered): ${e.message}")
+                if (++failures >= 2) {
+                    useFallbackOnly = true
+                    Log.w("HelmCall", "Latching Android TTS fallback after $failures Layer TTS failures")
+                }
                 if (offered) return false
             }
         }
+        if (!allowFallback) return false
+        usedFallback = true
+        onFallback()
         return fallback.value.speakToSink(text, generation, itemId, sink)
     }
 

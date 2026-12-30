@@ -6,8 +6,7 @@ import android.content.MutableContextWrapper
 import android.net.Uri
 import android.os.Message
 import android.webkit.*
-import androidx.webkit.UserAgentMetadata
-import androidx.webkit.WebSettingsCompat
+import androidx.webkit.ProfileStore
 import androidx.webkit.WebStorageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -15,7 +14,7 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 
 internal const val PERSISTENT_PROFILE = "helm_browser"
-internal val EPHEMERAL_PROFILES = List(MAX_TABS) { "helm_eph_$it" }
+internal const val EPHEMERAL_PREFIX = "helm_eph_"
 
 internal class WebHost(private val app: Context) {
     val isMultiProfileSupported by lazy {
@@ -23,7 +22,7 @@ internal class WebHost(private val app: Context) {
     }
 
     fun flushCookies(profile: String) {
-        androidx.webkit.ProfileStore.getInstance().getProfile(profile)?.cookieManager?.flush()
+        ProfileStore.getInstance().getProfile(profile)?.cookieManager?.flush()
     }
 
     interface Client {
@@ -36,7 +35,7 @@ internal class WebHost(private val app: Context) {
     }
 
     private fun named(profile: String): WebView {
-        require(profile == PERSISTENT_PROFILE || profile in EPHEMERAL_PROFILES)
+        require(profile == PERSISTENT_PROFILE || profile.startsWith(EPHEMERAL_PREFIX))
         check(isMultiProfileSupported)
         val view = WebView(MutableContextWrapper(app))
         try {
@@ -62,16 +61,6 @@ internal class WebHost(private val app: Context) {
                 setSupportMultipleWindows(true)
                 javaScriptCanOpenWindowsAutomatically = true
                 userAgentString = userAgentString.replace("; wv)", ")").replace("Version/4.0 ", "")
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
-                    WebViewCompat.getCurrentWebViewPackage(app)?.versionName?.let { version ->
-                        val brands = listOf("Chromium", "Google Chrome").map {
-                            UserAgentMetadata.BrandVersion.Builder().setBrand(it)
-                                .setMajorVersion(version.substringBefore('.')).setFullVersion(version).build()
-                        }
-                        WebSettingsCompat.setUserAgentMetadata(this, UserAgentMetadata.Builder()
-                            .setBrandVersionList(brands).setFullVersion(version).setMobile(true).build())
-                    }
-                }
             }
             WebViewCompat.getProfile(view).cookieManager.apply {
                 setAcceptCookie(true)
@@ -127,7 +116,7 @@ internal class WebHost(private val app: Context) {
 
     private fun chrome(client: Client) = object : WebChromeClient() {
         override fun onCreateWindow(view: WebView, dialog: Boolean, gesture: Boolean, result: Message): Boolean {
-            if (!gesture && !client.ownerControl) return false
+            if (!gesture) return false
             val transport = result.obj as? WebView.WebViewTransport ?: return false
             transport.webView = client.popup() ?: return false
             result.sendToTarget()
@@ -164,7 +153,25 @@ internal class WebHost(private val app: Context) {
         }
     }
 
-    suspend fun clearProfileData(profileName: String) {
+    suspend fun deleteEphemeral(profile: String) {
+        require(profile.startsWith(EPHEMERAL_PREFIX))
+        val store = ProfileStore.getInstance()
+        if (!runCatching { store.deleteProfile(profile) }.getOrDefault(false) &&
+            profile in store.allProfileNames) clearProfileData(profile)
+    }
+
+    suspend fun sweepOrphans(leased: Collection<String>) {
+        for (name in orphanProfiles(ProfileStore.getInstance().allProfileNames, leased)) deleteEphemeral(name)
+    }
+
+    suspend fun clearAllProfiles() {
+        val names = ProfileStore.getInstance().allProfileNames.filter { it.startsWith(EPHEMERAL_PREFIX) }
+        val failures = names.mapNotNull { runCatching { deleteEphemeral(it) }.exceptionOrNull() }
+        clearProfileData(PERSISTENT_PROFILE)
+        failures.firstOrNull()?.let { throw it }
+    }
+
+    private suspend fun clearProfileData(profileName: String) {
         val view = named(profileName)
         try {
             view.webViewClient = object : WebViewClient() {

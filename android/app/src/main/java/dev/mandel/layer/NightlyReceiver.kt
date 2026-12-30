@@ -155,6 +155,12 @@ class NightlyReceiver : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED -> {
                 Nightly.cancelLegacyAlarm(ctx)
                 if (Layer.hasDevice && Layer.joined) Nightly.schedule(ctx)
+                if (dev.mandel.layer.remote.HelperBootstrap.isPaired(ctx) &&
+                    dev.mandel.layer.remote.HelperSupervisor.isAutoStartEnabled(ctx)
+                ) {
+                    dev.mandel.layer.remote.HelperSupervisor.scheduleWifiReconcile(ctx)
+                    dev.mandel.layer.remote.HelperSupervisor.requestSilentStart(ctx, reason = "boot_completed")
+                }
             }
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 val pending = goAsync()

@@ -127,6 +127,9 @@ import dev.mandel.layer.ui.TileShape
 import dev.mandel.layer.ui.TwoPaneMin
 import dev.mandel.layer.ui.formatRelativeTime
 import dev.mandel.layer.ui.screenGutter
+import dev.mandel.layer.inference.search.SearchProviders
+import dev.mandel.layer.client.inference.InferenceError
+import dev.mandel.layer.client.inference.InferenceErrorCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -178,6 +181,13 @@ private data class CloudModelsUi(
 /** A browser sign-in currently in flight for [accountId]. */
 private data class AuthBusy(val accountId: String, val label: String)
 
+/** What can be done with a search provider. Only the button for the one under way says so. */
+internal enum class SearchAction(private val idle: String, private val underWay: String) {
+    CONNECT("Connect", "Connecting…"), TEST("Test", "Testing…"), DISCONNECT("Disconnect", "Disconnecting…");
+
+    fun label(busy: SearchAction?) = if (busy == this) underWay else idle
+}
+
 /** Calm plain-English feedback, scoped to the card it concerns when [accountId] is set (§4, §6). */
 private data class Notice(val text: String, val isError: Boolean, val accountId: String? = null)
 
@@ -216,6 +226,8 @@ private data class AiUiState(
     /** The transcription model apps get right now ([ModelCatalog.resolvePreferredAsr]). */
     val selectedAsrModelId: String? = null,
     val preferredTtsModelId: String? = null,
+    val braveConnected: Boolean = false,
+    val searchBusy: SearchAction? = null,
     val authBusy: AuthBusy? = null,
     val notice: Notice? = null,
     val request: AccessRequest? = null,
@@ -228,6 +240,7 @@ private data class AiUiState(
  *   active). Real byte progress, pause/resume/cancel/remove.
  * - Cloud accounts: OpenRouter (OAuth PKCE or API key + ZDR), ChatGPT subscription (official SIWC
  *   loopback PKCE), and OpenAI and Gemini API keys
+ * - Web search: a Brave Search API key, kept apart from the model accounts
  * - Per-app inference grants (On-device & Cloud switches; Pass & Codes locked to local-only)
  * - One-tap approval when an app deep-links here ([ACTION_REQUEST_ACCESS])
  * - Metadata-only usage log
@@ -311,6 +324,9 @@ class AiModelsActivity : ComponentActivity() {
                     onCancelAuth = ::cancelActiveAuth,
                     onSaveOpenAiKey = ::saveOpenAiKey,
                     onSaveGeminiKey = ::saveGeminiKey,
+                    onConnectBraveSearch = ::connectBraveSearch,
+                    onTestBraveSearch = ::testBraveSearch,
+                    onDisconnectBraveSearch = ::disconnectBraveSearch,
                     onUpdateGrant = { pkg, local, cloud -> updateGrant(pkg, local, cloud) },
                     onGrantRequest = ::grantRequest,
                     onDismissRequest = ::dismissRequest,
@@ -368,7 +384,46 @@ class AiModelsActivity : ComponentActivity() {
 
     // ---- State loading ----------------------------------------------------------------------
 
+    private val searches by lazy { SearchProviders(store) }
+    private var searchSeq = 0
+
+    private fun connectBraveSearch(key: String) =
+        searchAction(SearchAction.CONNECT, "Brave Search connected.") { searches.connect("brave", key) }
+
+    private fun testBraveSearch() =
+        searchAction(SearchAction.TEST, "Brave Search is working.") { searches.test("brave") }
+
+    private fun disconnectBraveSearch() =
+        searchAction(SearchAction.DISCONNECT, "Brave Search disconnected.") {
+            searches.disconnect("brave")
+            null
+        }
+
+    private fun searchAction(kind: SearchAction, success: String, action: suspend () -> InferenceError?) {
+        if (uiState.value.searchBusy != null) return
+        uiState.update { it.copy(searchBusy = kind, notice = null) }
+        lifecycleScope.launch {
+            val (error, connected) = withContext(Dispatchers.IO) {
+                val message = try {
+                    action()?.let {
+                        if (it.code == InferenceErrorCode.SIGN_IN_REQUIRED) "Brave didn't accept this API key. Check it and connect again."
+                        else it.message
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    "Could not update Brave Search."
+                }
+                message to ("brave" in searches.capabilities())
+            }
+            searchSeq++
+            uiState.update { it.copy(searchBusy = null, braveConnected = connected,
+                notice = Notice(error ?: success, isError = error != null, accountId = "brave")) }
+        }
+    }
+
     private fun reloadState() {
+        val searchSnapshot = searchSeq
         val reqPkg = requestPkg.takeUnless { requestDismissed }
         val fromOtherApp = !isTaskRoot
         val pickSeq = speechPickSeq
@@ -421,6 +476,7 @@ class AiModelsActivity : ComponentActivity() {
 
                 AiUiState(
                     loaded = true,
+                    braveConnected = "brave" in searches.capabilities(),
                     accounts = accounts,
                     cloudModels = catalogs,
                     grants = grantRows,
@@ -447,6 +503,8 @@ class AiModelsActivity : ComponentActivity() {
                     },
                     cloudModels = snap.cloudModels.mapValues { (id, disk) -> mergeCatalog(disk, cur.cloudModels[id]) },
                     authBusy = cur.authBusy,
+                    searchBusy = cur.searchBusy,
+                    braveConnected = if (searchSnapshot == searchSeq) snap.braveConnected else cur.braveConnected,
                     notice = cur.notice,
                     request = if (requestDismissed) null else snap.request,
                 )
@@ -924,6 +982,7 @@ private sealed interface PendingConfirm {
     data class RemoveModel(val spec: LocalModelSpec, val bytes: Long) : PendingConfirm
     data class DiscardDownload(val spec: LocalModelSpec, val bytes: Long) : PendingConfirm
     data class Disconnect(val accountId: String, val title: String) : PendingConfirm
+    data object DisconnectSearch : PendingConfirm
 }
 
 @Composable
@@ -948,6 +1007,9 @@ private fun AiModelsScreen(
     onCancelAuth: () -> Unit,
     onSaveOpenAiKey: (String) -> Unit,
     onSaveGeminiKey: (String) -> Unit,
+    onConnectBraveSearch: (String) -> Unit,
+    onTestBraveSearch: () -> Unit,
+    onDisconnectBraveSearch: () -> Unit,
     onUpdateGrant: (pkg: String, local: Boolean, cloud: Boolean) -> Unit,
     onGrantRequest: (local: Boolean, cloud: Boolean, returnNow: Boolean) -> Unit,
     onDismissRequest: () -> Unit,
@@ -961,6 +1023,7 @@ private fun AiModelsScreen(
     var openRouterKeyDialog by rememberSaveable { mutableStateOf(false) }
     var openAiKeyDialog by rememberSaveable { mutableStateOf(false) }
     var geminiKeyDialog by rememberSaveable { mutableStateOf(false) }
+    var braveKeyDialog by rememberSaveable { mutableStateOf(false) }
     var modelPickerFor by rememberSaveable { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<PendingConfirm?>(null) }
 
@@ -1083,6 +1146,16 @@ private fun AiModelsScreen(
                                     onOpenModelPicker = { modelPickerFor = it },
                                     onDisconnect = { id, title -> confirm = PendingConfirm.Disconnect(id, title) },
                                 )
+                                Spacer(Modifier.height(24.dp))
+                                WebSearchSection(
+                                    connected = state.braveConnected,
+                                    busy = state.searchBusy,
+                                    notice = state.notice?.takeIf { it.accountId == "brave" },
+                                    onConnect = { braveKeyDialog = true },
+                                    onTest = onTestBraveSearch,
+                                    onDisconnect = { confirm = PendingConfirm.DisconnectSearch },
+                                    onDismissNotice = onDismissNotice,
+                                )
                             }
                             val right: @Composable ColumnScope.() -> Unit = {
                                 AppAccessSection(
@@ -1156,6 +1229,21 @@ private fun AiModelsScreen(
         )
     }
 
+    if (braveKeyDialog) {
+        ApiKeyDialog(
+            title = "Brave Search API key",
+            body = "Create a key at api-dashboard.search.brave.com. Layer runs one test search to check it, then " +
+                "stores it encrypted on this phone only.",
+            hint = "Brave Search API key",
+            expectedPrefix = "",
+            onDismiss = { braveKeyDialog = false },
+            onSave = {
+                braveKeyDialog = false
+                onConnectBraveSearch(it)
+            },
+        )
+    }
+
     val pickerTarget = modelPickerFor
     val pickerAccount = pickerTarget?.let { state.accounts[it] }
     if (pickerTarget != null && pickerAccount == null && state.loaded) {
@@ -1225,6 +1313,17 @@ private fun AiModelsScreen(
             },
             onDismiss = { confirm = null },
         )
+        PendingConfirm.DisconnectSearch -> ConfirmDialog(
+            title = "Disconnect Brave Search?",
+            body = "Its API key is deleted from this phone and apps can't search the web through Layer. " +
+                "Your AI models aren't affected. You can connect again anytime.",
+            confirmLabel = "Disconnect",
+            onConfirm = {
+                confirm = null
+                onDisconnectBraveSearch()
+            },
+            onDismiss = { confirm = null },
+        )
         null -> Unit
     }
 }
@@ -1273,8 +1372,8 @@ private fun AccessRequestCard(
                             request.cloudProhibited ->
                                 "On-device AI runs privately on this phone. Vault apps can never use cloud AI."
                             else ->
-                                "On-device AI runs privately on this phone. Cloud AI sends only what $app chooses " +
-                                    "to the provider you connect."
+                                "On-device AI runs privately on this phone. Cloud access sends only what $app chooses " +
+                                    "to the AI and web search providers you connect."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -1373,14 +1472,19 @@ private fun LocalModelsSection(
         modifier = Modifier.padding(bottom = 8.dp),
     )
 
+    val zonosAvailable = dev.mandel.layer.inference.tts.Zonos3Native.isAvailable()
+    val readyTts = readySpeechIds(ModelCatalog.TTS_MODELS, downloads, pending)
+    val usableReadyTts = readyTts.filter { it != ModelCatalog.ZONOS3_MINI_TTS_ID || zonosAvailable }.toSet()
+    val visibleTtsModels = ModelCatalog.TTS_MODELS.filter {
+        it.id != ModelCatalog.ZONOS3_MINI_TTS_ID || zonosAvailable || it.id in readyTts
+    }
     val groups = listOf(
         "Language & vision" to ModelCatalog.LOCAL_MODELS,
         "Speech transcription" to ModelCatalog.ASR_MODELS,
-        "Voice synthesis" to ModelCatalog.TTS_MODELS,
+        "Voice synthesis" to visibleTtsModels,
     ).filter { it.second.isNotEmpty() }
 
-    val readyTts = readySpeechIds(ModelCatalog.TTS_MODELS, downloads, pending)
-    val activeTts = activeTtsModel(preferredTtsModelId, readyTts)?.id
+    val activeTts = activeTtsModel(preferredTtsModelId, usableReadyTts)?.id
     val readyAsr = readySpeechIds(ModelCatalog.ASR_MODELS, downloads, pending)
     val activeAsr = activeAsrModelId(selectedAsrModelId, preferredAsrModelId, readyAsr)
     // Each group recommends its top model until something in that group is installed.
@@ -1414,7 +1518,7 @@ private fun LocalModelsSection(
                                 recommended = spec.id in recommendedIds,
                                 active = spec.id == activeAsr || spec.id == activeTts,
                                 onUse = if ((spec.id in readyAsr && readyAsr.size > 1) ||
-                                    (spec.id in readyTts && readyTts.size > 1)) {
+                                    (spec.id in usableReadyTts && usableReadyTts.size > 1)) {
                                     { onUseSpeechModel(spec.id) }
                                 } else null,
                                 onDownload = { onDownload(spec.id) },
@@ -1424,6 +1528,10 @@ private fun LocalModelsSection(
                             )
                         }
                     }
+                }
+                if (caption == "Voice synthesis" && ModelCatalog.ZONOS3_MINI_TTS_ID in usableReadyTts) {
+                    Spacer(Modifier.height(8.dp))
+                    VoiceCloneCard()
                 }
             }
         }
@@ -1659,7 +1767,11 @@ private fun ModelDetails(spec: LocalModelSpec) {
                 add("$files · Revision ${spec.revision}")
             }
             ModelKind.SYNTHESIS -> {
-                add("Synthesizes natural speech completely offline on this phone. Supports 10 voices and 5 languages.")
+                if (spec.id == ModelCatalog.ZONOS3_MINI_TTS_ID) {
+                    add("Synthesizes natural speech completely offline on this phone with custom voice cloning (English).")
+                } else {
+                    add("Synthesizes natural speech completely offline on this phone. Supports 10 voices and 5 languages.")
+                }
                 add("${spec.installedAssets.size} files, each SHA-256 pinned · Revision ${spec.revision}")
             }
             ModelKind.GENERATION -> {
@@ -1910,6 +2022,62 @@ private fun CloudAccountsSection(
     }
 }
 
+/** Search providers aren't model accounts: no model picker, no usage rows, and their own key storage. */
+@Composable
+private fun WebSearchSection(
+    connected: Boolean,
+    busy: SearchAction?,
+    notice: Notice?,
+    onConnect: () -> Unit,
+    onTest: () -> Unit,
+    onDisconnect: () -> Unit,
+    onDismissNotice: () -> Unit,
+) {
+    SectionTitle("Web search", Modifier.padding(bottom = 4.dp))
+    Text(
+        text = "Lets apps with cloud access search the web. Each search goes to the provider you connect.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(bottom = 8.dp),
+    )
+    AccountCard(
+        title = "Brave Search",
+        description = "Search the web with your own Brave Search API key. Stored encrypted on this phone.",
+        connectedStatus = if (connected) "Billed to your Brave account" else null,
+        busy = null,
+        notice = notice,
+        onCancelAuth = {},
+        onDismissNotice = onDismissNotice,
+        onDisconnect = onDisconnect,
+        disconnectLabel = SearchAction.DISCONNECT.label(busy),
+        disconnectEnabled = busy == null,
+        connectActions = {
+            Button(onClick = onConnect, enabled = busy == null, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(SearchAction.CONNECT.label(busy))
+            }
+        },
+    ) {
+        if (notice != null) CardNotice(notice, onDismissNotice)
+        FilledTonalButton(onClick = onTest, enabled = busy == null, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(SearchAction.TEST.label(busy))
+        }
+    }
+}
+
+@Composable
+private fun CardNotice(notice: Notice, onDismiss: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            notice.text,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (notice.isError) scheme.error else scheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text("Dismiss") }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AccountCard(
@@ -1922,6 +2090,7 @@ private fun AccountCard(
     onDismissNotice: () -> Unit,
     onDisconnect: () -> Unit,
     disconnectLabel: String = "Disconnect",
+    disconnectEnabled: Boolean = true,
     connectActions: @Composable () -> Unit,
     connectedContent: @Composable ColumnScope.() -> Unit,
 ) {
@@ -1938,7 +2107,9 @@ private fun AccountCard(
                 }
                 if (connected) {
                     Spacer(Modifier.width(8.dp))
-                    TextButton(onClick = onDisconnect, modifier = Modifier.heightIn(min = 48.dp)) { Text(disconnectLabel) }
+                    TextButton(onClick = onDisconnect, enabled = disconnectEnabled, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(disconnectLabel)
+                    }
                 }
             }
             when {
@@ -1953,17 +2124,7 @@ private fun AccountCard(
                 }
                 !connected -> {
                     Text(description, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
-                    if (notice != null) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                notice.text,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (notice.isError) scheme.error else scheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(onClick = onDismissNotice, modifier = Modifier.heightIn(min = 48.dp)) { Text("Dismiss") }
-                        }
-                    }
+                    if (notice != null) CardNotice(notice, onDismissNotice)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -2381,7 +2542,8 @@ private fun AppAccessSection(
     val scheme = MaterialTheme.colorScheme
     SectionTitle("Apps", Modifier.padding(bottom = 4.dp))
     Text(
-        text = "Allowed apps use AI without extra prompts. Turn access off anytime.",
+        text = "Allowed apps use AI without extra prompts. Turn access off anytime. Cloud access also covers the web " +
+            "search providers you connect. Those may bill you for searches, which Usage doesn't show yet.",
         style = MaterialTheme.typography.bodySmall,
         color = scheme.onSurfaceVariant,
         modifier = Modifier.padding(bottom = 8.dp),
@@ -2446,7 +2608,7 @@ private fun AppAccessSection(
                     } else {
                         SwitchRow(
                             title = "Cloud AI",
-                            subtitle = null,
+                            subtitle = "Includes web search",
                             checked = row.grant.cloudAllowed,
                             onCheckedChange = { onUpdateGrant(row.pkg, row.grant.localAllowed, it) },
                         )

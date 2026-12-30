@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Build android/app/libs/zonos3-android.aar (arm64-v8a) from a local Zyphra/ZONOS3-Mini
+# ARMv9.2 OpenMP + KleidiAI SME2 GGML build and android/zonos3-jni/zonos3_jni.cpp.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+NDK="${ANDROID_NDK_HOME:-$(ls -d "$HOME"/Android/Sdk/ndk/28.* "$HOME"/Android/Sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)}"
+ZONOS_SRC="${ZONOS3_SRC:?Set ZONOS3_SRC to a local Zyphra/ZONOS3-Mini checkout}"
+BUILD_DIR="${ZONOS3_BUILD_DIR:-$ZONOS_SRC/servers/ggml/build-android-sme2}"
+OUT_AAR="${1:-$ROOT/android/app/libs/zonos3-android.aar}"
+
+CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang"
+CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang++"
+STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+LIBOMP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/19/lib/linux/aarch64/libomp.so"
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE/jni/arm64-v8a"
+
+echo "==> Compiling libzonos3-cpucheck.so (baseline armv8-a feature probe)..."
+"$CC" -shared -fPIC -O2 -DNDEBUG -march=armv8-a \
+  "$ROOT/android/zonos3-jni/zonos3_cpucheck.c" \
+  -Wl,-soname,libzonos3-cpucheck.so \
+  -o "$STAGE/jni/arm64-v8a/libzonos3-cpucheck.so"
+
+echo "==> Compiling libzonos3-jni.so (arm64-v8a, ARMv9.2 SME2 + OpenMP)..."
+"$CXX" -shared -fPIC -O3 -DNDEBUG -std=gnu++17 \
+  -march=armv9-a+i8mm+dotprod+fp16+bf16+sve+sve2+sme+sme2 \
+  -DGGML_BACKEND_SHARED -DGGML_SHARED -DGGML_USE_CPU \
+  -I"$ZONOS_SRC/servers/ggml/src" \
+  -I"$ZONOS_SRC/servers/ggml/ggml/include" \
+  -I"$ZONOS_SRC/servers/ggml/vendor" \
+  -I"$BUILD_DIR/generated" \
+  -I"$ZONOS_SRC/third_party/zyphra-textnorm/include" \
+  "$ROOT/android/zonos3-jni/zonos3_jni.cpp" \
+  "$ZONOS_SRC/servers/ggml/src/server/textnorm.cpp" \
+  "$BUILD_DIR/libzonos3.a" \
+  "$BUILD_DIR/libzonos3-audio.a" \
+  "$BUILD_DIR/libzonos3-text.a" \
+  "$BUILD_DIR/libzonos3-lmdb.a" \
+  "$BUILD_DIR/textnorm/release/libzyphra_textnorm.a" \
+  -L"$BUILD_DIR/ggml/src" -lggml -lggml-base -lggml-cpu \
+  -llog -lm -ldl -static-libstdc++ \
+  -Wl,-soname,libzonos3-jni.so \
+  -Wl,--gc-sections \
+  -o "$STAGE/jni/arm64-v8a/libzonos3-jni.so"
+
+cp "$BUILD_DIR/ggml/src/libggml.so" \
+   "$BUILD_DIR/ggml/src/libggml-base.so" \
+   "$BUILD_DIR/ggml/src/libggml-cpu.so" \
+   "$LIBOMP" \
+   "$STAGE/jni/arm64-v8a/"
+
+"$STRIP" "$STAGE/jni/arm64-v8a/"*.so
+
+cat > "$STAGE/AndroidManifest.xml" <<'EOF'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.mandel.layer.zonos3">
+    <uses-sdk android:minSdkVersion="30" />
+</manifest>
+EOF
+
+# Embed SHA-256 of JNI native sources so Gradle rejects stale prebuilt AARs.
+mkdir -p "$STAGE/META-INF"
+cat "$ROOT/android/zonos3-jni/zonos3_jni.cpp" "$ROOT/android/zonos3-jni/zonos3_cpucheck.c" \
+  | sha256sum | awk '{print $1}' > "$STAGE/META-INF/zonos3-jni.sha256"
+
+# Empty classes.jar required by AGP AAR packaging
+mkdir -p "$STAGE/empty-jar"
+jar cf "$STAGE/classes.jar" -C "$STAGE/empty-jar" .
+rm -rf "$STAGE/empty-jar"
+
+mkdir -p "$(dirname "$OUT_AAR")"
+OUT_AAR="$(cd "$(dirname "$OUT_AAR")" && pwd)/$(basename "$OUT_AAR")"
+TMP_AAR="${OUT_AAR}.tmp.$$"
+rm -f "$TMP_AAR"
+(cd "$STAGE" && zip -q -r "$TMP_AAR" AndroidManifest.xml classes.jar jni META-INF)
+mv -f "$TMP_AAR" "$OUT_AAR"
+
+ls -lh "$OUT_AAR" "$STAGE/jni/arm64-v8a/"

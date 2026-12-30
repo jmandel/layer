@@ -256,6 +256,47 @@ class BridgeTest {
         assertTrue(runCatching { r.mode("never") }.isFailure)
     }
 
+    @Test fun oversizedControlCardsClipHeadAndTailUnlessSensitiveOrFull() {
+        val r = ScreenReport()
+        val bigCard = "[12] button Borosilicate Glass Baking Dish 9x13 · " +
+            "Oven safe details and specs ".repeat(25) +
+            " · $29.99 · Frequently returned item (selected)"
+        // Ordinary automatic receipt clips mega-cards even when no field is present, preserving head + tail.
+        val clipped = r.receipt("ok", "old", bigCard, false, "", false)!!
+        assertTrue(clipped.contains("Your screen now:"))
+        assertTrue(clipped.contains("[12] button Borosilicate Glass Baking Dish"))
+        assertTrue(clipped.contains("chars omitted; use ui.see() to read full"))
+        assertTrue(clipped.contains("Frequently returned item (selected)"))
+        assertTrue(clipped.length < bigCard.length)
+
+        // Heading uses original unclipped text when picture changed but words matched.
+        val sameWords = r.receipt("ok", bigCard, bigCard, false, "", false)!!
+        assertTrue(sameWords.contains("The words are the same as before, but the picture changed."))
+
+        // Oversized card with a literal ` holds "` in its text still clips as a control, not a field.
+        val cardWithHolds = "[4] button Glass jar holds \"32 oz\" " + "details ".repeat(80) + " · $14.99"
+        val clippedHolds = r.receipt("ok", "old", cardWithHolds, false, "", false)!!
+        assertTrue(clippedHolds.contains("chars omitted; use ui.see() to read full"))
+        assertTrue(clippedHolds.contains("$14.99"))
+
+        // Explicit full mode, failures, and long confirmation buttons are never clipped.
+        r.mode("full")
+        assertNull(r.receipt("ok", "old", bigCard, false, "", false))
+        r.mode("auto")
+        assertNull(r.receipt("ok", "old", bigCard, false, "", true))
+        val confirmCard = "[9] button Order summary " + "item detail ".repeat(50) + " · Place order"
+        assertNull(r.receipt("ok", "old", confirmCard, false, "", false))
+        val confirmWithHolds = "[9] button Glass jar holds \"32 oz\" " + "item detail ".repeat(50) + " · Place order"
+        assertNull(r.receipt("ok", "old", confirmWithHolds, false, "", false))
+        // Long single-segment consent checkboxes and confirmation buttons must never be clipped.
+        val longConsentCheck = "[3] off I confirm that my baggage contains none of the following: " +
+            "spare lithium batteries, flammable liquids, aerosols, ".repeat(15)
+        assertNull(r.receipt("ok", "old", longConsentCheck, false, "", false))
+        val longConfirmButton = "[7] button Confirm purchase and accept terms: " +
+            "recurring renewal details and cancellation policy ".repeat(15)
+        assertNull(r.receipt("ok", "old", longConfirmButton, false, "", false))
+    }
+
     @Test
     fun rawCallsRespectCoordinatorAuthority() = runBlocking {
         for (role in TurnAuthority.entries) {

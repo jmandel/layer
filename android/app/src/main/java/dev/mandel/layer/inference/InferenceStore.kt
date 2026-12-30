@@ -11,6 +11,8 @@ import dev.mandel.layer.client.inference.CostSource
 import dev.mandel.layer.client.inference.InferenceMetrics
 import dev.mandel.layer.client.inference.Provider
 import dev.mandel.layer.client.inference.Tier
+import dev.mandel.layer.inference.search.SearchProviders
+import dev.mandel.layer.inference.search.validSearchKey
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -271,6 +273,29 @@ class InferenceStore private constructor(context: Context) {
     }
 
     // ---- Tier defaults & key-value settings ----
+
+    private fun searchSetting(provider: String): String {
+        require(SearchProviders.known(provider))
+        return "search.credential.$provider"
+    }
+
+    internal fun getSearchKey(provider: String): String? =
+        getSetting(searchSetting(provider))?.let { KeystoreCrypto.decrypt(it).also { key -> check(validSearchKey(key)) } }
+
+    internal fun saveSearchKey(provider: String, key: String) {
+        require(validSearchKey(key))
+        val setting = searchSetting(provider)
+        val encrypted = KeystoreCrypto.encrypt(appContext, key)
+        check(KeystoreCrypto.decrypt(encrypted) == key)
+        setSetting(setting, encrypted)
+        check(getSetting(setting) == encrypted)
+    }
+
+    internal fun deleteSearchKey(provider: String) {
+        val setting = searchSetting(provider)
+        setSetting(setting, null)
+        check(getSetting(setting) == null)
+    }
 
     fun getDefaultProfile(tier: Tier): String? = getSetting("default:${tier.wire}")
 

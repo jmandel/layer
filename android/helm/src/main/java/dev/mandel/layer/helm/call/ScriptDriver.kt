@@ -263,22 +263,25 @@ open class ScriptDriver(
         }
     }
 
-    suspend fun sendDtmf(digits: String) = withContext(serial) {
+    suspend fun sendDtmf(digits: String) { sendDtmfWithReceipt(digits) }
+
+    internal suspend fun sendDtmfWithReceipt(digits: String) = withContext(serial) {
         playback.withLock {
             val generation = sink.generation
             val chunk = AudioChunk(generation, UUID.randomUUID().toString(), pcm16k = DtmfGenerator.generate(digits), endOfTurn = true)
             transcript(entry("DTMF $digits", TranscriptSpeaker.TOOL))
             promptDuringDtmf = null
             dtmfActive = true
-            try {
+            val receipt = try {
                 sink.offer(chunk)
-                publish(DriverEvent.PlaybackFinished(sink.awaitDrained(generation)))
+                sink.awaitDrained(generation).also { publish(DriverEvent.PlaybackFinished(it)) }
             } finally {
                 dtmfActive = false
             }
             val prompt = promptDuringDtmf
             promptDuringDtmf = null
             if (prompt != null && !finishingInput && generation == sink.generation) onAsr(prompt)
+            receipt
         }
     }
 

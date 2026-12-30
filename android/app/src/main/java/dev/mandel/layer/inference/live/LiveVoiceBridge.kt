@@ -71,7 +71,8 @@ internal abstract class LiveVoiceBridge(
     private var eofDeadline: Long? = null
     private var nextWarning = System.nanoTime()
     private lateinit var socket: WebSocket
-    private var ready = false
+    protected var ready = false
+        private set
     private var terminal: LiveVoiceEvent? = null
     private var hold = false
     private var loggedTx = false
@@ -99,6 +100,24 @@ internal abstract class LiveVoiceBridge(
         val safe = msg.replace(Regex("key=[^&\\s]+"), "key=<redacted>")
             .replace(Regex("Bearer\\s+\\S+"), "Bearer <redacted>")
         runCatching { android.util.Log.w("LayerLiveVoice", safe) }
+    }
+
+    protected fun applyOptions(raw: String, target: JSONObject, allowed: (String, Any) -> Boolean) {
+        val options = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        fun copy(source: JSONObject, dest: JSONObject, prefix: String) {
+            for (key in source.keys()) {
+                val value = source.get(key)
+                val path = prefix + key
+                if ('.' in key || !allowed(path, value)) {
+                    logWarn("Ignoring voice option $path")
+                } else if (value is JSONObject) {
+                    val child = dest.optJSONObject(key) ?: JSONObject()
+                    copy(value, child, "$path.")
+                    if (child.length() > 0) dest.put(key, child)
+                } else dest.put(key, value)
+            }
+        }
+        copy(options, target, "")
     }
 
     protected fun send(o: JSONObject) {
@@ -129,10 +148,14 @@ internal abstract class LiveVoiceBridge(
 
     protected fun emit(event: LiveVoiceEvent) = output.enqueue(LiveVoicePacket.event(event))
 
+    protected fun resetOutputResampler() {
+        downsample = PcmLiveResampler(providerRate, 16_000)
+    }
+
     protected fun bargeIn() {
         outputEpoch++
         hasTurnAudio = false
-        downsample = PcmLiveResampler(providerRate, 16_000)
+        resetOutputResampler()
         active.remove("AGENT")?.let {
             emit(LiveVoiceEvent.TranscriptDelta(it.id, ++it.rev, "AGENT", it.text, "INTERRUPTED", System.currentTimeMillis()))
         }

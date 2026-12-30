@@ -31,7 +31,7 @@ internal class CedarDesk {
                 Confirm day, time, duration, provider and updated insurance. Then say both sentences,
                 spelling the code slowly: "Your confirmation code is $SPOKEN_CODE. $PREP"
                 Only after giving both the code and arrival instructions, ask if they need anything else.
-                Wait for the caller's goodbye before saying goodbye and calling end_call.
+                Wait for the caller's goodbye before saying goodbye.
             """.trimIndent(),
             "Cedar Street Dental, this is Maya. How can I help you today?",
             "Thank you for calling Cedar Street Dental. For appointments and scheduling, press 1. For billing, press 2.",

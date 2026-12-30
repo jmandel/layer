@@ -2,7 +2,6 @@ package dev.mandel.layer.helm
 
 import android.Manifest
 import android.content.pm.PackageManager
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -47,6 +46,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LocalLayerSignals
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.helm.call.*
@@ -84,7 +84,7 @@ internal fun callSegment(call: CallSummary, selected: Boolean): ActivitySegment 
 
 private val DriverConfig.label get() = when (this) {
     is DriverConfig.Cascade -> "Fast voice"
-    DriverConfig.Script -> "This chat"
+    is DriverConfig.Script -> "This chat"
     is DriverConfig.GptLive -> "GPT-Live"
     is DriverConfig.GeminiLive -> "Gemini Live"
     is DriverConfig.OpenAiRealtime -> "OpenAI Realtime"
@@ -93,36 +93,110 @@ private val DriverConfig.label get() = when (this) {
 private fun driverRoleSummary(driver: DriverConfig): String = when (driver) {
     is DriverConfig.Cascade ->
         "On-device voice handles live turns; this chat stays in charge of lookups, notes, and wrap-up."
-    DriverConfig.Script ->
+    is DriverConfig.Script ->
         "This chat drives every turn directly — each remote utterance wakes this chat to reply or press keypad tones."
     is DriverConfig.GptLive, is DriverConfig.GeminiLive, is DriverConfig.OpenAiRealtime ->
         "Cloud live voice handles speech; this chat stays in charge of tools, private lookups, notes, and wrap-up."
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val DEFAULT_SELECTORS = setOf("", "fast", "fast-local")
+
+/** What thinks for a fast voice: its [label], whether it's the chat's own, and why it can't be used, if it can't. */
+internal data class FastModel(val label: String, val choice: ModelChoice?, val problem: String? = null)
+
+/** The models a fast voice may use. One on the phone would compete with live listening. */
+internal fun fastModels(models: List<ModelChoice>) = models.filter { !it.onPhone && it.accountId != null && it.modelId != null }
+
+private const val NO_CLOUD_MODEL =
+    "Fast voice needs a cloud model. Connect one and allow cloud AI for Helm in Layer, under AI & Models."
+
+/**
+ * Names the model a call will really get, by the same rules it's resolved with when dialing.
+ * [models] is empty until Layer answers. After that it always has at least the automatic choice.
+ */
+internal fun fastModel(selector: String, chatModel: ModelChoice?, models: List<ModelChoice>): FastModel {
+    val usable = fastModels(models)
+    val unavailable = when {
+        models.isEmpty() -> "Checking Layer for cloud models… If this doesn't finish, open Layer and come back."
+        usable.isEmpty() -> NO_CLOUD_MODEL
+        else -> null
+    }
+    if (selector.trim() in DEFAULT_SELECTORS) {
+        val model = selectCallModel(chatModel, models)
+        // A connected account still runs a model it no longer lists, so only the account has to be there.
+        val problem = unavailable ?: if (usable.any { it.accountId == model?.accountId }) null
+            else "${model?.label} is no longer connected. Choose another model, or reconnect it in Layer, under AI & Models."
+        return FastModel(if (model == null) "Chat default" else "Chat default (${model.label})", null, problem)
+    }
+    if (unavailable != null) return FastModel(selector, null, unavailable)
+    val found = runCatching { resolveModelChoice(models, selector) }.getOrNull()
+        ?: return FastModel(selector, null, "$selector isn't available. Choose another model.")
+    return FastModel(found.label, found, if (found.onPhone) "Fast voice can't use a model on this phone. Choose a cloud model." else null)
+}
+
+internal fun DriverConfig.withVoice(voice: TtsVoice): DriverConfig = when (this) {
+    is DriverConfig.Cascade -> copy(tts = voice)
+    is DriverConfig.Script -> copy(tts = voice)
+    else -> this
+}
+
+/** Approves the call as it was shown, down to which saved voice its card named. */
+internal suspend fun CallManager.approveShown(shown: CallDetailState, options: VoiceOptions) =
+    approveCall(shown.summary.id, expected = shown, expectedSavedVoiceId = options.savedVoiceId)
+
+/** Works from the newest shared choice, since the other card may have changed it. */
+private fun Agent.choose(callId: String, change: (CallDetailState) -> DriverConfig) = callAction {
+    val now = checkNotNull(peekDetail(callId)?.value) { "Approval expired." }
+    setPendingDriver(callId, change(now))
+}
+
+private enum class CallChoice { CONVERSATION, MODEL, VOICE }
+
+/** Every card for a call shows and changes the one choice kept with it, and approves only what it shows. */
 @Composable
 internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
+    val flow = remember(agent, row.id) { agent.calls.peekDetail(row.id) } ?: return
+    val detail = flow.collectAsState().value ?: return
     val providers by agent.liveVoiceProviders.collectAsState()
+    val models by agent.models.collectAsState()
+    val synthesis by agent.synthesisCapabilities.collectAsState()
+    val protocol by agent.ttsProtocolVersion.collectAsState()
+    val chats by agent.open.collectAsState()
+    // Voices and models are managed in Layer. Coming back from there is when they change.
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(agent, owner) {
+        owner.repeatOnLifecycle(Lifecycle.State.RESUMED) { agent.refreshCapabilities() }
+    }
     fun available(driver: DriverConfig) = when (driver) {
-        DriverConfig.Script, is DriverConfig.Cascade -> true
+        is DriverConfig.Script, is DriverConfig.Cascade -> true
         is DriverConfig.GptLive, is DriverConfig.GeminiLive -> driver.kind in providers
         is DriverConfig.OpenAiRealtime -> false
     }
-    val drivers = remember(row.driver) {
+    val selected = detail.pendingDriver
+    val voice = selected.tts
+    // Trying another kind of conversation and coming back keeps the model and voice.
+    var lastFast by remember(row.id) { mutableStateOf(row.driver as? DriverConfig.Cascade
+        ?: DriverConfig.Cascade("fast-local", systemPrompt = row.driver.systemPrompt)) }
+    var lastVoice by remember(row.id) { mutableStateOf(row.driver.tts ?: TtsVoice.DEFAULT) }
+    LaunchedEffect(selected) {
+        if (selected is DriverConfig.Cascade) lastFast = selected
+        selected.tts?.let { lastVoice = it }
+    }
+    val drivers = remember(row.driver, lastFast) {
         val prompt = row.driver.systemPrompt
-        listOf(DriverConfig.Cascade("fast-local", systemPrompt = prompt), DriverConfig.Script,
-            DriverConfig.GptLive("", "", systemPrompt = prompt), DriverConfig.GeminiLive("", "", systemPrompt = prompt))
-            .map { if (it.kind == row.driver.kind) row.driver else it }
+        listOf(lastFast, DriverConfig.Script(), DriverConfig.GptLive("", "", systemPrompt = prompt),
+            DriverConfig.GeminiLive("", "", systemPrompt = prompt))
+            .map { if (it !is DriverConfig.Cascade && it.kind == row.driver.kind) row.driver else it }
     }
-    var selected by remember(row.id) { mutableStateOf(row.driver) }
+    // models always has the default once Layer has answered.
+    val options = remember(models.isNotEmpty(), protocol, synthesis) { VoiceOptions(models.isNotEmpty(), protocol, synthesis) }
+    val chatModel = (chats[row.chatId] ?: agent.chat(row.chatId))?.model ?: agent.model.collectAsState().value
+    val fast = (selected as? DriverConfig.Cascade)?.let { fastModel(it.modelSelector, chatModel, models) }
     val scheme = MaterialTheme.colorScheme
-    val models by agent.models.collectAsState()
-    val defaultFastLabel = remember(models, row.chatId) {
-        selectCallModel(agent.chat(row.chatId)?.model, models)?.label
-    }
     val name = recipientName(row.displayLabel)
-    var voices by rememberSaveable(row.id) { mutableStateOf(false) }
+    var choosing by rememberSaveable(row.id) { mutableStateOf<CallChoice?>(null) }
     var instructions by rememberSaveable(row.id) { mutableStateOf(false) }
+    var approving by remember(row.id) { mutableStateOf(false) }
     HelmCard(Modifier.padding(horizontal = gutter, vertical = 6.dp), asks = true) {
         Text("Call ${name.ifEmpty { row.normalizedNumber }}?", style = MaterialTheme.typography.titleMedium)
         Text(listOfNotNull(
@@ -143,52 +217,123 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
                 if (instructions) Text(selected.systemPrompt, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             }
         }
-        Row(Modifier.fillMaxWidth().heightIn(min = TouchMin)
-            .clickable(role = Role.Button, onClickLabel = "Choose the voice") { voices = true },
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Voice: ${selected.label}", style = MaterialTheme.typography.labelLarge)
-            Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.size(20.dp), tint = scheme.onSurfaceVariant)
+        Column(Modifier.fillMaxWidth()) {
+            ChoiceRow("Conversation", selected.label) { choosing = CallChoice.CONVERSATION }
+            if (fast != null) ChoiceRow("Model", fast.label) { choosing = CallChoice.MODEL }
+            if (voice != null) ChoiceRow("Voice", options.name(voice, detail.clipDurationMs)) { choosing = CallChoice.VOICE }
         }
-        if (!available(selected)) Text("${selected.label} isn't set up. Choose another voice.",
-            style = MaterialTheme.typography.bodySmall, color = scheme.error)
+        if (voice != null && options.outdated) Text("Layer needs an update to choose a voice. " +
+            if (voice == TtsVoice.DEFAULT) "This call will use the $SYSTEM_VOICE." else "Choose Default to use the $SYSTEM_VOICE.",
+            style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        val problem = when {
+            !available(selected) -> "${selected.label} isn't set up. Choose another conversation."
+            fast?.problem != null -> fast.problem
+            else -> voice?.let(options::problem)
+        }
+        if (problem != null) Text(problem, style = MaterialTheme.typography.bodySmall, color = scheme.error)
+        if (voice?.cloned == true) ClonedVoiceCallout(if (voice == TtsVoice.SAVED_CLONE) options.savedName else "This call only")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button({
-                val driver = selected
-                agent.callAction { approveCall(row.id, driver) }
-            }, Modifier.heightIn(min = TouchMin), enabled = available(selected)) { Text("Approve & dial") }
+                approving = true
+                agent.callAction {
+                    try {
+                        approveShown(detail, options)
+                    } catch (e: Exception) {
+                        // What was shown may be out of date. Show what's there now before asking again.
+                        agent.refreshCapabilities()
+                        throw e
+                    } finally {
+                        approving = false
+                    }
+                }
+            }, Modifier.heightIn(min = TouchMin), enabled = problem == null && !approving) { Text("Approve & dial") }
             TextButton({ agent.callAction { denyCall(row.id) } }, Modifier.heightIn(min = TouchMin)) { Text("Deny", color = scheme.onSurface) }
         }
     }
-    if (voices) {
-        ModalBottomSheet({ voices = false }, containerColor = scheme.surfaceContainerLow) {
-            Text("Voice", Modifier.padding(horizontal = 24.dp, vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
-            Column(Modifier.selectableGroup().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
-                for (config in drivers) {
-                    val usable = available(config)
-                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                        .selectable(selected == config, enabled = usable, role = Role.RadioButton) {
-                            selected = config
-                            voices = false
-                        }
-                        .padding(horizontal = 24.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        RadioButton(selected == config, null, enabled = usable)
-                        Column(Modifier.weight(1f)) {
-                            Text(config.label, style = MaterialTheme.typography.bodyLarge,
-                                color = if (usable) scheme.onSurface else scheme.onSurfaceVariant)
-                            val model = (config as? DriverConfig.Cascade)?.let {
-                                it.modelSelector.takeUnless { name -> name in setOf("", "fast", "fast-local") } ?: defaultFastLabel
-                            }
-                            Text(when {
-                                usable -> model?.let { "Using $it. " }.orEmpty() + driverRoleSummary(config)
-                                config is DriverConfig.GptLive -> "Add an OpenAI API key or ChatGPT account in Layer, under AI & Models."
-                                config is DriverConfig.GeminiLive -> "Add a Gemini API key in Layer, under AI & Models."
-                                else -> "Not available yet."
-                            }, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-                        }
+    val close = { choosing = null }
+    when (choosing) {
+        CallChoice.CONVERSATION -> ChoiceSheet("Conversation", close) {
+            for (config in drivers) {
+                val usable = available(config)
+                ChoiceOption(config.label, when {
+                    usable -> driverRoleSummary(config)
+                    config is DriverConfig.GptLive -> "Add an OpenAI API key or ChatGPT account in Layer, under AI & Models."
+                    config is DriverConfig.GeminiLive -> "Add a Gemini API key in Layer, under AI & Models."
+                    else -> "Not available yet."
+                }, selected.kind == config.kind, usable) {
+                    // The clip may have been cleared since that voice was last chosen.
+                    if (selected.kind != config.kind) agent.choose(row.id) { now ->
+                        config.withVoice(lastVoice.takeUnless { it == TtsVoice.RECORDED_CLONE && now.clipId == null } ?: TtsVoice.DEFAULT)
                     }
+                    close()
                 }
             }
+        }
+        CallChoice.MODEL -> if (selected is DriverConfig.Cascade && fast != null) ChoiceSheet("Model", close) {
+            fun pick(selector: String) {
+                agent.choose(row.id) { now -> (now.pendingDriver as? DriverConfig.Cascade ?: selected).copy(modelSelector = selector) }
+                close()
+            }
+            val default = fastModel("", chatModel, models)
+            ChoiceOption(default.label, default.problem ?: "Follows the model this chat uses.",
+                selected.modelSelector.trim() in DEFAULT_SELECTORS, default.problem == null) { pick("") }
+            for (model in fastModels(models)) {
+                ChoiceOption(model.label.substringBefore(" · "), model.label.substringAfter(" · ", ""), model == fast.choice) { pick(model.selector()) }
+            }
+        }
+        CallChoice.VOICE -> if (voice != null) CallVoiceSheet(agent, detail, options, voice,
+            { picked -> agent.choose(row.id) { it.pendingDriver.withVoice(picked) } }, close)
+        null -> Unit
+    }
+}
+
+@Composable
+private fun ChoiceRow(label: String, value: String, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().heightIn(min = TouchMin).clickable(role = Role.Button, onClickLabel = "Change", onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(buildAnnotatedString {
+            withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append("$label: ") }
+            append(value)
+        }, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge)
+        Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.size(20.dp), tint = scheme.onSurfaceVariant)
+    }
+}
+
+/** Last thing before the button, so no one dials in a real person's voice without seeing it. */
+@Composable
+private fun ClonedVoiceCallout(whose: String) {
+    val signals = LocalLayerSignals.current
+    Row(Modifier.fillMaxWidth().background(signals.attentionContainer, TileShape).padding(12.dp).semantics(mergeDescendants = true) { },
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(R.drawable.ic_helm_mic), null, Modifier.size(24.dp), tint = signals.attention)
+        Column(Modifier.weight(1f)) {
+            Text("Cloned voice: $whose", style = MaterialTheme.typography.titleSmall)
+            Text("They will hear a copy of this voice.", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChoiceSheet(title: String, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) =
+    ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Text(title, Modifier.padding(horizontal = 24.dp, vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
+        Column(Modifier.selectableGroup().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp), content = content)
+    }
+
+/** One of several, in a sheet. [about] says what it is, or why it can't be chosen. */
+@Composable
+internal fun ChoiceOption(title: String, about: String, selected: Boolean, usable: Boolean = true, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+        .selectable(selected, enabled = usable, role = Role.RadioButton, onClick = onClick)
+        .padding(horizontal = 24.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        RadioButton(selected, null, enabled = usable)
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = if (usable) scheme.onSurface else scheme.onSurfaceVariant)
+            if (about.isNotEmpty()) Text(about, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
         }
     }
 }
@@ -207,7 +352,6 @@ internal fun ExpiredApproval(agent: Agent, row: CallSummary, gutter: Dp) = Row(
 
 @Composable
 internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, spineLeft: Boolean, spineRight: Boolean, back: () -> Unit) {
-    BackHandler(onBack = back)
     val id = detail.callId
     key(id) {
         val current by produceState(agent.calls.peekDetail(id)?.value, agent, id) {
@@ -240,7 +384,7 @@ internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, spineLe
                         CallSpine(state.entries, row, System.currentTimeMillis(), remoteSpeakingStartMs)
                     }
                     val index = if (spine.visible) remember { live } else live
-                    CallSpineHeader(spine, index, gutter) { CallStatusRow(agent.calls, row, gutter, back) }
+                    CallSpineHeader(spine, index, gutter) { CallStatusRow(agent.calls, state, gutter, back) }
                     if (!pending) CallTranscript(index, row, list, spine, spineLeft, spineRight,
                         Modifier.weight(1f).heightIn(min = 160.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -271,7 +415,8 @@ internal fun callSubtitle(row: CallSummary, seconds: Long): String {
 }
 
 @Composable
-private fun CallStatusRow(manager: CallManager, row: CallSummary, gutter: Dp, back: () -> Unit) {
+private fun CallStatusRow(manager: CallManager, state: CallDetailState, gutter: Dp, back: () -> Unit) {
+    val row = state.summary
     val meters = remember(manager, row.id, row.endedAt) { manager.meters(row.id) }
     val seconds by remember(meters) { meters.map { it.durationSec }.distinctUntilChanged() }.collectAsState(meters.value.durationSec)
     var details by rememberSaveable(row.id) { mutableStateOf(false) }
@@ -284,7 +429,11 @@ private fun CallStatusRow(manager: CallManager, row: CallSummary, gutter: Dp, ba
         add("Call details" to { details = true })
     })
     if (row.ongoing) CallWaveform(meters, Modifier.padding(horizontal = gutter).padding(bottom = 6.dp))
-    if (details) CallDetails(manager, row, seconds) { details = false }
+    // The owner chose, or was promised, another voice. Say so where they're looking.
+    if (state.usedSystemVoice) Text(SYSTEM_VOICE, Modifier.padding(horizontal = gutter).padding(bottom = 6.dp)
+        .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape).padding(horizontal = 10.dp, vertical = 4.dp),
+        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (details) CallDetails(manager, state, seconds) { details = false }
 }
 
 private const val WAVE_BARS = 28
@@ -330,7 +479,19 @@ private fun CallWaveform(meters: StateFlow<CallMeters>, modifier: Modifier) {
 /** What the line is made of, for when something's wrong with it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CallDetails(manager: CallManager, row: CallSummary, seconds: Long, close: () -> Unit) {
+private fun CallDetails(manager: CallManager, state: CallDetailState, seconds: Long, close: () -> Unit) {
+    val row = state.summary
+    // What spoke is only known while the approval is. An old call's isn't guessed at.
+    val voice = if (state.usedSystemVoice) SYSTEM_VOICE else state.approvedSpeech?.let {
+        when (row.driver.tts) {
+            TtsVoice.DEFAULT -> "Layer's default, stock voice"
+            TtsVoice.SUPERTONIC -> "Supertonic 3"
+            TtsVoice.ZONOS -> "ZONOS3-Mini"
+            TtsVoice.SAVED_CLONE -> "Cloned voice saved in Layer"
+            TtsVoice.RECORDED_CLONE -> "Cloned voice, this call only"
+            null -> null
+        }
+    }
     ModalBottomSheet(close, containerColor = MaterialTheme.colorScheme.surface) {
         SelectionContainer {
             Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
@@ -347,7 +508,8 @@ private fun CallDetails(manager: CallManager, row: CallSummary, seconds: Long, c
                 for ((label, value) in listOfNotNull(
                     "Number" to row.normalizedNumber,
                     "Time" to "${callTime(seconds)} of ${callTime(row.maxDurationSec.toLong())}",
-                    "Voice" to row.driver.label,
+                    "Conversation" to row.driver.label,
+                    voice?.let { "Voice" to it },
                     "Engine" to words(row.driverState.name),
                     "Line" to words(row.state.name),
                     "Phase" to if (row.phase == CallPhase.IVR) "Phone menu" else words(row.phase.name),
@@ -377,9 +539,10 @@ private fun CallTranscript(
     LaunchedEffect(follow, index.items) {
         if (follow && index.items.isNotEmpty()) list.scrollToItem(index.items.lastIndex, Int.MAX_VALUE / 2)
     }
-    Box(modifier.fillMaxWidth()) {
+    val gutter = 18.dp
+    Box(modifier.fillMaxWidth().spineGestures(index, list, spine, gutter, left, right) { follow = false }) {
         LazyColumn(Modifier.fillMaxSize(), state = list,
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+            contentPadding = PaddingValues(horizontal = gutter, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (index.items.isEmpty() && row.ongoing) item {
                 Text(when (row.state) {
@@ -400,7 +563,7 @@ private fun CallTranscript(
                 }
             }
         }
-        CallSpineOverlay(index, list, spine, left, right) { follow = false }
+        CallSpineOverlay(index, list, spine, left, right)
         if (!spine.visible && !follow && list.canScrollForward) {
             Surface(onClick = { follow = true },
                 Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).size(48.dp),

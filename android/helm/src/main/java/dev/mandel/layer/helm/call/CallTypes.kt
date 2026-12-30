@@ -1,5 +1,20 @@
 package dev.mandel.layer.helm.call
 
+import dev.mandel.layer.client.inference.LiveTtsVoice
+
+enum class TtsVoice(val wire: String) {
+    DEFAULT("default"), SUPERTONIC("supertonic"), ZONOS("zonos"),
+    SAVED_CLONE("saved-clone"), RECORDED_CLONE("recorded-clone")
+}
+
+/** Process-local approval. A null model means Android system voice only. */
+data class ApprovedSpeech(
+    val modelId: String?,
+    val voice: LiveTtsVoice = LiveTtsVoice.BUILT_IN,
+    val savedVoiceId: String? = null,
+    val clipId: String? = null,
+)
+
 enum class CallState { PREPARING, AWAITING_OWNER, DIALING, RINGING, ACTIVE, DRAINING, ENDED }
 enum class DriverState { IDLE, CONNECTING, READY, RECONNECTING, FAILED, CLOSED }
 enum class CallPhase { HUMAN, IVR, HOLD }
@@ -84,10 +99,12 @@ data class PlaybackReceipt(
 sealed interface DriverConfig {
     val systemPrompt: String get() = ""
 
-    data object Script : DriverConfig
+    val tts: TtsVoice? get() = null
+    data class Script(override val tts: TtsVoice = TtsVoice.DEFAULT) : DriverConfig
     data class Cascade(
         val modelSelector: String, val voiceRate: Float = 1f,
         override val systemPrompt: String = "", val fillersEnabled: Boolean = true,
+        override val tts: TtsVoice = TtsVoice.DEFAULT,
     ) : DriverConfig
     data class GptLive(
         val model: String, val voice: String, val optionsJson: String = "{}", override val systemPrompt: String = "",

@@ -110,6 +110,15 @@ class ReadingTest {
         assertEquals("[1] button " + words.joinToString(" · ") + "\n", r.text)
     }
 
+    @Test fun adjacentLongBoilerplateDuplicatesCollapseWithoutTouchingShortTokensOrJson() {
+        val dup = "FREE delivery Tuesday, Jan 5 for Prime members"
+        val r = read(button("Item", text(dup), text("  $dup  "), text("In stock"), text("In stock")))
+        assertEquals("[1] button Item · $dup · In stock · In stock\n", r.text)
+        var ref = 0
+        val nodes = JSONArray(r.json { ++ref })
+        assertTrue(nodes.getJSONObject(0).getString("name").contains("$dup ·   $dup  "))
+    }
+
     @Test fun aListInAControlHasItsOwnLines() {
         val list = El(window, "RecyclerView", scrolls = true, kids = listOf(text("One"), text("Two")))
         assertEquals("[1] button Inbox\n[2] list\nOne\nTwo\n", read(button(null, text("Inbox"), list)).text)

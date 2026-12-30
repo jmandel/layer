@@ -41,6 +41,40 @@ class CallToolsTest {
         return try { js.run(code, 5000) {} } finally { js.close() }
     }
 
+    @Test fun onlyLocalDriversAcceptAgentSelectableVoices() = runBlocking {
+        suspend fun dial(kind: String, voice: Any): String = manager.dispatchCall("chat", TurnAuthority.Interactive,
+            emptySet(), "callDial", JSONObject().put("number", "+9995550100").put("goal", "test")
+                .put("driver", JSONObject().put("kind", kind).put("tts", voice)))
+        for (kind in listOf("direct", "fast-voice")) {
+            for (voice in listOf("default", "zonos", "supertonic", "saved-clone")) {
+                val id = JSONObject(dial(kind, voice)).getString("id")
+                assertEquals(voice, db.getCall(id)!!.driver.tts!!.wire)
+                assertEquals(voice, runJs("""print(call.status("$id").driver.tts)"""))
+            }
+            for (bad in listOf("unknown", "recorded-clone", 1, JSONObject.NULL))
+                assertTrue(runCatching { dial(kind, bad) }.isFailure)
+        }
+        for (live in listOf("gpt-live", "gemini-live"))
+            assertTrue(runCatching { dial(live, "default") }.isFailure)
+        assertEquals(TtsVoice.DEFAULT, decodeDriver("script", """{"tts":"future"}""").tts)
+        assertEquals(TtsVoice.DEFAULT, decodeDriver("script", "{}").tts)
+    }
+
+    @Test fun successfulStatusBeforeSayEndsOnlyTheSameCallBlock() = runBlocking {
+        suspend fun ended(id: String, status: String, interrupted: Boolean = false): Boolean {
+            val turn = CallTurn(emptyMap())
+            turn.record("js", "callStatus", JSONObject().put("id", id)) { status }
+            turn.record("js", "callSay", JSONObject().put("id", "A")) { """{"ok":true,"interrupted":$interrupted}""" }
+            val entry = Entry("js", null, Entry.Kind.TOOL, tool = ToolRun("js", "js", "{}", state = ToolRun.State.DONE))
+            return turn.ended(listOf(entry)) { true }
+        }
+        val ok = """{"id":"A","state":"ACTIVE"}"""
+        assertTrue(ended("A", ok))
+        assertFalse(ended("B", """{"id":"B","state":"ACTIVE"}"""))
+        assertFalse(ended("A", """{"ok":false}"""))
+        assertFalse(ended("A", ok, true))
+    }
+
     @Test fun interruptedSpeechOnlyBlocksItsOwnCall() = runBlocking {
         val turn = CallTurn(emptyMap())
         val a = JSONObject().put("id", "A")
@@ -144,7 +178,7 @@ class CallToolsTest {
     }
 
     @Test fun directNoteAppearsOnceWithoutAnOwnerWake() = runBlocking {
-        val id = manager.requestCall("chat", CallSpec("+9995550100", "Test", driver = DriverConfig.Script,
+        val id = manager.requestCall("chat", CallSpec("+9995550100", "Test", driver = DriverConfig.Script(),
             control = AudioControl(monitor = false))).id
         manager.approveCall(id)
         runJs("""call.note("$id", "Check prep")""")
@@ -157,7 +191,7 @@ class CallToolsTest {
     }
 
     @Test fun scriptIvrFinalGoesToExactlyOneConsumer() = runBlocking {
-        val spec = CallSpec("+9995550100", "Test", driver = DriverConfig.Script, phase = CallPhase.IVR, control = AudioControl(monitor = false))
+        val spec = CallSpec("+9995550100", "Test", driver = DriverConfig.Script(), phase = CallPhase.IVR, control = AudioControl(monitor = false))
         val id = manager.requestCall("chat", spec).id
         manager.approveCall(id)
         withTimeout(5000) {
@@ -175,7 +209,7 @@ class CallToolsTest {
     }
 
     @Test fun scriptOptOutBuffersUntilListen() = runBlocking {
-        val id = manager.requestCall("chat", CallSpec("+9995550100", "Test", driver = DriverConfig.Script,
+        val id = manager.requestCall("chat", CallSpec("+9995550100", "Test", driver = DriverConfig.Script(),
             wakeOnRemoteFinal = false, control = AudioControl(monitor = false))).id
         manager.approveCall(id)
         speech.send(LiveAsrEvent.Final(1, 1, "Buffered", 0, 250, 10))

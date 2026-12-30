@@ -39,7 +39,7 @@ internal object AgentPolicy {
         CORE(listOf("print", "timeLeft", "capabilities", "scratch", "guide", "guideInfo").associateWith { it }),
         HISTORY(mapOf("db" to "db"), "chat-history"),
         MODELS(mapOf("llmAsk" to "llm.ask", "llmAskAll" to "llm.askAll"), "models"),
-        WEB(mapOf("http" to "http", "web" to "web"), "web"),
+        WEB(mapOf("http" to "http", "web" to "web", "webSearch" to "web.search"), "web"),
         LINUX(Tools.LINUX_COMMANDS, "linux"),
         DIRECT(mapOf("agentSend" to "agents.send"), "subagent-worker"),
         SWARM(mapOf("boardPost" to "board.post", "boardRead" to "board.read", "boardWait" to "board.wait"),

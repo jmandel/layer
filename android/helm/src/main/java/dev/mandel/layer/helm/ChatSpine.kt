@@ -127,6 +127,30 @@ internal fun spineX(width: Float, inset: Float, leftEdge: Boolean): Float =
 internal fun spinePull(downX: Float, x: Float, density: Float, leftEdge: Boolean): Float =
     (if (leftEdge) x - downX else downX - x) / density
 
+/** Space above and below the rail, in dp. */
+internal const val SPINE_PAD = 16f
+
+/** The thumb takes a press this far above and below its middle, in dp. */
+private const val SPINE_THUMB_REACH = 24f
+
+/** What a finger comes down on. The thumb moves at once, the margin beside the text after a hold, and the rest isn't the spine's. */
+internal enum class SpinePress { Thumb, Gutter, Content }
+
+/** All in dp. [fraction] is where the thumb is drawn along the rail, and [thumbLeft] on which side. */
+internal fun spinePress(
+    x: Float, y: Float, width: Float, height: Float, gutter: Float, fraction: Float,
+    thumbLeft: Boolean, allowLeft: Boolean, allowRight: Boolean,
+): SpinePress {
+    val left = x < width / 2
+    val inset = if (left) x else width - x
+    if (inset < 0f || inset >= gutter || !(if (left) allowLeft else allowRight)) return SpinePress.Content
+    val thumb = SPINE_PAD + fraction * (height - 2 * SPINE_PAD)
+    return if (left == thumbLeft && abs(y - thumb) <= SPINE_THUMB_REACH) SpinePress.Thumb else SpinePress.Gutter
+}
+
+/** Whether a finger being held has gone somewhere, in either direction. */
+internal fun spineStrayed(dx: Float, dy: Float, slop: Float): Boolean = abs(dx) > slop || abs(dy) > slop
+
 internal enum class SpineGear(val badge: String) {
     FULL(""), X4("×4"), FINE("FINE 1:1");
 

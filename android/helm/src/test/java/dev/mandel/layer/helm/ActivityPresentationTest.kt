@@ -27,8 +27,13 @@ class ActivityPresentationTest {
         val single = segment(tab)
         assertEquals(ActivityKind.Browser, single.kind)
         assertEquals("Browser · example.org", single.full)
-        assertEquals(Presence.Running, single.presence)
-        assertEquals("A page left open isn't work", Presence.Idle, segment(tab, idle = true).presence)
+        for (idle in listOf(false, true)) {
+            assertEquals("A page left open isn't work", Presence.Idle, segment(tab, idle = idle).presence)
+            assertEquals(Presence.Running, segment(tab, second.copy(loading = true), idle = idle).presence)
+        }
+        val www = segment(tab.copy(url = "https://www.example.org/"))
+        assertEquals("Browser · example.org", www.full)
+        assertEquals("example.org", www.compact)
         assertEquals("Browser · Title", segment(second).full)
         assertEquals("Browser · 2 tabs", segment(tab, second).full)
         for (request in listOf(second.copy(handoffReason = "Sign in"), second.copy(ownerControl = true))) {
@@ -57,7 +62,7 @@ class ActivityPresentationTest {
     /** Everything at once; then the first is taken away again and again, and the next takes its place. */
     @Test fun whatMattersMostComesFirst() {
         fun call(presence: Presence) = ActivitySegment(ActivityKind.Call, "Call", "Call", presence)
-        val tab = BrowserTabSummary("a", "root", "https://example.org", "Title")
+        val tab = BrowserTabSummary("a", "root", "https://example.org", "Title", loading = true)
         val all = activitySegments(
             listOf(watch), group(MemberState.Working), now, true, zone,
             checklist = Checklist(listOf(Checklist.Step("Find"))), tasks = listOf(LinuxTask("t-1", "chat", "Build", 0, 9999999)),
@@ -186,14 +191,16 @@ class ActivityPresentationTest {
         assertEquals("Check back at 16:35", segments(listOf(timer)).single().full)
     }
 
-    @Test fun fitActivityPillsShowsAsManyAsFitBeforeOverflow() {
-        assertEquals(0, fitActivityPills(360f, emptyList(), 6f, 48f))
-        assertEquals(1, fitActivityPills(100f, listOf(140f), 6f, 48f))
-        // All 3 fit cleanly with zero overflow pill needed
-        assertEquals(3, fitActivityPills(380f, listOf(110f, 110f, 110f), 6f, 48f))
-        // 3 don't fit together, 2 + overflow pill (110 + 6 + 110 + 6 + 48 = 280 <= 300) do
-        assertEquals(2, fitActivityPills(300f, listOf(110f, 110f, 110f), 6f, 48f))
-        // Narrow width falls back to at least 1 + overflow
-        assertEquals(1, fitActivityPills(180f, listOf(120f, 110f, 110f), 6f, 48f))
+    @Test fun activityPillsTrimTheWidestBeforeOverflowing() {
+        fun fit(available: Float, vararg widths: Float) = fitActivityPills(available, widths.toList(), 6f, 48f, 96f)
+        assertEquals(emptyList<Float>(), fit(360f))
+        assertEquals("One takes what there is", listOf(100f), fit(100f, 140f))
+        assertEquals("Nothing is trimmed when all fit", listOf(200f, 110f), fit(380f, 200f, 110f))
+        assertEquals("Only the widest gives way", listOf(118f, 100f, 98f), fit(328f, 130f, 100f, 98f))
+        assertEquals("The widest share evenly", listOf(115f, 115f, 86f), fit(328f, 140f, 120f, 86f))
+        assertEquals("All stay down to the floor", listOf(96f, 96f, 96f), fit(300f, 140f, 120f, 110f))
+        assertEquals("Then the last goes", listOf(122f, 117f), fit(299f, 140f, 117f, 110f))
+        assertEquals("A pill under the floor keeps its width", listOf(96f, 96f, 60f), fit(264f, 140f, 120f, 60f))
+        assertEquals("At least one stays", listOf(126f), fit(180f, 140f, 110f, 110f))
     }
 }

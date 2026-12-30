@@ -1,6 +1,8 @@
 package dev.mandel.layer.remote
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -28,6 +30,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mandel.layer.MainActivity
 import dev.mandel.layer.remote.adb.Mdns
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -46,6 +49,7 @@ class RemoteDoorActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         RemoteDoorController.init(this)
         runClock()
+        watchLiveMdnsWhileNeeded()
         setContent {
             RemoteDoorTheme(dark = isSystemInDarkTheme()) { Content() }
         }
@@ -54,8 +58,45 @@ class RemoteDoorActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         RemoteDoorController.updateLocalNetworkPermission(Mdns.needsLocalNetworkPermission(this))
+        RemoteDoorController.updateWifiConnected(HelperBootstrap.hasWifi(this))
         // Back from Settings, or after a restart: is the helper really there?
-        RemoteDoorController.refreshHelperStatus(this)
+        RemoteDoorController.refreshHelperStatus(this) {
+            val s = RemoteDoorController.state.value
+            if (s.paired && !s.helperReady && s.wifiConnected && s.autoStartHelper) {
+                HelperSupervisor.requestSilentStart(applicationContext, "screen_resume")
+            }
+        }
+    }
+
+    /**
+     * While this screen is visible on Wi-Fi with a stopped helper, passively watch mDNS for
+     * Wireless debugging so toggling it in split-screen starts the helper automatically with
+     * zero port typing. Always closes NsdManager discovery immediately on stop or helper ready.
+     */
+    private fun watchLiveMdnsWhileNeeded() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                RemoteDoorController.state
+                    .map { it.paired && !it.helperReady && it.wifiConnected && it.autoStartHelper }
+                    .distinctUntilChanged()
+                    .collectLatest { shouldWatch ->
+                        if (!shouldWatch) return@collectLatest
+                        val handle = Mdns.watchConnect(applicationContext) { port ->
+                            HelperSupervisor.requestSilentStart(
+                                ctx = applicationContext,
+                                reason = "live_mdns",
+                                portOverride = port,
+                                bypassCooldown = true,
+                            )
+                        }
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            runCatching { handle.close() }
+                        }
+                    }
+            }
+        }
     }
 
     /** Every second while the door is on (the countdown), else just often enough for "2m ago". */
@@ -192,6 +233,8 @@ class RemoteDoorActivity : ComponentActivity() {
             onRetryTunnel = { RemoteDoorController.reconnectTunnel(this) },
             onOpenTailscale = ::openTailscale,
             onRequestLocalNetwork = requestLocalNetwork,
+            onToggleAutoStart = { RemoteDoorController.setAutoStartHelper(this, it) },
+            onCopyDiagnostics = { copyDiagnostics(state) },
             onDismissNotice = { RemoteDoorController.clearNotice(this) },
             refreshing = refreshing,
         )
@@ -242,6 +285,13 @@ class RemoteDoorActivity : ComponentActivity() {
                 refreshing = false
             }
         }
+    }
+
+    private fun copyDiagnostics(state: DoorSnapshot) {
+        val text = HelperSupervisor.buildDiagnostics(this, state)
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("Layer helper diagnostics", text))
+        Toast.makeText(this, "Diagnostics copied", Toast.LENGTH_SHORT).show()
     }
 
     private fun openAppSettings() {

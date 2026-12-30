@@ -44,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -104,6 +105,8 @@ fun RemoteDoorScreen(
     onRetryTunnel: () -> Unit = {},
     onOpenTailscale: () -> Unit = {},
     onRequestLocalNetwork: () -> Unit = {},
+    onToggleAutoStart: (Boolean) -> Unit = {},
+    onCopyDiagnostics: () -> Unit = {},
     onDismissNotice: () -> Unit,
     modifier: Modifier = Modifier,
     refreshing: Boolean = false,
@@ -145,6 +148,7 @@ fun RemoteDoorScreen(
                     onStartHelperWithPort = onStartHelperWithPort,
                     onOpenWirelessDebugging = onOpenWirelessDebugging,
                     onRequestLocalNetwork = onRequestLocalNetwork,
+                    onCopyDiagnostics = onCopyDiagnostics,
                     onDismiss = onDismissNotice,
                 )
                 Column(
@@ -155,10 +159,11 @@ fun RemoteDoorScreen(
                         HeroCard(
                             state, nowMs, onTurnOn, onTurnOff, onSelectDuration,
                             onPair, onStartHelper, onOpenLayer, onRetryTunnel, onOpenTailscale,
+                            onToggleAutoStart,
                         )
                     }
                     val details: @Composable () -> Unit = {
-                        HelperCard(state, onPair, onEnterCode, onStartHelperWithPort, onStopHelper)
+                        HelperCard(state, onPair, onEnterCode, onStartHelperWithPort, onStopHelper, onToggleAutoStart)
                         Spacer(Modifier.height(24.dp))
                         ActivitySection(state, nowMs)
                         Spacer(Modifier.height(24.dp))
@@ -200,6 +205,7 @@ private fun PinnedNoticeBanner(
     onStartHelperWithPort: () -> Unit,
     onOpenWirelessDebugging: () -> Unit,
     onRequestLocalNetwork: () -> Unit,
+    onCopyDiagnostics: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val error = (state.helperStatus as? HelperStatus.Error)?.message
@@ -249,6 +255,9 @@ private fun PinnedNoticeBanner(
                             TextButton(onOpenWirelessDebugging, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
                                 Text("Wireless debugging")
                             }
+                            TextButton(onCopyDiagnostics, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
+                                Text("Copy diagnostics")
+                            }
                             TextButton(onDismiss, Modifier.heightIn(min = 48.dp), colors = colors, contentPadding = pad) {
                                 Text("Dismiss")
                             }
@@ -293,6 +302,7 @@ private fun HeroCard(
     onOpenLayer: () -> Unit,
     onRetryTunnel: () -> Unit,
     onOpenTailscale: () -> Unit,
+    onToggleAutoStart: (Boolean) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val on = state.doorOpen
@@ -320,7 +330,15 @@ private fun HeroCard(
                     HelperStatus.Checking -> HeroButton("Turn on access", R.drawable.pl_door_shield, onTurnOn, enabled = false)
                     HelperStatus.Starting -> HeroButton("Starting helper…", null, onStartHelper, enabled = false)
                     HelperStatus.NotPaired -> HeroButton("Pair with Wireless debugging", R.drawable.pl_door_wireless, onPair)
-                    HelperStatus.Stopped -> HeroButton("Start helper", R.drawable.pl_door_terminal, onStartHelper)
+                    HelperStatus.Stopped -> if (state.waitingForWifi) {
+                        if (state.autoStartHelper) {
+                            HeroButton("Waiting for Wi-Fi (auto-start on)", R.drawable.pl_door_wireless, onStartHelper, enabled = false)
+                        } else {
+                            HeroButton("Auto-start helper on Wi-Fi", R.drawable.pl_door_wireless, { onToggleAutoStart(true) })
+                        }
+                    } else {
+                        HeroButton("Start helper", R.drawable.pl_door_terminal, onStartHelper)
+                    }
                     is HelperStatus.Error -> HeroButton("Try starting helper again", R.drawable.pl_door_refresh, onStartHelper)
                 }
             }
@@ -370,12 +388,15 @@ private fun OffStatus(state: DoorSnapshot, nowMs: Long) {
                 "This takes a few seconds. Leave Wireless debugging on until it finishes."
             HelperStatus.NotPaired -> "One-time setup needed" to
                 "Agents run commands through a small helper on this phone. Pair it once using Android's Wireless debugging."
-            HelperStatus.Stopped -> if (state.autoClosed) {
-                DoorLabels.turnedOffAgo(nowMs, state.lastClosedAtMs) to
+            HelperStatus.Stopped -> when {
+                state.waitingForWifi -> "Waiting for Wi-Fi" to (
+                    "You're on mobile data. Android needs a brief Wi-Fi connection to start the shell helper, even when Wireless debugging is switched on." +
+                        if (state.autoStartHelper) " Layer will start it automatically as soon as Wi-Fi connects." else ""
+                    )
+                state.autoClosed -> DoorLabels.turnedOffAgo(nowMs, state.lastClosedAtMs) to
                     "Connect to Wi-Fi and turn on Wireless debugging to start the helper again."
-            } else {
-                "The helper isn't running" to
-                    "To start it, connect to Wi-Fi and turn on Wireless debugging. You can turn that off again afterwards."
+                else -> "The helper isn't running" to
+                    "To start it, connect to Wi-Fi and turn on Wireless debugging. Layer starts it automatically on trusted Wi-Fi."
             }
             is HelperStatus.Error -> "The helper didn't start" to
                 "Check that the phone is on Wi-Fi and Wireless debugging is on, then try again."
@@ -556,6 +577,7 @@ private fun HelperCard(
     onEnterCode: () -> Unit,
     onStartHelperWithPort: () -> Unit,
     onStopHelper: () -> Unit,
+    onToggleAutoStart: (Boolean) -> Unit,
 ) {
     val h = state.helperStatus
     val running = h as? HelperStatus.Running
@@ -623,6 +645,27 @@ private fun HelperCard(
                         }
                     }
                     else -> Unit
+                }
+            }
+            if (paired) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Auto-start on Wi-Fi", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Silently prepares the local helper when this phone joins trusted Wi-Fi (never opens remote access on its own).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = state.autoStartHelper,
+                        onCheckedChange = onToggleAutoStart,
+                    )
                 }
             }
         }
