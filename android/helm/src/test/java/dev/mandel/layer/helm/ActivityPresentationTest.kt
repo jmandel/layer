@@ -185,4 +185,15 @@ class ActivityPresentationTest {
         assertFalse(timer.canCheck)
         assertEquals("Check back at 16:35", segments(listOf(timer)).single().full)
     }
+
+    @Test fun fitActivityPillsShowsAsManyAsFitBeforeOverflow() {
+        assertEquals(0, fitActivityPills(360f, emptyList(), 6f, 48f))
+        assertEquals(1, fitActivityPills(100f, listOf(140f), 6f, 48f))
+        // All 3 fit cleanly with zero overflow pill needed
+        assertEquals(3, fitActivityPills(380f, listOf(110f, 110f, 110f), 6f, 48f))
+        // 3 don't fit together, 2 + overflow pill (110 + 6 + 110 + 6 + 48 = 280 <= 300) do
+        assertEquals(2, fitActivityPills(300f, listOf(110f, 110f, 110f), 6f, 48f))
+        // Narrow width falls back to at least 1 + overflow
+        assertEquals(1, fitActivityPills(180f, listOf(120f, 110f, 110f), 6f, 48f))
+    }
 }

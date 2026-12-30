@@ -23,8 +23,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -52,8 +54,8 @@ private fun ActivityMark(item: ActivitySegment) {
 }
 
 /**
- * What matters most of [segments], in one pill above the composer, and how many more there are. [newest], when
- * there is one, goes back to the end of the chat. It has a place of its own here, so it's never over the words.
+ * Shows as many active [segments] side-by-side as fit cleanly above the composer, collapsing only
+ * genuine overflow into a compact `+N` pill. [newest] sits beside them so it never covers chat text.
  */
 @Composable
 internal fun LiveDock(
@@ -71,7 +73,7 @@ internal fun LiveDock(
         val items = if (leaving) previous else segments
         Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
             if (items.isEmpty()) Spacer(Modifier.weight(1f))
-            else LivePill(items, onOpen, onMore, !leaving, Modifier.weight(1f))
+            else ActivityPillBar(items, onOpen, onMore, !leaving, Modifier.weight(1f))
             if (newest != null) NewestButton(newest)
         }
     }
@@ -87,60 +89,127 @@ private fun NewestButton(onClick: () -> Unit) = Box(
     }
 }
 
-/** 40 dp to look at, 48 dp to touch. */
+private val PILL_GAP = 6.dp
+private val PILL_CHROME_DP = 52f // 12 start + 20 mark + 8 gap + 12 end
+private val PILL_MAX_FULL_DP = 220f
+private val PILL_MAX_COMPACT_DP = 168f
+
+/** 40 dp visual pill inside a 48 dp touch target. */
+private fun Modifier.pillSurface(fill: androidx.compose.ui.graphics.Color, border: androidx.compose.ui.graphics.Color) =
+    heightIn(min = TouchMin).drawBehind {
+        val inset = 4.dp.toPx()
+        val line = 1.dp.toPx()
+        val box = Size(size.width, size.height - 2 * inset)
+        val radius = CornerRadius(box.height / 2)
+        drawRoundRect(fill, Offset(0f, inset), box, radius)
+        drawRoundRect(border, Offset(line / 2, inset + line / 2), Size(box.width - line, box.height - line),
+            radius, style = Stroke(line))
+    }
+
 @Composable
-private fun LivePill(
+private fun ActivityPillBar(
     items: List<ActivitySegment>, onOpen: (ActivitySegment) -> Unit, onMore: () -> Unit, enabled: Boolean, modifier: Modifier,
 ) {
+    if (items.size == 1) {
+        ActivityPill(items.single(), items.single().full, showChevron = true, enabled = enabled,
+            modifier = modifier.fillMaxWidth(), onClick = { onOpen(items.single()) })
+        return
+    }
+    val style = MaterialTheme.typography.labelLarge.tabular
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    BoxWithConstraints(modifier) {
+        val available = maxWidth.value
+        fun measureWidth(label: String, maxDp: Float): Float {
+            val textDp = with(density) { measurer.measure(label, style, maxLines = 1).size.width.toDp().value }
+            return (textDp + PILL_CHROME_DP).coerceIn(TouchMin.value, maxDp)
+        }
+        val fullWidths = items.map { measureWidth(it.full, PILL_MAX_FULL_DP) }
+        val allFullFit = fullWidths.sum() + PILL_GAP.value * (items.size - 1) <= available
+        val overflowWidth = with(density) {
+            (measurer.measure("+${items.size}", style, maxLines = 1).size.width.toDp().value + 24f).coerceAtLeast(TouchMin.value)
+        }
+        val (useFull, shown) = if (allFullFit) {
+            true to items.size
+        } else {
+            val compactWidths = items.map { measureWidth(it.compact, PILL_MAX_COMPACT_DP) }
+            false to fitActivityPills(available, compactWidths, PILL_GAP.value, overflowWidth)
+        }
+        val hidden = items.size - shown
+        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(PILL_GAP), Alignment.CenterVertically) {
+            if (shown == 1 && hidden > 0) {
+                val item = items.first()
+                ActivityPill(item, item.full, showChevron = false, enabled = enabled,
+                    modifier = Modifier.weight(1f), onClick = { onOpen(item) })
+            } else {
+                val cap = if (useFull) PILL_MAX_FULL_DP.dp else PILL_MAX_COMPACT_DP.dp
+                for (i in 0 until shown) {
+                    val item = items[i]
+                    ActivityPill(item, if (useFull) item.full else item.compact, showChevron = false, enabled = enabled,
+                        modifier = Modifier.widthIn(max = cap), onClick = { onOpen(item) })
+                }
+            }
+            if (hidden > 0) OverflowPill(hidden, enabled, onMore)
+        }
+    }
+}
+
+@Composable
+private fun ActivityPill(
+    item: ActivitySegment, label: String, showChevron: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit,
+) {
     val scheme = MaterialTheme.colorScheme
-    val item = items.first()
     val fill = if (item.selected) scheme.surfaceContainerHigh else scheme.surfaceContainer
     val style = MaterialTheme.typography.labelLarge.tabular
     Row(
-        modifier.heightIn(min = TouchMin).drawBehind {
-            val inset = 4.dp.toPx()
-            val line = 1.dp.toPx()
-            val size = Size(size.width, size.height - 2 * inset)
-            val radius = CornerRadius(size.height / 2)
-            drawRoundRect(fill, Offset(0f, inset), size, radius)
-            drawRoundRect(scheme.outlineVariant, Offset(line / 2, inset + line / 2), Size(size.width - line, size.height - line),
-                radius, style = Stroke(line))
-        }.waitLine(item.wait),
-        verticalAlignment = Alignment.CenterVertically,
+        modifier
+            .pillSurface(fill, scheme.outlineVariant)
+            .waitLine(item.wait)
+            .clip(PillShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clearAndSetSemantics {
+                contentDescription = item.description
+                role = Role.Button
+                selected = item.selected
+                if (item.presence != Presence.Idle) stateDescription = item.presence.spoken
+                if (item.presence == Presence.NeedsYou || item.presence == Presence.Failed) liveRegion = LiveRegionMode.Polite
+                if (enabled) onClick { onClick(); true }
+            }
+            .padding(horizontal = 12.dp),
+        Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
     ) {
-        Row(
-            Modifier.weight(1f).heightIn(min = TouchMin).clip(PillShape)
-                .clickable(enabled = enabled, role = Role.Button) { onOpen(item) }
-                .clearAndSetSemantics {
-                    contentDescription = item.description
-                    role = Role.Button
-                    selected = item.selected
-                    if (item.presence != Presence.Idle) stateDescription = item.presence.spoken
-                    if (item.presence == Presence.NeedsYou || item.presence == Presence.Failed) liveRegion = LiveRegionMode.Polite
-                    if (enabled) onClick { onOpen(item); true }
-                }
-                .padding(start = 12.dp, end = 12.dp),
-            Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
-        ) {
-            ActivityMark(item)
-            Text(item.full, Modifier.weight(1f), style = style, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                color = when (item.presence) {
-                    Presence.NeedsYou, Presence.Failed -> item.presence.metaColor
-                    Presence.Idle -> scheme.onSurfaceVariant
-                    else -> scheme.onSurface
-                })
-            if (items.size == 1) Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.size(18.dp), tint = scheme.onSurfaceVariant)
-        }
-        if (items.size > 1) Row(
-            Modifier.sizeIn(minWidth = TouchMin, minHeight = TouchMin).clip(PillShape)
-                .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Show all", onClick = onMore)
-                .semantics(mergeDescendants = true) { contentDescription = "${items.size - 1} more" }
-                .padding(horizontal = 10.dp),
-            Arrangement.Center, Alignment.CenterVertically,
-        ) {
-            Text("+${items.size - 1}", Modifier.clearAndSetSemantics {}, style = style, color = scheme.onSurfaceVariant, maxLines = 1)
-            Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.size(18.dp), tint = scheme.onSurfaceVariant)
-        }
+        ActivityMark(item)
+        Text(
+            label,
+            Modifier.weight(1f, fill = showChevron),
+            style = style,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            color = when (item.presence) {
+                Presence.NeedsYou, Presence.Failed -> item.presence.metaColor
+                Presence.Idle -> scheme.onSurfaceVariant
+                else -> scheme.onSurface
+            },
+        )
+        if (showChevron) Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.size(18.dp), tint = scheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun OverflowPill(hidden: Int, enabled: Boolean, onMore: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.labelLarge.tabular
+    Row(
+        Modifier
+            .sizeIn(minWidth = TouchMin, minHeight = TouchMin)
+            .pillSurface(scheme.surfaceContainer, scheme.outlineVariant)
+            .clip(PillShape)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Show all", onClick = onMore)
+            .semantics(mergeDescendants = true) { contentDescription = "$hidden more" }
+            .padding(horizontal = 12.dp),
+        Arrangement.Center, Alignment.CenterVertically,
+    ) {
+        Text("+$hidden", Modifier.clearAndSetSemantics {}, style = style, color = scheme.onSurfaceVariant, maxLines = 1)
     }
 }
 

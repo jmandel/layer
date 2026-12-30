@@ -79,7 +79,7 @@ internal fun callSegment(call: CallSummary, selected: Boolean): ActivitySegment 
             CallState.AWAITING_OWNER -> Presence.NeedsYou
             CallState.ENDED -> Presence.Idle
             else -> Presence.Running
-        }, selected)
+        }, selected, compact = "Call · $status")
 }
 
 private val DriverConfig.label get() = when (this) {

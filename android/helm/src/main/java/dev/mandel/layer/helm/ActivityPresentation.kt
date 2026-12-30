@@ -22,7 +22,36 @@ internal data class ActivitySegment(
     /** What there's to say about it where there's room. */
     val detail: String? = null,
     val wait: Wait? = null,
+    /** Short label used when multiple activity pills share the bottom bar. */
+    val compact: String = full,
 )
+
+/**
+ * How many leading activity pills fit side-by-side in [availableWidthDp].
+ * Shows all items when they fit with zero overflow; otherwise reserves space for a `+N` pill
+ * and packs as many leading items as fit (at least 1).
+ */
+internal fun fitActivityPills(
+    availableWidthDp: Float,
+    itemWidthsDp: List<Float>,
+    gapDp: Float,
+    overflowWidthDp: Float,
+): Int {
+    if (itemWidthsDp.isEmpty()) return 0
+    if (itemWidthsDp.size == 1) return 1
+    val total = itemWidthsDp.sum() + gapDp * (itemWidthsDp.size - 1)
+    if (total <= availableWidthDp) return itemWidthsDp.size
+    val budget = (availableWidthDp - overflowWidthDp - gapDp).coerceAtLeast(0f)
+    var used = 0f
+    var count = 0
+    for (w in itemWidthsDp) {
+        val next = if (count == 0) w else used + gapDp + w
+        if (count > 0 && next > budget) break
+        used = next
+        count++
+    }
+    return count.coerceAtLeast(1)
+}
 
 /** The time between two checks. */
 internal data class Wait(val from: Long, val until: Long) {
@@ -82,8 +111,14 @@ internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24
         pending > 0 || renewable -> Presence.NeedsYou
         else -> Presence.Armed
     }
+    val short = when {
+        pending > 0 -> "Update ready"
+        renewable -> "Watch · Renew"
+        status == WatchStatus.Failed -> "Watch failed"
+        else -> "Watch"
+    }
     return ActivitySegment(ActivityKind.Watch, "Watch, ${mode.name}, $purpose, $label", label, presence,
-        detail = purpose, wait = wait)
+        detail = purpose, wait = wait, compact = short)
 }
 
 private fun GroupSummary.boardSegment(selected: Boolean): ActivitySegment {
@@ -126,7 +161,13 @@ internal fun activitySegments(
             browserTabs.isNotEmpty() && (!idle || browserTabs.any { it.loading }) -> Presence.Running
             else -> Presence.Idle
         }
-        add(ActivitySegment(ActivityKind.Browser, label, label, presence, browserSelected, waiting?.handoffReason))
+        val short = when {
+            needsYou -> "Browser · Needs you"
+            browserTabs.size == 1 -> browserTabs.single().hostOrTitle.ifBlank { "Browser" }
+            browserTabs.isNotEmpty() -> "${browserTabs.size} tabs"
+            else -> "Browser ended"
+        }
+        add(ActivitySegment(ActivityKind.Browser, label, label, presence, browserSelected, waiting?.handoffReason, compact = short))
     }
     if (screenLive || screenSelected) {
         val label = if (!screenLive) "Screen ended" else if (screenNeedsYou) "Screen · Needs you" else "Screen live"
@@ -157,6 +198,7 @@ internal fun activitySegments(
     }
     checklist?.current?.let { step ->
         val label = "${checklist.progress} · ${step.text}"
-        add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, if (idle) Presence.Idle else Presence.Armed))
+        add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, if (idle) Presence.Idle else Presence.Armed,
+            compact = "Plan · ${checklist.progress}"))
     }
 }.sortedWith(compareBy({ it.rank }, { it.kind }))
