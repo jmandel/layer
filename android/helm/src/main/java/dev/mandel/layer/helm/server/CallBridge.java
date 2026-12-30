@@ -264,7 +264,8 @@ final class CallBridge {
         while (!s.ended) {
             if (!inCall && manager.getMode() == AudioManager.MODE_IN_CALL) {
                 inCall = true;
-                deadline = SystemClock.elapsedRealtime() + 15000;
+                // PSTN and voicemail lines routinely ring 25-45s before answering.
+                deadline = SystemClock.elapsedRealtime() + 60000;
             }
             String state = telecomState();
             if ("DISCONNECTED".equals(state) || "DISCONNECTING".equals(state)) {

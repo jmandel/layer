@@ -99,8 +99,9 @@ private fun driverRoleSummary(driver: DriverConfig): String = when (driver) {
         "Cloud live voice handles speech; this chat stays in charge of tools, private lookups, notes, and wrap-up."
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expanded: Boolean = false) {
+internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
     val providers by agent.liveVoiceProviders.collectAsState()
     fun available(driver: DriverConfig) = when (driver) {
         DriverConfig.Script, is DriverConfig.Cascade -> true
@@ -128,8 +129,7 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
             row.normalizedNumber.takeIf { name.isNotEmpty() }, "test line".takeIf { !row.cellular },
             "up to " + pluralize((row.maxDurationSec + 59) / 60, "minute"),
         ).joinToString(" · ").replaceFirstChar(Char::uppercase), style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
-        val details = if (expanded) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState())
-        Column(details, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(row.goal, style = MaterialTheme.typography.bodyMedium)
             if (row.sharedFacts.isNotEmpty()) {
                 Text("Will share", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
@@ -144,36 +144,12 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
             }
         }
         Row(Modifier.fillMaxWidth().heightIn(min = TouchMin)
-            .semantics { stateDescription = if (voices) "Expanded" else "Collapsed" }
-            .clickable(role = Role.Button, onClickLabel = "Choose the voice") { voices = !voices },
+            .clickable(role = Role.Button, onClickLabel = "Choose the voice") { voices = true },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("Voice: ${selected.label}", style = MaterialTheme.typography.labelLarge)
-            Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.size(20.dp).rotate(if (voices) 180f else 0f), tint = scheme.onSurfaceVariant)
+            Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.size(20.dp), tint = scheme.onSurfaceVariant)
         }
-        if (voices) Column(Modifier.selectableGroup()) {
-            for (config in drivers) {
-                val usable = available(config)
-                Row(Modifier.fillMaxWidth().heightIn(min = TouchMin)
-                    .selectable(selected == config, enabled = usable, role = Role.RadioButton) { selected = config }
-                    .padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    RadioButton(selected == config, null, enabled = usable)
-                    Column(Modifier.weight(1f)) {
-                        Text(config.label, style = MaterialTheme.typography.bodyLarge,
-                            color = if (usable) scheme.onSurface else scheme.onSurfaceVariant)
-                        val model = (config as? DriverConfig.Cascade)?.let {
-                            it.modelSelector.takeUnless { name -> name in setOf("", "fast", "fast-local") } ?: defaultFastLabel
-                        }
-                        Text(when {
-                            usable -> model?.let { "Using $it. " }.orEmpty() + driverRoleSummary(config)
-                            config is DriverConfig.GptLive -> "Add an OpenAI API key or ChatGPT account in Layer, under AI & Models."
-                            config is DriverConfig.GeminiLive -> "Add a Gemini API key in Layer, under AI & Models."
-                            else -> "Not available yet."
-                        }, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-                    }
-                }
-            }
-        } else if (!available(selected)) Text("${selected.label} isn't set up. Choose another voice.",
+        if (!available(selected)) Text("${selected.label} isn't set up. Choose another voice.",
             style = MaterialTheme.typography.bodySmall, color = scheme.error)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button({
@@ -181,6 +157,38 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
                 agent.callAction { approveCall(row.id, driver) }
             }, Modifier.heightIn(min = TouchMin), enabled = available(selected)) { Text("Approve & dial") }
             TextButton({ agent.callAction { denyCall(row.id) } }, Modifier.heightIn(min = TouchMin)) { Text("Deny", color = scheme.onSurface) }
+        }
+    }
+    if (voices) {
+        ModalBottomSheet({ voices = false }, containerColor = scheme.surfaceContainerLow) {
+            Text("Voice", Modifier.padding(horizontal = 24.dp, vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
+            Column(Modifier.selectableGroup().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
+                for (config in drivers) {
+                    val usable = available(config)
+                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                        .selectable(selected == config, enabled = usable, role = Role.RadioButton) {
+                            selected = config
+                            voices = false
+                        }
+                        .padding(horizontal = 24.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        RadioButton(selected == config, null, enabled = usable)
+                        Column(Modifier.weight(1f)) {
+                            Text(config.label, style = MaterialTheme.typography.bodyLarge,
+                                color = if (usable) scheme.onSurface else scheme.onSurfaceVariant)
+                            val model = (config as? DriverConfig.Cascade)?.let {
+                                it.modelSelector.takeUnless { name -> name in setOf("", "fast", "fast-local") } ?: defaultFastLabel
+                            }
+                            Text(when {
+                                usable -> model?.let { "Using $it. " }.orEmpty() + driverRoleSummary(config)
+                                config is DriverConfig.GptLive -> "Add an OpenAI API key or ChatGPT account in Layer, under AI & Models."
+                                config is DriverConfig.GeminiLive -> "Add a Gemini API key in Layer, under AI & Models."
+                                else -> "Not available yet."
+                            }, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -237,7 +245,7 @@ internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, spineLe
                         Modifier.weight(1f).heightIn(min = 160.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     if (row.ongoing) CallControls(agent, row, gutter)
-                    else if (pending) CallConsentCard(agent, row, gutter, expanded = true)
+                    else if (pending) CallConsentCard(agent, row, gutter)
                     else if (row.endReason == APPROVAL_EXPIRED) ExpiredApproval(agent, row, gutter)
                     else Text(row.endReason ?: "Call ended", Modifier.padding(gutter),
                         style = MaterialTheme.typography.bodyMedium)
