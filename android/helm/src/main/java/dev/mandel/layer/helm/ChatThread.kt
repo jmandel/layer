@@ -259,7 +259,7 @@ internal fun ChatPane(
                         Modifier.fillMaxSize(), state,
                         contentPadding = PaddingValues(gutter, 8.dp, gutter, 8.dp),
                     ) {
-                            itemsIndexed(path, key = { _, e -> e.id }) { i, e ->
+                            itemsIndexed(path, key = { _, e -> e.id }, contentType = { _, e -> e.kind }) { i, e ->
                                 val next = path.getOrNull(i + 1)
                                 val versions = chat.versions(e)
                                 Column(Modifier.fillMaxWidth().spineAccent(spine, spineIndex, i, accent)) {
@@ -324,12 +324,10 @@ internal fun ChatPane(
                                     }
                                     val ends = next == null || next.kind == Entry.Kind.OWNER
                                     if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
-                                        val question = chat.question(e.id)
-                                        val qIndex = if (question == null) -1 else path.indexOf(question)
-                                        val first = chat.path.getOrNull(qIndex + 1) ?: e
-                                        val slice = TurnSlice.from(path, qIndex, i)
+                                        val qIndex = path.subList(0, i + 1).indexOfLast { it.kind == Entry.Kind.OWNER }
+                                        val first = path.getOrNull(qIndex + 1) ?: e
                                         AnswerActions(
-                                            e, chat.versions(first), first, chat.model.label, idle, slice, readOnly = link != null, latest = next == null, is24Hour,
+                                            e, chat.versions(first), first, chat.model.label, idle, { TurnSlice.from(path, qIndex, i) }, readOnly = link != null, latest = next == null, is24Hour,
                                             Modifier.reading(),
                                             onCopy = host.copy,
                                             onMenuOpen = clearSelection,
@@ -370,7 +368,9 @@ internal fun ChatPane(
                                     else if (showLive && run.screen != null) {
                                         Column(Modifier.padding(top = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                             Miniature(run.screen, run.shape, Modifier.width(168.dp), run.preview, onGrow)
-                                            OpenOnPhone(run)
+                                            MiniatureAction(run.chatId, HandoffHint.shouldSuggest(run.preview, run.screenErrors)) {
+                                                onGrow(Rect.Zero)
+                                            }
                                         }
                                     }
                                     if (showLive && trialPreview != null) {
@@ -515,9 +515,8 @@ internal fun ChatPane(
                     ActivityKind.Screen -> toggle(screens.singleOrNull()?.let { ChatDetail.Screen(it.chatId) } ?: ChatDetail.Board)
                 }
             }
-            val behind = active == null && !spine.visible && !follow && newestJob == null && state.canScrollForward
             LiveDock(segments, ::openActivity, { detail = ActivityDetail.All },
-                newest = if (behind) ::toNewest else null,
+                newest = { if (active == null && !spine.visible && !follow && newestJob == null && state.canScrollForward) ::toNewest else null },
                 modifier = Modifier.padding(horizontal = gutter).reading())
             if (detail == ActivityDetail.All) ActivitySheet(segments, notice, ::openActivity,
                 onRestart = {
@@ -655,21 +654,22 @@ private fun SmallAction(icon: Int, description: String, enabled: Boolean = true,
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun AnswerActions(
-    e: Entry, versions: List<Entry>, first: Entry, chatModel: String, idle: Boolean, slice: TurnSlice, readOnly: Boolean, latest: Boolean, is24Hour: Boolean,
+    e: Entry, versions: List<Entry>, first: Entry, chatModel: String, idle: Boolean, slice: () -> TurnSlice, readOnly: Boolean, latest: Boolean, is24Hour: Boolean,
     modifier: Modifier,
     onCopy: (String) -> Unit, onMenuOpen: () -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
 ) = androidx.compose.foundation.layout.FlowRow(modifier.offset(x = (-14).dp)) {
     if (!readOnly && versions.size > 1) Versions(versions, first, idle, onShow = onShow)
     var copyMenu by remember(e.id) { mutableStateOf(false) }
-    val hasBoth = slice.answer.isNotBlank() && slice.available.size > 1
     Box {
-        SmallAction(LayerIcons.Copy, "Copy", enabled = !slice.isEmpty) {
+        SmallAction(LayerIcons.Copy, "Copy") {
             onMenuOpen()
-            if (hasBoth) copyMenu = true else onCopy(slice.wholeTurn())
+            // Put together on the tap: a turn's steps can be long, and this row is made while the list is moving.
+            val turn = slice()
+            if (turn.answer.isNotBlank() && turn.available.size > 1) copyMenu = true else if (!turn.isEmpty) onCopy(turn.wholeTurn())
         }
-        if (hasBoth) DropdownMenu(copyMenu, { copyMenu = false }) {
-            DropdownMenuItem(text = { Text("Copy answer") }, onClick = { copyMenu = false; onCopy(slice.answer) })
-            DropdownMenuItem(text = { Text("Copy whole turn") }, onClick = { copyMenu = false; onCopy(slice.wholeTurn()) })
+        DropdownMenu(copyMenu, { copyMenu = false }) {
+            DropdownMenuItem(text = { Text("Copy answer") }, onClick = { copyMenu = false; onCopy(slice().answer) })
+            DropdownMenuItem(text = { Text("Copy whole turn") }, onClick = { copyMenu = false; onCopy(slice().wholeTurn()) })
         }
     }
     val name = shortModel(e.model.ifEmpty { first.model })

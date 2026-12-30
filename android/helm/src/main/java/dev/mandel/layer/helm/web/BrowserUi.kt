@@ -250,6 +250,7 @@ private fun BrowserTopBar(
                     add("Reload" to { scope.launch { browser.reloadFromUi(tab.id) }; Unit })
                 }
                 add("Close tab" to { scope.launch { browser.closeTab(tab.id) }; Unit })
+                if (tabs.size > 1) add("Close all tabs" to { scope.launch { browser.closeTabs(tabs.map { it.id }) }; Unit })
             })
         }
     }

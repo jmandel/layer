@@ -51,7 +51,17 @@ internal class WebDisplay(private val app: Context) {
         (wv.parent as? ViewGroup)?.removeView(wv)
         (wv.context as MutableContextWrapper).baseContext = activityContext
         hostContainer.addView(wv, -1, -1)
+        wake(wv)
+    }
+
+    fun wake(wv: WebView) {
         wv.visibility = View.VISIBLE
+        wv.onResume()
+    }
+
+    fun park(wv: WebView) {
+        wv.onPause()
+        wv.visibility = View.GONE
     }
 
     fun returnToHeadless(wv: WebView) {

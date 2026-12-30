@@ -52,7 +52,7 @@ class WatchComposerTest {
     /** The pill as the chat has it, with its sheets left to the test. */
     @Composable
     private fun Pill(segments: List<ActivitySegment>, onMore: () -> Unit = {}, onOpen: (ActivitySegment) -> Unit) =
-        LiveDock(segments, onOpen, onMore, newest = null, Modifier.padding(horizontal = 16.dp))
+        LiveDock(segments, onOpen, onMore, newest = { null }, Modifier.padding(horizontal = 16.dp))
 
     private fun ActivitySegment.sheet() = if (kind == ActivityKind.Plan) ActivityDetail.Plan else ActivityDetail.Watches
 

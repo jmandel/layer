@@ -521,8 +521,8 @@ private fun StageScreen(run: Run, use: androidx.compose.runtime.MutableLongState
                         color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 // In words when Helm is having trouble with the app, or the app can't be shown here.
-                if (HandoffHint.shouldSuggest(run.preview, run.screenErrors)) OpenOnPhone(run)
-                else LayerIconButton(R.drawable.ic_helm_open_phone, "Open on phone", { agent.handoffToOwner(run.chatId) })
+                if (HandoffHint.shouldSuggest(run.preview, run.screenErrors)) MoveToPhone(run)
+                else LayerIconButton(R.drawable.ic_helm_open_phone, "Move to phone", { agent.handoffToOwner(run.chatId) })
                 if (visible || driver == Driver.You) OwnershipButton(driver, "Take over", short = narrow) {
                     if (driver == Driver.You) agent.handBack() else use.longValue = System.currentTimeMillis()
                 }
@@ -538,17 +538,25 @@ private fun StageScreen(run: Run, use: androidx.compose.runtime.MutableLongState
     }
 }
 
+/** Under a miniature: opens the live screen as tapping it does, unless Helm needs the owner to finish on the phone itself. */
 @Composable
-internal fun OpenOnPhone(run: Run) = OpenOnPhone(run.chatId, HandoffHint.shouldSuggest(run.preview, run.screenErrors))
+internal fun MiniatureAction(chatId: String, suggestHandoff: Boolean, onOpen: () -> Unit) {
+    if (suggestHandoff) MoveToPhone(chatId, true)
+    else TextButton(onOpen, Modifier.heightIn(min = 48.dp)) { Text("Open screen") }
+}
 
 @Composable
-internal fun OpenOnPhone(chatId: String, suggest: Boolean) {
+internal fun MoveToPhone(run: Run) = MoveToPhone(run.chatId, HandoffHint.shouldSuggest(run.preview, run.screenErrors))
+
+/** Pauses Helm and moves the app to the phone's own display. */
+@Composable
+internal fun MoveToPhone(chatId: String, suggest: Boolean) {
     val agent = LocalContext.current.agent
     val click = { agent.handoffToOwner(chatId) }
     val target = Modifier.heightIn(min = 48.dp)
     if (suggest) {
-        FilledTonalButton(click, target) { Text("Open on phone") }
-    } else TextButton(click, target) { Text("Open on phone") }
+        FilledTonalButton(click, target) { Text("Move to phone") }
+    } else TextButton(click, target) { Text("Move to phone") }
 }
 
 @Composable

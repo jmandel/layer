@@ -1,5 +1,13 @@
 Shopping and product research, comparing variants, member prices, specifications, negative reviews and failure risks.
 
+## Core workflow (read full guide before searching)
+
+1. **Calibrate depth & rubric first:** Treat dealbreakers as hard gates (`verified` / `contradicted` / `unknown`), not weights.
+2. **Signed-in native retail app first:** Check `print(apps("Amazon"))` (or Costco/Target) and use the signed-in native app (`ui.*`) for real member pricing, delivery, "frequently returned" warnings and native review search — don't jump straight to signed-out retail `web.open()` before reading this guide.
+3. **Parallelize thorough/exhaustive ("scour / dig deep") research:** Use `web.search(query, {kind:"context"})` + parallel subagents (`guide("subagents")`) for manufacturer manuals, adjacent categories/terminology and independent failure reports while the coordinator works the signed-in native app.
+4. **Keep a persistent `scratch` candidate ledger** (`scratch.put("candidates", [...])`): Include **close near-matches** (e.g. 1.3–1.4 L when asked for 1.5 L) whenever they offer stronger safety or manufacturer specs, plus rejection reasons.
+5. **Verify negative reviews & clean up tabs:** Use the store's actual review search for failure modes, and close finished `web.*` tabs with `web.close(t)` so tabs don't pile up.
+
 ## Define the decision
 
 Before searching, extract the owner's hard requirements, dealbreakers and trade-offs into a short rubric, and calibrate depth to the request:

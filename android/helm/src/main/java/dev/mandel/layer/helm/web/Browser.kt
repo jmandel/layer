@@ -158,12 +158,35 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         var page: WebPage? = null
         var targetId: String? = null
         var work: Job? = null
-        var opening = false
+        var opening = true
+        private var parkJob: Job? = null
         var attachedContainer: ViewGroup? = null
         val attachedToUi get() = attachedContainer != null
         override val isAttachedToActivity get() = attachedToUi && view.isAttachedToWindow && view.parent === attachedContainer
         override val ownerControl get() = info.ownerControl
         override var ownerChrome: WebChromeClient? = null
+
+        fun cancelPark() {
+            parkJob?.cancel()
+            parkJob = null
+        }
+
+        private fun idleHeadless() = live[id] === this && !attachedToUi && work == null && !opening
+
+        fun schedulePark() {
+            if (!idleHeadless()) return
+            cancelPark()
+            parkJob = scope.launch {
+                delay(5_000) // Let click-triggered navigation settle between operations.
+                parkJob = null
+                if (idleHeadless()) display.park(view)
+            }
+        }
+
+        fun finishOpening() {
+            opening = false
+            schedulePark()
+        }
 
         fun summary(): JSONObject {
             update(view.url, view.title, info.loading)
@@ -189,6 +212,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                     popup.lock.withLock { popup.connect(null) }
                 } catch (_: Exception) {
                     if (!popup.ownerControl) popup.close(false)
+                } finally {
+                    popup.finishOpening()
                 }
             }
             return popup.view
@@ -207,7 +232,14 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             used = System.nanoTime()
             browserOperation(id, { ownerControl }, { live[id] === this }) {
                 work = coroutineContext.job
-                try { block() } finally { work = null }
+                cancelPark()
+                try {
+                    display.wake(view)
+                    block()
+                } finally {
+                    work = null
+                    schedulePark()
+                }
             }
         }
 
@@ -297,6 +329,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
 
     private fun dispose(tab: Tab, reason: String? = null, crashed: Boolean = false) {
         if (live.remove(tab.id) == null) return
+        tab.cancelPark()
         if (reason != null) {
             history[tab.id] = tab.owner to tab.info.copy(loading = false, crashed = crashed, error = reason)
             if (history.size > 32) history.remove(history.keys.first())
@@ -349,13 +382,11 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 try {
                     repeat(urls.size) {
                         val tab = create(owner, profile, "https://${UUID.randomUUID()}.invalid/")
-                        tab.opening = true
                         batch += tab
                     }
                 } catch (e: Throwable) {
                     batch.forEach { tab ->
-                        tab.opening = false
-                        if (!tab.ownerControl) tab.close(false)
+                        if (tab.ownerControl) tab.finishOpening() else tab.close(false)
                     }
                     batch.clear()
                     throw e
@@ -367,7 +398,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 permits = openPermits,
                 isOwnerControlled = { it.ownerControl },
                 closeTab = { it.close(false) },
-                releaseReservation = { it.opening = false },
+                releaseReservation = { it.finishOpening() },
             ) { tab, url ->
                 tab.operate {
                     val bootstrap = checkNotNull(tab.bootstrap)
@@ -470,6 +501,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                            ownerChrome: WebChromeClient? = null) = withContext(main) {
         val tab = live[tabId] ?: return@withContext
         tab.used = System.nanoTime()
+        tab.cancelPark()
         display.reparentToForeground(tab.view, activityContext, container)
         tab.attachedContainer = container
         tab.ownerChrome = ownerChrome
@@ -481,6 +513,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             it.ownerChrome = null
             if (!it.info.ephemeral) runCatching { host.flushCookies(it.profile) }
             display.returnToHeadless(it.view)
+            it.schedulePark()
         }
         Unit
     }
@@ -507,9 +540,13 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         replacement.id
     }
 
-    suspend fun closeTab(tabId: String) = withContext(main) {
-        live[tabId]?.close(false)
-        history.remove(tabId)
+    suspend fun closeTab(tabId: String) = closeTabs(listOf(tabId))
+
+    suspend fun closeTabs(ids: Collection<String>) = withContext(main) {
+        for (id in ids) {
+            live[id]?.close(false)
+            history.remove(id)
+        }
         publish()
     }
 

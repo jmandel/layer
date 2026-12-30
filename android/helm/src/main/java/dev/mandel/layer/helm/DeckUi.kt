@@ -369,11 +369,11 @@ private fun ScreenTile(run: RunFact, beside: Boolean, open: (String) -> Unit) {
             tile()
             Column {
                 DeckDetail(screen.app)
-                OpenOnPhone(screen.chatId, screen.suggestHandoff)
+                MiniatureAction(screen.chatId, screen.suggestHandoff) { open(screen.chatId) }
             }
         } else Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
             tile()
-            OpenOnPhone(screen.chatId, screen.suggestHandoff)
+            MiniatureAction(screen.chatId, screen.suggestHandoff) { open(screen.chatId) }
         }
     }
 }

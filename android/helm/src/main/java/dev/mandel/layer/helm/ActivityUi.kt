@@ -57,25 +57,27 @@ private fun ActivityMark(item: ActivitySegment) {
 /**
  * Shows as many active [segments] side-by-side as fit cleanly above the composer, collapsing only
  * genuine overflow into a compact `+N` pill. [newest] sits beside them so it never covers chat text.
+ * It's asked for here, so that scrolling away from the end redraws the dock and not the chat.
  */
 @Composable
 internal fun LiveDock(
     segments: List<ActivitySegment>, onOpen: (ActivitySegment) -> Unit, onMore: () -> Unit,
-    newest: (() -> Unit)?, modifier: Modifier = Modifier,
+    newest: () -> (() -> Unit)?, modifier: Modifier = Modifier,
 ) {
+    val toNewest = newest()
     AnimatedVisibility(
-        visible = segments.isNotEmpty() || newest != null, modifier = modifier,
+        visible = segments.isNotEmpty() || toNewest != null, modifier = modifier,
         enter = expandVertically(tween(LayerMotion.Standard)), exit = shrinkVertically(tween(LayerMotion.Standard)),
     ) {
         // What was last here stays drawn while it leaves, with nothing to press.
         var previous by remember { mutableStateOf(segments) }
-        val leaving = segments.isEmpty() && newest == null
+        val leaving = segments.isEmpty() && toNewest == null
         if (!leaving) SideEffect { previous = segments }
         val items = if (leaving) previous else segments
         Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
             if (items.isEmpty()) Spacer(Modifier.weight(1f))
             else ActivityPillBar(items, onOpen, onMore, !leaving, Modifier.weight(1f))
-            if (newest != null) NewestButton(newest)
+            if (toNewest != null) NewestButton(toNewest)
         }
     }
 }

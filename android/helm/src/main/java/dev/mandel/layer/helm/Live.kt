@@ -254,7 +254,7 @@ private fun SemanticControls(screen: Int, modifier: Modifier, interact: () -> Un
         BusyLine(busy)
         problem?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error) }
         if (!busy && controls.isEmpty() && problem == null) Text(
-            "No controls available. Open on phone to continue.",
+            "No controls available. Move to phone to continue.",
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         LazyColumn(Modifier.weight(1f)) {
@@ -414,7 +414,7 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                 DrivenScreen(screen, run.shape, Modifier.fillMaxWidth().weight(1f), use, run.preview)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
-                    OpenOnPhone(run)
+                    MoveToPhone(run)
                     LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = { agent.stop(run.chatId) })
                     LayerIconButton(R.drawable.ic_helm_down, "Minimize preview", onClick = onClosed)
                 }
@@ -528,7 +528,7 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
                     style = MaterialTheme.typography.bodyMedium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 LayerIconButton(
-                    R.drawable.ic_helm_open_phone, "Open on phone",
+                    R.drawable.ic_helm_open_phone, "Move to phone",
                     onClick = {
                         agent.handoffToOwner(run.chatId)
                         onClosed()

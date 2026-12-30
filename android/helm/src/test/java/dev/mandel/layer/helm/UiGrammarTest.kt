@@ -29,6 +29,19 @@ class UiGrammarTest {
         assertFalse(Regex("chatScratch|chatLinuxFiles|listDirectory|chatCaptures").containsMatchIn(header))
     }
 
+    @Test fun viewingAScreenIsNeverCalledMovingIt() {
+        for (file in root.walkTopDown().filter { it.extension == "kt" }) {
+            assertFalse(file.name, "Open on phone" in file.readText())
+        }
+        for (name in listOf("ChatThread", "DeckUi")) {
+            val code = source(name)
+            assertTrue(name, "MiniatureAction(" in code)
+            assertFalse(name, "MoveToPhone(" in code || "handoffToOwner(" in code)
+        }
+        val action = source("Ui").substringAfter("fun MiniatureAction(").substringBefore("\n}")
+        assertTrue("if (suggestHandoff) MoveToPhone(" in action && "TextButton(onOpen" in action && "\"Open screen\"" in action)
+    }
+
     @Test fun homeRowsHaveOneMarkAndNoButtons() {
         for (file in root.walkTopDown().filter { it.extension == "kt" }) {
             assertFalse(file.name, "ChatIndicatorsRow" in file.readText())
@@ -78,7 +91,7 @@ class UiGrammarTest {
     /** The spine, reveal and following all scroll to a place in the path, so nothing may be left out of the list. */
     @Test fun theThreadHasOneItemForEachEntry() {
         val code = source("ChatThread")
-        assertTrue("itemsIndexed(path, key = { _, e -> e.id })" in code)
+        assertTrue("itemsIndexed(path, key = { _, e -> e.id }" in code)
         assertTrue(code.indexOf("itemsIndexed(") > code.indexOf("LazyColumn("))
         assertFalse(Regex("""\bitem\(""").containsMatchIn(code.substringAfter("LazyColumn(").substringBefore("itemsIndexed(")))
     }

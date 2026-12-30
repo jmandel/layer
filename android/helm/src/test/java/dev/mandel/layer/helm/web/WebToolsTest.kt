@@ -1,5 +1,16 @@
 package dev.mandel.layer.helm.web
 
+import android.content.MutableContextWrapper
+import android.os.Looper
+import android.view.View
+import android.webkit.WebView
+import android.widget.FrameLayout
+import java.util.concurrent.TimeUnit
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.util.ReflectionHelpers.*
 import dev.mandel.layer.helm.Tools
 import dev.mandel.layer.helm.TurnAuthority
 import kotlinx.coroutines.*
@@ -265,5 +276,86 @@ class WebToolsTest {
         assertEquals("c", result.getJSONObject(2).getString("tab"))
         assertEquals(listOf("b"), closed)
         assertEquals(listOf("a", "b", "c"), released)
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+class BrowserParkingTest {
+    private val app = RuntimeEnvironment.getApplication()
+    private val browser = Browser.get(app)
+    private val owner = BrowserOwner("chat", "chat", BrowserAccess.PERSISTENT)
+    private val live = getField<MutableMap<String, Any>>(browser, "live")
+
+    // Supply a local WebView in place of AndroidX multi-profile creation and CDP discovery.
+    private fun tab(): Pair<String, WebView> {
+        val constructor = Browser::class.java.declaredClasses.single { it.simpleName == "Tab" }
+            .declaredConstructors.single().apply { isAccessible = true }
+        val tab = constructor.newInstance(browser, owner, PERSISTENT_PROFILE, null, null)
+        val view = WebView(MutableContextWrapper(app))
+        setField(tab, "view", view)
+        val id = getField<String>(tab, "id")
+        live[id] = tab
+        callInstanceMethod<Unit>(tab, "finishOpening")
+        return id to view
+    }
+
+    private fun advance(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(ms, TimeUnit.MILLISECONDS)
+
+    @Test fun operationRestartsGrace() = runBlocking {
+        val (id, view) = tab()
+        advance(4_000)
+        val pending = getField<Job>(live.getValue(id), "parkJob")
+        browser.execute(owner, WebAction.HANDOFF, json("tab" to id))
+        assertTrue(pending.isCancelled)
+        advance(4_999)
+        assertEquals(View.VISIBLE, view.visibility)
+        advance(1)
+        assertEquals(View.GONE, view.visibility)
+        assertTrue(shadowOf(view).wasOnPauseCalled())
+        browser.closeTab(id)
+    }
+
+    @Test fun operationWakesParkedTab() = runBlocking {
+        val (id, view) = tab()
+        advance(5_000)
+        assertEquals(View.GONE, view.visibility)
+        browser.execute(owner, WebAction.HANDOFF, json("tab" to id))
+        assertEquals(View.VISIBLE, view.visibility)
+        assertTrue(shadowOf(view).wasOnResumeCalled())
+        browser.closeTab(id)
+    }
+
+    @Test fun foregroundStaysAwakeUntilDetached() = runBlocking {
+        val (id, view) = tab()
+        advance(5_000)
+        val container = FrameLayout(app)
+        browser.attachToUi(id, app, container)
+        assertEquals(View.VISIBLE, view.visibility)
+        setField(getField<WebDisplay>(browser, "display"), "root", FrameLayout(app))
+        browser.detachFromUi(id, container)
+        val pending = getField<Job>(live.getValue(id), "parkJob")
+        advance(1_000)
+        browser.attachToUi(id, app, container)
+        assertTrue(pending.isCancelled)
+        advance(5_000)
+        assertEquals(View.VISIBLE, view.visibility)
+        browser.detachFromUi(id, container)
+        advance(5_000)
+        assertEquals(View.GONE, view.visibility)
+        browser.closeTab(id)
+    }
+
+    @Test fun closeTabsCancelsOnlySelectedTimers() = runBlocking {
+        val (a, first) = tab()
+        val (b, _) = tab()
+        val (other, view) = tab()
+        val jobs = listOf(a, b).map { getField<Job>(live.getValue(it), "parkJob") }
+        browser.closeTabs(listOf(a, b, a, "missing"))
+        assertTrue(jobs.all { it.isCancelled })
+        assertTrue(shadowOf(first).wasDestroyCalled())
+        assertEquals(listOf(other), browser.tabs.value.map { it.id })
+        advance(5_000)
+        assertEquals(View.GONE, view.visibility)
+        browser.closeTab(other)
     }
 }

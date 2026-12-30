@@ -483,8 +483,9 @@ A page and a phone screen that Helm drives share one frame (`Ownership.kt`). It'
 | You | `stroke` | The editable address, or "You're in control" | **Return to Helm**, neutral |
 
 - There's one way to change hands at a time. Taking control answers the request, so it's never beside a second button that ends it.
-- The browser has one `52 dp` bar with `48 dp` targets. Back a page, Forward, Reload and Close tab are in its overflow. Below `600 dp` the tabs are behind an "N tabs" button; from there up they're a strip.
+- The browser has one `52 dp` bar with `48 dp` targets. Back a page, Forward, Reload, Close tab and, with more than one, Close all tabs are in its overflow. Below `600 dp` the tabs are behind an "N tabs" button; from there up they're a strip.
 - The live screen goes back to Helm a few seconds after the last touch, and says so.
+- **Open screen**, under a miniature, does what tapping the miniature does: it shows the live screen inside Helm, which keeps working. **Move to phone** pauses Helm and moves the app to the phone's own display. It's in the live screen's controls, and replaces **Open screen** only when the preview is blocked and Helm keeps getting stuck.
 
 ### Calls
 
