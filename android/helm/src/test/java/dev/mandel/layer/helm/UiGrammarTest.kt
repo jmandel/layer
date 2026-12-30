@@ -28,6 +28,19 @@ class UiGrammarTest {
         assertFalse(Regex("chatScratch|chatLinuxFiles|listDirectory|chatCaptures").containsMatchIn(header))
     }
 
+    @Test fun homeRowsHaveOneMarkAndNoButtons() {
+        for (file in root.walkTopDown().filter { it.extension == "kt" }) {
+            assertFalse(file.name, "ChatIndicatorsRow" in file.readText())
+        }
+        val home = source("Ui").substringAfter("private fun Home(").substringBefore("internal fun <T> SegPill(")
+        val row = source("HomeUi").substringAfter("internal fun ChatRow(").substringBefore("\n}")
+        assertTrue("HelmRow(" in row && "ChatOptions(" in row && "ChatRow(" in home)
+        for (code in listOf(home, source("HomeUi"))) {
+            assertFalse(Regex("""\b(?:ChatMenu|Miniature|StatusBadge|SegPill)\(""").containsMatchIn(code))
+        }
+        assertTrue("PresenceMark(" in source("HelmComponents").substringAfter("internal fun HelmRow(").substringBefore("\n}"))
+    }
+
     @Test fun colorComesFromHelmsThemeAndQuietTextIsNeverFaded() {
         for (file in root.walkTopDown().filter { it.extension == "kt" }) {
             val code = file.readText()

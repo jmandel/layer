@@ -79,7 +79,24 @@ internal data class WorkUnit(
 }
 
 internal enum class NeedTarget { Chat, Job, Routines, Phone, Model, Settings }
-internal data class Need(val key: String, val title: String, val detail: String, val target: NeedTarget, val id: String = "", val trigger: RoutineDetail.Trigger? = null)
+internal data class Need(val key: String, val title: String, val detail: String, val target: NeedTarget, val id: String = "",
+    val trigger: RoutineDetail.Trigger? = null, val presence: Presence = Presence.NeedsYou)
+
+/** How a routine's trigger stands with the owner, for the Deck and Home alike. Null when it asks nothing of them. */
+internal val Occurrence.need: Presence? get() = when (state) {
+    TriggerState.NeedsOwner, TriggerState.Unresolved -> Presence.NeedsYou
+    TriggerState.Failed -> Presence.Failed
+    else -> null
+}
+internal val Occurrence.needDetail get() = summary.ifBlank {
+    when (state) {
+        TriggerState.NeedsOwner -> "Needs your decision"
+        TriggerState.Failed -> "Routine failed"
+        else -> "Routine needs review"
+    }
+}
+internal fun WatchFact.renewDetail() = "${view.purpose} · Watch expired"
+internal const val HANDOFF_DETAIL = "Return control or retry"
 internal data class PastRun(val at: Long, val failed: Boolean)
 internal data class HorizonTick(val fraction: Float, val failed: Boolean)
 
@@ -106,19 +123,21 @@ internal data class Deck(
 
 private fun DeckInput.attention(data: Dashboard): List<Need> {
     val needs = linkedMapOf<String, Need>()
-    fun add(key: String, title: String, detail: String, target: NeedTarget, id: String = "", trigger: RoutineDetail.Trigger? = null) {
-        needs.putIfAbsent(key, Need(key, title, detail, target, id, trigger))
+    fun add(key: String, title: String, detail: String, target: NeedTarget, id: String = "",
+        trigger: RoutineDetail.Trigger? = null, presence: Presence = Presence.NeedsYou) {
+        needs.putIfAbsent(key, Need(key, title, detail, target, id, trigger, presence))
     }
-    fun chat(id: String, detail: String) =
-        add("chat/$id", data.titles[id] ?: "Chat", detail, NeedTarget.Chat, id)
-    fun trigger(t: Occurrence) = add(t.chat?.let { "chat/$it" } ?: "trigger/${t.id}", t.name,
-        t.summary.ifBlank { if (t.state == TriggerState.NeedsOwner) "Needs your decision" else "Routine needs review" },
-        NeedTarget.Job, t.job, RoutineDetail.Trigger(t.id))
+    fun chat(id: String, detail: String, presence: Presence = Presence.NeedsYou) =
+        add("chat/$id", data.titles[id] ?: "Chat", detail, NeedTarget.Chat, id, presence = presence)
+    fun trigger(t: Occurrence) = add(t.chat?.let { "chat/$it" } ?: "trigger/${t.id}", t.name, t.needDetail,
+        NeedTarget.Job, t.job, RoutineDetail.Trigger(t.id), t.need ?: Presence.NeedsYou)
+
+    // All that waits for the owner goes before all that failed, so a chat with both is under the first, as in Home.
 
     for (call in calls) if (call.state == CallState.AWAITING_OWNER)
         chat(call.chatId, "Approve call · ${call.displayLabel}")
-    data.handoffs.forEach { chat(it, "Return control or retry") }
-    for (head in inventory.orEmpty()) if (head.hasPendingQuestion) {
+    data.handoffs.forEach { chat(it, HANDOFF_DETAIL) }
+    for (head in inventory.orEmpty()) if (head.asks) {
         val question = head.summary.removePrefix("Question · ").ifBlank { "Question for you" }
         add("chat/${head.id}", question, "${head.title} · Question", NeedTarget.Chat, head.id)
     }
@@ -136,17 +155,18 @@ private fun DeckInput.attention(data: Dashboard): List<Need> {
     for (p in data.attention) if (p.active && p.requiresExactAlarm && !alarmAccess)
         add("job/${p.id}", p.spec.name, "Grant alarm access", NeedTarget.Job, p.id)
     for ((w) in watches) if (w.pending > 0) chat(w.chatId, "${w.purpose} · Update ready")
-    data.needsOwner.filter { it.state != TriggerState.NeedsOwner }.forEach(::trigger)
+    data.needsOwner.filter { it.state == TriggerState.Unresolved }.forEach(::trigger)
+    for (w in watches) if (w.view.renewable) chat(w.view.chatId, w.renewDetail())
+    data.needsOwner.filter { it.need == Presence.Failed }.forEach(::trigger)
     for (issue in data.issues) {
-        if (issue.source.isNotEmpty()) chat(issue.source, friendlyRoutineReason(issue.reason))
-        else add("issue/${issue.id}", "Delivery", friendlyRoutineReason(issue.reason), NeedTarget.Routines)
+        if (issue.source.isNotEmpty()) chat(issue.source, friendlyRoutineReason(issue.reason), Presence.Failed)
+        else add("issue/${issue.id}", "Delivery", friendlyRoutineReason(issue.reason), NeedTarget.Routines, presence = Presence.Failed)
     }
     for (p in data.attention) {
         val reason = p.reason ?: jobs.issues.find { it.id == p.id }?.reason
         add("job/${p.id}", p.spec.name, reason?.let(::friendlyRoutineReason) ?: "Paused after repeated failures",
-            NeedTarget.Job, p.id)
+            NeedTarget.Job, p.id, presence = Presence.Failed)
     }
-    for ((w) in watches) if (w.renewable) chat(w.chatId, "${w.purpose} · Watch expired")
     return needs.values.toList()
 }
 
@@ -232,16 +252,14 @@ internal fun nextBoundaryMs(deck: Deck, now: Long): Long? {
     return next
 }
 
+/** What search can be narrowed to. Home's groups tell the rest apart. */
 internal enum class ChatFilter(val label: String, val emptyLabel: String) {
-    All("All", "No chats"),
-    Running("Running", "No running chats"),
     Resources("Resources", "No chats with live resources"),
-    Questions("Questions", "No chats with outstanding questions"),
+    Archived("Archived", "No archived chats"),
 }
 
-internal enum class IndicatorTone { Primary, Attention, Neutral }
-
-internal data class ChatIndicator(val label: String, val tone: IndicatorTone)
+/** Its question still waits. Archiving the chat was an answer of sorts. */
+internal val Head.asks get() = hasPendingQuestion && archivedAt == null
 
 internal data class ChatLiveState(
     val running: Boolean = false,
@@ -253,38 +271,19 @@ internal data class ChatLiveState(
     val hasScreen: Boolean = false,
     val hasQuestion: Boolean = false,
     val needsAttention: Boolean = false,
+    val failed: Boolean = false,
     val tasks: Int = 0,
     val calls: Int = 0,
 ) {
     val hasResources: Boolean
         get() = calls > 0 || tasks > 0 || previewPorts.isNotEmpty() || watches > 0 || hasScreen || allocatedAgents > 0
-    val hasOutstandingQuestion: Boolean
+    val needsYou: Boolean
         get() = hasQuestion || needsAttention
+}
 
-    val indicators: List<ChatIndicator>
-        get() = buildList {
-            if (workingAgents > 0) add(ChatIndicator("$workingAgents/${AgentPolicy.MAX_RUNNING}", IndicatorTone.Primary))
-            else if (running) add(ChatIndicator("Running", IndicatorTone.Primary))
-            if (hasQuestion) add(ChatIndicator("Question", IndicatorTone.Attention))
-            else if (needsAttention) add(ChatIndicator("Needs you", IndicatorTone.Attention))
-            if (calls > 0) add(ChatIndicator(if (calls == 1) "Call" else "$calls calls", IndicatorTone.Primary))
-            if (tasks > 0) add(ChatIndicator(if (tasks == 1) "1 task" else "$tasks tasks", IndicatorTone.Neutral))
-            when (previewPorts.size) {
-                0 -> Unit
-                1 -> add(ChatIndicator(":${previewPorts.single()}", IndicatorTone.Neutral))
-                else -> add(ChatIndicator("${previewPorts.size} live", IndicatorTone.Neutral))
-            }
-            if (watches > 0) add(ChatIndicator(if (watches == 1) "Watch" else "$watches watches", IndicatorTone.Neutral))
-            if (hasScreen) add(ChatIndicator("Screen", IndicatorTone.Primary))
-            if (!running && allocatedAgents > 0) add(ChatIndicator("$allocatedAgents agents", IndicatorTone.Neutral))
-        }
-
-    fun matches(filter: ChatFilter): Boolean = when (filter) {
-        ChatFilter.All -> true
-        ChatFilter.Running -> running
-        ChatFilter.Resources -> hasResources
-        ChatFilter.Questions -> hasOutstandingQuestion
-    }
+internal fun ChatFilter.matches(head: Head, state: ChatLiveState?): Boolean = when (this) {
+    ChatFilter.Resources -> state?.hasResources == true
+    ChatFilter.Archived -> head.archivedAt != null
 }
 
 internal fun chatLiveStates(
@@ -303,9 +302,9 @@ internal fun chatLiveStates(
     val tasksByChat = tasks.filter { it.active }.groupingBy { it.chatId }.eachCount()
     val previewsByChat = previews.groupBy { it.chatId }
     val watchesByChat = watches.groupBy { it.view.chatId }
-    val triggerNeeds = jobs.triggers.filter { it.chat != null && (it.state == TriggerState.NeedsOwner || it.state == TriggerState.Unresolved) }
-        .mapNotNull { it.chat }.toSet()
-    val issueChats = jobs.issues.mapNotNull { it.source.takeIf(String::isNotEmpty) }.toSet()
+    fun triggered(presence: Presence) = jobs.triggers.filter { it.need == presence }.mapNotNull { it.chat }.toSet()
+    val triggerNeeds = triggered(Presence.NeedsYou)
+    val failedChats = triggered(Presence.Failed) + jobs.issues.map { it.source }.filter(String::isNotEmpty)
     val proposalChats = jobs.pending.mapNotNull { it.plan.source.takeIf(String::isNotEmpty) }.toSet()
     val headById = heads.associateBy { it.id }
     val ids = linkedSetOf<String>().apply {
@@ -316,6 +315,7 @@ internal fun chatLiveStates(
         addAll(tasksByChat.keys)
         addAll(previewsByChat.keys)
         addAll(watchesByChat.keys)
+        addAll(failedChats)
     }
     return buildMap {
         for (id in ids) {
@@ -331,7 +331,7 @@ internal fun chatLiveStates(
             val watchAttention = chatWatches.any { it.view.pending > 0 || it.view.renewable }
             val ports = previewsByChat[id].orEmpty().map { it.port }.distinct().sorted()
             val hasScreen = chatRuns.any { it.screen != null }
-            val hasTransfer = chatRuns.any { it.ownership is ScreenOwnership.Transfer }
+            val hasTransfer = chatRuns.any { it.ownership.awaitsOwner }
             val state = ChatLiveState(
                 running = chatRuns.isNotEmpty() || workingAgents + queuedAgents > 0,
                 workingAgents = workingAgents,
@@ -342,19 +342,15 @@ internal fun chatLiveStates(
                 tasks = tasksByChat[id] ?: 0,
                 watches = activeWatches,
                 hasScreen = hasScreen,
-                hasQuestion = head?.hasPendingQuestion == true || id in triggerNeeds,
+                hasQuestion = head?.asks == true || id in triggerNeeds,
                 needsAttention = callsByChat[id].orEmpty().any { it.state == CallState.AWAITING_OWNER } ||
-                    hasTransfer || watchAttention || id in issueChats || id in proposalChats,
+                    hasTransfer || watchAttention || id in proposalChats,
+                failed = id in failedChats,
             )
-            if (state.running || state.hasResources || state.hasOutstandingQuestion) put(id, state)
+            if (state.running || state.hasResources || state.needsYou || state.failed) put(id, state)
         }
     }
 }
 
-internal fun chatFilterCounts(heads: List<Head>, states: Map<String, ChatLiveState>): Map<ChatFilter, Int> {
-    val activeHeads = heads.filter { it.archivedAt == null }
-    return ChatFilter.entries.associateWith { filter ->
-        if (filter == ChatFilter.All) activeHeads.size
-        else activeHeads.count { states[it.id]?.matches(filter) == true }
-    }
-}
+internal fun chatFilterCounts(heads: List<Head>, states: Map<String, ChatLiveState>): Map<ChatFilter, Int> =
+    ChatFilter.entries.associateWith { filter -> heads.count { filter.matches(it, states[it.id]) } }

@@ -139,8 +139,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..15) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 15 }
+            check(d.version in 0..16) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 16 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -232,6 +232,19 @@ class ChatDb(val file: File, private val old: File) {
                 if (tables !== TABLES) VOICE_SCHEMA.forEach(::execSQL)
                 version = 15
             }
+            if (d.version < 16) d.transact {
+                val existing = all("pragma table_info(chats)") { getString(1) }
+                for (column in ADDITIONS.getValue("chats")) if (column.substringBefore(' ') !in existing)
+                    execSQL("alter table chats add column $column")
+                // What was answered before this was kept counts as read.
+                execSQL("update chats set seen_at = ?", arrayOf(System.currentTimeMillis()))
+                // Previews used to stop at "Here's what I found:". A copy for programs is filled anew anyway.
+                if (tables !== TABLES) for (id in all("select id from chats where typeof(id) = 'text' and rtrim(cast(summary as text)) like '%:'") { getString(0) }) {
+                    val better = runCatching { chat(id, whole = false)?.summary }.getOrNull() ?: continue
+                    execSQL("update chats set summary = ? where id = ?", arrayOf(better.sound(), id))
+                }
+                version = 16
+            }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
         return d
@@ -262,7 +275,8 @@ class ChatDb(val file: File, private val old: File) {
             """select id, cast(title as text), cast(summary as text), cast(updated_at as integer),
                cast(origin_routine_id as text), cast(origin_run_id as text),
                coalesce(cast(tokens_in as integer), 0), coalesce(cast(tokens_out as integer), 0),
-               coalesce(cast(model as text), ''), cast(account as text), cast(model_id as text), pinned_at, archived_at
+               coalesce(cast(model as text), ''), cast(account as text), cast(model_id as text), pinned_at, archived_at,
+               coalesce(cast(answered_at as integer), 0), coalesce(cast(seen_at as integer), 0)
                from chats where agent_root_id is null and typeof(id) = 'text' order by updated_at desc""",
         ) {
             val id = getString(0)
@@ -288,6 +302,8 @@ class ChatDb(val file: File, private val old: File) {
                 turns = st?.turns ?: 0,
                 tools = st?.tools ?: 0,
                 hasPendingQuestion = summary.startsWith("Question · "),
+                answeredAt = getLong(13),
+                seenAt = getLong(14),
             )
         }
     }
@@ -566,6 +582,7 @@ class ChatDb(val file: File, private val old: File) {
         return (if (there.updatedAt > here.updatedAt) there else here).copy(
             originRoutineId = here.originRoutineId ?: there.originRoutineId, originRunId = here.originRunId ?: there.originRunId,
             entries = if (theirs.isEmpty()) mine else (mine + theirs.values.map { it.copy(seq = 0) }).sortedBy { it.at }, seqs = here.seqs, off = here.off + there.off,
+            answeredAt = here.answeredAt, seenAt = here.seenAt,
             spent = maxOf(here.spent, there.spent), tokensIn = maxOf(here.tokensIn, there.tokensIn), tokensOut = maxOf(here.tokensOut, there.tokensOut),
         ).numbered()
     }
@@ -607,7 +624,8 @@ class ChatDb(val file: File, private val old: File) {
         /** The columns of entries after n. */
         private val ADDITIONS = mapOf(
             "chats" to listOf("agent_root_id text", "agent_parent_id text", "agent_name text", "agent_kind text",
-                "agent_role text", "agent_fork_entry_id text", "pinned_at integer", "archived_at integer"),
+                "agent_role text", "agent_fork_entry_id text", "pinned_at integer", "archived_at integer",
+                "answered_at integer not null default 0", "seen_at integer not null default 0"),
             "entries" to listOf("sender text", "message_seq integer", "channel text"),
         )
         val TABLES = V5_TABLES + ADDITIONS.flatMap { (table, columns) ->
@@ -707,7 +725,7 @@ internal fun <T> SQLiteDatabase.large(sql: String, vararg args: String, f: Curso
 
 /** The chat [id] as [write] put it, or if not [whole], without what's large. */
 internal fun SQLiteDatabase.chat(id: String, whole: Boolean): Chat? {
-    val c = rawQuery("select title, updated_at, leaf, model, account, model_id, last_app, picture_at, spent, tokens_in, tokens_out, tools_off, seqs, origin_routine_id, origin_run_id, agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at from chats where id = ?", arrayOf(id)).use {
+    val c = rawQuery("select title, updated_at, leaf, model, account, model_id, last_app, picture_at, spent, tokens_in, tokens_out, tools_off, seqs, origin_routine_id, origin_run_id, agent_root_id, agent_parent_id, agent_name, agent_kind, agent_role, agent_fork_entry_id, pinned_at, archived_at, answered_at, seen_at from chats where id = ?", arrayOf(id)).use {
         if (!it.moveToFirst()) return null
         val off = it.getString(11).split(',')
         Chat(
@@ -717,6 +735,7 @@ internal fun SQLiteDatabase.chat(id: String, whole: Boolean): Chat? {
                 AgentKind.valueOf(it.getString(18)), it.getString(19), it.getString(20)),
             pinnedAt = if (it.isNull(21)) null else it.getLong(21),
             archivedAt = if (it.isNull(22)) null else it.getLong(22),
+            answeredAt = it.getLong(23), seenAt = it.getLong(24),
             off = Tools.Group.parse(off), seqs = it.getInt(12),
             originRoutineId = it.getString(13), originRunId = it.getString(14),
         )
@@ -765,6 +784,7 @@ internal fun SQLiteDatabase.write(was: Chat?, new: Chat) {
         put("agent_name", new.agent?.name); put("agent_kind", new.agent?.kind?.name)
         put("agent_role", new.agent?.role); put("agent_fork_entry_id", new.agent?.forkEntryId)
         put("pinned_at", new.pinnedAt); put("archived_at", new.archivedAt)
+        put("answered_at", new.answeredAt); put("seen_at", new.seenAt)
         put("origin_routine_id", new.originRoutineId); put("origin_run_id", new.originRunId)
         put("id", new.id); put("title", new.title.sound()); put("summary", new.summary.sound()); put("updated_at", new.updatedAt); put("leaf", new.leaf)
         put("model", new.model.label); put("account", new.model.accountId); put("model_id", new.model.modelId); put("last_app", new.lastApp); put("picture_at", new.pictureAt)

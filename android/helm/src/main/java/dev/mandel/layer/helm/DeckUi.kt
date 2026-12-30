@@ -9,7 +9,6 @@ import android.text.format.DateFormat
 import android.util.Log
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -24,17 +23,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mandel.layer.design.LayerIconButton
-import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
 import kotlinx.coroutines.Dispatchers
@@ -80,7 +77,7 @@ private fun Agent.deckFlow(jobs: JobAlarms, hour: StateFlow<Long>): Flow<Deck> {
         }
     }.distinctUntilChanged()
     val inventory = list.map { heads ->
-        heads?.map { Head(it.id, it.title, if (it.hasPendingQuestion) it.summary else "", 0, hasPendingQuestion = it.hasPendingQuestion) }
+        heads?.map { Head(it.id, it.title, if (it.hasPendingQuestion) it.summary else "", 0, hasPendingQuestion = it.hasPendingQuestion, archivedAt = it.archivedAt) }
     }.distinctUntilChanged()
     val base = combine(inventory, jobs.list, jobs.access, health) { heads, list, access, h ->
         DeckInput(heads, list, access, health = h)
@@ -170,7 +167,7 @@ internal fun HelmDeck(
                 if (deck.needs.isNotEmpty()) {
                     item("attention") { SectionHeader("NEEDS YOU", deck.needs.size.toString()) }
                     items(if (expanded) deck.needs else deck.needs.take(3), key = { "need/${it.key}" }) { need ->
-                        DeckLink(need.title, need.detail) {
+                        DeckLink(need.title, need.detail, need.presence) {
                             when (need.target) {
                                 NeedTarget.Chat -> onChat(need.id)
                                 NeedTarget.Job -> onRoutine(ActiveDest.Routine(need.id, need.trigger))
@@ -232,14 +229,15 @@ internal fun HelmDeck(
 }
 
 @Composable
-private fun DeckLink(title: String, detail: String? = null, open: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = open).heightIn(min = TouchMin).padding(vertical = 8.dp),
+private fun DeckLink(title: String, detail: String? = null, presence: Presence? = null, open: () -> Unit) {
+    Row(Modifier.fillMaxWidth().semantics { presence?.let { stateDescription = it.spoken } }
+        .clickable(onClick = open).heightIn(min = TouchMin).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
             detail?.let { DeckDetail(it) }
         }
-        Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (presence != null) PresenceMark(presence) else Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -476,70 +474,5 @@ internal fun rememberChatLiveStates(
         val previewFacts = previews.map(ExposedPort::previewFact)
         val watchFacts = watches.values.flatten().map(WatchView::watchFact)
         chatLiveStates(heads, runFacts, workerFacts, previewFacts, watchFacts, jobs, tasks, calls)
-    }
-}
-
-@Composable
-internal fun ChatFilterBar(
-    selected: ChatFilter,
-    counts: Map<ChatFilter, Int>,
-    onSelect: (ChatFilter) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val scheme = MaterialTheme.colorScheme
-    Row(
-        modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        for (filter in ChatFilter.entries) {
-            val count = counts[filter] ?: 0
-            val active = filter == selected
-            val label = if (filter != ChatFilter.All && count > 0) "${filter.label} $count" else filter.label
-            Surface(
-                shape = PillShape,
-                color = if (active) scheme.secondaryContainer else scheme.surfaceContainerHigh,
-                modifier = Modifier.heightIn(min = 36.dp)
-                    .clickable(role = Role.Tab) { onSelect(if (active && filter != ChatFilter.All) ChatFilter.All else filter) },
-            ) {
-                Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
-                    Text(
-                        label,
-                        style = MaterialTheme.typography.labelMedium.tabular,
-                        color = if (active) scheme.onSecondaryContainer else scheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun ChatIndicatorsRow(indicators: List<ChatIndicator>, modifier: Modifier = Modifier) {
-    if (indicators.isEmpty()) return
-    val scheme = MaterialTheme.colorScheme
-    Row(
-        modifier.horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        for (item in indicators) {
-            val (bg, fg) = when (item.tone) {
-                IndicatorTone.Primary -> scheme.primaryContainer to scheme.onPrimaryContainer
-                IndicatorTone.Attention -> scheme.errorContainer to scheme.onErrorContainer
-                IndicatorTone.Neutral -> scheme.surfaceContainerHigh to scheme.onSurfaceVariant
-            }
-            Surface(shape = PillShape, color = bg) {
-                Text(
-                    item.label,
-                    Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                    style = MaterialTheme.typography.labelSmall.tabular,
-                    fontWeight = if (item.tone != IndicatorTone.Neutral) FontWeight.Medium else FontWeight.Normal,
-                    color = fg,
-                    maxLines = 1,
-                )
-            }
-        }
     }
 }

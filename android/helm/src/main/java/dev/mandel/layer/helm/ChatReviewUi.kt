@@ -41,49 +41,88 @@ import java.util.Locale
 
 private enum class ChatDialog { Rename, Clear, Delete, Purge }
 
+/** What's open of a chat's options: the menu, or a question that one of them asks first. */
+internal class ChatOptionsState {
+    var menu by mutableStateOf(false)
+    private val shown = mutableStateOf<ChatDialog?>(null)
+    private var dialog by shown
+
+    internal class Option(val label: String, val destructive: Boolean = false, val run: () -> Unit)
+
+    /** What can be done to any chat, in a menu or by TalkBack's actions. */
+    fun options(context: android.content.Context, scope: kotlinx.coroutines.CoroutineScope, head: Head): List<Option> {
+        val agent = context.agent
+        val pinned = head.pinnedAt != null
+        val archived = head.archivedAt != null
+        return listOf(
+            Option("Rename") { dialog = ChatDialog.Rename },
+            Option(if (pinned) "Unpin" else "Pin") { scope.launch(Dispatchers.IO) { agent.setPinned(head.id, !pinned) } },
+            Option("Stop agents & servers") {
+                scope.launch(Dispatchers.IO) { agent.shutDownThread(head.id) }
+                android.widget.Toast.makeText(context, "Stopped agents and servers", android.widget.Toast.LENGTH_SHORT).show()
+            },
+            Option(if (archived) "Unarchive" else "Archive") {
+                scope.launch(Dispatchers.IO) { agent.setArchived(head.id, !archived) }
+            },
+            Option("Delete chat", destructive = true) { dialog = ChatDialog.Delete },
+            Option("Purge chat", destructive = true) { dialog = ChatDialog.Purge },
+        )
+    }
+
+    fun clear() { dialog = ChatDialog.Clear }
+
+    @Composable
+    fun Dialogs(agent: Agent, head: Head, onBack: () -> Unit, onClear: (() -> Unit)?) =
+        ChatDialogs(shown, agent, head, onBack, onClear)
+}
+
+/** The menu of [state], at the element it's put beside, and the dialogs that follow from it. */
+@Composable
+internal fun ChatOptions(
+    state: ChatOptionsState, agent: Agent, head: Head, onBack: () -> Unit = {}, onClear: (() -> Unit)? = null,
+    before: (@Composable ColumnScope.() -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    DropdownMenu(state.menu, { state.menu = false }) {
+        val error = MaterialTheme.colorScheme.error
+        before?.invoke(this)
+        val (destructive, plain) = state.options(context, scope, head).partition { it.destructive }
+        plain.forEach { DropdownMenuItem({ Text(it.label) }, { state.menu = false; it.run() }) }
+        HorizontalDivider()
+        if (onClear != null) DropdownMenuItem({ Text("Clear working data", color = error) },
+            { state.menu = false; state.clear() })
+        destructive.forEach { DropdownMenuItem({ Text(it.label, color = error) }, { state.menu = false; it.run() }) }
+    }
+    state.Dialogs(agent, head, onBack, onClear)
+}
+
+/** An open chat's More button. Home's rows open [ChatOptions] when held. */
 @Composable
 internal fun ChatMenu(
     agent: Agent, head: Head, onBack: () -> Unit = {}, onWorkspace: (() -> Unit)? = null,
     onBoard: (() -> Unit)? = null, onDetails: (() -> Unit)? = null, onClear: (() -> Unit)? = null,
 ) {
-    var menu by remember(head.id) { mutableStateOf(false) }
-    var dialog by remember(head.id) { mutableStateOf<ChatDialog?>(null) }
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val pinned = head.pinnedAt != null
-    val archived = head.archivedAt != null
+    val state = remember(head.id) { ChatOptionsState() }
+    val close = { state.menu = false }
     Box {
-        LayerIconButton(LayerIcons.More, "More options for ${head.title}", onClick = { menu = true })
-        DropdownMenu(menu, { menu = false }) {
+        LayerIconButton(LayerIcons.More, "More options for ${head.title}", onClick = { state.menu = true })
+        ChatOptions(state, agent, head, onBack, onClear) {
             if (onWorkspace != null) {
-                SideMenuItem(head.id) { menu = false }
-                DropdownMenuItem({ Text("Files & workspace") }, { menu = false; onWorkspace() })
-                if (onBoard != null) DropdownMenuItem({ Text("Agents & board") }, { menu = false; onBoard() })
-                DropdownMenuItem({ Text("Chat details & export") }, { menu = false; onDetails?.invoke() })
+                SideMenuItem(head.id, close)
+                DropdownMenuItem({ Text("Files & workspace") }, { close(); onWorkspace() })
+                if (onBoard != null) DropdownMenuItem({ Text("Agents & board") }, { close(); onBoard() })
+                DropdownMenuItem({ Text("Chat details & export") }, { close(); onDetails?.invoke() })
                 HorizontalDivider()
             }
-            DropdownMenuItem({ Text("Rename") }, { menu = false; dialog = ChatDialog.Rename })
-            DropdownMenuItem({ Text(if (pinned) "Unpin" else "Pin") }, {
-                menu = false
-                scope.launch(Dispatchers.IO) { agent.setPinned(head.id, !pinned) }
-            })
-            DropdownMenuItem({ Text("Stop agents & servers") }, {
-                menu = false
-                scope.launch(Dispatchers.IO) { agent.shutDownThread(head.id) }
-                android.widget.Toast.makeText(context, "Stopped agents and servers", android.widget.Toast.LENGTH_SHORT).show()
-            })
-            DropdownMenuItem({ Text(if (archived) "Unarchive" else "Archive") }, {
-                menu = false
-                scope.launch(Dispatchers.IO) { agent.setArchived(head.id, !archived) }
-            })
-            HorizontalDivider()
-            val error = MaterialTheme.colorScheme.error
-            if (onClear != null) DropdownMenuItem({ Text("Clear working data", color = error) },
-                { menu = false; dialog = ChatDialog.Clear })
-            DropdownMenuItem({ Text("Delete chat", color = error) }, { menu = false; dialog = ChatDialog.Delete })
-            DropdownMenuItem({ Text("Purge chat", color = error) }, { menu = false; dialog = ChatDialog.Purge })
         }
     }
+}
+
+@Composable
+private fun ChatDialogs(shown: MutableState<ChatDialog?>, agent: Agent, head: Head, onBack: () -> Unit, onClear: (() -> Unit)?) {
+    var dialog by shown
+    val scope = rememberCoroutineScope()
     val dismiss = { dialog = null }
     when (dialog) {
         ChatDialog.Rename -> {

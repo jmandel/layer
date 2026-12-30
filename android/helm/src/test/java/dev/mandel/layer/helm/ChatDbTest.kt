@@ -68,8 +68,8 @@ class ChatDbTest {
         }
         old.close()
         val db = db(dir)
-        assertEquals(15, db.db { version })
-        assertEquals(root, db.read(root.id))
+        assertEquals(16, db.db { version })
+        assertEquals(root, db.read(root.id)!!.copy(seenAt = 0))
         assertEquals("artifact_comments_target", one(db, "select name from sqlite_master where type='index' and tbl_name='artifact_comments' and name='artifact_comments_target'"))
         db.write(null, Chat("child", "Reader", agent = AgentLink("root", "root", "reader", AgentKind.DIRECT, "read")))
         db.write(null, Chat("other", "Other"))
@@ -100,6 +100,103 @@ class ChatDbTest {
         assertEquals("e", pending.list("other", row.target).single().id)
     }
 
+    /** As a Helm from before unread chats left it. */
+    private fun toFifteen(db: ChatDb) = db.db {
+        execSQL("alter table chats drop column answered_at")
+        execSQL("alter table chats drop column seen_at")
+        version = 15
+    }
+
+    @Test fun versionFifteenCountsEveryOldChatAsRead() {
+        val root = folder()
+        val first = db(root)
+        val said = Chat("a", "One", updatedAt = 40, pinnedAt = 3)
+            .with(Entry("q", null, Entry.Kind.OWNER, "find it", at = 30))
+            .with(Entry("s", "q", Entry.Kind.SAY, "Here's what I found:\n\n- The blue one is **cheaper**", at = 40))
+        first.write(null, said)
+        first.write(null, Chat("b", "Two", updatedAt = 50, archivedAt = 7))
+        first.db { execSQL("update chats set summary = 'Here''s what I found:' where id = 'a'") }
+        toFifteen(first)
+        first.close()
+
+        val before = System.currentTimeMillis()
+        val db = db(root)
+        val heads = db.heads()
+        assertEquals(16, db.db { version })
+        assertEquals(listOf("b", "a"), heads.map { it.id })
+        for (head in heads) {
+            assertFalse(head.unread)
+            assertEquals(0L, head.answeredAt)
+            assertTrue(head.seenAt in before..System.currentTimeMillis())
+        }
+        assertEquals("The blue one is cheaper", heads.last().summary)
+        assertEquals(said, db.read("a")!!.copy(seenAt = 0))
+        val seen = heads.map { it.seenAt }
+        db.close()
+        assertEquals("it's done once", seen, db(root).heads().map { it.seenAt })
+    }
+
+    @Test fun aDamagedOneFromBeforeUnreadKeepsItsChats() {
+        val root = folder()
+        val old = db(root)
+        val chat = words("aaaa")
+        old.write(null, chat)
+        toFifteen(old)
+        old.close()
+        val fresh = File(root, "fresh.db")
+        ChatDb(fresh, old(root)).also { dbs += it }.db {
+            val told = salvage(File(root, "helm.db"))
+            assertTrue(told, told.startsWith("kept 1 chats of 1 "))
+            assertEquals(chat, chat("aaaa", whole = true))
+        }
+    }
+
+    @Test fun anAnswerIsUnreadUntilSeenAndOtherChangesAreNot() {
+        val root = folder()
+        val db = db(root).apply { import {} }
+        val store = Store(db)
+        fun head() = store.list.value!!.single().also { store.flush(); assertEquals(it, db.heads().single()) }
+        store.add(Chat("a", "Before", updatedAt = 42))
+        store.save("a")
+        assertFalse(head().unread)
+        store.rename("a", "After")
+        store.setPinned("a", true)
+        assertFalse(head().unread)
+
+        store.answered("a", 1000)
+        assertTrue(head().unread)
+        assertEquals(1000L, head().answeredAt)
+        assertEquals("the order is by what was said", 42L, head().updatedAt)
+        store.markSeen("a", 1500)
+        assertFalse(head().unread)
+        assertEquals(1500L, head().seenAt)
+        store.markSeen("a", 9000)
+        assertEquals("nothing new to see, nothing to write", 1500L, head().seenAt)
+
+        // The clock was set back in between.
+        store.answered("a", 700)
+        assertTrue(head().unread)
+        store.markSeen("a", 600)
+        assertFalse(head().unread)
+        store.answered("a", 2000)
+        store.markSeen("nobody")
+
+        // It's this phone's own: neither synced nor given to programs, and kept when the other phone's comes.
+        val chat = store.chat("a")!!
+        assertFalse(Regex("answered|seenAt").containsMatchIn(Sync.shared(chat) + Chats.encode(chat)))
+        val merged = Sync.merge(chat, JSONObject(Sync.shared(chat.copy(title = "Theirs", updatedAt = 99))))
+        assertEquals("Theirs", merged.title)
+        assertTrue(merged.unread)
+        assertFalse(chat.with(Entry("x", null, Entry.Kind.SAY, "hi")).branch("x").unread)
+        val copy = File(root, "only.db")
+        db.only("a", copy)
+        SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
+            assertEquals(0L, it.count("select answered_at + seen_at from chats"))
+        }
+        db.close()
+        assertTrue(db(root).heads().single().unread)
+    }
+
     @Test fun versionTwelveAddsCrossChatRangeIndex() {
         val root = folder()
         val old = db(root)
@@ -109,7 +206,7 @@ class ChatDbTest {
         }
         old.close()
         db(root).db {
-            assertEquals(15, version)
+            assertEquals(16, version)
             val plan = all("EXPLAIN QUERY PLAN $ACTIVITY_SQL", "1", "2") { getString(3) }
             assertTrue(plan.toString(), plan.any { "SEARCH" in it && "turn_traces_started" in it })
         }
@@ -165,7 +262,7 @@ class ChatDbTest {
         original.close()
         val upgraded = db(root)
         val swarm = SwarmStore(upgraded)
-        assertEquals(15, upgraded.db { version })
+        assertEquals(16, upgraded.db { version })
         assertTrue(swarm.assignments().isEmpty())
         swarm.beginAssignment("root", "claim")
         assertEquals(listOf("root" to "claim"), swarm.assignments())
@@ -189,8 +286,8 @@ class ChatDbTest {
         }
         repeat(2) {
             val opened = db(root)
-            assertEquals(original,opened.read("a"))
-            assertEquals(original,opened.skeleton("a"))
+            assertEquals(original,opened.read("a")!!.copy(seenAt = 0))
+            assertEquals(original,opened.skeleton("a")!!.copy(seenAt = 0))
             assertEquals("r", opened.heads().single().originRoutineId)
             assertEquals(original,Chats.decode(Chats.encode(original)))
             opened.close()
@@ -266,9 +363,9 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(15, it.version)
+            assertEquals(16, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'agent_%'"))
-            assertEquals(back, it.chat("test", true))
+            assertEquals(back.copy(seenAt = 0), it.chat("test", true))
         }
     }
 

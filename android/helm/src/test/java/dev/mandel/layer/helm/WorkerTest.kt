@@ -897,6 +897,44 @@ class WorkerTest {
         emit(InferenceEvent.Completed(Usage()))
     }
 
+    @Test fun whatARunLeavesForTheOwnerIsUnreadUnlessTheyStoppedIt() = test {
+        for (ending in listOf("answer", "failure", "question", "stop", "nothing")) {
+            val h = Helm()
+            val ready = CompletableDeferred<Unit>()
+            h.model = { when (ending) {
+                "answer" -> says("done")
+                "failure" -> error("failure")
+                "question" -> questions(Questions.NAME, prose = false)
+                "stop" -> flow { emit(InferenceEvent.Delta("Partly")); ready.complete(Unit); awaitCancellation() }
+                else -> if (it == 1) says("done") else flow { ready.complete(Unit); awaitCancellation() }
+            } }
+            h.say("start")
+            if (ending == "stop") { withTimeout(5000) { ready.await() }; h.worker.stop(C) }
+            h.over()
+            assertEquals(ending, ending != "stop", h.chat.unread)
+            assertEquals(ending, h.chat.unread, h.store.list.value!!.single().unread)
+            if (ending == "nothing") {
+                h.store.markSeen(C)
+                h.say("again")
+                withTimeout(5000) { ready.await() }
+                h.worker.stop(C)
+                h.over()
+                assertFalse("the earlier answer isn't new again", h.chat.unread)
+            }
+        }
+    }
+
+    @Test fun aRoutineIsUnreadWhenItTellsTheOwnerSomething() = test {
+        for ((action, unread) in listOf(TriggerAction.Resolve to false, TriggerAction.NeedsOwner to true, null to true)) {
+            val h = Helm()
+            val execution = Execution(spec("""{"inSeconds":90}""", """ "threadMode":"NEW_CHAT","ask":{"prompt":"Check"} """))
+            if (action != null) execution.effects.disposition = Disposition(action, "{}")
+            h.model = { says("Checked") }
+            h.worker.scheduled(C, execution, "Check")
+            assertEquals("$action", unread, h.chat.unread)
+        }
+    }
+
     @Test fun mixedQuestionsRejectEveryCallWithoutExecutingAny() = test {
         for (names in listOf(listOf("js", Questions.NAME), listOf(Questions.NAME, "js"),
             listOf(Compactor.NAME, Questions.NAME), listOf(Questions.NAME, Questions.NAME))) {

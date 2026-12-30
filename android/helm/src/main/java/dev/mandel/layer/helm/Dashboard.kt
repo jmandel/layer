@@ -82,7 +82,7 @@ internal fun dashboard(
         list.issues.filter { issue -> list.plans.none { it.id == issue.id } && (matches(issue.reason) || matchesChat(issue.source)) },
         ownership
             .filter { (id, state) ->
-                (state is ScreenOwnership.OnPhone || state is ScreenOwnership.RecoveryRequired) && (matchesChat(id) || matches(state.pkg))
+                state.awaitsOwner && (matchesChat(id) || matches((state as? ScreenOwnership.Transfer)?.pkg))
             }
             .keys
             .toList(),

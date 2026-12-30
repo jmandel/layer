@@ -185,13 +185,19 @@ patterns are the standard for new and updated screens. Older screens can
 still have extra rows. Follow [§13 of the UX manifesto](UX_MANIFESTO.md#13-content-first-scrolling-chrome-headers-and-search-scroll-away)
 for scrolling behavior.
 
-**Pattern A — Search-first Home** (Codes, Pass, Pods, Leaf, Helm). Open a
+**Pattern A — Search-first Home** (Codes, Pass, Pods, Leaf). Open a
 searchable collection directly into a `56 dp` `PillSearch` with a `28 dp`
 radius, `surfaceContainerHigh`, and `bodyLarge` input and placeholder. Give
 the pill the remaining width, with `8 dp` above and below. Use one or two
 trailing `48 × 48 dp` `LayerIconButton` targets. Keep persistent actions
 such as More beside the pill. Inside it, Clear replaces any trailing action
 while typing. **Never put a vanity app-name bar above or in place of search.**
+
+**Helm is the exception.** Its Home has one `52 dp` row of tabs with Settings, and
+Search is a `48 dp` button in the bottom dock that turns the dock into the field.
+Rows (`HelmRow`) are grouped by state and carry one `PresenceMark` at the end, or
+the time when nothing is asked of the owner. They have no pills, dividers or buttons.
+The list fades out over the dock, the one gradient allowed.
 
 **Pattern B — Stream / Filter Home** (Scroll). When switching sources is
 the primary task, use a single `56 dp` row. A compact, one-line `titleLarge`

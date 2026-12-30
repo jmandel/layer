@@ -20,9 +20,9 @@ class DeckTest {
         val task = LinuxTask("t-1", "a", "Build", 0, 100)
         val tasks = listOf(task, task.copy(id = "t-2", state = "done"))
         val state = chatLiveStates(listOf(head), emptyList(), emptyList(), emptyList(), emptyList(), tasks = tasks).getValue("a")
-        assertTrue(state.matches(ChatFilter.Resources))
-        assertFalse(state.matches(ChatFilter.Running))
-        assertEquals("1 task", state.indicators.single().label)
+        assertTrue(ChatFilter.Resources.matches(head, state))
+        assertFalse(state.running)
+        assertEquals(1, state.tasks)
         val result = deck(base.copy(tasks = tasks))
         assertFalse(result.quiet)
         assertEquals(listOf(task), result.units.single().tasks)
@@ -203,22 +203,45 @@ class DeckTest {
             watches = listOf(watch.copy(chatId = "b").watchFact()),
             jobs = jobs,
         )
-        assertTrue(states["a"]!!.running)
-        assertTrue(states["a"]!!.hasResources)
-        assertEquals(listOf(ChatIndicator("2/4", IndicatorTone.Primary)), states["a"]!!.indicators)
-
-        assertFalse(states["b"]!!.running)
-        assertTrue(states["b"]!!.hasResources)
-        assertEquals(listOf(ChatIndicator(":8138", IndicatorTone.Neutral), ChatIndicator("Watch", IndicatorTone.Neutral)), states["b"]!!.indicators)
-
-        assertTrue(states["c"]!!.hasOutstandingQuestion)
-        assertEquals(listOf(ChatIndicator("Question", IndicatorTone.Attention)), states["c"]!!.indicators)
+        assertEquals(ChatLiveState(running = true, workingAgents = 2, allocatedAgents = 2), states["a"])
+        assertEquals(ChatLiveState(previewPorts = listOf(8138), watches = 1), states["b"])
+        assertEquals(ChatLiveState(hasQuestion = true), states["c"])
         assertNull(states["d"])
+        assertNull("an archived question no longer waits", states["e"])
+        assertEquals(mapOf(ChatFilter.Resources to 2, ChatFilter.Archived to 1), chatFilterCounts(heads, states))
+    }
 
-        val counts = chatFilterCounts(heads, states)
-        assertEquals(4, counts[ChatFilter.All])
-        assertEquals(1, counts[ChatFilter.Running])
-        assertEquals(2, counts[ChatFilter.Resources])
-        assertEquals(1, counts[ChatFilter.Questions])
+    @Test fun deckAndHomeAgreeOnWhatNeedsTheOwnerAndWhatFailed() {
+        val issue = jobs.copy(issues = listOf(Attention("i", "a", "Timed out")))
+        val expired = watch.copy(status = WatchStatus.Expired, repeat = true)
+        fun triggered(state: TriggerState) = base.copy(jobs = jobs.copy(triggers = listOf(trigger.copy(state = state))))
+        val cases = listOf(
+            base.copy(jobs = issue) to Presence.Failed,
+            triggered(TriggerState.Failed) to Presence.Failed,
+            triggered(TriggerState.NeedsOwner) to Presence.NeedsYou,
+            triggered(TriggerState.Unresolved) to Presence.NeedsYou,
+            base.copy(watches = listOf(expired.watchFact())) to Presence.NeedsYou,
+            base.copy(watches = listOf(expired.watchFact()), jobs = issue) to Presence.NeedsYou,
+            base.copy(inventory = listOf(head.copy(hasPendingQuestion = true, summary = "Question · Which?")), jobs = issue) to Presence.NeedsYou,
+            base.copy(jobs = jobs.copy(pending = listOf(Proposal("token", "add", plan)))) to Presence.NeedsYou,
+            base.copy(runs = listOf(run.copy(ownership = ScreenOwnership.OnPhone("token", 2, "app")))) to Presence.NeedsYou,
+            base.copy(runs = listOf(run.copy(ownership = ScreenOwnership.OpeningOnPhone("token", "app")))) to null,
+            base.copy(inventory = listOf(head.copy(hasPendingQuestion = true, summary = "Question · Old", archivedAt = 5))) to null,
+        )
+        for ((input, expected) in cases) {
+            val need = deck(input).needs.singleOrNull()
+            assertEquals(input.toString(), expected, need?.presence)
+            val live = with(input) { chatLiveStates(inventory!!, runs, workers, previews, watches, jobs) }["a"]
+            val home = when {
+                live?.needsYou == true -> Presence.NeedsYou
+                live?.failed == true -> Presence.Failed
+                else -> null
+            }
+            assertEquals(input.toString(), expected, home)
+        }
+        assertEquals("Timed out", deck(base.copy(jobs = issue)).needs.single().detail)
+        val broken = plan.copy(state = JobState.Paused, failures = 3)
+        assertEquals(Presence.Failed, deck(base.copy(jobs = jobs.copy(plans = listOf(broken)))).needs.single().presence)
+        assertEquals(Presence.NeedsYou, deck(base.copy(health = Health(needsModel = true))).needs.single().presence)
     }
 }

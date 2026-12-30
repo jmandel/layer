@@ -274,6 +274,11 @@ class Worker(
         var killer: Job? = null
         var stopped = false
         val armed get() = reason != null
+        /** The end of the chat when this began. What's after it is this run's. */
+        var beforeLeaf: String? = null
+        /** A routine that found nothing worth telling. Its report stays quiet too. */
+        val quiet get() = execution != null && execution.reply == null && execution.effects.notice == null &&
+            execution.effects.disposition?.action == TriggerAction.Resolve
     }
 
     private class Turn(val id: String = newId()) {
@@ -749,7 +754,8 @@ class Worker(
         keep(id)
         if (spec == null && owner == null) began()
         // Even one stopped at once has to run its ending.
-        val beforeLeaf = if (spec != null) store.chat(id)?.leaf else null
+        val beforeLeaf = chat?.leaf
+        b.beforeLeaf = beforeLeaf
         val parent: kotlin.coroutines.CoroutineContext = owner ?: kotlin.coroutines.EmptyCoroutineContext
         b.job = scope.launch(b.budget?.let { parent + it } ?: parent, start = CoroutineStart.ATOMIC) {
             try {
@@ -822,6 +828,8 @@ class Worker(
         runCatching { world.leave(id, store.chat(id)?.leaf) }
         if (b.resumable) runCatching { store.flush() }
         synchronized(lock) {
+            // One the owner stopped has nothing new for them.
+            if (b.child == null && !b.stopped && !b.quiet && store.chat(id)?.saidSince(b.beforeLeaf) == true) store.answered(id)
             val left = b.now.map { it.copy(how = How.NEXT) } + store.run(id)?.queued.orEmpty()
             b.execution?.let {
                 store.swarm.endAssignment(id, it.claimId)

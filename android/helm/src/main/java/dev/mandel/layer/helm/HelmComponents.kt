@@ -7,7 +7,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import dev.mandel.layer.design.LayerIconButton
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -24,11 +26,20 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIcons
@@ -125,6 +136,56 @@ internal fun DisclosureRow(
             modifier = Modifier.size(18.dp).rotate(if (expanded) 90f else -90f),
             tint = scheme.onSurfaceVariant,
         )
+    }
+}
+
+/**
+ * One thing to scan: what it is, the line that matters most now, and at the end either its mark or, when nothing
+ * is asked of the owner, its [time]. What else can be done is behind a long press, and in [customActions] for TalkBack.
+ * [gutter] is the rail the text sits on. The row itself reaches 8 dp outside it.
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+internal fun HelmRow(
+    title: String, meta: String, presence: Presence, time: String?, selected: Boolean,
+    onClick: () -> Unit, onLongClick: () -> Unit, modifier: Modifier = Modifier, gutter: Dp = 16.dp,
+    customActions: List<CustomAccessibilityAction> = emptyList(),
+) {
+    val scheme = MaterialTheme.colorScheme
+    val feel = LocalHapticFeedback.current
+    Box(
+        modifier
+            .padding(horizontal = gutter - 8.dp)
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) scheme.surfaceContainerHigh else Color.Transparent)
+            .semantics {
+                stateDescription = presence.spoken
+                if (selected) this.selected = true
+                this.customActions = customActions
+            }
+            .combinedClickable(onLongClickLabel = "Chat options", onClick = onClick, onLongClick = {
+                feel.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongClick()
+            })
+            .padding(8.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = if (presence.strong) HelmText.rowStrong else HelmText.row,
+                    color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (meta.isNotEmpty()) Text(
+                    meta, style = HelmText.rowMeta.tabular, color = presence.metaColor,
+                    fontWeight = if (presence == Presence.NeedsYou) FontWeight.Medium else null,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (presence != Presence.Idle) PresenceMark(presence)
+            else if (time != null) Text(time, Modifier.padding(top = 2.dp), maxLines = 1,
+                style = MaterialTheme.typography.labelSmall.tabular, color = LocalLayerSignals.current.ink3)
+        }
     }
 }
 

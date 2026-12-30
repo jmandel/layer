@@ -64,14 +64,10 @@ class ChatManagementTest {
         )
         chats.forEach { db.write(null, it) }
         val heads = db.heads()
-        val sections = chatSections(heads, searching = false)
-        assertEquals(listOf("c", "b", "d", "e"), (sections.pinned + sections.recent).map { it.id })
-        assertEquals("a", sections.archived.single().id)
-        val matches = chatSections(db.search(heads, "receipt"), searching = true)
-        assertTrue(matches.archived.isEmpty())
-        val match = matches.recent.single()
-        assertEquals("a", match.id)
-        assertTrue(chatMetaSegments(match, null, 100).any { it.text == "Archived" })
+        val groups = chatGroups(heads, { Presence.Idle })
+        assertEquals(listOf("Pinned" to listOf("c", "b"), "Earlier" to listOf("d", "e"), "Archived" to listOf("a")),
+            groups.map { group -> group.title to group.chats.map { it.id } })
+        assertEquals("a", db.search(heads, "receipt").single().id)
     }
 
     @Test fun scratchFollowsBranchAndDeletionRemovesAllVersionsOnlyInThisChat() {

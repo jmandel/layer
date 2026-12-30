@@ -35,7 +35,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import androidx.compose.foundation.layout.Arrangement
@@ -108,8 +107,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -118,6 +117,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -131,29 +131,24 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.selection.toggleable
 import android.text.format.DateFormat
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.layout.PaddingValues
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.LocalLayerSignals
-import dev.mandel.layer.design.PillSearch
 import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.SearchShape
 import dev.mandel.layer.design.PillShape
@@ -219,6 +214,9 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     val runs by agent.runs.collectAsState()
     val focus = LocalFocusManager.current
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { focus.clearFocus() }
+    val openChatId = (active as? ActiveDest.Chat)?.rootId
+    // Sampled as it's opened, before it counts as seen. Its row stays where it was tapped until the owner goes elsewhere.
+    val heldUnread = remember(openChatId) { openChatId?.takeIf { id -> list?.any { it.id == id && it.unread } == true } }
     var viewing by remember(nav.open) { mutableStateOf<Viewing?>(null) }
     var homeQuery by rememberSaveable { mutableStateOf("") }
     var homeFraction by rememberSaveable { mutableStateOf<Float?>(null) }
@@ -278,8 +276,8 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                     val fill = Modifier.fillMaxSize()
                     when (pane) {
                         Pane.Home -> Home(host, list, runs, nav.home, { go(nav.selectHome(it)) },
-                            gutter, fill, live = !layout.split, query = homeQuery, onQuery = { homeQuery = it },
-                            onChat = ::openChat, onGrow = { id, _ -> openScreen(id) },
+                            gutter, fill, split = layout.split, openChat = openChatId, held = heldUnread,
+                            query = homeQuery, onQuery = { homeQuery = it }, onChat = ::openChat,
                             onOpenJob = ::open, onOpenSkill = ::open, onOpenSettings = { open(ActiveDest.Settings) },
                             onNewChat = if (layout.split && active is ActiveDest.Chat) ({
                                 go(nav.copy(open = null))
@@ -428,6 +426,7 @@ private fun ChatColumn(
                 }
             }
             else -> {
+                if (chat.agent == null) MarkSeen(agent, chat)
                 val selected = owner.chain.lastOrNull()
                 val screens = runs.values.filter { it.rootId == root && it.screen != null }
                 ChatPane(host, drafts, reveals[source], { reveals.remove(source) }, chat, run, group, selected,
@@ -438,6 +437,15 @@ private fun ChatColumn(
                     { run?.let(::screen) })
             }
         }
+    }
+}
+
+/** While the owner can see the chat, so is every answer that comes. */
+@Composable
+private fun MarkSeen(agent: Agent, chat: Chat) {
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner, chat.id, chat.answeredAt) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { agent.markSeen(chat.id) }
     }
 }
 
@@ -582,23 +590,11 @@ private fun rememberPicture(chat: Chat): ImageBitmap? {
 
 internal fun restoredTab(name:String)=if(name=="SCHEDULED")HomeTab.ROUTINES else HomeTab.entries.find{it.name==name}?:HomeTab.CHATS
 
-internal val CHAT_BUCKETS = listOf("Today", "Yesterday", "This week", "Earlier")
-
-internal fun chatBucket(updatedAt: Long, today: LocalDate = LocalDate.now(), zone: ZoneId = ZoneId.systemDefault()): String {
-    val date = Instant.ofEpochMilli(updatedAt).atZone(zone).toLocalDate()
-    return when {
-        !date.isBefore(today) -> "Today"
-        date == today.minusDays(1) -> "Yesterday"
-        !date.isBefore(today.minusDays(6)) -> "This week"
-        else -> "Earlier"
-    }
-}
-
 @Composable
 private fun Home(
     host: Host, inventory: List<Head>?, runs: Map<String, Run>, tab: HomeTab, onTab: (HomeTab) -> Unit,
-    gutter: Dp, modifier: Modifier, live: Boolean, query: String, onQuery: (String) -> Unit,
-    onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onOpenJob: (ActiveDest.Routine) -> Unit,
+    gutter: Dp, modifier: Modifier, split: Boolean, openChat: String?, held: String?,
+    query: String, onQuery: (String) -> Unit, onChat: (String) -> Unit, onOpenJob: (ActiveDest.Routine) -> Unit,
     onOpenSkill: (ActiveDest) -> Unit, onOpenSettings: () -> Unit,
     onNewChat: (() -> Unit)? = null, focusComposer: Int = 0,
 ) {
@@ -641,19 +637,24 @@ private fun Home(
         )
     }
 
-    var focused by remember { mutableStateOf(false) }
-    var chatFilter by rememberSaveable { mutableStateOf(ChatFilter.All) }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var beginSearch by remember { mutableStateOf(false) }
+    val searchOpen = searching || query.isNotEmpty()
+    var chatFilter by rememberSaveable { mutableStateOf<ChatFilter?>(null) }
     val focus = LocalFocusManager.current
-    BackHandler(LocalNavigation.current.nav.open == null &&
-        (focused || query.isNotEmpty() || chatFilter != ChatFilter.All || tab != HomeTab.CHATS)) {
-        if (focused || query.isNotEmpty()) {
-            focus.clearFocus()
-            onQuery("")
-        } else if (chatFilter != ChatFilter.All) {
-            chatFilter = ChatFilter.All
-        } else {
-            onTab(HomeTab.CHATS)
-        }
+    fun closeSearch() {
+        focus.clearFocus()
+        searching = false
+        chatFilter = null
+        onQuery("")
+    }
+    fun select(next: HomeTab) {
+        if (next == tab) return
+        closeSearch()
+        onTab(next)
+    }
+    BackHandler(searchOpen || LocalNavigation.current.nav.open == null && tab != HomeTab.CHATS) {
+        if (searchOpen) closeSearch() else onTab(HomeTab.CHATS)
     }
 
     val chatsState = rememberLazyListState()
@@ -665,22 +666,13 @@ private fun Home(
     }
     val liveStates = if (tab == HomeTab.CHATS) rememberChatLiveStates(agent, jobList, results.orEmpty(), runs) else emptyMap()
     val filterCounts = remember(results, liveStates) { chatFilterCounts(results.orEmpty(), liveStates) }
-    val filteredResults = remember(results, chatFilter, liveStates) {
-        if (chatFilter == ChatFilter.All) results
-        else results?.filter { liveStates[it.id]?.matches(chatFilter) == true }
-    }
+    val narrowed = shownTerm.isNotEmpty() || chatFilter != null
     val state = when (tab) {
-        HomeTab.CHATS -> if (shownTerm.isEmpty() && chatFilter == ChatFilter.All) chatsState else key(shownTerm, chatFilter) { rememberLazyListState() }
+        HomeTab.CHATS -> if (!narrowed) chatsState else key(shownTerm, chatFilter) { rememberLazyListState() }
         HomeTab.ROUTINES -> scheduledState
         HomeTab.SKILLS -> skillsState
     }
     var archivedExpanded by rememberSaveable { mutableStateOf(false) }
-    val sections = remember(filteredResults, shownTerm, chatFilter) {
-        chatSections(filteredResults.orEmpty(), shownTerm.isNotEmpty() || chatFilter != ChatFilter.All)
-    }
-    val (working, done) = remember(sections, runs.keys, liveStates) {
-        sections.recent.partition { it.id in runs || liveStates[it.id]?.running == true }
-    }
     val now by produceState(System.currentTimeMillis(), tab) {
         while (true) {
             value = System.currentTimeMillis()
@@ -691,12 +683,27 @@ private fun Home(
     val zone = ZoneId.systemDefault()
     val watching by agent.watchViews.collectAsState()
     val calls by agent.calls.allCalls.collectAsState()
-    val cues = remember(results, jobList, now, zone, is24Hour, watching, calls) {
-        val openCalls = calls.filter { it.state != CallState.ENDED }.groupBy { it.chatId }
+    val statuses = remember(results, liveStates, runs, jobList, now, zone, is24Hour, watching, calls, openChat) {
+        val callsByChat = calls.groupBy { it.chatId }
         results.orEmpty().associate {
-            it.id to chatStatusCue(it, jobList, now, zone, is24Hour, watching[it.id].orEmpty(), openCalls[it.id]?.firstOrNull())
+            it.id to chatPresence(it, liveStates[it.id], runs[it.id], jobList, watching[it.id].orEmpty(),
+                callsByChat[it.id].orEmpty(), now, open = it.id == openChat, zone, is24Hour)
         }
     }
+    val today = LocalDate.now(zone)
+    val byId = remember(results) { results.orEmpty().associateBy { it.id } }
+    val groups = settled(state.isScrollInProgress, listOf(tab, shownTerm, chatFilter), remember(results, statuses, held, narrowed, chatFilter, today, zone) {
+        val filter = chatFilter
+        when {
+            tab != HomeTab.CHATS -> emptyList()
+            narrowed -> listOf(ChatGroup(if (shownTerm.isNotEmpty()) "Matches" else filter?.label.orEmpty(),
+                results.orEmpty().filter { filter == null || filter.matches(it, liveStates[it.id]) }))
+            else -> chatGroups(results.orEmpty(), { statuses.getValue(it.id).presence }, held, today, zone)
+        }
+    })
+    // The composer takes the cursor once for each New chat, not again when it comes back after a search.
+    var focusGiven by rememberSaveable { mutableIntStateOf(0) }
+    var archivedNow by remember { mutableStateOf<Head?>(null) }
     val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active } }
     val skillConflicts = library?.conflicts?.size ?: 0
     val undo by jobs.undo.collectAsState()
@@ -720,234 +727,163 @@ private fun Home(
     } else null
 
     Column(modifier.navigationBarsPadding().imePadding()) {
-        ScrollAwayScaffold(state, Modifier.weight(1f), pinned = focused || query.isNotEmpty(), header = {
-            Column(Modifier.fillMaxWidth()) {
-                val (measure, cutout) = rememberBarCutout()
-                val center = cutout as? CutoutLayout.Center
-                val cursor = remember { FocusRequester() }
-                var requesting by remember { mutableStateOf(false) }
-                Row(
-                    measure.fillMaxWidth().heightIn(min = when (cutout) {
-                        is CutoutLayout.Center -> maxOf(56.dp, cutout.heightDp.dp)
-                        is CutoutLayout.Leading -> cutout.heightDp.dp
-                        is CutoutLayout.Trailing -> cutout.heightDp.dp
-                        CutoutLayout.None -> 0.dp
-                    }).padding(
-                        start = gutter + ((cutout as? CutoutLayout.Leading)?.insetDp ?: 0f).dp,
-                        end = gutter - 12.dp + ((cutout as? CutoutLayout.Trailing)?.insetDp ?: 0f).dp,
-                    ),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (center == null) {
-                        PillSearch(query, onQuery, placeholder = tab.searchHint,
-                            modifier = Modifier.weight(1f)
-                                .padding(top = if (cutout == CutoutLayout.None) 8.dp else 0.dp, bottom = 8.dp)
-                                .onFocusChanged { focused = it.hasFocus })
-                    } else {
-                        Surface(
-                            onClick = { requesting = true },
-                            modifier = Modifier.width((center.leftWidthDp.dp - gutter - 4.dp).coerceAtLeast(0.dp)).heightIn(min = 48.dp),
-                            shape = PillShape, color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        ) {
-                            Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Icon(painterResource(LayerIcons.Search), "Search", Modifier.size(20.dp))
-                                Text(query.ifEmpty { tab.searchHint }, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                        Spacer(Modifier.weight(1f))
-                    }
-                    if(tab==HomeTab.ROUTINES)Box{
-                        var menu by remember{mutableStateOf(false)}
-                        LayerIconButton(LayerIcons.More,"More routines options",onClick={menu=true})
-                        DropdownMenu(menu,{menu=false}){
-                            DropdownMenuItem(text={Text("Pause all routines")},onClick={
-                                menu=false
-                                jobs.scope.launch{runCatching{jobs.pauseAll()}.onFailure(jobs::failed)}
-                            })
-                        }
-                    }
-                    if (tab == HomeTab.SKILLS) {
-                        LayerIconButton(LayerIcons.Add, "New skill", onClick = { onOpenSkill(ActiveDest.NewSkill(newId())) })
-                    }
-                    LayerIconButton(LayerIcons.Settings, "Settings", onClick = onOpenSettings)
-                }
-                if (center != null && (requesting || focused || query.isNotEmpty())) {
-                    PillSearch(query, onQuery, placeholder = tab.searchHint,
-                        modifier = Modifier.padding(horizontal = gutter, vertical = 4.dp)
-                            .focusRequester(cursor).onFocusChanged { focused = it.hasFocus })
-                    LaunchedEffect(requesting) {
-                        if (requesting) {
-                            cursor.requestFocus()
-                            requesting = false
-                        }
-                    }
-                }
-                SegPill(
-                    options = HomeTab.entries,
-                    selected = tab,
-                    onSelect = { next ->
-                        if (next != tab) {
-                            onQuery("")
-                            chatFilter = ChatFilter.All
-                            focus.clearFocus()
-                            onTab(next)
-                        }
-                    },
-                    label = { t ->
-                        when (t) {
-                            HomeTab.CHATS -> t.title
-                            HomeTab.ROUTINES -> if (activeJobs > 0) "${t.title} ($activeJobs active)" else t.title
-                            HomeTab.SKILLS -> if (skillConflicts > 0) "${t.title} ($skillConflicts conflicts)" else t.title
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().padding(start = gutter, end = gutter, bottom = 8.dp),
-                    fill = true,
-                ) { t, sel ->
-                    val text = when (t) {
-                        HomeTab.CHATS -> t.title
-                        HomeTab.ROUTINES -> if (activeJobs > 0) "${t.title} · $activeJobs" else t.title
-                        HomeTab.SKILLS -> if (skillConflicts > 0) "${t.title} · $skillConflicts" else t.title
-                    }
-                    Text(
-                        text,
-                        style = MaterialTheme.typography.labelLarge.tabular,
-                        color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (tab == HomeTab.CHATS) {
-                    ChatFilterBar(
-                        selected = chatFilter,
-                        counts = filterCounts,
-                        onSelect = { chatFilter = it },
-                        modifier = Modifier.padding(start = gutter, end = gutter, bottom = 8.dp),
-                    )
-                }
-            }
+        ScrollAwayScaffold(state, Modifier.weight(1f), header = {
+            HomeHeader(tab, ::select, mapOf(HomeTab.ROUTINES to activeJobs, HomeTab.SKILLS to skillConflicts), gutter, onOpenSettings)
         }) { top ->
-            LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = gutter, top = top, end = gutter, bottom = 24.dp)) {
-                when (tab) {
-                    HomeTab.CHATS -> {
-                        if (live) {
-                            if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null) {} }
-                            else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Open Layer", host.allowModels) }
-                            if (connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY && !(needsUpdate && shell == LayerShell.State.OLD_LAYER)) item("control") {
-                                Notice(
-                                    when (shell) {
-                                        LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stops when the phone restarts. Start it again in Layer."
-                                        LayerShell.State.OLD_LAYER -> "Update Layer so Helm can connect to the phone."
-                                        else -> "Helm can answer, but Layer hasn't allowed phone access yet."
-                                    },
-                                    if (shell == LayerShell.State.OLD_LAYER) null else "Open Layer",
-                                    host.startControl,
+            Box(Modifier.fillMaxSize()) {
+                // A chat's row reaches past the rail its words are on, so there each item keeps to it by itself.
+                val rail = Modifier.padding(horizontal = gutter)
+                val sides = if (tab == HomeTab.CHATS) 0.dp else gutter
+                LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(start = sides, top = top, end = sides, bottom = 32.dp)) {
+                    when (tab) {
+                        HomeTab.CHATS -> {
+                            if (!split) {
+                                if (needsUpdate) item("update") { Notice("Helm needs the newer Layer app to work.", null, rail) {} }
+                                else if (needsModel) item("model") { Notice("Helm needs a model to think with.", "Open Layer", rail, host.allowModels) }
+                                if (connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY && !(needsUpdate && shell == LayerShell.State.OLD_LAYER)) item("control") {
+                                    Notice(
+                                        when (shell) {
+                                            LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stops when the phone restarts. Start it again in Layer."
+                                            LayerShell.State.OLD_LAYER -> "Update Layer so Helm can connect to the phone."
+                                            else -> "Helm can answer, but Layer hasn't allowed phone access yet."
+                                        },
+                                        if (shell == LayerShell.State.OLD_LAYER) null else "Open Layer",
+                                        rail, host.startControl,
+                                    )
+                                }
+                            }
+                            trouble?.let { t -> item("trouble") { Notice(t, "OK", rail, agent::understood) } }
+                            fun rows(group: ChatGroup) = items(group.chats, key = { it.id }) { shown ->
+                                // The order may be held for a moment. What a row says isn't.
+                                val head = byId[shown.id] ?: shown
+                                val status = statuses[shown.id] ?: ChatPresence(Presence.Idle, "")
+                                val live = liveStates[shown.id]
+                                // Archiving also ends what's going on, which Undo couldn't bring back.
+                                val swipes = !split && head.archivedAt == null && live?.running != true && live?.hasResources != true
+                                ChatRow(
+                                    agent, head,
+                                    if (narrowed && head.archivedAt != null && status.presence >= Presence.Unread)
+                                        status.copy(summary = "Archived · ${status.summary}".removeSuffix(" · ")) else status,
+                                    compactTimestamp(head.updatedAt, group.title, now, zone, is24Hour),
+                                    selected = split && head.id == openChat, gutter = gutter, onClick = { onChat(head.id) },
+                                    onArchive = if (swipes) ({
+                                        archivedNow = head
+                                        scope.launch(Dispatchers.IO) { agent.setArchived(head.id, true) }
+                                    }) else null,
+                                )
+                            }
+                            for ((i, group) in groups.withIndex()) {
+                                if (group.chats.isEmpty()) continue
+                                if (group.title == ARCHIVED && !narrowed) {
+                                    item("archived") {
+                                        DisclosureRow(ARCHIVED, archivedExpanded, { archivedExpanded = !archivedExpanded },
+                                            rail.padding(top = 8.dp), group.chats.size.toString())
+                                    }
+                                    if (archivedExpanded) rows(group)
+                                } else {
+                                    item("group-${group.title}") {
+                                        SectionHeader(group.title, group.chats.size.toString(), topPad = if (i == 0) 8.dp else 16.dp, modifier = rail)
+                                    }
+                                    rows(group)
+                                }
+                            }
+                            val none = narrowed && term == shownTerm && groups.all { it.chats.isEmpty() }
+                            if (none) item("no matches") {
+                                Column(rail.fillMaxWidth().padding(vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(chatFilter?.emptyLabel ?: "No chats found", style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    if (chatFilter != null) TextButton({ chatFilter = null }) { Text("Show all") }
+                                }
+                            }
+                            if (!split && !narrowed && list?.isEmpty() == true) item("ideas") { Ideas(rail.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
+                        }
+                        HomeTab.ROUTINES -> {
+                            routineItems(projection, jobList, term, runsOpen, { runsOpen = !runsOpen },
+                                endedOpen, { endedOpen = !endedOpen }, onOpenJob, onChat, { select(HomeTab.CHATS) },
+                                if((projection?.runs?.sumOf{it.size}?:0)>=limit)({limit+=60})else null)
+                        }
+                        HomeTab.SKILLS -> {
+                            val data = library
+                            if (data != null) {
+                                skillsListItems(
+                                    data, query,
+                                    onSelect = { onOpenSkill(ActiveDest.Skill(it)) },
+                                    onForgetNote = { note -> mutateSkills { agent.forgetNote(note) } },
+                                    onResolveConflict = { conflict, keep -> mutateSkills { agent.resolveSkill(conflict, keep) } },
                                 )
                             }
                         }
-                        trouble?.let { t -> item("trouble") { Notice(t, "OK", agent::understood) } }
-                        fun rows(heads: List<Head>, bucket: String? = null) {
-                            items(heads, key = { it.id }) { c ->
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(Modifier.weight(1f)) {
-                                        val run = runs[c.id]
-                                        val indicators = liveStates[c.id]?.indicators.orEmpty()
-                                        if (run != null) WorkingRow(c, run, now, live, indicators, { onChat(c.id) }) { onGrow(c.id, it) }
-                                        else DoneRow(c, compactTimestamp(c.updatedAt, bucket, now, zone, is24Hour),
-                                            chatMetaSegments(c, cues[c.id], now), indicators) { onChat(c.id) }
-                                    }
-                                    ChatMenu(agent, c)
-                                }
-                            }
-                        }
-                        if (sections.pinned.isNotEmpty()) {
-                            item("pinned") { SectionHeader("Pinned", sectionSummary(sections.pinned), topPad = 8.dp) }
-                            rows(sections.pinned)
-                        }
-                        if (working.isNotEmpty()) {
-                            item("working") { SectionHeader("Working", working.size.toString(), topPad = 8.dp) }
-                            rows(working)
-                        }
-                        if (chatFilter != ChatFilter.All && filteredResults?.isEmpty() == true) item("no-filter-matches") {
-                            Column(Modifier.fillMaxWidth().padding(vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(chatFilter.emptyLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                TextButton({ chatFilter = ChatFilter.All }) { Text("Show all") }
-                            }
-                        } else if (term.isNotEmpty() && shownTerm == term && results?.isEmpty() == true) item("no matches") {
-                            Text("No chats found", Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center)
-                        }
-                        if (live && term.isEmpty() && chatFilter == ChatFilter.All && list?.isEmpty() == true) item("ideas") { Ideas(Modifier.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
-                        if (done.isNotEmpty()) {
-                            if (term.isNotEmpty() || chatFilter != ChatFilter.All) {
-                                item("matches") { SectionHeader(if (term.isNotEmpty()) "Matches" else chatFilter.label, sectionSummary(done), topPad = 12.dp) }
-                                rows(done)
-                            } else {
-                                val today = LocalDate.now(zone)
-                                val grouped = done.groupBy { chatBucket(it.updatedAt, today, zone) }
-                                for (bucket in CHAT_BUCKETS) {
-                                    val heads = grouped[bucket].orEmpty()
-                                    if (heads.isEmpty()) continue
-                                    item("bucket-$bucket") { SectionHeader(bucket, sectionSummary(heads), topPad = 16.dp) }
-                                    rows(heads, bucket)
-                                }
-                            }
-                        }
-                        if (sections.archived.isNotEmpty()) {
-                            item("archived") {
-                                HorizontalDivider()
-                                DisclosureRow("Archived (${sections.archived.size})", archivedExpanded,
-                                    onToggle = { archivedExpanded = !archivedExpanded })
-                            }
-                            if (archivedExpanded) rows(sections.archived)
-                        }
-                    }
-                    HomeTab.ROUTINES -> {
-                        routineItems(projection, jobList, term, runsOpen, { runsOpen = !runsOpen },
-                            endedOpen, { endedOpen = !endedOpen }, onOpenJob, onChat, { onTab(HomeTab.CHATS) },
-                            if((projection?.runs?.sumOf{it.size}?:0)>=limit)({limit+=60})else null)
-                    }
-                    HomeTab.SKILLS -> {
-                        val data = library
-                        if (data != null) {
-                            skillsListItems(
-                                data, query,
-                                onSelect = { onOpenSkill(ActiveDest.Skill(it)) },
-                                onForgetNote = { note -> mutateSkills { agent.forgetNote(note) } },
-                                onResolveConflict = { conflict, keep -> mutateSkills { agent.resolveSkill(conflict, keep) } },
-                            )
-                        }
                     }
                 }
+                // Rows fade out over the dock rather than being cut off by it.
+                val surface = MaterialTheme.colorScheme.surface
+                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(24.dp)
+                    .background(Brush.verticalGradient(listOf(surface.copy(alpha = 0f), surface))))
             }
         }
         undo?.let{item->
             androidx.compose.material3.Snackbar(action={TextButton({jobs.scope.launch{jobs.restore(item)}}){Text("Undo")}}){Text(item.label)}
         }
-        if (tab == HomeTab.CHATS) {
-            if (onNewChat != null) {
-                FilledTonalButton(
-                    onClick = onNewChat,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 6.dp, bottom = 12.dp),
-                ) {
-                    Icon(painterResource(LayerIcons.Add), null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("New chat")
+        archivedNow?.let { head ->
+            val wait = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(5_000, containsText = true, containsControls = true) ?: 5_000
+            LaunchedEffect(head) { kotlinx.coroutines.delay(wait); archivedNow = null }
+            androidx.compose.material3.Snackbar(Modifier.padding(horizontal = gutter, vertical = 4.dp), action = {
+                TextButton({
+                    archivedNow = null
+                    scope.launch(Dispatchers.IO) {
+                        if (head.pinnedAt != null) agent.setPinned(head.id, true) else agent.setArchived(head.id, false)
+                    }
+                }) { Text("Undo", color = MaterialTheme.colorScheme.inversePrimary) }
+            }) { Text("Archived “${head.title}”", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        }
+        Column(Modifier.padding(horizontal = gutter).padding(top = 6.dp, bottom = 12.dp)) {
+            if (searchOpen) {
+                if (tab == HomeTab.CHATS) ChatFilterBar(chatFilter, filterCounts, { chatFilter = it }, Modifier.padding(bottom = 4.dp))
+                DockSearch(query, onQuery, tab.searchHint, beginSearch, { beginSearch = false }, ::closeSearch)
+            } else Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                when (tab) {
+                    HomeTab.CHATS -> if (onNewChat != null) {
+                        DockPill(LayerIcons.Add, "New chat", onNewChat)
+                        Spacer(Modifier.weight(1f))
+                    } else {
+                        val model by agent.model.collectAsState()
+                        val off by agent.off.collectAsState()
+                        var picking by remember { mutableStateOf(false) }
+                        if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
+                        Composer(
+                            host, null, "What do you want done?", Modifier.weight(1f),
+                            model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
+                            focus = if (focusComposer == focusGiven) 0 else focusComposer,
+                        ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
+                        LaunchedEffect(focusComposer) { focusGiven = focusComposer }
+                    }
+                    HomeTab.ROUTINES -> {
+                        Spacer(Modifier.weight(1f))
+                        DockMenu("More routines options", listOf("Pause all routines" to {
+                            jobs.scope.launch { runCatching { jobs.pauseAll() }.onFailure(jobs::failed) }
+                        }))
+                    }
+                    HomeTab.SKILLS -> {
+                        DockPill(LayerIcons.Add, "New skill") { onOpenSkill(ActiveDest.NewSkill(newId())) }
+                        Spacer(Modifier.weight(1f))
+                    }
                 }
-            } else {
-                val model by agent.model.collectAsState()
-                val off by agent.off.collectAsState()
-                var picking by remember { mutableStateOf(false) }
-                if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
-                Composer(
-                    host, null, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
-                    model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
-                    focus = focusComposer,
-                ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
+                DockButton(LayerIcons.Search, tab.searchHint) {
+                    searching = true
+                    beginSearch = true
+                }
             }
         }
     }
+}
+
+/** [fresh], but not while the owner is scrolling, when a row mustn't move from under their thumb. Another [list] can't wait. */
+@Composable
+private fun <T> settled(scrolling: Boolean, list: Any, fresh: T): T {
+    val last = remember(list) { arrayOf<Any?>(fresh) }
+    if (!scrolling) last[0] = fresh
+    @Suppress("UNCHECKED_CAST")
+    return last[0] as T
 }
 
 /** A row of segments in one rounded track; the selected one fills with secondaryContainer (VISUAL_LANGUAGE.md §3). */
@@ -1229,96 +1165,12 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
 }
 
 @Composable
-private fun Notice(text: String, action: String?, onClick: () -> Unit) = Row(
-    Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+private fun Notice(text: String, action: String?, modifier: Modifier = Modifier, onClick: () -> Unit) = Row(
+    modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(12.dp),
 ) {
     Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (action != null) FilledTonalButton(onClick, Modifier.heightIn(min = 48.dp)) { Text(action) }
-}
-
-@Composable
-private fun WorkingRow(c: Head, run: Run, now: Long, live: Boolean, indicators: List<ChatIndicator>, onClick: () -> Unit, onGrow: (Rect) -> Unit) = Row(
-    Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
-    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
-) {
-    if (live && run.screen != null && run.transfer == null) {
-        Miniature(run.screen, run.shape, Modifier.width(if (run.preview == PreviewAvailability.Visible) 72.dp else 112.dp), preview = run.preview, onOpen = onGrow)
-    }
-    Column(Modifier.weight(1f)) {
-        val elapsed = if (live && run.transfer == null) compactElapsed(run.startedAt, now) else null
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(c.title, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (elapsed != null) {
-                Text(
-                    elapsed,
-                    Modifier.alignByBaseline(),
-                    style = MaterialTheme.typography.labelSmall.tabular,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                )
-            }
-        }
-        val status = if (c.archivedAt != null) "Archived · ${run.ownerStatus}" else run.ownerStatus
-        if (live) Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        ChatIndicatorsRow(indicators, Modifier.padding(top = 4.dp))
-    }
-}
-
-@Composable
-private fun DoneRow(c: Head, timestamp: String, segments: List<MetaSegment>, indicators: List<ChatIndicator>, onClick: () -> Unit) = Column(
-    Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClick = onClick).padding(vertical = 9.dp),
-    verticalArrangement = Arrangement.Center,
-) {
-    val mutedMeta = LocalLayerSignals.current.ink3
-    val metaStyle = MaterialTheme.typography.labelSmall.tabular
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(c.title, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(timestamp, Modifier.alignByBaseline(), style = metaStyle, color = mutedMeta, maxLines = 1)
-    }
-    if (c.summary.startsWith("Question · ")) {
-        val primary = MaterialTheme.colorScheme.primary
-        Text(
-            buildAnnotatedString {
-                withStyle(SpanStyle(color = primary, fontWeight = FontWeight.Medium)) { append("Question") }
-                append(c.summary.removePrefix("Question"))
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    } else {
-        Text(c.summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-    ChatIndicatorsRow(indicators, Modifier.padding(top = 4.dp))
-    if (segments.isNotEmpty()) {
-        val measurer = rememberTextMeasurer()
-        val primary = MaterialTheme.colorScheme.primary
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 2.dp)) {
-            val maxPx = constraints.maxWidth
-            val fitted = fitMetaSegments(segments) { candidate ->
-                val text = candidate.joinToString(" · ") { it.text }
-                measurer.measure(text, style = metaStyle, maxLines = 1).size.width <= maxPx
-            }
-            Text(
-                buildAnnotatedString {
-                    fitted.forEachIndexed { i, seg ->
-                        if (i > 0) withStyle(SpanStyle(color = mutedMeta)) { append(" · ") }
-                        val color = when {
-                            seg.strong || seg.accent -> primary
-                            else -> mutedMeta
-                        }
-                        val weight = if (seg.strong) FontWeight.Medium else null
-                        withStyle(SpanStyle(color = color, fontWeight = weight)) { append(seg.text) }
-                    }
-                },
-                style = metaStyle,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-    }
 }
 
 // ---- a chat ----

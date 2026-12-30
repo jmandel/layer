@@ -153,6 +153,9 @@ data class Chat(
     val agent: AgentLink? = null,
     val pinnedAt: Long? = null,
     val archivedAt: Long? = null,
+    /** When Helm last said something here, and when the owner last looked. Only this phone's, so neither is synced or exported. */
+    val answeredAt: Long = 0L,
+    val seenAt: Long = 0L,
 ) {
     private val byId by lazy { entries.associateBy { it.id } }
     private val children by lazy { entries.groupBy { it.parent } }
@@ -179,10 +182,18 @@ data class Chat(
     /** Transcript state only. The worker also checks admission and the UI waits for leave(). */
     internal fun pendingQuestions(): Entry? = path.terminalQuestion()
 
-    /** The first line of the last answer, for a list. */
+    val unread: Boolean get() = answeredAt > seenAt
+
+    /** Whether the branch shown has something for the owner after [leaf], or at all if that isn't on it. */
+    internal fun saidSince(leaf: String?): Boolean =
+        path.drop(path.indexOfLast { it.id == leaf } + 1).any {
+            (it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM) && it.text.isNotBlank()
+        } || pendingQuestions() != null
+
+    /** The line of the last answer that says most, for a list. */
     val summary: String by lazy {
         pendingQuestions()?.tool?.questions?.let { "Question · ${it.first}" }
-            ?: plain(path.lastOrNull { it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM }?.text.orEmpty()).lineSequence().first()
+            ?: plain(path.lastOrNull { it.kind == Entry.Kind.SAY || it.kind == Entry.Kind.PROBLEM }?.text.orEmpty()).let(::outcomeLine)
     }
 
     /** Everything kept beside the chats that this one needs: what the owner gave, what Helm saw, and how it left the app. */
@@ -217,6 +228,8 @@ data class Chat(
         turns = entries.count { it.kind == Entry.Kind.OWNER },
         tools = entries.count { it.kind == Entry.Kind.TOOL },
         hasPendingQuestion = pendingQuestions() != null || summary.startsWith("Question · "),
+        answeredAt = answeredAt,
+        seenAt = seenAt,
     )
 }
 
@@ -239,8 +252,11 @@ data class Head(
     val hasPendingQuestion: Boolean = false,
     val pinnedAt: Long? = null,
     val archivedAt: Long? = null,
+    val answeredAt: Long = 0L,
+    val seenAt: Long = 0L,
 ) {
     val totalTokens get() = tokensIn + tokensOut
+    val unread: Boolean get() = answeredAt > seenAt
 }
 
 fun newId(): String = UUID.randomUUID().toString().take(13)

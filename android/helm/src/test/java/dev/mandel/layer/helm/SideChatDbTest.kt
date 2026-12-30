@@ -34,7 +34,7 @@ class SideChatDbTest {
         }
         db.close()
         db = ChatDb(file, dir)
-        assertEquals(15, db.db { version })
+        assertEquals(16, db.db { version })
         db.saveSide(thread)
         db.saveSide(thread.copy(sideId = "two", archivedAt = 100, updatedAt = thread.updatedAt + 1))
         db.close()
@@ -44,7 +44,7 @@ class SideChatDbTest {
         assertEquals(100L, restored.first().archivedAt)
         assertEquals(thread.copy(messages = listOf(thread.messages.first(), thread.messages.last().copy(status = "Interrupted"))),
             restored.last())
-        assertEquals(root, db.read("root"))
+        assertEquals(root, db.read("root")!!.copy(seenAt = 0))
     }
 
     @Test fun lookupAndSearchSeeOnlyMain() {
@@ -65,7 +65,7 @@ class SideChatDbTest {
         }
         db.only(root.id, copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(15, it.version)
+            assertEquals(16, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'side_%'"))
         }
     }

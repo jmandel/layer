@@ -111,6 +111,14 @@ class Store(private val db: ChatDb) {
             pinnedAt = if (archived) null else it.pinnedAt)
     }
 
+    // Each is at least past the other, whatever the phone's clock did in between.
+    internal fun answered(id: String, now: Long = System.currentTimeMillis()) =
+        edit(id) { it.copy(answeredAt = maxOf(now, it.seenAt + 1)) }
+
+    internal fun markSeen(id: String, now: Long = System.currentTimeMillis()) {
+        if (chat(id)?.unread == true) edit(id) { it.copy(seenAt = maxOf(now, it.answeredAt)) }
+    }
+
     /** Has it written, by and by. */
     fun save(id: String) {
         if (run(id) != null) onRunCommit(id, open.value[id])

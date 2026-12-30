@@ -36,6 +36,9 @@ sealed interface ScreenOwnership {
         if (this is OnPhone && token == expected) ReturningToHelm(token, taskId, pkg) else null
 }
 
+/** It stays this way until the owner does something. The other transfers finish by themselves. */
+internal val ScreenOwnership.awaitsOwner get() = this is ScreenOwnership.OnPhone || this is ScreenOwnership.RecoveryRequired
+
 internal fun ScreenOwnership.RecoveryRequired.retry(): ScreenOwnership.Transfer = when (reason) {
     ScreenOwnership.Reason.Opening -> ScreenOwnership.OpeningOnPhone(token, pkg, taskId)
     else -> ScreenOwnership.ReturningToHelm(token, taskId, pkg, reason == ScreenOwnership.Reason.Closed)

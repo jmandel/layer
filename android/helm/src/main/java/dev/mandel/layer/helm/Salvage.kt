@@ -87,7 +87,9 @@ private fun <T> readable(f: () -> T): T? = try { f() } catch (e: SQLiteDatabaseC
 /** Copies the rows of [table], going round those that can't be read, or whose [name] isn't one. False if there were any. [ways] are those to its last [key]; without any it's at [most]. */
 private fun SQLiteDatabase.copy(table: String, key: String, name: String, ways: List<String>, most: Long): Boolean {
     val available = readable { all("pragma h.table_info($table)") { getString(1) } } ?: return false
-    val columns = all("pragma main.table_info($table)") { getString(1) }.joinToString { if (it in available) it else "null" }
+    // One that an older database didn't have yet gets what it would have in a new row.
+    val columns = all("pragma main.table_info($table)") { getString(1) to getString(4) }
+        .joinToString { (name, usual) -> if (name in available) name else usual ?: "null" }
     var whole = true
     fun some(from: Long, to: Long) {
         // To see the end of a range it looks at the row after it, which for one row alone mustn't matter.
@@ -120,7 +122,7 @@ private fun SQLiteDatabase.retyped(): Set<String> {
 
 /** Makes the row of [id] in chats anew if there's none or it makes no sense, with what in it does. Memory is off then. False if it was sound. */
 private fun SQLiteDatabase.rebuilt(id: String): Boolean {
-    val types = "title text summary text updated_at integer leaf text? model text account text? model_id text? last_app text? picture_at text? spent integer tokens_in integer tokens_out integer seqs integer origin_routine_id text? origin_run_id text? agent_root_id text? agent_parent_id text? agent_name text? agent_kind text? agent_role text? agent_fork_entry_id text? pinned_at integer? archived_at integer?"
+    val types = "title text summary text updated_at integer leaf text? model text account text? model_id text? last_app text? picture_at text? spent integer tokens_in integer tokens_out integer seqs integer origin_routine_id text? origin_run_id text? agent_root_id text? agent_parent_id text? agent_name text? agent_kind text? agent_role text? agent_fork_entry_id text? pinned_at integer? archived_at integer? answered_at integer seen_at integer"
         .split(' ').chunked(2).associate { (c, t) -> c to t }
     val sound = all("select ${types.keys.joinToString { "typeof($it)" }} from chats where id = ?", id) {
         types.entries.filterIndexed { i, (_, t) -> getString(i) == t.removeSuffix("?") || t.endsWith("?") && getString(i) == "null" }.map { it.key }

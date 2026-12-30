@@ -1122,6 +1122,9 @@ class Agent(private val app: Context) {
         syncNow()
     }
 
+    /** The owner has this chat in front of them. */
+    fun markSeen(id: String) { scope.launch { store.markSeen(id) } }
+
     /** Stop this snapshot of executions. In particular, don't retire the coordinator's watches. */
     fun stopAllRunning(rootIds: Collection<String>) {
         val roots = rootIds.toSet()
