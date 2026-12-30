@@ -5,6 +5,9 @@ import dev.mandel.layer.helm.Phone
 import dev.mandel.layer.helm.server.IHelmServer
 import java.io.DataInputStream
 import java.io.IOException
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +33,92 @@ interface CallLine {
     /** Counters from the phone's audio path, if the line has one. Also valid just after the call. */
     suspend fun bridgeState(): JSONObject? = null
     suspend fun hangup()
+}
+
+/**
+ * Speech-qualified automatic gain for quiet cellular downlink (e.g. Pixel earpiece volume 1/15
+ * where TELEPHONY_RX sits ~16 dB below Bluetooth SCO). Tracks an adaptive noise floor so steady
+ * line noise is never boosted, decays back toward unity after 300 ms of inactivity, freezes
+ * upward adaptation during TX speech to avoid amplifying echo, and separates slow AGC from an
+ * instantaneous peak limiter below -1.4 dBFS.
+ */
+internal class CellularRxLeveler(
+    private val targetRms: Float = 0.068f,
+    private val minGateRms: Float = 0.0022f,
+    private val maxGain: Float = 8.0f,
+    private val peakCeiling: Float = 0.85f,
+    private val attackUp: Float = 0.10f,
+    private val releaseDown: Float = 0.30f,
+    private val hangoverFrames: Int = 15,
+    private val decayRate: Float = 0.04f,
+) {
+    var agcGain: Float = 1.0f
+        private set
+    var appliedGain: Float = 1.0f
+        private set
+    var noiseFloor: Float = 0.001f
+        private set
+    private var speechActive = false
+    private var quietFrames = 0
+
+    fun reset() {
+        agcGain = 1.0f
+        appliedGain = 1.0f
+        noiseFloor = 0.001f
+        speechActive = false
+        quietFrames = 0
+    }
+
+    fun process(frame: ShortArray, freezeUp: Boolean = false) {
+        if (frame.isEmpty()) return
+        var sumSq = 0.0
+        var peak = 0
+        for (sample in frame) {
+            val v = sample.toInt()
+            sumSq += v.toDouble() * v.toDouble()
+            val a = abs(v)
+            if (a > peak) peak = a
+        }
+        val rms = sqrt(sumSq / frame.size).toFloat() / 32768f
+        val peakNorm = peak / 32768f
+
+        val enterGate = maxOf(minGateRms, noiseFloor * 3.0f)
+        val exitGate = maxOf(minGateRms * 0.7f, noiseFloor * 2.0f)
+        speechActive = if (speechActive) rms >= exitGate else rms >= enterGate
+
+        if (!speechActive) {
+            // Track ambient noise floor quickly downward and slowly upward on quiet frames.
+            val floorAlpha = if (rms < noiseFloor) 0.15f else 0.02f
+            noiseFloor = (noiseFloor + floorAlpha * (rms - noiseFloor)).coerceIn(0.0003f, 0.015f)
+            if (++quietFrames > hangoverFrames) {
+                agcGain += decayRate * (1.0f - agcGain)
+            }
+        } else {
+            quietFrames = 0
+            val desired = (targetRms / rms).coerceIn(1.0f, maxGain)
+            if (!freezeUp || desired < agcGain) {
+                val alpha = if (desired > agcGain) attackUp else releaseDown
+                agcGain += alpha * (desired - agcGain)
+            }
+        }
+        agcGain = agcGain.coerceIn(1.0f, maxGain)
+
+        val prevApplied = appliedGain
+        val peakCap = if (peakNorm > 0f) peakCeiling / peakNorm else Float.POSITIVE_INFINITY
+        val nextApplied = minOf(agcGain, peakCap)
+        appliedGain = nextApplied
+
+        if (prevApplied == 1.0f && nextApplied == 1.0f && peakNorm <= peakCeiling) return
+        val ceilingSample = (peakCeiling * 32768f).roundToInt()
+        val step = (nextApplied - prevApplied) / frame.size
+        var g = prevApplied
+        for (i in frame.indices) {
+            g += step
+            val scaled = (frame[i] * g).roundToInt()
+            val bounded = scaled.coerceIn(-ceilingSample, ceilingSample)
+            frame[i] = bounded.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+    }
 }
 
 /** One instance per call. The caller redeems the dial grant before opening. */
@@ -78,8 +167,12 @@ class CellularCallTransport : CallLine {
                 check(status.value == CallState.ACTIVE) { snapshot.getString("detail") }
                 CoroutineScope(Dispatchers.IO).launch {
                     val bytes = ByteArray(FRAME * 2)
+                    val rawRx = ShortArray(FRAME)
                     val rx = ShortArray(FRAME)
                     val tx = ShortArray(FRAME)
+                    val rxLeveler = CellularRxLeveler()
+                    var lastTxRms = 0f
+                    var wasListening = false
                     var seq = 0L
                     try {
                         while (status.value == CallState.ACTIVE) {
@@ -88,16 +181,31 @@ class CellularCallTransport : CallLine {
                                 // Keep preconnected audio queued until the initial controls are applied.
                                 val mode = control ?: return@withLock
                                 if (mode.agentListen) {
-                                    for (i in rx.indices) rx[i] = bytes.sample(i).toShort()
-                                } else rx.fill(0)
+                                    if (!wasListening) rxLeveler.reset()
+                                    wasListening = true
+                                    for (i in rawRx.indices) {
+                                        val s = bytes.sample(i).toShort()
+                                        rawRx[i] = s
+                                        rx[i] = s
+                                    }
+                                    rxLeveler.process(rx, freezeUp = lastTxRms > 0.015f)
+                                } else {
+                                    if (wasListening) rxLeveler.reset()
+                                    wasListening = false
+                                    rawRx.fill(0)
+                                    rx.fill(0)
+                                }
                                 port.tick(seq, rx, tx)
                                 if (!mode.agentOutput || mode.localMic) tx.fill(0)
-                                val rxRms = rx.rms()
+                                val leveledRxRms = rx.rms()
+                                val rawRxRms = rawRx.rms()
                                 val txRms = tx.rms()
-                                port.levels(rxRms, txRms)
+                                lastTxRms = txRms
+                                port.levels(leveledRxRms, txRms)
                                 tx.encode(bytes)
                                 output.write(bytes)
-                                port.sent(seq++, rx, tx, rxRms, txRms)
+                                // Keep raw RX in diagnostic recordings for direct cross-call comparison.
+                                port.sent(seq++, rawRx, tx, rawRxRms, txRms)
                             }
                         }
                     } catch (_: IOException) {

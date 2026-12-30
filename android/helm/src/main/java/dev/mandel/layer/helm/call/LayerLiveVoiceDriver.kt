@@ -33,6 +33,7 @@ internal class LayerLiveVoiceDriver(
     private val transport: LiveVoiceTransport,
     private val rawInstructions: Boolean = false,
     private val closeSink: Boolean = true,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : ConversationDriver {
     override val capabilities = DriverCapabilities(true, true, false, true)
     private val state = MutableStateFlow(DriverState.IDLE)
@@ -48,6 +49,10 @@ internal class LayerLiveVoiceDriver(
     private var writer: Job? = null
     @Volatile private var finishingInput = false
     @Volatile private var activeEpoch = 0L
+    @Volatile private var lastAudioOutMs = 0L
+    private val endLock = Any()
+    private var pendingEndId: String? = null
+    private var pendingEndJob: Job? = null
     // Only the first audio packet after remote text can disarm the watchdog.
     private var awaitingAudio = false
     private var sinkGen = sink.generation
@@ -84,7 +89,7 @@ internal class LayerLiveVoiceDriver(
             appendLine("Use ask_helm for missing information, private lookups or permission. Never guess.")
             appendLine("Before every ask_helm, always say a brief, natural hold cue such as ‘One moment while I check that for you.’")
             appendLine("Use send_dtmf with digits for keypad menus.")
-            appendLine("Before end_call, verify every requested goal and supervisor note is complete, including any requested follow-up details or reference numbers. Say goodbye and wait for the other party’s goodbye before hanging up (unless it is voicemail, automated, or they stop responding).")
+            appendLine("Before end_call, verify every requested goal and supervisor note is complete, including any requested follow-up details or reference numbers. Finish speaking your complete message or goodbye before calling end_call, and wait for the other party’s goodbye before hanging up (unless it is voicemail, automated, or they stop responding).")
             appendLine("Initial phase: ${brief.initialPhase}. Stay quiet on HOLD.")
             if (brief.instructions.isNotBlank()) appendLine(brief.instructions)
             if (history.isNotEmpty()) {
@@ -157,6 +162,7 @@ internal class LayerLiveVoiceDriver(
                 // Muting or owner takeover can also cut the sink between provider packets.
                 sinkGen = sink.generation
                 val end = packet.type == TYPE_TURN_END
+                if (!end && packet.payload.isNotEmpty()) lastAudioOutMs = nowMs()
                 if (awaitingAudio && !end && packet.payload.isNotEmpty()) {
                     awaitingAudio = false
                     output.trySend(DriverEvent.AgentAudio)
@@ -179,7 +185,16 @@ internal class LayerLiveVoiceDriver(
                 output.trySend(DriverEvent.TranscriptDelta(entry))
             }
             is LiveVoiceEvent.DelegationRequested -> delegate(event)
-            is LiveVoiceEvent.ToolCancelled -> output.trySend(DriverEvent.DelegationsCancelled(event.requestIds))
+            is LiveVoiceEvent.ToolCancelled -> {
+                synchronized(endLock) {
+                    if (pendingEndId != null && pendingEndId in event.requestIds) {
+                        pendingEndJob?.cancel()
+                        pendingEndId = null
+                        pendingEndJob = null
+                    }
+                }
+                output.trySend(DriverEvent.DelegationsCancelled(event.requestIds))
+            }
             is LiveVoiceEvent.ResumptionToken -> Unit
             is LiveVoiceEvent.Failed -> fail(event.error.toString())
             is LiveVoiceEvent.Closed -> if (!finishingInput) output.trySend(DriverEvent.CallEndRequested(event.reason))
@@ -212,29 +227,68 @@ internal class LayerLiveVoiceDriver(
             "end_call" -> {
                 val targetEpoch = activeEpoch
                 val targetGen = sinkGen
-                scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    val timeout = (sink.stats.bufferedSamples / 16L + 2_500L).coerceIn(3_000L, 125_000L)
-                    val receipt = withTimeoutOrNull(timeout) { sink.awaitDrainedOrCancelled(targetGen) }
-                    fun changed() = sink.generation != targetGen || activeEpoch != targetEpoch
-                    // The last pull still has to cross the cellular pipe and AudioTrack.
-                    if (receipt?.truncated == false) {
-                        for (tick in 1..10) {
-                            if (changed()) break
-                            delay(25L)
+                val requestedAt = nowMs()
+                val job = synchronized(endLock) {
+                    if (pendingEndId != null) {
+                        command(LiveVoiceWire.encodeResolve(id, event.kind, "Hangup already pending", "SILENT"))
+                        return
+                    }
+                    pendingEndId = id
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        fun changed() = sink.generation != targetGen || activeEpoch != targetEpoch
+                        val budgetMs = (sink.stats.bufferedSamples / 16L + 5_000L).coerceIn(5_000L, 125_000L)
+                        val deadlineMs = requestedAt + budgetMs
+                        var truncated = false
+                        var lastDrainedAt = requestedAt
+                        try {
+                            // Drain every span (including chunks arriving after end_call) within one absolute
+                            // deadline, then wait for the cellular ring/AudioTrack playout tail.
+                            while (!finishingInput && !changed()) {
+                                val remaining = deadlineMs - nowMs()
+                                if (remaining <= 0L) break
+                                if (sink.stats.bufferedSamples > 0) {
+                                    val receipt = withTimeoutOrNull(remaining) { sink.awaitDrainedOrCancelled(targetGen) }
+                                    if (receipt == null) break
+                                    if (receipt.reason != InterruptReason.HANGUP && receipt.truncated) {
+                                        truncated = true
+                                        break
+                                    }
+                                    lastDrainedAt = nowMs()
+                                    continue
+                                }
+                                val quietSince = maxOf(requestedAt, lastAudioOutMs, lastDrainedAt)
+                                if (nowMs() - quietSince >= 500L) break
+                                delay(minOf(25L, remaining))
+                            }
+                            if (finishingInput) return@launch
+                            val active = synchronized(endLock) {
+                                if (pendingEndId != id) false else {
+                                    pendingEndId = null
+                                    pendingEndJob = null
+                                    true
+                                }
+                            }
+                            if (!active) return@launch
+                            val interrupted = truncated || sink.generation != targetGen
+                            if (activeEpoch > targetEpoch || interrupted) {
+                                command(LiveVoiceWire.encodeResolve(id, event.kind,
+                                    "Caller or owner intervened; stay on the line", "INTERRUPT"))
+                            } else {
+                                command(LiveVoiceWire.encodeResolve(id, event.kind, "Ending call", "SILENT"))
+                                completedTurn = true
+                                output.trySend(DriverEvent.CallEndRequested(event.summary))
+                            }
+                        } finally {
+                            synchronized(endLock) {
+                                if (pendingEndId == id) {
+                                    pendingEndId = null
+                                    pendingEndJob = null
+                                }
+                            }
                         }
-                    }
-                    if (finishingInput) return@launch
-                    val interrupted = receipt?.reason != InterruptReason.HANGUP &&
-                        (receipt?.truncated == true || sink.generation != targetGen)
-                    if (activeEpoch > targetEpoch || interrupted) {
-                        command(LiveVoiceWire.encodeResolve(id, event.kind,
-                            "Caller or owner intervened; stay on the line", "INTERRUPT"))
-                    } else {
-                        command(LiveVoiceWire.encodeResolve(id, event.kind, "Ending call", "SILENT"))
-                        completedTurn = true
-                        output.trySend(DriverEvent.CallEndRequested(event.summary))
-                    }
+                    }.also { pendingEndJob = it }
                 }
+                if (job.isCancelled) return
             }
             else -> {
                 tool("ask_helm: ${event.summary}")
@@ -276,6 +330,11 @@ internal class LayerLiveVoiceDriver(
     @Synchronized override fun close() {
         if (state.value == DriverState.CLOSED) return
         transition(DriverState.CLOSED)
+        synchronized(endLock) {
+            pendingEndJob?.cancel()
+            pendingEndId = null
+            pendingEndJob = null
+        }
         output.close()
         finishingInput = true
         command(LiveVoiceWire.encodeClose("Hangup"))

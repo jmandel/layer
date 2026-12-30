@@ -180,6 +180,65 @@ class LayerLiveVoiceDriverTest {
         assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Ending call", "SILENT"), incoming.control())
     }
 
+    @Test fun goodbyeDrainsTrailingAudioArrivingAfterEndCall() = session {
+        val tail = ByteArray(640) { (it + 7).toByte() }
+        incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 2, audio))
+        while (sink.stats.bufferedSamples == 0) delay(5)
+        incoming.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Goodbye", "{}"))
+        delay(20)
+        // More audio arrives on the same turn after end_call already attached its first drain marker.
+        incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 3, tail))
+        incoming.send(LiveVoicePacket(TYPE_TURN_END, 1, 4))
+        while (sink.stats.bufferedSamples < FRAME * 2) delay(5)
+        assertTrue(sink.pull(ShortArray(FRAME)))
+        // First span drained, second span still buffered: must not hang up yet.
+        assertNull(withTimeoutOrNull(120) { driver.events.first() })
+        pullAll()
+        assertEquals(DriverEvent.CallEndRequested("Goodbye"), driver.events.first())
+        assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Ending call", "SILENT"), incoming.control())
+    }
+
+    @Test fun toolCancellationCancelsPendingEndCall() = session {
+        goodbye()
+        incoming.send(LiveVoiceEvent.ToolCancelled(listOf("end")))
+        assertEquals(DriverEvent.DelegationsCancelled(listOf("end")), driver.events.first())
+        pullAll()
+        // Cancelled end_call must neither end the call nor send a late tool resolve.
+        assertNull(withTimeoutOrNull(650) { driver.events.first() })
+    }
+
+    @Test fun cellularRxLevelerBoostsQuietSpeechDecaysOnSilenceAndLimitsPeaks() {
+        val leveler = CellularRxLeveler()
+        // Constant -54 dBFS line noise stays below speech-qualified adaptive gate (no boost!).
+        val lineNoise = ShortArray(FRAME) { if (it % 2 == 0) 65 else -65 }
+        repeat(60) { leveler.process(lineNoise.copyOf()) }
+        assertTrue("Line noise must not drive gain up: ${leveler.agcGain}", leveler.agcGain < 1.2f)
+
+        // Quiet earpiece speech (~-40 dBFS RMS, peak ~-22 dBFS) boosts cleanly near -23 dBFS without clipping.
+        val quietSpeech = ShortArray(FRAME) { (350.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 500.0 * it / 16000.0)).toInt().toShort() }
+        var out = quietSpeech.copyOf()
+        repeat(30) {
+            out = quietSpeech.copyOf()
+            leveler.process(out)
+        }
+        assertTrue("Expected agcGain > 4.5x, got ${leveler.agcGain}", leveler.agcGain > 4.5f)
+        val boostedPeak = out.maxOf { kotlin.math.abs(it.toInt()) }
+        assertTrue("Boosted peak should be well above original: $boostedPeak", boostedPeak > 1_500)
+        assertTrue("Boosted peak must stay below ceiling: $boostedPeak", boostedPeak <= 28_000)
+
+        // Sudden loud transient is peak-limited without collapsing slow AGC state.
+        val agcBefore = leveler.agcGain
+        val loud = ShortArray(FRAME) { 26_000.toShort() }
+        leveler.process(loud)
+        assertTrue("Transient must stay under ceiling: max=${loud.max()}", loud.max() <= 27_900)
+        assertTrue("Limiter must separate from AGC envelope: before=$agcBefore after=${leveler.agcGain}",
+            leveler.agcGain > agcBefore * 0.65f)
+
+        // Sustained inactivity decays gain back toward unity so silence isn't left amplified.
+        repeat(90) { leveler.process(lineNoise.copyOf()) }
+        assertTrue("Gain should decay toward unity in silence: ${leveler.agcGain}", leveler.agcGain < 1.5f)
+    }
+
     @Test fun bargeInCancelsPendingGoodbye() = session {
         goodbye()
         incoming.send(LiveVoicePacket(TYPE_FLUSH, 2))

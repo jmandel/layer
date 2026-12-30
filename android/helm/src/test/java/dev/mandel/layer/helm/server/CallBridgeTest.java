@@ -99,18 +99,18 @@ public class CallBridgeTest {
     @Test public void prebuffersEachSpurtAndAbsorbsBurstJitter() {
         for (int spurt = 0; spurt < 2; spurt++) {
             push(0); expect(0);
-            push(1); expect(0);
-            push(2); expect(0);
-            push(3); expect(1);
+            for (int i = 1; i < UplinkRing.PREBUFFER_FRAMES; i++) {
+                push(i); expect(0);
+            }
+            push(UplinkRing.PREBUFFER_FRAMES); expect(1);
             for (int i = 2; i <= 20; i += 2) {
                 expect(i);
-                push(i + 2);
-                push(i + 3);
+                push(i + UplinkRing.PREBUFFER_FRAMES - 1);
+                push(i + UplinkRing.PREBUFFER_FRAMES);
                 expect(i + 1);
             }
             push(0);
-            expect(22);
-            expect(23);
+            for (int i = 22; i <= 20 + UplinkRing.PREBUFFER_FRAMES; i++) expect(i);
             expect(0);
         }
         assertEquals(0, ring.underruns);
@@ -118,23 +118,25 @@ public class CallBridgeTest {
     }
 
     @Test public void rearmsRevealALateProducerThatUnderrunsMiss() {
-        push(1); expect(0);
-        push(2); expect(0);
-        push(3); expect(1);
+        for (int i = 1; i < UplinkRing.PREBUFFER_FRAMES; i++) {
+            push(i); expect(0);
+        }
+        push(UplinkRing.PREBUFFER_FRAMES); expect(1);
         push(0); expect(2);
-        // Two frames never arrive. The queued silence ends playback before the ring can starve.
-        expect(3);
+        // Trailing frames never arrive. The queued silence ends playback before the ring can starve.
+        for (int i = 3; i <= UplinkRing.PREBUFFER_FRAMES; i++) expect(i);
         expect(0);
-        push(4); expect(0);
-        push(5); expect(0);
-        push(6); expect(4);
+        for (int i = 1; i < UplinkRing.PREBUFFER_FRAMES; i++) {
+            push(10 + i); expect(0);
+        }
+        push(10 + UplinkRing.PREBUFFER_FRAMES); expect(11);
         assertEquals(0, ring.underruns);
         assertEquals(1, ring.rearms);
-        assertEquals(7, ring.pushed);
+        assertEquals(UplinkRing.PREBUFFER_FRAMES * 2 + 1, ring.pushed);
         assertEquals(1, ring.zeros);
-        assertEquals(4, ring.prebuffering);
+        assertEquals((UplinkRing.PREBUFFER_FRAMES - 1) * 2, ring.prebuffering);
         assertEquals(0, ring.idle);
-        assertEquals(2, ring.size / 320);
+        assertEquals(UplinkRing.PREBUFFER_FRAMES - 1, ring.size / 320);
     }
 
     private void expectFade() {
@@ -145,19 +147,21 @@ public class CallBridgeTest {
     }
 
     @Test public void flushDiscardsQueueAndFadesBeforeFreshAudio() {
-        push(1600); push(-1); push(-2);
+        push(1600);
+        for (int i = 1; i < UplinkRing.PREBUFFER_FRAMES; i++) push(-i);
         expect(1600);
         ring.flush();
-        push(7); push(8); push(9);
+        for (int i = 0; i < UplinkRing.PREBUFFER_FRAMES; i++) push(7 + i);
         expectFade();
         expect(7);
         assertEquals(0, ring.underruns);
     }
 
     @Test public void countsDroppedFramesAndOneUnderrunPerGap() {
-        for (int i = 1; i <= 12; i++) push(i == 12 ? 1600 : i);
+        int total = UplinkRing.CAPACITY_FRAMES + 2;
+        for (int i = 1; i <= total; i++) push(i == total ? 1600 : i);
         assertEquals(2, ring.overflows);
-        for (int i = 3; i < 12; i++) expect(i);
+        for (int i = 3; i < total; i++) expect(i);
         expect(1600);
         expectFade();
         expect(0);

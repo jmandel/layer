@@ -76,7 +76,7 @@ final class CallBridge {
         int txActualRate, txChannels, txRequestedBuffer, txBufferResult, txBuffer, txCapacity;
         int tracks, releasedUnderruns, flushedRingFrames;
         // One 20 ms frame each, written by a single audio thread.
-        volatile long rxFrames, rxEvictedBytes, rxDropped, txFrames;
+        volatile long rxFrames, rxSamples, rxEvictedBytes, rxDropped, txFrames, txSamples;
         volatile boolean micMute;
         volatile int audioMode = -1;
         volatile String commDevice;
@@ -155,11 +155,13 @@ final class CallBridge {
         Telemetry t = s.stats;
         UplinkRing ring = s.ring;
         int underruns = t.releasedUnderruns;
+        long txPlaybackHead = 0L;
         // Closing swaps the track out under this monitor before releasing it.
         AudioTrack track = s.track;
         if (track != null) {
             underruns += track.getUnderrunCount();
             t.txBuffer = track.getBufferSizeInFrames();
+            txPlaybackHead = track.getPlaybackHeadPosition() & 0xFFFFFFFFL;
         }
         try {
             return new JSONObject().put("callId", id).put("state", s.state).put("detail", s.detail)
@@ -171,9 +173,12 @@ final class CallBridge {
                     .put("requestedTxBufferFrames", t.txRequestedBuffer).put("setBufferResult", t.txBufferResult)
                     .put("txBufferFrames", t.txBuffer).put("txBufferCapacityFrames", t.txCapacity)
                     .put("trackInstances", t.tracks).put("trackUnderruns", underruns)
-                    .put("rxFrames", t.rxFrames).put("rxEvictions", s.rxEvictions)
+                    .put("rxFrames", t.rxFrames).put("rxSamples", t.rxSamples)
+                    .put("rxEvictions", s.rxEvictions)
                     .put("rxEvictedBytes", t.rxEvictedBytes).put("rxDroppedFrames", t.rxDropped)
-                    .put("txFrames", t.txFrames).put("txPushedFrames", ring.pushed)
+                    .put("txFrames", t.txFrames).put("txSamples", t.txSamples)
+                    .put("txPlaybackHeadFrames", txPlaybackHead)
+                    .put("txPushedFrames", ring.pushed)
                     .put("txZeroFrames", ring.zeros).put("txRearms", ring.rearms)
                     .put("txPrebufferFrames", ring.prebuffering).put("txIdleFrames", ring.idle)
                     .put("txUnderruns", ring.underruns).put("txOverflows", ring.overflows)
@@ -437,6 +442,7 @@ final class CallBridge {
             int n = s.record.read(input, 0, input.length);
             if (n <= 0) throw new IOException("Downlink read: " + n);
             s.stats.rxFrames++;
+            s.stats.rxSamples += n;
             short[] samples = s.rxResampler.convert(input, n);
             byte[] frame = new byte[samples.length * 2];
             for (int i = 0; i < samples.length; i++) {
@@ -512,6 +518,7 @@ final class CallBridge {
                         if (s.pausing) break;
                         if (n <= 0) throw new IOException("Uplink write: " + n);
                         pos += n;
+                        s.stats.txSamples += n;
                     }
                     s.stats.txFrames++;
                     continue;
@@ -523,8 +530,8 @@ final class CallBridge {
 
     /** Fixed 20 ms frames. Drop oldest on overflow, count once per lost frame or starvation. */
     static final class UplinkRing {
-        private static final int FRAME = 320, FADE = 160;
-        private final short[] pcm = new short[10 * FRAME];
+        static final int FRAME = 320, FADE = 160, CAPACITY_FRAMES = 15, PREBUFFER_FRAMES = 5;
+        private final short[] pcm = new short[CAPACITY_FRAMES * FRAME];
         private int head, last, trailingSilence;
         // The state snapshot reads this without trackLock.
         volatile int size;
@@ -558,7 +565,7 @@ final class CallBridge {
         }
 
         void pull(short[] frame) {
-            if (!fading && size >= 3 * FRAME) playing = true;
+            if (!fading && size >= PREBUFFER_FRAMES * FRAME) playing = true;
             if (playing && size > 0) {
                 System.arraycopy(pcm, head, frame, 0, FRAME);
                 head = (head + FRAME) % pcm.length;
