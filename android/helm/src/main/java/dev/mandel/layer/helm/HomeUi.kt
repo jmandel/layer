@@ -89,7 +89,10 @@ internal fun headerTabs(width: Float, widths: List<Float>, room: Float, beyond: 
 
 /** Home's tabs and Settings, going round the camera where the pane has one. [counts] stand beside a tab when above zero. */
 @Composable
-internal fun HomeHeader(tab: HomeTab, onTab: (HomeTab) -> Unit, counts: Map<HomeTab, Int>, gutter: Dp, onSettings: () -> Unit) {
+internal fun HomeHeader(
+    tab: HomeTab, onTab: (HomeTab) -> Unit, counts: Map<HomeTab, Int>, gutter: Dp,
+    onSearch: () -> Unit, onSettings: () -> Unit,
+) {
     val (measure, cutout) = rememberBarCutout()
     val style = MaterialTheme.typography.labelLarge.tabular
     val measurer = rememberTextMeasurer()
@@ -100,13 +103,14 @@ internal fun HomeHeader(tab: HomeTab, onTab: (HomeTab) -> Unit, counts: Map<Home
             with(density) { measurer.measure(label(t), style, maxLines = 1).size.width.toDp() }.value + 2 * TAB_PAD.value
         }
         val center = cutout as? CutoutLayout.Center
-        // The words sit on the rail, and so does the gear in its larger target.
+        // The words sit on the rail, and so do the trailing icons in their larger targets.
         val edge = (gutter - TAB_PAD).coerceAtLeast(0.dp)
         val start = edge + ((cutout as? CutoutLayout.Leading)?.insetDp ?: 0f).dp
         val end = edge + ((cutout as? CutoutLayout.Trailing)?.insetDp ?: 0f).dp
+        val trailingWidth = TouchMin * 2
         val room = if (center != null) center.leftWidthDp - start.value - 4f
-            else (maxWidth - start - end - TouchMin).value
-        val shape = headerTabs(maxWidth.value, widths, room, center?.let { it.rightWidthDp - 4f - (end + TouchMin).value })
+            else (maxWidth - start - end - trailingWidth).value
+        val shape = headerTabs(maxWidth.value, widths, room, center?.let { it.rightWidthDp - 4f - (end + trailingWidth).value })
         val height = when (cutout) {
             is CutoutLayout.Center -> cutout.heightDp
             is CutoutLayout.Leading -> cutout.heightDp
@@ -132,6 +136,7 @@ internal fun HomeHeader(tab: HomeTab, onTab: (HomeTab) -> Unit, counts: Map<Home
                 if (shape == HeaderTabs.AroundCamera) Tabs(HomeTab.entries.takeLast(1), tab, onTab, ::label)
                 Spacer(Modifier.weight(1f))
             }
+            LayerIconButton(LayerIcons.Search, tab.searchHint, onClick = onSearch)
             LayerIconButton(LayerIcons.Settings, "Settings", onClick = onSettings)
         }
     }

@@ -648,7 +648,7 @@ private fun Home(
     }
     val today = LocalDate.now(zone)
     val byId = remember(results) { results.orEmpty().associateBy { it.id } }
-    val groups = settled(state.isScrollInProgress, listOf(tab, shownTerm, chatFilter), remember(results, statuses, held, narrowed, chatFilter, today, zone) {
+    val groups = settled(state.isScrollInProgress, listOf(tab, shownTerm, chatFilter), remember(tab, results, statuses, held, narrowed, chatFilter, today, zone) {
         val filter = chatFilter
         when {
             tab != HomeTab.CHATS -> emptyList()
@@ -683,8 +683,16 @@ private fun Home(
     } else null
 
     Column(modifier.navigationBarsPadding().imePadding()) {
-        ScrollAwayScaffold(state, Modifier.weight(1f), header = {
-            HomeHeader(tab, ::select, mapOf(HomeTab.ROUTINES to activeJobs, HomeTab.SKILLS to skillConflicts), gutter, onOpenSettings)
+        ScrollAwayScaffold(state, Modifier.weight(1f), pinned = searchOpen, header = {
+            if (searchOpen) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 6.dp)) {
+                    DockSearch(query, onQuery, tab.searchHint, beginSearch, { beginSearch = false }, ::closeSearch)
+                    if (tab == HomeTab.CHATS) ChatFilterBar(chatFilter, filterCounts, { chatFilter = it }, Modifier.padding(top = 4.dp))
+                }
+            } else {
+                HomeHeader(tab, ::select, mapOf(HomeTab.ROUTINES to activeJobs, HomeTab.SKILLS to skillConflicts), gutter,
+                    onSearch = { searching = true; beginSearch = true }, onSettings = onOpenSettings)
+            }
         }) { top ->
             Box(Modifier.fillMaxSize()) {
                 // A chat's row reaches past the rail its words are on, so there each item keeps to it by itself.
@@ -792,43 +800,31 @@ private fun Home(
                 }) { Text("Undo", color = MaterialTheme.colorScheme.inversePrimary) }
             }) { Text("Archived “${head.title}”", maxLines = 1, overflow = TextOverflow.Ellipsis) }
         }
-        Column(Modifier.padding(horizontal = gutter).padding(top = 6.dp, bottom = 12.dp)) {
-            if (searchOpen) {
-                if (tab == HomeTab.CHATS) ChatFilterBar(chatFilter, filterCounts, { chatFilter = it }, Modifier.padding(bottom = 4.dp))
-                DockSearch(query, onQuery, tab.searchHint, beginSearch, { beginSearch = false }, ::closeSearch)
-            } else Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                when (tab) {
-                    HomeTab.CHATS -> if (onNewChat != null) {
+        if (!searchOpen) Column(Modifier.padding(horizontal = gutter).padding(top = 6.dp, bottom = 12.dp)) {
+            when (tab) {
+                HomeTab.CHATS -> if (onNewChat != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         DockPill(LayerIcons.Add, "New chat", onNewChat)
-                        Spacer(Modifier.weight(1f))
-                    } else {
-                        val model by agent.model.collectAsState()
-                        val off by agent.off.collectAsState()
-                        var picking by remember { mutableStateOf(false) }
-                        if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
-                        Composer(
-                            host, null, "What do you want done?", Modifier.weight(1f),
-                            model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
-                            focus = if (focusComposer == focusGiven) 0 else focusComposer,
-                        ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
-                        LaunchedEffect(focusComposer) { focusGiven = focusComposer }
                     }
-                    HomeTab.ROUTINES -> {
-                        Spacer(Modifier.weight(1f))
-                        DockMenu("More routines options", listOf("Pause all routines" to {
-                            jobs.scope.launch { runCatching { jobs.pauseAll() }.onFailure(jobs::failed) }
-                        }))
-                    }
-                    HomeTab.SKILLS -> {
-                        DockPill(LayerIcons.Add, "New skill") { onOpenSkill(ActiveDest.NewSkill(newId())) }
-                        Spacer(Modifier.weight(1f))
-                    }
+                } else {
+                    val model by agent.model.collectAsState()
+                    val off by agent.off.collectAsState()
+                    var picking by remember { mutableStateOf(false) }
+                    if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
+                    Composer(
+                        host, null, "What do you want done?", Modifier.fillMaxWidth(),
+                        model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
+                        focus = if (focusComposer == focusGiven) 0 else focusComposer,
+                    ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
+                    LaunchedEffect(focusComposer) { focusGiven = focusComposer }
                 }
-                // Level with the composer's own buttons, whose box is taller by its rim.
-                val level = if (tab == HomeTab.CHATS && onNewChat == null) 4.dp else 0.dp
-                DockButton(LayerIcons.Search, tab.searchHint, Modifier.padding(bottom = level)) {
-                    searching = true
-                    beginSearch = true
+                HomeTab.ROUTINES -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DockMenu("More routines options", listOf("Pause all routines" to {
+                        jobs.scope.launch { runCatching { jobs.pauseAll() }.onFailure(jobs::failed) }
+                    }))
+                }
+                HomeTab.SKILLS -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    DockPill(LayerIcons.Add, "New skill") { onOpenSkill(ActiveDest.NewSkill(newId())) }
                 }
             }
         }
@@ -1006,16 +1002,15 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
                 }
             }
             item("browser") {
-                HorizontalDivider(Modifier.padding(horizontal = gutter, vertical = 8.dp))
-                HelmSectionTitle("Browser", Modifier.padding(horizontal = gutter))
+                HorizontalDivider(Modifier.padding(horizontal = gutter, vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                HelmSectionTitle("Browser", Modifier.padding(start = gutter, end = gutter, top = 8.dp, bottom = 4.dp))
                 Row(
                     Modifier.fillMaxWidth().clickable(enabled = !clearingBrowser) { confirmClear = true }
+                        .heightIn(min = 60.dp)
                         .padding(horizontal = gutter, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Icon(painterResource(LayerIcons.Trash), null, Modifier.size(20.dp))
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text(if (clearingBrowser) "Clearing browser data…" else "Clear browser data",
                             style = MaterialTheme.typography.bodyLarge)
                         Text("Clear cookies, storage, and signed-in sessions for Helm’s built-in browser",
