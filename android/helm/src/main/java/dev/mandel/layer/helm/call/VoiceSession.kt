@@ -95,6 +95,8 @@ internal class VoiceSession(
     @Volatile var consumedBurstStartMs: Long? = null
     var lastRemoteUtteranceId: String? = null
     var nudgedUtteranceId: String? = null
+    var nudgedAtMs = 0L
+    var readyAtMs = 0L
     var lastRemoteFinalMs = 0L
     @Volatile var lastAgentActivityMs = 0L
     var silenceTimer: Job? = null

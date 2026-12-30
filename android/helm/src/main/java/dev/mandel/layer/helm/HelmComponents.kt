@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -198,6 +199,7 @@ internal fun HelmRow(
     title: String, meta: String, presence: Presence, time: String?, selected: Boolean,
     onClick: () -> Unit, onLongClick: (() -> Unit)?, modifier: Modifier = Modifier, gutter: Dp = 16.dp,
     customActions: List<CustomAccessibilityAction> = emptyList(), longClickLabel: String = "Chat options",
+    timeDescription: String? = null,
     extra: (@Composable () -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -231,8 +233,12 @@ internal fun HelmRow(
             }
             if (extra != null) Box(Modifier.align(Alignment.CenterVertically)) { extra() }
             if (presence != Presence.Idle) PresenceMark(presence)
-            else if (time != null) Text(time, Modifier.padding(top = 2.dp), maxLines = 1,
-                style = MaterialTheme.typography.labelSmall.tabular, color = LocalLayerSignals.current.ink3)
+            else if (time != null) Text(
+                time,
+                Modifier.padding(top = 2.dp).semantics { if (timeDescription != null) contentDescription = timeDescription },
+                maxLines = 1,
+                style = MaterialTheme.typography.labelSmall.tabular, color = LocalLayerSignals.current.ink3,
+            )
         }
     }
 }

@@ -4,10 +4,8 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.time.Instant
-import java.time.ZoneId
 
 class ChatListMetaTest {
-    private val zone = ZoneId.of("UTC")
     private val now = Instant.parse("2026-12-26T22:00:00Z").toEpochMilli()
 
     @Test
@@ -18,15 +16,20 @@ class ChatListMetaTest {
     }
 
     @Test
-    fun timestampsSayNoMoreThanTheirGroupLeavesOpen() {
-        fun at(ago: Long, group: String?) = compactTimestamp(now - ago, group, now, zone, is24Hour = true)
-        assertEquals("21:00", at(HOUR, "Today"))
-        assertEquals("22:00", at(24 * HOUR, "Yesterday"))
-        assertEquals("Wed", at(3 * 24 * HOUR, "This week"))
-        // A group that isn't a day, like Pinned, needs the date itself.
-        assertEquals("21:00", at(HOUR, "Pinned"))
-        assertEquals("Dec 23", at(3 * 24 * HOUR, "Pinned"))
-        assertEquals("Dec ’25", at(365 * 24 * HOUR, "Earlier"))
+    fun timestampsUseBriefRelativeAnnotations() {
+        fun at(ago: Long) = compactTimestamp(now - ago, now)
+        assertEquals("now", at(30_000L))
+        assertEquals("now", at(-10_000L))
+        assertEquals("5m", at(5 * 60_000L))
+        assertEquals("1h", at(HOUR))
+        assertEquals("1d", at(24 * HOUR))
+        assertEquals("4d", at(4 * 24 * HOUR))
+        assertEquals("2mo", at(65 * 24 * HOUR))
+        assertEquals("11mo", at(364 * 24 * HOUR))
+        assertEquals("1y", at(365 * 24 * HOUR))
+        assertEquals("just now", compactTimestampSpoken(now - 30_000L, now))
+        assertEquals("5 minutes ago", compactTimestampSpoken(now - 5 * 60_000L, now))
+        assertEquals("4 days ago", compactTimestampSpoken(now - 4 * 24 * HOUR, now))
     }
 
     @Test

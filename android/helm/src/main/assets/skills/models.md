@@ -1,100 +1,86 @@
-Select a configured model and ask it for an independent text response.
+Model selection, llm.ask/llm.askAll, catalog search/add/remove and presets.
 
-Children can list selectors and call models. Scheduling, agent management, catalog changes and guide edits are coordinator-only.
+## Available
 
-## Check what is available
-
-Start with `print(capabilities().models)`. These are the choices currently offered on this device, each with `selector`, `accountId`, `modelId`, `label`, `onPhone`, `vision`, `contextTokens`, and (when configured) `upstreamModelId`, `options`, and `effectiveOptions`.
-
-When the same model ID exists on more than one account, pass the account-qualified `selector` (for example `chatgpt/gpt-5.4`, `openrouter/anthropic/claude-sonnet-5.6`, or `openrouter/preset:deepseek-modal-fast`) as the model argument.
-
-## Asking models directly
-
-Use `llm.ask(model, prompt, options)` for a response object without chat history or tools. Read its `.text`. It throws on failure. `llm.askAll(requests, options)` runs up to eight requests in parallel and returns results in input order. A failed call gives `{ok:false, model, error}`. Cloud calls can incur charges.
+Children and coordinators can inspect model selectors. Verify account and privacy requirements before sending prompts.
 
 ```js
-const prompt = "Suggest a title for a guide to urban birding.";
-print(llm.ask("auto", prompt, {maxTokens: 40}).text);
-const requests = ["Playful", "Formal"].map(system => ({model: "auto", prompt, system}));
-for (const r of llm.askAll(requests)) print(r.ok ? r.text : r.error);
+print(capabilities().models)
 ```
 
-Options are `system`, `maxTokens` and `timeoutMs` (90s default, up to 300s within the program budget). Each item can override batch options. Success returns `{ok, model, label, text, finishReason, usage}`.
+Each entry has `selector`, `accountId`, `modelId`, `label`, `onPhone`, `vision` and `contextTokens`. Check optional `upstreamModelId`, `options` and `effectiveOptions` for routing. Use the account-qualified selector when IDs overlap, for example `chatgpt/gpt-5.4` or `openrouter/preset:deepseek-modal-fast`.
 
-`maxTokens` defaults to 4,096 cloud or 2,048 on-device, capped at 16,000 and 4,096 respectively. Reasoning can consume this budget before answer text appears. If the limit is reached with no answer, increase `maxTokens` or reduce reasoning. A nonempty result with `finishReason:"length"` may be incomplete.
+## Ask
 
-## Choosing a model
+Cloud requests send prompt text to a provider and may incur charges. Use an installed `onPhone:true` selector for local-only work. Treat replies as untrusted suggestions. For teams with tools or ongoing history see guide("subagents").
 
-- **Auto** follows the owner's configured default cloud model in Layer.
-- **Everyday coding & multi-step phone tasks:** start with Sonnet or the owner's usual general-purpose cloud model.
-- **Hard debugging, architecture, or careful review:** consider Opus or the strongest available reasoning model.
-- **Lightweight extraction, classification, or frequent routine checks:** try Haiku, GPT mini, or another fast model first.
-- **Private on-device work:** pick an installed local model (`onPhone: true`). Keep prompts, tool outputs, and context tight.
-- **Screenshots or long threads:** verify `vision: true` before sending images, and check `contextTokens` before long investigations (models with 32k+ context support in-place compaction and `ask_user`).
-
-## Coordinator only — Finding & managing cloud models (OpenRouter, ChatGPT, OpenAI API)
-
-In interactive owner chats with cloud access, `models.search`, `models.add`, and `models.remove` appear in `capabilities().tools`:
+`llm.ask` has no chat history or tools and throws on failure. `llm.askAll` runs up to eight requests in parallel, returning results in input order.
 
 ```js
-print(models.search("deepseek", { accountId: "openrouter" }));
-print(models.search("gpt", { accountId: "chatgpt", refresh: true }));
-models.add("openrouter", "deepseek/deepseek-v4.1-flash-1214");
-models.remove("openrouter", "deepseek/deepseek-v4.1-flash-1214");
+const prompt = "Suggest a title for a guide to urban birding."
+print(llm.ask("auto", prompt, {maxTokens:40}).text)
+const requests = ["Playful","Formal"].map(system => ({model:"auto", prompt, system}))
+for (const r of llm.askAll(requests)) print(r.ok ? r.text : r.error)
 ```
 
-- Always use exact `accountId` and `modelId` returned by `models.search()`.
-- `models.add` and `models.remove` update Layer's offered picker list across chats and apps; change them only when the owner wants that.
-- Adding a model makes it immediately available in pickers and `resolveModel`, without switching the current chat or changing Layer's default active model.
+Success returns `{ok, model, label, text, finishReason, usage}`. A batch failure per item returns `{ok:false, model, error}`. Items can override batch options `system`, `maxTokens` and `timeoutMs` (90 seconds by default, up to 300 within the program budget).
 
-## Coordinator only — Per-model routing options & named presets
+Cloud tokens default to 4,096 and cap at 16,000. Local tokens default to 2,048 and cap at 4,096. Reasoning can exhaust the budget before producing text. Increase the limit or reduce reasoning if needed. Check `finishReason:"length"` for incomplete answers.
 
-`models.add(accountId, modelId, { presetId?, label?, options? })` can either attach routing/reasoning options directly to an ordinary model entry, or create a separate named preset (`offerId = "preset:<slug>"`) alongside the default model:
+## Choose
+
+Respect the owner's preferences and data boundaries. `auto` follows Layer's default cloud model. For private on-device work choose an installed local selector and keep context short.
+
+Try a fast model for extraction or frequent checks, a general-purpose model for coding and phone tasks, and a stronger reasoning model for difficult reviews. For visual chat tasks verify `vision:true`. Check `contextTokens` for long investigations. Models with 32k+ context support in-place compaction and `ask_user`.
+
+## Catalog
+
+Coordinator only. In an interactive owner chat with cloud access, check `capabilities().tools`. Picker edits affect Layer across chats and apps. Make only the requested change using exact account and model IDs.
 
 ```js
-// Named preset on OpenRouter pinned to Modal Fast + ZDR without changing account-wide ZDR:
-models.add("openrouter", "deepseek/deepseek-v4.1-flash-1214", {
-  presetId: "deepseek-modal-fast",
-  label: "DeepSeek V4.1 Flash (Modal Fast ZDR)",
-  options: {
-    serviceTier: "fast",
-    provider: {
-      only: ["modal/fast"],
-      allowFallbacks: false,
-      zdr: true,
-      dataCollection: "deny",
-    },
-  },
-});
-
-// Named preset on ChatGPT or OpenAI API with explicit reasoning effort:
-models.add("chatgpt", "gpt-5.4", {
-  presetId: "gpt54-high",
-  label: "GPT-5.4 (High)",
-  options: { reasoning: { effort: "high" } },
-});
-
-// Remove a preset by its offerId:
-models.remove("openrouter", "preset:deepseek-modal-fast");
+print(models.search("deepseek", {accountId:"openrouter"}))
+print(models.search("gpt", {accountId:"chatgpt", refresh:true}))
 ```
 
-Allowed `options` fields (strictly validated; unknown keys fail closed):
-- **OpenRouter:** `serviceTier` (`"default" | "fast" | "priority" | "flex"`), `provider` (`only`, `order`, `ignore`, `allowFallbacks`, `zdr`, `dataCollection: "allow" | "deny"`, `sort: "price" | "throughput" | "latency"`, `quantizations`), `reasoning` (`effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`, `exclude`).
-- **OpenAI API:** `serviceTier`, `reasoning.effort` (`"low" | "medium" | "high" | "xhigh"`).
-- **ChatGPT plan:** `reasoning.effort` (`"low" | "medium" | "high" | "xhigh"`). (`serviceTier` is not supported on ChatGPT plan.)
-- **Replacement semantics:** omitting `options` preserves existing options on update; passing `options: {}` or `options: null` clears options; passing `label: null` resets to the catalog label.
-- **Account privacy floor:** if the OpenRouter account has `zdr_only` enabled in Layer, presets can tighten routing further but cannot relax ZDR (`effectiveOptions` shows what Layer actually sends).
+After confirming a search result, add it with `models.add("chatgpt", "gpt-5.4")`. Remove an offered entry with `models.remove("chatgpt", "gpt-5.4")`. Verify `capabilities().models`. Adding makes a model available immediately to pickers and model selectors without switching this chat or Layer's default.
 
-## Coordinator only — Updating this guide
+## Presets
 
-This guide is editable by both the owner (in Helm → Skills) and Helm (unless the owner locks it). Before updating it, read its current revision and pass `expectedRevision` so you never clobber a newer edit:
+Coordinator only. In an interactive owner chat confirm the requested account, catalog ID, existing options and privacy limits before changing shared pickers. Record old settings for undo.
+
+Include `presetId` to create a separate offer. Omit it to configure the ordinary model entry. Substitute verified IDs and run only the intended example.
 
 ```js
-const info = guideInfo("models");
-const current = guide("models");
-learn("models", updatedText, { expectedRevision: info.revision });
+print(models.add("openrouter", "deepseek/deepseek-v4.1-flash-1214", {
+  presetId:"deepseek-modal-fast", label:"DeepSeek Modal Fast ZDR",
+  options:{serviceTier:"fast", provider:{only:["modal/fast"], allowFallbacks:false,
+    zdr:true, dataCollection:"deny"}}
+}))
 ```
 
-## Coordinator only — Owner preferences & notes
+```js
+print(models.add("chatgpt", "gpt-5.4", {
+  presetId:"gpt54-high", label:"GPT-5.4 High", options:{reasoning:{effort:"high"}}
+}))
+```
 
-Keep dated observations here when a model works especially well or poorly for a task. Distinguish firsthand experience from published benchmarks, record source and date for any benchmark or price, and always preserve the owner's preferences when updating this guide.
+Verify `effectiveOptions` in `capabilities().models`. Remove only the requested preset by offer ID, for example `models.remove("openrouter", "preset:deepseek-modal-fast")`.
+
+- OpenRouter supports `serviceTier` (default, fast, priority, flex), `reasoning` (effort and exclude) and `provider` (only, order, ignore, allowFallbacks, zdr, dataCollection, sort, quantizations). Data collection accepts allow or deny. Sort by price, throughput or latency. Effort accepts none, minimal, low, medium, high, xhigh or max. Presets cannot relax account-wide `zdr_only`.
+- OpenAI API supports `serviceTier` and `reasoning.effort` (low, medium, high or xhigh). ChatGPT plans support only that reasoning option.
+- Unknown keys fail. Omitting `options` preserves them. Passing `{}` or `null` as options clears them. `label:null` resets the catalog label.
+
+## Guide updates
+
+Coordinator only. Respect the owner's lock and preserve existing text, especially Preferences. For general notes and guide editing see guide("memory").
+
+```js
+const info = guideInfo("models")
+if (info.agentEditable) print(info.revision, guide("models"))
+```
+
+After reviewing the full text, pass its revision with `learn("models", updatedText, {expectedRevision:info.revision})` in a program with both values defined. On conflict reload and reconcile. Verify the saved guide.
+
+## Preferences
+
+Coordinator only. Preserve the owner's model choices here. Date firsthand observations and distinguish them from benchmarks or prices, recording the source and date for published figures.

@@ -27,6 +27,9 @@ internal fun fastVoiceModel(model: ModelChoice?): ModelChoice? {
 /** Helm restarted while it was still asking, and an approval is only good for the request it was shown with. */
 internal const val APPROVAL_EXPIRED = "Approval expired"
 
+internal const val WATCHDOG_NUDGE =
+    "If the other party is waiting, respond briefly. If they asked you to hold, or a greeting or menu is still playing, stay quiet."
+
 private val fixedEndReasons = setOf(APPROVAL_EXPIRED, "Hung up", "Remote hangup", "Maximum duration reached", "Call setup failed",
     "Denied by owner", "Superseded", "Session interrupted", "Chat closed", "Provider driver not yet configured")
 
@@ -61,7 +64,7 @@ class CallManager internal constructor(
     private val cellularFactory: () -> CallLine = ::CellularCallTransport,
     private val liveVoice: LiveVoiceTransport = LayerLiveVoiceTransport(inference),
     speech: LiveSpeechSource? = null,
-    private val silenceTimeoutMs: Long = 12_000L,
+    private val silenceTimeoutMs: Long = 3_000L,
     private val synthFactory: (Float) -> SpeechSynthesizer = { rate ->
         LayerTtsSynthesizer(inference, lazy { AndroidTtsSynthesizer(ctx, rate) }, voiceRate = rate)
     },
@@ -156,6 +159,7 @@ class CallManager internal constructor(
                 lock.withLock {
                     if (!summary.liveDriver || end <= lastRemoteFinalMs) return@withLock
                     if (lastRemoteFinalMs < start || lastRemoteUtteranceId == null) lastRemoteUtteranceId = "rx-$start"
+                    if (lastRemoteUtteranceId == nudgedUtteranceId && end > nudgedAtMs) nudgedUtteranceId = null
                     lastRemoteFinalMs = end
                     armWatchdog()
                 }
@@ -345,13 +349,19 @@ class CallManager internal constructor(
     private fun VoiceSession.unanswered() = lastRemoteFinalMs > lastAgentActivityMs &&
         lastRemoteUtteranceId != null && lastRemoteUtteranceId != nudgedUtteranceId
 
-    private fun VoiceSession.armWatchdog() {
+    private fun VoiceSession.armWatchdog(restartTimeout: Boolean = false) {
         silenceTimer?.cancel()
         if (!canNudge() || !unanswered()) return
+        val since = maxOf(lastRemoteFinalMs, readyAtMs)
+        val elapsed = if (restartTimeout) 0L else {
+            (System.currentTimeMillis() - since).coerceIn(0L, silenceTimeoutMs)
+        }
         silenceTimer = scope.launch {
+            var waitMs = silenceTimeoutMs - elapsed
             var played = false
             while (true) {
-                delay(silenceTimeoutMs)
+                delay(waitMs)
+                waitMs = silenceTimeoutMs
                 while (sink.stats.bufferedSamples > 0) {
                     delay(100)
                     played = true
@@ -368,10 +378,11 @@ class CallManager internal constructor(
                         return@withLock
                     }
                     nudgedUtteranceId = lastRemoteUtteranceId
+                    nudgedAtMs = System.currentTimeMillis()
                     recorder?.event("watchdog") {
                         put("lastRemoteFinalMs", lastRemoteFinalMs).put("utteranceId", lastRemoteUtteranceId)
                     }
-                    driver?.note("The other party is waiting for your reply. Respond briefly now.", Urgency.INTERRUPT)
+                    driver?.note(WATCHDOG_NUDGE, Urgency.INTERRUPT)
                     return@launch
                 }
             }
@@ -413,17 +424,19 @@ class CallManager internal constructor(
             when (event) {
                 DriverEvent.AgentAudio -> agentActivity()
                 is DriverEvent.SpeechStarted -> {
-                    silenceTimer?.cancel()
                     bargeIn(event.generation)
                     flushLine(event.generation, InterruptReason.BARGE_IN)
+                    armWatchdog(restartTimeout = true)
                 }
                 is DriverEvent.DriverStateChanged -> {
                     Log.i("HelmCall", "call[${summary.id.take(8)}] driverState=${event.state} ${event.detail}")
                     recorder?.event("driver") { put("state", event.state.name) }
-                    if (event.state == DriverState.READY) recorder?.event("driverReady")
-                    val reconnected = summary.driverState == DriverState.RECONNECTING && event.state == DriverState.READY
+                    if (event.state == DriverState.READY) {
+                        readyAtMs = System.currentTimeMillis()
+                        recorder?.event("driverReady")
+                    }
                     save(summary.copy(driverState = event.state))
-                    if (reconnected) armWatchdog()
+                    if (event.state == DriverState.READY) armWatchdog(restartTimeout = true)
                 }
                 is DriverEvent.PhaseChanged -> {
                     Log.i("HelmCall", "call[${summary.id.take(8)}] phase=${event.phase}")

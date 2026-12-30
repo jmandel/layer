@@ -129,8 +129,8 @@ class LookupTest {
     /** Every query in the guide, in the real engine, over every chat and over one. */
     @Test fun theGuidesQueriesWorkAsPasted() = runBlocking {
         val guide = File("src/main/assets/skills/chat-history.md").readText()
-        val recipes = guide.lines().filter { it.startsWith("  db(") }.map { it.trim() }
-        assertTrue(recipes.size >= 7)
+        val recipes = guide.lines().map { it.trim() }.filter { it.startsWith("print(db(") && it.endsWith("))") }
+        assertTrue("Expected >= 7 print(db(...)) recipes, found ${recipes.size}", recipes.size >= 7)
         val c = (3..20).fold(mine) { to, i -> to.with(ran("more$i", to.leaf, "battery error drained $i ".repeat(900))) }
         db.write(mine, c)
         db.write(c, c, listOf { printed("mine", "more3", "battery error drained ".repeat(4000)) })
@@ -140,7 +140,10 @@ class LookupTest {
                 JSONObject(Lookup.answer(if (memory) db.file else one.fresh(), a.getString("sql"), a.getJSONArray("params"))).let { if (it.has("error")) "error: ${it.getString("error")}" else "$it" }
             }
             for (q in recipes) {
-                val said = js.run("const rows = $q; print(rows.length + ' rows'); print(rows)", 20_000) {}
+                val pasted = js.run(q, 20_000) {}
+                assertTrue("Pasted query produced no output: $q", pasted.isNotBlank() && !pasted.startsWith("error:"))
+                val expr = q.removePrefix("print(").removeSuffix(")")
+                val said = js.run("const rows = $expr; print(rows.length + ' rows'); print(rows)", 20_000) {}
                 assertTrue("$q\n$said", Regex("^[1-9]\\d* rows").containsMatchIn(said))
             }
             assertEquals("88000", js.run("print(db(\"select length(printed) as n from entries where chat_id = ? and printed is not null\", db.chat)[0].n)", 20_000) {})

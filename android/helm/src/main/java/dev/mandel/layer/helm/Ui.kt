@@ -756,7 +756,7 @@ private fun Home(
                                     agent, head,
                                     if (narrowed && head.archivedAt != null && status.presence >= Presence.Unread)
                                         status.copy(summary = "Archived · ${status.summary}".removeSuffix(" · ")) else status,
-                                    compactTimestamp(head.updatedAt, group.title, now, zone, is24Hour),
+                                    compactTimestamp(head.updatedAt, now),
                                     selected = split && head.id == openChat, gutter = gutter,
                                     revealed = revealedChat == head.id,
                                     onRevealedChange = { open ->
@@ -768,6 +768,7 @@ private fun Home(
                                         scope.launch(Dispatchers.IO) { agent.setArchived(head.id, true) }
                                     }) else null,
                                     archiveStopsWork = stopsWork,
+                                    timeDescription = compactTimestampSpoken(head.updatedAt, now),
                                 )
                             }
                             for ((i, group) in groups.withIndex()) {

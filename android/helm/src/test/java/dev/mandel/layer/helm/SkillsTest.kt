@@ -45,6 +45,76 @@ class SkillsTest {
         covers("chat-history", "turn_traces", "duration_ms", "agent_deliveries", "delivered_entry_id")
     }
 
+    @Test fun builtInSkillsPassCouncilHealthGuardrails() {
+        val stock = File("src/main/assets/skills").listFiles()!!.filter { it.extension == "md" }
+            .associate { it.nameWithoutExtension to it.readText() }
+        val guides = Skills(dir, { stock }) { time }
+        val expectedNew = listOf(
+            "memory", "connectivity", "app-permissions-and-health",
+            "signing-in-and-codes", "time-zones", "location-and-maps",
+        )
+        for (slug in expectedNew) assertTrue("Missing new built-in skill: $slug", slug in stock)
+        assertTrue("Expected at least 29 built-in skills, found ${stock.size}", stock.size >= 29)
+
+        val guideRef = Regex("""guide\(\s*["']([a-z0-9-]+)["']""")
+        val banned = listOf("DialGrant", "resolveModel", "Commands and phone control", "Set up in Layer")
+
+        val childAccess = AgentPolicy.ChildAccess(AgentKind.DIRECT, emptySet(), emptySet(), Linux.State.NONE)
+        for ((slug, text) in stock) {
+            val line1 = text.lineSequence().firstOrNull()?.trim().orEmpty()
+            assertTrue("$slug Line 1 must be non-empty", line1.isNotEmpty())
+            assertFalse("$slug Line 1 must be plain text (no # heading): $line1", line1.startsWith("#"))
+            assertTrue("$slug Line 1 too long (${line1.length} > 125): $line1", line1.length <= 125)
+            assertEquals("$slug Line 1 must not be clipped by Skills.first()", line1, Skills.first(text))
+
+            for (bad in banned) assertFalse("$slug contains banned legacy/internal term '$bad'", bad in text)
+
+            val headings = mutableSetOf<String>()
+            for (line in text.lineSequence()) {
+                if (line.startsWith("## ")) {
+                    val title = line.removePrefix("## ").trim()
+                    val norm = title.lowercase()
+                    assertTrue("$slug has duplicate ## heading '$title'", headings.add(norm))
+                    val section = if (slug == "subagent-worker") {
+                        guides.childGuide(childAccess, slug, info = false, section = title)
+                    } else {
+                        guides.guide(slug, privateMemory = true, info = false, section = title)
+                    }
+                    assertTrue("$slug section '$title' failed to resolve: ${section.take(80)}", section.startsWith("## $title"))
+                }
+            }
+
+            for (m in guideRef.findAll(text)) {
+                val target = m.groupValues[1]
+                assertTrue("$slug references unknown guide(\"$target\")", target in stock)
+            }
+        }
+
+        // Full coordinator cloud index stays lean despite expanding from 23 to 29 skills.
+        val index = guides.index(without = setOf("subagent-worker"), privateMemory = true)
+        assertTrue("Coordinator index too large (${index.length} chars > 3000)", index.length <= 3_000)
+
+        // Capability-aware hiding removes unavailable tool groups.
+        val noPhone = Skills.hiddenFor(setOf(Tools.Group.PHONE))
+        assertTrue("battery" in noPhone && "connectivity" in noPhone && "location-and-maps" in noPhone && "using-apps" in noPhone)
+        assertFalse("memory" in noPhone || "time-zones" in noPhone || "web" in noPhone ||
+            "signing-in-and-codes" in noPhone || "documents-and-spreadsheets" in noPhone)
+
+        val noPhoneNoLinux = Skills.hiddenFor(setOf(Tools.Group.PHONE, Tools.Group.LINUX))
+        assertTrue("documents-and-spreadsheets" in noPhoneNoLinux)
+
+        val noPhoneNoWeb = Skills.hiddenFor(setOf(Tools.Group.PHONE, Tools.Group.WEB))
+        assertTrue("web" in noPhoneNoWeb && "signing-in-and-codes" in noPhoneNoWeb)
+
+        val privateWake = Skills.hiddenFor(emptySet(), TurnAuthority.Resumption, privateData = true)
+        assertTrue("web" in privateWake && "linux" in privateWake && "calls" in privateWake &&
+            "battery" in privateWake && "settings" in privateWake && "watches" in privateWake && "scheduled-jobs" in privateWake)
+        assertFalse("using-apps" in privateWake)
+
+        val noCalls = Skills.hiddenFor(setOf(Tools.Group.CALLS))
+        assertTrue("calls" in noCalls)
+    }
+
     @Test fun scheduledGuidesAndCapabilitiesAgree() {
         for (name in listOf("scheduled-jobs", "subagents")) {
             val doc = File("src/main/assets/skills/$name.md").readText()

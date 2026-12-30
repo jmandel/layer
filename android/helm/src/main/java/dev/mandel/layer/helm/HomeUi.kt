@@ -281,6 +281,7 @@ internal fun ChatRow(
     agent: Agent, head: Head, status: ChatPresence, time: String, selected: Boolean, gutter: Dp,
     revealed: Boolean, onRevealedChange: (Boolean) -> Unit,
     onClick: () -> Unit, onArchive: (() -> Unit)?, archiveStopsWork: Boolean = false,
+    timeDescription: String? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -303,7 +304,7 @@ internal fun ChatRow(
                 head.title, status.summary, status.presence, time, selected,
                 onClick = { if (revealed) onRevealedChange(false) else onClick() },
                 onLongClick = { if (revealed) onRevealedChange(false); options.menu = true },
-                gutter = gutter, customActions = actions,
+                gutter = gutter, customActions = actions, timeDescription = timeDescription,
             )
         }
         ChatOptions(options, agent, head)

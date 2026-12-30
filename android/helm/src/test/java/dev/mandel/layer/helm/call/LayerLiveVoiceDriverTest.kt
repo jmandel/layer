@@ -4,6 +4,7 @@ import dev.mandel.layer.client.inference.*
 import java.io.ByteArrayOutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import org.junit.Assert.*
@@ -80,6 +81,7 @@ class LayerLiveVoiceDriverTest {
         assertTrue("Before end_call" in instructions && "every requested goal and supervisor note" in instructions)
         assertTrue("follow-up details or reference numbers" in instructions)
         assertTrue("wait for the other party’s goodbye" in instructions && "voicemail" in instructions)
+        assertTrue("wait for the beep" in instructions && "complete message in one uninterrupted turn" in instructions)
     }
 
     @Test fun introductionIsNaturalAndHappensOnce() = session {
@@ -172,6 +174,77 @@ class LayerLiveVoiceDriverTest {
         assertEquals(FRAME, sink.stats.bufferedSamples)
     }
 
+    @Test fun goodbyeWaitsForLastPullAndFullTailGrace() = runBlocking {
+        val fakeNow = AtomicLong(1_000L)
+        val peer = VoicePeer()
+        val localSink = InterruptibleAudioSink(0)
+        val timed = LayerLiveVoiceDriver("gemini_live", "model", "voice", "{}", localSink, peer, nowMs = fakeNow::get)
+        try {
+            withTimeout(5_000) {
+                timed.start(CallBrief("id", "+9995550100", "Leave voicemail", listOf("Alex")), emptyList())
+                assertEquals(DriverEvent.DriverStateChanged(DriverState.CONNECTING), timed.events.first())
+                peer.send(LiveVoiceEvent.Ready("id", "model", "voice"))
+                assertEquals(DriverEvent.DriverStateChanged(DriverState.READY), timed.events.first())
+                peer.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 2, audio + audio))
+                peer.send(LiveVoicePacket(TYPE_TURN_END, 1, 2))
+                while (localSink.stats.bufferedSamples < FRAME * 2) delay(5)
+                peer.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Goodbye", "{}"))
+                assertTrue(localSink.pull(ShortArray(FRAME)))
+                assertNull(withTimeoutOrNull(80) { timed.events.first() })
+                assertTrue(localSink.pull(ShortArray(FRAME)))
+                delay(30)
+                // 500 ms after drain is still inside the 800 ms cellular tail grace.
+                fakeNow.addAndGet(500L)
+                assertNull(withTimeoutOrNull(80) { timed.events.first() })
+                // Late audio arriving at 600 ms plays completely and restarts the 800 ms grace.
+                fakeNow.addAndGet(100L)
+                peer.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 3, audio))
+                while (localSink.stats.bufferedSamples < FRAME) delay(5)
+                assertTrue(localSink.pull(ShortArray(FRAME)))
+                delay(30)
+                fakeNow.addAndGet(500L)
+                assertNull(withTimeoutOrNull(80) { timed.events.first() })
+                fakeNow.addAndGet(350L)
+                assertEquals(DriverEvent.CallEndRequested("Goodbye"), timed.events.first())
+                assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Ending call", "SILENT"), peer.control())
+            }
+        } finally {
+            timed.close()
+        }
+    }
+
+    @Test fun goodbyeDrainsSecondSpanPastOldFixedDeadline() = runBlocking {
+        val fakeNow = AtomicLong(10_000L)
+        val peer = VoicePeer()
+        val localSink = InterruptibleAudioSink(0)
+        val timed = LayerLiveVoiceDriver("gemini_live", "model", "voice", "{}", localSink, peer, nowMs = fakeNow::get)
+        try {
+            withTimeout(5_000) {
+                timed.start(CallBrief("id", "+9995550100", "Leave voicemail", listOf("Alex")), emptyList())
+                assertEquals(DriverEvent.DriverStateChanged(DriverState.CONNECTING), timed.events.first())
+                peer.send(LiveVoiceEvent.Ready("id", "model", "voice"))
+                assertEquals(DriverEvent.DriverStateChanged(DriverState.READY), timed.events.first())
+                peer.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 1, audio))
+                while (localSink.stats.bufferedSamples < FRAME) delay(5)
+                peer.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Goodbye", "{}"))
+                delay(20)
+                // Advance past the old ~5s fixed deadline while a second trailing span is still buffered.
+                fakeNow.addAndGet(8_000L)
+                peer.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 2, audio))
+                while (localSink.stats.bufferedSamples < FRAME * 2) delay(5)
+                assertTrue(localSink.pull(ShortArray(FRAME)))
+                assertNull(withTimeoutOrNull(100) { timed.events.first() })
+                assertTrue(localSink.pull(ShortArray(FRAME)))
+                delay(30)
+                fakeNow.addAndGet(END_CALL_QUIET_MS + 50L)
+                assertEquals(DriverEvent.CallEndRequested("Goodbye"), timed.events.first())
+                assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Ending call", "SILENT"), peer.control())
+            }
+        } finally {
+            timed.close()
+        }
+    }
+
     @Test fun goodbyeWaitsForLastPull() = session {
         goodbye()
         assertNull(withTimeoutOrNull(100) { driver.events.first() })
@@ -203,8 +276,8 @@ class LayerLiveVoiceDriverTest {
         incoming.send(LiveVoiceEvent.ToolCancelled(listOf("end")))
         assertEquals(DriverEvent.DelegationsCancelled(listOf("end")), driver.events.first())
         pullAll()
-        // Cancelled end_call must neither end the call nor send a late tool resolve.
-        assertNull(withTimeoutOrNull(650) { driver.events.first() })
+        // Cancelled end_call must neither end the call nor send a late tool resolve past the 800 ms grace.
+        assertNull(withTimeoutOrNull(950) { driver.events.first() })
     }
 
     @Test fun cellularRxLevelerBoostsQuietSpeechDecaysOnSilenceAndLimitsPeaks() {
@@ -237,6 +310,16 @@ class LayerLiveVoiceDriverTest {
         // Sustained inactivity decays gain back toward unity so silence isn't left amplified.
         repeat(90) { leveler.process(lineNoise.copyOf()) }
         assertTrue("Gain should decay toward unity in silence: ${leveler.agcGain}", leveler.agcGain < 1.5f)
+
+        // After a boosted sine tone (voicemail beep), pure digital zeroes stay strictly zero.
+        val beep = ShortArray(FRAME) { (500.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 1000.0 * it / 16000.0)).toInt().toShort() }
+        repeat(20) { leveler.process(beep.copyOf()) }
+        assertTrue("Beep should engage gain", leveler.agcGain > 2.0f)
+        repeat(100) {
+            val zeros = ShortArray(FRAME)
+            leveler.process(zeros)
+            assertTrue("Digital zero input must stay strictly zero", zeros.all { s -> s == 0.toShort() })
+        }
     }
 
     @Test fun bargeInCancelsPendingGoodbye() = session {

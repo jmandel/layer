@@ -481,6 +481,33 @@ class Skills internal constructor(
         private const val LEGACY = "legacy"
         internal val EDITABLE_BUILT_INS = setOf("models")
         const val MAX = 12_000
+        private val PHONE_SHELL_ONLY = setOf(
+            "alarms-and-timers", "app-functions", "app-permissions-and-health", "battery",
+            "calendar-and-people", "connectivity", "files-and-photos",
+            "location-and-maps", "messages-and-calls", "notifications", "playing-things",
+            "screen-time", "settings", "storage",
+        )
+
+        /** Built-in guides that cannot be used under [off], [authority], or [privateData]. */
+        internal fun hiddenFor(
+            off: Set<Tools.Group>,
+            authority: TurnAuthority = TurnAuthority.Interactive,
+            privateData: Boolean = false,
+        ): Set<String> = buildSet {
+            if (Tools.Group.PHONE in off || privateData) addAll(PHONE_SHELL_ONLY)
+            if (Tools.Group.PHONE in off) add("using-apps")
+            if (Tools.Group.PHONE in off && (Tools.Group.LINUX in off || privateData)) add("documents-and-spreadsheets")
+            if (Tools.Group.LINUX in off || privateData) add("linux")
+            if (Tools.Group.WEB in off || privateData) add("web")
+            if (Tools.Group.PHONE in off && (Tools.Group.WEB in off || privateData)) add("signing-in-and-codes")
+            if (!authority.coordinator) add("subagents")
+            if (!authority.coordinator || Tools.Group.CALLS in off || privateData) add("calls")
+            if (!authority.manageAutomation) {
+                add("scheduled-jobs")
+                add("watches")
+            }
+        }
+
         internal fun clean(name: String) = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
         internal fun valid(name: String) = name.length in 1..48 && name == clean(name)
         internal fun body(text: String) = text.trim() + "\n"

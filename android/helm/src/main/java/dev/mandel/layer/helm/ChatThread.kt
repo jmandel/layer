@@ -137,6 +137,10 @@ internal fun ChatPane(
     }
     val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
     val focus = LocalFocusManager.current
+    val selectionClear = remember(chat.id) { SelectionClearController() }
+    val clearSelection: () -> Unit = {
+        if (selectionClear.clearAll()) focus.clearFocus(force = true)
+    }
     val pendingEntry = if (idle && link == null) chat.pendingQuestions() else null
     val form = remember(chat.id, pendingEntry) { pendingEntry?.let { QuestionForm(chat.id, it, agent.questionDrafts) } }
     val active = form?.takeUnless { it.draft.dismissed }
@@ -217,6 +221,7 @@ internal fun ChatPane(
                         trailing = { WorkerSideMenu(chat.id) })
                 } }
                 Box(Modifier.weight(1f)) {
+                    CompositionLocalProvider(LocalSelectionClear provides selectionClear) {
                     LazyColumn(
                         Modifier.fillMaxSize(), state,
                         contentPadding = PaddingValues(gutter, 8.dp, gutter, 8.dp),
@@ -251,6 +256,7 @@ internal fun ChatPane(
                                                 Entry.Kind.OWNER -> if (rewriting == e.id) {
                                                     Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
                                                 } else Asked(e, idle && link == null, ::openFile, onCopy = host.copy,
+                                                    onMenuOpen = clearSelection,
                                                     // The list's own padding does for the first.
                                                     Modifier.padding(top = if (i == 0) 0.dp else if (path[i - 1].kind == Entry.Kind.OWNER) 8.dp else 24.dp)) { rewriting = e.id }
                                                 Entry.Kind.THINKING -> Thought(
@@ -293,6 +299,7 @@ internal fun ChatPane(
                                             e, chat.versions(first), first, chat.model.label, idle, slice, readOnly = link != null, latest = next == null, is24Hour,
                                             Modifier.reading(),
                                             onCopy = host.copy,
+                                            onMenuOpen = clearSelection,
                                             onRerun = { follow = true; agent.rerun(chat.id, e.id) },
                                             onRerunWith = { picking = Picking(e.id) },
                                             onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
@@ -353,6 +360,7 @@ internal fun ChatPane(
                                 } else if (showLive && active == null) Box(Modifier.reading()) { LeftBehind(host, chat) }
                             }
                         }
+                    }
                     SpineOverlay(spineIndex, state, spine, 0.dp, allowLeft = spineLeft, allowRight = spineRight) { follow = false }
                 }
                 // By the box they came from, and out of the way of what's being read.
@@ -554,12 +562,12 @@ private fun ChatHeader(
 private data class Picking(val rerun: String?)
 
 @Composable
-private fun Asked(e: Entry, canEdit: Boolean, openFile: (Attached, Viewing?) -> Unit, onCopy: (String) -> Unit, modifier: Modifier = Modifier, onEdit: () -> Unit) {
+private fun Asked(e: Entry, canEdit: Boolean, openFile: (Attached, Viewing?) -> Unit, onCopy: (String) -> Unit, onMenuOpen: () -> Unit, modifier: Modifier = Modifier, onEdit: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Column(modifier.fillMaxWidth().wrapContentWidth(Alignment.End).fillMaxWidth(.85f).padding(bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
         if (e.files.isNotEmpty()) FileRow(e.files, null, openFile, Alignment.End)
         if (e.text.isNotBlank()) Surface(
-            onClick = { menu = true }, Modifier.widthIn(max = 520.dp), shape = BubbleShape, color = MaterialTheme.colorScheme.surfaceContainer,
+            onClick = { onMenuOpen(); menu = true }, Modifier.widthIn(max = 520.dp), shape = BubbleShape, color = MaterialTheme.colorScheme.surfaceContainer,
         ) {
             SelectableChatContent(e) {
                 Markdown(e.text, onCopy, Modifier.padding(horizontal = 16.dp, vertical = 12.dp), bubble = true)
@@ -613,13 +621,14 @@ private fun SmallAction(icon: Int, description: String, enabled: Boolean = true,
 private fun AnswerActions(
     e: Entry, versions: List<Entry>, first: Entry, chatModel: String, idle: Boolean, slice: TurnSlice, readOnly: Boolean, latest: Boolean, is24Hour: Boolean,
     modifier: Modifier,
-    onCopy: (String) -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
+    onCopy: (String) -> Unit, onMenuOpen: () -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
 ) = androidx.compose.foundation.layout.FlowRow(modifier.offset(x = (-14).dp)) {
     if (!readOnly && versions.size > 1) Versions(versions, first, idle, onShow = onShow)
     var copyMenu by remember(e.id) { mutableStateOf(false) }
     val hasBoth = slice.answer.isNotBlank() && slice.available.size > 1
     Box {
         SmallAction(LayerIcons.Copy, "Copy", enabled = !slice.isEmpty) {
+            onMenuOpen()
             if (hasBoth) copyMenu = true else onCopy(slice.wholeTurn())
         }
         if (hasBoth) DropdownMenu(copyMenu, { copyMenu = false }) {
@@ -638,7 +647,7 @@ private fun AnswerActions(
     } else {
         if (!readOnly) Box {
             var more by remember(e.id) { mutableStateOf(false) }
-            SmallAction(LayerIcons.More, "More for this answer") { more = true }
+            SmallAction(LayerIcons.More, "More for this answer") { onMenuOpen(); more = true }
             DropdownMenu(more, { more = false }) {
                 DropdownMenuItem({ Text("Answer again") }, { more = false; onRerun() }, enabled = idle)
                 DropdownMenuItem({ Text("Answer again with…") }, { more = false; onRerunWith() }, enabled = idle)

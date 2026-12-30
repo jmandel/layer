@@ -21,6 +21,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -110,11 +111,20 @@ internal fun ChatOptions(
 internal fun ChatMenu(
     agent: Agent, head: Head, onBack: () -> Unit = {}, onWorkspace: (() -> Unit)? = null,
     onBoard: (() -> Unit)? = null, onDetails: (() -> Unit)? = null, onClear: (() -> Unit)? = null,
+    iconSize: Dp = 24.dp, tint: Color = MaterialTheme.colorScheme.onSurface,
+    buttonWidth: Dp = TouchMin,
 ) {
     val state = remember(head.id) { ChatOptionsState() }
     val close = { state.menu = false }
-    Box {
-        LayerIconButton(LayerIcons.More, "More options for ${head.title}", onClick = { state.menu = true })
+    Box(contentAlignment = Alignment.Center) {
+        IconButton(onClick = { state.menu = true }, modifier = Modifier.size(buttonWidth, TouchMin)) {
+            Icon(
+                painterResource(LayerIcons.More),
+                contentDescription = "More options for ${head.title}",
+                tint = tint,
+                modifier = Modifier.size(iconSize),
+            )
+        }
         ChatOptions(state, agent, head, onBack, onClear) {
             if (onWorkspace != null) {
                 SideMenuItem(head.id, close)
@@ -181,27 +191,35 @@ internal fun ChatActions(
     val fileCount = remember(chat.path) { chat.branchFiles().size }
     val clear = { agent.clearWorkingData(chat.id) }
     val scheme = MaterialTheme.colorScheme
-    // One pill for both, drawn 40 dp high in their 48 dp targets.
-    Row(Modifier.padding(end = 8.dp).drawBehind {
-        val inset = 4.dp.toPx()
-        drawRoundRect(scheme.surfaceContainer, Offset(0f, inset), Size(size.width, size.height - 2 * inset), CornerRadius(size.height / 2))
-    }, verticalAlignment = Alignment.CenterVertically) {
+    // One symmetric pill for both actions, drawn 40 dp high inside full 48 dp touch targets
+    // and aligned with LayerTopBar's content rail (endPad = gutter - 12.dp).
+    Row(
+        Modifier.padding(end = 12.dp).height(TouchMin).clip(PillShape).drawBehind {
+            val inset = 4.dp.toPx()
+            val pillH = size.height - 2 * inset
+            drawRoundRect(scheme.surfaceContainer, Offset(0f, inset), Size(size.width, pillH), CornerRadius(pillH / 2))
+        },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Row(
-            Modifier.sizeIn(minHeight = TouchMin, minWidth = TouchMin).clip(PillShape)
+            Modifier.height(TouchMin).widthIn(min = TouchMin)
                 .clickable(role = Role.Button, onClickLabel = "Files") { show(ChatDetail.Files()) }
-                .padding(horizontal = 12.dp),
+                .padding(start = 14.dp, end = 12.dp),
             Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally), Alignment.CenterVertically,
         ) {
             Icon(painterResource(R.drawable.ic_helm_file), "Files", Modifier.size(20.dp), tint = scheme.onSurfaceVariant)
             if (fileCount > 0) Text(fileCount.toString(), style = MaterialTheme.typography.labelMedium.tabular, color = scheme.onSurfaceVariant)
         }
-        Box(Modifier.size(1.dp, 20.dp).background(scheme.outlineVariant))
+        Box(Modifier.size(1.dp, 18.dp).background(scheme.outlineVariant))
         ChatMenu(
             agent, chat.head, onLeaveChat,
             onWorkspace = { show(ChatDetail.Files()) },
             onBoard = onBoard,
             onDetails = { show(ChatDetail.Info) },
             onClear = clear,
+            iconSize = 20.dp,
+            tint = scheme.onSurfaceVariant,
+            buttonWidth = TouchMin,
         )
     }
 }

@@ -1,9 +1,43 @@
-Check active timers or alarms, make Clock ring, set a countdown or put a reminder on the calendar. For Helm to do work later, read scheduled-jobs.
+Android Clock alarms and countdown timers. Chat reminders and delays use guide("watches").
 
-- Time left on a timer: use ui.open("android.intent.action.SHOW_TIMERS"). Read the remaining countdown on the returned screen and answer immediately—do not call another tool. A running timer has a "Pause" button (inactive ones show "Start"); "45m Timer" is the duration and "18:38" is 18 minutes 38 seconds left. Give approximate remaining time (e.g. "about 18 minutes left when I checked"). If that intent fails, print(apps("Clock")), open Clock and tap Timers.
-- Shell fallback for an active running timer: print(sh("dumpsys alarm | grep -i -C 3 TIMER_EXPIRED")) and compare whenElapsed (ms) to uptime from sh("cat /proc/uptime"). Device-specific and may omit paused timers; an empty match doesn't prove there are no timers.
-- Alarm, with nothing shown: am start -a android.intent.action.SET_ALARM --ei android.intent.extra.alarm.HOUR 6 --ei android.intent.extra.alarm.MINUTES 40 --ez android.intent.extra.alarm.SKIP_UI true --es android.intent.extra.alarm.MESSAGE 'Train'
-  It rings at the next 6:40. For certain weekdays add --eial android.intent.extra.alarm.DAYS 2,3,4,5,6 (1 is Sunday).
-- Timer: am start -a android.intent.action.SET_TIMER --ei android.intent.extra.alarm.LENGTH <seconds> --ez android.intent.extra.alarm.SKIP_UI true
-- See, change, turn off or remove alarms: ui.open("android.intent.action.SHOW_ALARMS"). Read them there first, since the one asked for may exist already. dumpsys alarm shows only the next one.
-- A reminder for a date: add a calendar event (calendar-and-people).
+For recurring background jobs see guide("scheduled-jobs"). For dated events and calendar reminders see guide("calendar-and-people").
+
+## Check timers
+
+```js
+ui.open("android.intent.action.SHOW_TIMERS")
+```
+
+Read the matching timer and answer immediately. Pause means running, Start means inactive. “45m Timer” is the original duration. “18:38” means about 18 minutes left when checked. If the intent fails, find Clock with `print(apps("Clock"))` and open Timers.
+
+For a running timer only, compare `whenElapsed` in milliseconds with the first uptime number in seconds × 1000. An empty match is inconclusive.
+
+```js
+print(sh(["dumpsys alarm | grep -i -C 3 TIMER_EXPIRED", "cat /proc/uptime"]))
+```
+
+## Set timer
+
+Check existing timers and confirm the requested duration in seconds. This example starts five minutes.
+
+```js
+print(sh("am start -a android.intent.action.SET_TIMER --ei android.intent.extra.alarm.LENGTH 300 --ez android.intent.extra.alarm.SKIP_UI true"))
+ui.open("android.intent.action.SHOW_TIMERS")
+```
+
+Verify the running countdown before reporting success or retrying.
+
+## Alarms
+
+Check Clock first for duplicates, local time and repeat days. Match the label and time before changing, disabling or deleting an alarm. The system alarm dump may show only the next one.
+
+```js
+ui.open("android.intent.action.SHOW_ALARMS")
+```
+
+For the next 06:40, use the example below. For weekdays add `--eial android.intent.extra.alarm.DAYS 2,3,4,5,6` (Sunday is 1). Verify the enabled alarm and its next occurrence in Clock before retrying.
+
+```js
+print(sh("am start -a android.intent.action.SET_ALARM --ei android.intent.extra.alarm.HOUR 6 --ei android.intent.extra.alarm.MINUTES 40 --ez android.intent.extra.alarm.SKIP_UI true --es android.intent.extra.alarm.MESSAGE 'Train'"))
+ui.open("android.intent.action.SHOW_ALARMS")
+```

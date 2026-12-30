@@ -414,7 +414,7 @@ class CallManagerTest {
                 peer.send(LiveVoiceEvent.Ready("s", "", ""))
                 detail.first { it.summary.state == CallState.ACTIVE && it.summary.driverState == DriverState.READY }
                 line.remoteBurst()
-                assertEquals(LiveVoiceWire.encodeNote("The other party is waiting for your reply. Respond briefly now.",
+                assertEquals(LiveVoiceWire.encodeNote(WATCHDOG_NUDGE,
                     "INTERRUPT"), peer.control())
                 assertTrue(manager.detail(id).value!!.entries.isEmpty())
                 delay(150)
@@ -813,7 +813,7 @@ class CallManagerTest {
             return detail.first { state -> state.entries.any { it.utteranceId == key && it.rev == rev } }
                 .entries.single { it.utteranceId == key }
         }
-        val nudge = LiveVoiceWire.encodeNote("The other party is waiting for your reply. Respond briefly now.", "INTERRUPT")
+        val nudge = LiveVoiceWire.encodeNote(WATCHDOG_NUDGE, "INTERRUPT")
         try {
             manager.approveCall(id)
             withTimeout(5000) {
@@ -868,6 +868,109 @@ class CallManagerTest {
         assertEquals(listOf("first", "second"), nudges.map { it.getString("utteranceId") })
     }
 
+    @Test fun latePartialCreditsElapsedBurstSilenceWithoutRestartingFullTimeout() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer,
+            cellularFactory = { line }, silenceTimeoutMs = 1_200)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GeminiLive("", ""))).id
+        val detail = manager.detail(id).filterNotNull()
+        val nudge = LiveVoiceWire.encodeNote(WATCHDOG_NUDGE, "INTERRUPT")
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                detail.first { it.summary.state == CallState.ACTIVE && it.summary.driverState == DriverState.READY }
+                // Feed 400 ms of speech followed by 700 ms of silence (burst seals at ~500 ms).
+                val speech = ShortArray(FRAME) { 2_000.toShort() }
+                val silence = ShortArray(FRAME)
+                var seq = 0L
+                repeat(20) {
+                    line.port.tick(seq++, speech, ShortArray(FRAME))
+                    line.port.levels(0.08f, 0f)
+                    delay(20)
+                }
+                val burstEndApprox = System.currentTimeMillis()
+                repeat(35) {
+                    line.port.tick(seq++, silence, ShortArray(FRAME))
+                    line.port.levels(0f, 0f)
+                    delay(20)
+                }
+                // Send two late partial revisions ~700 ms after speech ended: remaining timeout is ~500 ms,
+                // NOT a restarted 1200 ms.
+                val partialAt = System.nanoTime()
+                peer.send(LiveVoiceEvent.TranscriptDelta("u1", 1, "remote", "Leave a", "partial", burstEndApprox - 300))
+                delay(80)
+                peer.send(LiveVoiceEvent.TranscriptDelta("u1", 2, "remote", "Leave a message", "partial", burstEndApprox - 300))
+                assertEquals(nudge, peer.control())
+                val afterPartialMs = (System.nanoTime() - partialAt) / 1_000_000L
+                assertTrue("Expected elapsed silence credit (< 900 ms after late partial), took ${afterPartialMs}ms",
+                    afterPartialMs < 900L)
+            }
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun nudgeInsideMergeWindowRearmsWhenRemoteSpeechResumes() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer,
+            cellularFactory = { line }, silenceTimeoutMs = 600)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GeminiLive("", ""))).id
+        val detail = manager.detail(id).filterNotNull()
+        val nudge = LiveVoiceWire.encodeNote(WATCHDOG_NUDGE, "INTERRUPT")
+        try {
+            manager.approveCall(id)
+            withTimeout(6000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                detail.first { it.summary.state == CallState.ACTIVE && it.summary.driverState == DriverState.READY }
+                val speech = ShortArray(FRAME) { 2_000.toShort() }
+                val silence = ShortArray(FRAME)
+                var seq = 0L
+                suspend fun feed(frames: Int, sample: ShortArray, level: Float) {
+                    repeat(frames) {
+                        line.port.tick(seq++, sample, ShortArray(FRAME))
+                        line.port.levels(level, 0f)
+                        delay(20)
+                    }
+                }
+                // First greeting burst -> seals at ~500 ms -> first nudge fires around ~600 ms.
+                feed(20, speech, 0.08f)
+                feed(35, silence, 0f)
+                assertEquals(nudge, peer.control())
+                // Model stays quiet; callee resumes within the 4s merge window (same turn) -> must re-arm and nudge again.
+                feed(20, speech, 0.08f)
+                feed(35, silence, 0f)
+                assertEquals(nudge, peer.control())
+            }
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun speechBeforeFirstReadyArmsWatchdogOnReady() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, silenceTimeoutMs = 100)
+        val id = manager.requestCall("chat", spec.copy(driver = DriverConfig.GeminiLive("", ""))).id
+        val detail = manager.detail(id).filterNotNull()
+        val nudge = LiveVoiceWire.encodeNote(WATCHDOG_NUDGE, "INTERRUPT")
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                detail.first { it.summary.state == CallState.ACTIVE }
+                peer.send(LiveVoiceEvent.TranscriptDelta("early", 1, "remote", "Hello?", "partial", System.currentTimeMillis()))
+                detail.first { it.entries.any { e -> e.utteranceId == "early" } }
+                delay(150)
+                val started = System.nanoTime()
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                assertEquals(nudge, peer.control())
+                assertTrue(System.nanoTime() - started >= 100_000_000L)
+            }
+        } finally { manager.hangup(id) }
+    }
+
     @Test fun reconnectRestartsSilenceTimeoutForUnansweredPartial() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
         val peer = VoicePeer()
@@ -884,7 +987,7 @@ class CallManagerTest {
                 delay(150)
                 val started = System.nanoTime()
                 peer.send(LiveVoiceEvent.Ready("s", "", ""))
-                assertEquals(LiveVoiceWire.encodeNote("The other party is waiting for your reply. Respond briefly now.",
+                assertEquals(LiveVoiceWire.encodeNote(WATCHDOG_NUDGE,
                     "INTERRUPT"), peer.control())
                 assertTrue(System.nanoTime() - started >= 100_000_000L)
             }
@@ -917,7 +1020,7 @@ class CallManagerTest {
                 val drain = System.nanoTime()
                 repeat(4) { line.port.tick(it.toLong(), ShortArray(FRAME), ShortArray(FRAME)) }
                 assertEquals(0, line.port.playoutStats()!!.bufferedSamples)
-                assertEquals(LiveVoiceWire.encodeNote("The other party is waiting for your reply. Respond briefly now.",
+                assertEquals(LiveVoiceWire.encodeNote(WATCHDOG_NUDGE,
                     "INTERRUPT"), peer.control())
                 assertTrue(System.nanoTime() - drain >= 100_000_000L)
             }

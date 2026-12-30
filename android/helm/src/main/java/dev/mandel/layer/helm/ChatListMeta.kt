@@ -3,8 +3,6 @@ package dev.mandel.layer.helm
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 
 internal fun compactElapsed(startedAt: Long, now: Long): String? {
     val elapsed = now - startedAt
@@ -15,26 +13,34 @@ internal fun compactElapsed(startedAt: Long, now: Long): String? {
 
 internal fun compactTimestamp(
     updatedAt: Long,
-    bucket: String?,
     now: Long = System.currentTimeMillis(),
-    zone: ZoneId = ZoneId.systemDefault(),
-    is24Hour: Boolean = false,
 ): String {
-    val zdt = Instant.ofEpochMilli(updatedAt).atZone(zone)
-    val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
-    val timeFmt = DateTimeFormatter.ofPattern(if (is24Hour) "HH:mm" else "h:mm a", Locale.getDefault())
-    return when (bucket) {
-        "Today", "Yesterday" -> timeFmt.format(zdt)
-        "This week" -> DateTimeFormatter.ofPattern("EEE", Locale.getDefault()).format(zdt)
-        else -> {
-            val date = zdt.toLocalDate()
-            when {
-                date == today -> timeFmt.format(zdt)
-                date.year == today.year -> DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()).format(zdt)
-                else -> DateTimeFormatter.ofPattern("MMM ’yy", Locale.getDefault()).format(zdt)
-            }
-        }
-    }
+    val elapsedMs = (now - updatedAt).coerceAtLeast(0L)
+    val mins = elapsedMs / 60_000L
+    if (mins < 1L) return "now"
+    if (mins < 60L) return "${mins}m"
+    val hours = mins / 60L
+    if (hours < 24L) return "${hours}h"
+    val days = hours / 24L
+    if (days < 30L) return "${days}d"
+    if (days < 365L) return "${(days / 30L).coerceIn(1L, 11L)}mo"
+    return "${days / 365L}y"
+}
+
+internal fun compactTimestampSpoken(
+    updatedAt: Long,
+    now: Long = System.currentTimeMillis(),
+): String {
+    val elapsedMs = (now - updatedAt).coerceAtLeast(0L)
+    val mins = elapsedMs / 60_000L
+    if (mins < 1L) return "just now"
+    if (mins < 60L) return "${pluralize(mins.toInt(), "minute")} ago"
+    val hours = mins / 60L
+    if (hours < 24L) return "${pluralize(hours.toInt(), "hour")} ago"
+    val days = hours / 24L
+    if (days < 30L) return "${pluralize(days.toInt(), "day")} ago"
+    if (days < 365L) return "${pluralize((days / 30L).coerceIn(1L, 11L).toInt(), "month")} ago"
+    return "${pluralize((days / 365L).toInt(), "year")} ago"
 }
 
 internal fun shortRoutineCadence(plans: List<Plan>, is24Hour: Boolean = false): String {

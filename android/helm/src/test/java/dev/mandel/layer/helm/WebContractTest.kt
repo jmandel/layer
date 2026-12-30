@@ -102,7 +102,7 @@ class WebContractTest {
             )) {
                 assertEquals(enabled, "web.*" in system)
                 assertEquals(http, "Use http" in system)
-                assertEquals(child == null, "Canary" in system)
+                assertEquals(child == null && !privateData, "Canary" in system)
                 assertEquals(child == null && !privateData, "Use linux" in system)
             }
         }

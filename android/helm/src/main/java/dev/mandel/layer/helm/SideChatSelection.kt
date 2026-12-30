@@ -17,6 +17,22 @@ import androidx.compose.ui.text.AnnotatedString
 
 internal val LocalSideChat = compositionLocalOf<((SideAnchor?) -> Unit)?> { null }
 
+/** Coordinates clearing active text selections when a turn-level menu opens. */
+internal class SelectionClearController {
+    private val clearers = linkedSetOf<() -> Boolean>()
+    fun register(clear: () -> Boolean): () -> Unit {
+        clearers.add(clear)
+        return { clearers.remove(clear) }
+    }
+    fun clearAll(): Boolean {
+        var cleared = false
+        for (clear in clearers.toList()) if (clear()) cleared = true
+        return cleared
+    }
+}
+
+internal val LocalSelectionClear = compositionLocalOf<SelectionClearController?> { null }
+
 /** Foundation 1.7.3 delivers Copy synchronously via setText, even across Markdown nodes. */
 internal class SelectionClipboard(private val original: ClipboardManager) : ClipboardManager by original {
     private var intercept: ((String) -> Unit)? = null
@@ -43,6 +59,8 @@ private class SelectionToolbar(
     private var bounds = Rect.Zero
     private var copy: (() -> Unit)? = null
     private var selectAll: (() -> Unit)? = null
+    var shownOnce: Boolean = false
+        private set
     override val status get() = when {
         delegated -> fallback.status
         mode != null -> TextToolbarStatus.Shown
@@ -56,6 +74,7 @@ private class SelectionToolbar(
         bounds = rect
         copy = onCopyRequested
         selectAll = onSelectAllRequested
+        shownOnce = true
         if (!delegated && mode == null) mode = runCatching {
             view.startActionMode(this, ActionMode.TYPE_FLOATING)
         }.getOrNull()
@@ -99,6 +118,7 @@ private class SelectionToolbar(
 
     override fun onDestroyActionMode(mode: ActionMode) {
         if (this.mode === mode) this.mode = null
+        shownOnce = false
     }
 
     override fun hide() {
@@ -108,6 +128,10 @@ private class SelectionToolbar(
         delegated = false
     }
 
+    fun clearSelectionFlag() {
+        shownOnce = false
+    }
+
     private companion object { const val ACTION = 1 }
 }
 
@@ -115,7 +139,20 @@ private class SelectionToolbar(
 internal fun SelectableChatContent(entry: Entry, content: @Composable () -> Unit) {
     val action = LocalSideChat.current
     if (action == null) {
-        SelectionContainer(content = content)
+        val controller = LocalSelectionClear.current
+        val fallback = LocalTextToolbar.current
+        var reset by remember(entry.id) { mutableIntStateOf(0) }
+        DisposableEffect(controller, fallback, entry.id) {
+            val unregister = controller?.register {
+                if (fallback.status == TextToolbarStatus.Shown) {
+                    fallback.hide()
+                    reset++
+                    true
+                } else false
+            }
+            onDispose { unregister?.invoke() }
+        }
+        key(reset) { SelectionContainer(content = content) }
         return
     }
     key(entry.id, entry.turn) {
@@ -130,11 +167,27 @@ internal fun SelectableContent(label: String, action: (String, Rect) -> Unit, co
     val clipboard = remember(original) { SelectionClipboard(original) }
     val view = LocalView.current
     val fallback = LocalTextToolbar.current
+    val controller = LocalSelectionClear.current
+    var reset by remember { mutableIntStateOf(0) }
     val toolbar = remember(view, fallback, clipboard, label) {
         SelectionToolbar(view, fallback, clipboard, label) { text, rect -> open(text, rect) }
     }
-    DisposableEffect(toolbar) { onDispose { toolbar.hide() } }
+    DisposableEffect(toolbar, controller) {
+        val unregister = controller?.register {
+            val active = toolbar.shownOnce || toolbar.status == TextToolbarStatus.Shown
+            toolbar.hide()
+            if (active) {
+                toolbar.clearSelectionFlag()
+                reset++
+                true
+            } else false
+        }
+        onDispose {
+            unregister?.invoke()
+            toolbar.hide()
+        }
+    }
     CompositionLocalProvider(LocalClipboardManager provides clipboard, LocalTextToolbar provides toolbar) {
-        SelectionContainer(content = content)
+        key(reset) { SelectionContainer(content = content) }
     }
 }

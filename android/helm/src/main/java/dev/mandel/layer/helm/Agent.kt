@@ -1936,14 +1936,9 @@ class Agent(private val app: Context) {
     }
 
     private fun system(id: String, phone: Boolean = true, local: Boolean = false): String {
-        val hide = buildSet {
-            if (Tools.Group.LINUX in without(id)) add("linux")
-            if (!authority(id).coordinator || Tools.Group.CALLS in without(id)) add("calls")
-            if (!authority(id).manageAutomation) {
-                add("scheduled-jobs")
-                add("watches")
-            }
-        }
+        val privateData = worker.restrictions(id)?.privateData == true
+        val unavailable = without(id) + if (phone) emptySet() else setOf(Tools.Group.PHONE)
+        val hide = Skills.hiddenFor(unavailable, authority(id), privateData)
         val private = privateMemory(id) || scheduled(id) != null
         val pinned = scheduled(id)?.bindings.orEmpty().joinToString("") {
             if (it.type == "skill") "\nPinned guide: ${it.name}" else "\nPinned file: ${it.attachment().path}"
@@ -1959,13 +1954,13 @@ class Agent(private val app: Context) {
             missing = missing,
             browser = browserAccessFor(id) != BrowserAccess.NONE,
             pinned = pinned,
-            privateData = worker.restrictions(id)?.privateData == true,
+            privateData = privateData,
         ) else Tools.system(
             skills = skills.index(hide, privateMemory = private) + pinned,
             notes = notes,
             device = device,
             functions = functions,
-            privateData = worker.restrictions(id)?.privateData == true,
+            privateData = privateData,
             off = disabled(id),
             missing = missing,
             browser = browserAccessFor(id) != BrowserAccess.NONE,
