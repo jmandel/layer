@@ -40,6 +40,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.mandel.layer.design.LocalLayerSignals
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -81,7 +82,7 @@ internal fun LazyListScope.routineWorkspaceItems(
                     Text(
                         who + formatHumanTime(workspace.updatedAt, is24Hour = is24Hour),
                         style = MaterialTheme.typography.labelSmall.tabular,
-                        color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        color = LocalLayerSignals.current.ink3,
                     )
                 }
             }
@@ -171,7 +172,7 @@ internal fun LazyListScope.routineWorkspaceItems(
             Text(
                 requestSize(file.bytes),
                 style = MaterialTheme.typography.labelSmall.tabular,
-                color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                color = LocalLayerSignals.current.ink3,
             )
         }
     }

@@ -42,7 +42,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.SectionTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -223,7 +222,7 @@ private fun ConflictRow(conflict: SkillConflict, resolve: (Boolean) -> Unit) {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("The selected version will replace the other on your devices.")
                 for ((label, value) in listOf("This device" to conflict.local, "Synced" to conflict.remote)) {
-                    SectionTitle(label, Modifier.padding(top = 12.dp))
+                    HelmSectionTitle(label, Modifier.padding(top = 12.dp))
                     SelectionContainer { Text(value.text ?: "Deleted") }
                 }
             }

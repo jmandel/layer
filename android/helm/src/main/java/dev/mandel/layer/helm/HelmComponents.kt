@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -31,6 +32,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LocalLayerSignals
 import dev.mandel.layer.design.SectionTitle
 import dev.mandel.layer.design.TileShape
 
@@ -45,6 +47,14 @@ internal fun HelmCard(
     }
 }
 
+/** A section label that stays quieter than the titles under it. */
+@Composable
+internal fun HelmSectionTitle(text: String, modifier: Modifier = Modifier) =
+    SectionTitle(text, modifier, MaterialTheme.colorScheme.onSurfaceVariant, HelmText.section)
+
+/** The owner's own words, in a chat or a side chat: the last corner points at who said it. */
+internal val BubbleShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
+
 /** Unified section header with left title and optional right-aligned tabular summary/count. */
 @Composable
 internal fun SectionHeader(
@@ -58,13 +68,13 @@ internal fun SectionHeader(
         modifier.fillMaxWidth().padding(top = topPad, bottom = bottomPad),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        SectionTitle(title, Modifier.weight(1f).alignByBaseline())
+        HelmSectionTitle(title, Modifier.weight(1f).alignByBaseline())
         if (!summary.isNullOrBlank()) {
             Text(
                 summary,
                 Modifier.alignByBaseline(),
                 style = MaterialTheme.typography.labelSmall.tabular,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                color = LocalLayerSignals.current.ink3,
                 maxLines = 1,
             )
         }
@@ -105,7 +115,7 @@ internal fun DisclosureRow(
             Text(
                 summary,
                 style = MaterialTheme.typography.labelSmall.tabular,
-                color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                color = LocalLayerSignals.current.ink3,
                 maxLines = 1,
             )
         }

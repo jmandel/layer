@@ -33,6 +33,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.mandel.layer.design.LocalLayerSignals
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.helm.call.*
 import kotlinx.coroutines.Dispatchers
@@ -342,7 +343,7 @@ private fun GapDivider(gap: CallRow.Gap) {
     val tint = when {
         gap.kind.lookup -> colors.secondary
         strong -> colors.onSurface
-        else -> colors.onSurfaceVariant.copy(alpha = .7f)
+        else -> LocalLayerSignals.current.ink3
     }
     Row(Modifier.fillMaxWidth().lookupHatch(gap), verticalAlignment = Alignment.CenterVertically) {
         val rule = Modifier.weight(1f).height(2.dp).drawBehind {

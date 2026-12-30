@@ -170,8 +170,8 @@ private fun SideDialogue(
                         } else if (!message.earlier(path) && older?.earlier(path) == true) HorizontalDivider()
                         if (message.owner) {
                             val source = message.anchor?.entryId?.takeIf { it in path }
-                            Surface(Modifier.align(Alignment.End).padding(start = 30.dp), shape = TileShape,
-                                color = MaterialTheme.colorScheme.secondaryContainer) {
+                            Surface(Modifier.align(Alignment.End).padding(start = 30.dp), shape = BubbleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainer) {
                                 SideQuestion(message.text, host.copy, if (source == null) null else ({ reveal(source) }))
                             }
                         } else {

@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.notifications.LayerNotifications.Scope
 import dev.mandel.layer.design.LayerIconButton
+import dev.mandel.layer.design.LocalLayerSignals
 import java.time.ZoneId
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -736,7 +737,7 @@ internal fun RoutinePane(
                                         formatDiagnosticTime(r.at, is24Hour = is24Hour),
                                         Modifier.alignByBaseline(),
                                         style = MaterialTheme.typography.labelSmall.tabular,
-                                        color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                        color = LocalLayerSignals.current.ink3,
                                     )
                                 }
                                 if (r.result.text.isNotBlank()) SelectionContainer { Text(r.result.text, style = MaterialTheme.typography.bodyMedium) }
@@ -847,7 +848,7 @@ private fun TriggerRow(t: Occurrence, showName: Boolean, open: (ActiveDest.Routi
                     timeText,
                     Modifier.alignByBaseline(),
                     style = MaterialTheme.typography.labelSmall.tabular,
-                    color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    color = LocalLayerSignals.current.ink3,
                     maxLines = 1,
                 )
             }
@@ -880,7 +881,7 @@ private fun TriggerRow(t: Occurrence, showName: Boolean, open: (ActiveDest.Routi
                 timeText,
                 Modifier.alignByBaseline(),
                 style = MaterialTheme.typography.labelSmall.tabular,
-                color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                color = LocalLayerSignals.current.ink3,
                 maxLines = 1,
             )
         }
@@ -1019,7 +1020,7 @@ private fun TriggerDetail(
                                 formatHumanTime(f.at, is24Hour = is24Hour),
                                 Modifier.alignByBaseline(),
                                 style = MaterialTheme.typography.labelSmall.tabular,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                color = LocalLayerSignals.current.ink3,
                             )
                         }
                         f.fields.forEach { (label, value) ->

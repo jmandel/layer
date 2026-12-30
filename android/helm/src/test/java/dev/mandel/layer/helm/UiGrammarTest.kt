@@ -27,4 +27,12 @@ class UiGrammarTest {
         val header = source("ChatReviewUi").substringAfter("fun ChatReviewActions(").substringBefore("\n}")
         assertFalse(Regex("chatScratch|chatLinuxFiles|listDirectory|chatCaptures").containsMatchIn(header))
     }
+
+    @Test fun colorComesFromHelmsThemeAndQuietTextIsNeverFaded() {
+        for (file in root.walkTopDown().filter { it.extension == "kt" }) {
+            val code = file.readText()
+            if (file.name != "HelmTheme.kt") assertFalse(file.name, Regex("""\bLayerTheme\b""").containsMatchIn(code))
+            assertFalse(file.name, Regex("""onSurfaceVariant\.copy\(alpha = 0?\.7""").containsMatchIn(code))
+        }
+    }
 }

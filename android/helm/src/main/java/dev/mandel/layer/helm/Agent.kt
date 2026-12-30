@@ -2215,7 +2215,7 @@ class Agent(private val app: Context) {
         val said = if (watchRolledBack) {
             ("error: Watch NOT armed — rolled back because this program failed. Re-arm watch(...) as the final call in a new program.\n" + base).trim()
         } else if (desk.browserHint.isEmpty()) base else (base + desk.browserHint).trimStart()
-        val screen = runState(id)?.screen?.takeIf { desk.usedScreen && server != null } ?: return said.ifEmpty { "(It printed nothing.)" }
+        val screen = runState(id)?.screen?.takeIf { desk.usedScreen && server != null } ?: return said.ifEmpty { PRINTED_NOTHING }
         return withRunHelm(id) { reportScreen(id, e, desk, said, screen, server!!) }
     }
 

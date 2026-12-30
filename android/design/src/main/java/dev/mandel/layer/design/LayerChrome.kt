@@ -39,6 +39,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
@@ -137,10 +138,15 @@ fun BusyLine(busy: Boolean, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun SectionTitle(text: String, modifier: Modifier = Modifier) = Text(
+fun SectionTitle(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    style: TextStyle = MaterialTheme.typography.labelLarge,
+) = Text(
     text,
-    style = MaterialTheme.typography.labelLarge,
-    color = MaterialTheme.colorScheme.primary,
+    style = style,
+    color = color,
     modifier = modifier.semantics { heading() },
 )
 

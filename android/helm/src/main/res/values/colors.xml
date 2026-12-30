@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- HelmTheme's surface, so nothing changes color when Compose draws its first frame. -->
+    <color name="helm_window_bg">#FCFCFD</color>
+</resources>

@@ -52,6 +52,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
@@ -59,6 +60,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LocalLayerSignals
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
 import kotlinx.coroutines.delay
@@ -164,20 +166,19 @@ private val INLINE = Regex(
 
 internal data class MarkdownColors(val link: Color, val code: Color, val chip: Color)
 
-/** Use the actual paper behind the text, including a Material You question bubble. */
+/** Neutral chips one step off [paper], so code never outshouts prose; only links carry the accent. */
 internal fun markdownColors(paper: Color, bubble: Boolean): MarkdownColors {
     val luminance = paper.luminance()
     val dark = luminance < 0.179f
-    val blue = if (dark) Color(0xFF9CC6FF) else Color(0xFF1449B5)
-    // High-contrast system palettes can change the container tone. Keep as much blue
-    // as possible while meeting 4.5:1 against this particular background.
+    val blue = if (dark) Color(0xFF9CC2FF) else Color(0xFF2F5FA8)
+    // On any other paper, keep as much blue as possible while meeting 4.5:1 against it.
     val link = (0..10).firstNotNullOf { step ->
         val ink = if (step == 0) blue else lerp(blue, if (dark) Color.White else Color.Black, step / 10f)
         val other = ink.luminance()
         ink.takeIf { (maxOf(luminance, other) + 0.05f) / (minOf(luminance, other) + 0.05f) >= 4.5f }
     }
-    return if (dark) MarkdownColors(link, Color(0xFFC9D9FF), if (bubble) Color(0xFF20283B) else Color(0xFF293246))
-    else MarkdownColors(link, Color(0xFF334979), if (bubble) Color(0xFFF5F7FF) else Color(0xFFE4EBFA))
+    return if (dark) MarkdownColors(link, Color(0xFFE2E5EC), if (bubble) Color(0xFF2C2F36) else Color(0xFF202227))
+    else MarkdownColors(link, Color(0xFF242933), if (bubble) Color(0xFFFCFCFD) else Color(0xFFECEEF1))
 }
 
 internal val LocalChatFileOpener = androidx.compose.runtime.compositionLocalOf<((String) -> Unit)?> { null }
@@ -204,7 +205,7 @@ internal fun inline(text: String, code: Color, link: Color, inLink: Boolean = fa
         val italic = part("star") ?: part("line")
         when {
             part("code") != null -> withStyle(
-                SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.94.em, color = if (inLink) link else code),
+                SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.92.em, color = if (inLink) link else code),
             ) { append(part("code")) }
             part("literal") != null -> append(part("literal"))
             to != null -> {
@@ -302,12 +303,16 @@ fun Markdown(text: String, onCopy: (String) -> Unit, modifier: Modifier = Modifi
 @Composable
 internal fun Markdown(blocks: List<Block>, onCopy: (String) -> Unit, modifier: Modifier = Modifier, bubble: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
-    val paper = if (bubble) scheme.secondaryContainer else scheme.surface
+    val paper = if (bubble) scheme.surfaceContainer else scheme.surface
     val colors = remember(paper, bubble) { markdownColors(paper, bubble) }
     val type = MaterialTheme.typography
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         for ((blockIndex, b) in blocks.withIndex()) when (b) {
-            is Block.Heading -> RichText(b.text, colors, if (b.level <= 2) type.titleMedium else type.titleSmall, Modifier.padding(top = 4.dp))
+            is Block.Heading -> RichText(
+                b.text, colors,
+                when (b.level) { 1 -> type.headlineSmall; 2 -> type.titleLarge; 3 -> type.titleMedium; else -> type.titleSmall },
+                Modifier.padding(top = 10.dp),
+            )
             is Block.Paragraph -> RichText(b.text, colors, type.bodyLarge)
             is Block.Item -> Row(Modifier.padding(start = (b.depth * 16).dp)) {
                 Text(b.marker, Modifier.widthIn(min = 20.dp), style = type.bodyLarge, color = scheme.onSurfaceVariant)
@@ -320,21 +325,43 @@ internal fun Markdown(blocks: List<Block>, onCopy: (String) -> Unit, modifier: M
             } else CodeBox(b.text, colors = colors) {
                 CodeHeader(b.language, colors) { onCopy(b.text) }
             }
-            is Block.Table -> Column(Modifier.horizontalScroll(rememberScrollState())) {
-                val columns = b.rows.maxOf { it.size }
-                val width = List(columns) { c -> (b.rows.maxOf { it.getOrElse(c) { "" }.length } * 8 + 20).coerceIn(56, 220) }
-                b.rows.forEachIndexed { i, r ->
-                    Row {
-                        for (c in 0 until columns) RichText(
-                            r.getOrElse(c) { "" }, colors,
-                            if (i == 0) type.bodyMedium.copy(fontWeight = FontWeight.Medium) else type.bodyMedium,
-                            Modifier.width(width[c].dp).padding(end = 12.dp, top = 6.dp, bottom = 6.dp),
-                        )
-                    }
-                    if (i == 0) HorizontalDivider(Modifier.width(width.sum().dp), color = scheme.outlineVariant)
-                }
-            }
+            is Block.Table -> MarkdownTable(b.rows, colors)
             Block.Rule -> HorizontalDivider(color = scheme.outlineVariant)
+        }
+    }
+}
+
+/** A number as tables write them: sign, currency, grouped digits, then a percent or a short unit, such as −$1,200.50, 12% or 1.18 lb. */
+private val NUMBER = Regex("""[(~≈<>≤≥]*\s*[-+−±]?\s*[$€£¥₹]?\s*[-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+|(?<=\d))\s?(?:%|[\p{L}°µ/²³]{1,5})?\)?""")
+private val NO_VALUE = setOf("", "-", "–", "—", "n/a")
+
+/** Which columns hold only numbers under their heading, and at least one. */
+internal fun numericColumns(rows: List<List<String>>): List<Boolean> = List(rows.maxOfOrNull { it.size } ?: 0) { c ->
+    val values = rows.drop(1).map { inline(it.getOrElse(c) { "" }, Color.Unspecified, Color.Unspecified).text.trim() }
+        .filter { it.lowercase() !in NO_VALUE }
+    values.isNotEmpty() && values.all(NUMBER::matches)
+}
+
+@Composable
+private fun MarkdownTable(rows: List<List<String>>, colors: MarkdownColors) {
+    val type = MaterialTheme.typography
+    val numeric = remember(rows) { numericColumns(rows) }
+    val width = remember(rows) {
+        List(numeric.size) { c -> (rows.maxOf { it.getOrElse(c) { "" }.length } * 8 + 20).coerceIn(56, 220) }
+    }
+    Column(Modifier.horizontalScroll(rememberScrollState())) {
+        rows.forEachIndexed { i, r ->
+            val text = if (i == 0) type.bodyMedium.copy(fontWeight = FontWeight.SemiBold) else type.bodyMedium
+            Row {
+                for (c in numeric.indices) RichText(
+                    r.getOrElse(c) { "" }, colors,
+                    if (numeric[c]) text.tabular.copy(textAlign = TextAlign.End) else text,
+                    Modifier.width(width[c].dp).padding(end = 12.dp, top = 6.dp, bottom = 6.dp),
+                )
+            }
+            if (i == 0 || i < rows.lastIndex) HorizontalDivider(
+                Modifier.width(width.sum().dp), thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant,
+            )
         }
     }
 }
@@ -352,7 +379,7 @@ private fun CodeHeader(language: String?, colors: MarkdownColors, onCopy: () -> 
     Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             language.orEmpty(), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = colors.code.copy(alpha = 0.8f),
+            style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = LocalLayerSignals.current.ink3,
         )
         val tint = if (copied) colors.link else colors.code
         TextButton(
@@ -366,6 +393,7 @@ private fun CodeHeader(language: String?, colors: MarkdownColors, onCopy: () -> 
     }
 }
 
+/** Code or raw output. Without a [header], text that says nothing draws nothing. */
 @Composable
 internal fun CodeBox(
     text: String,
@@ -374,6 +402,7 @@ internal fun CodeBox(
     colors: MarkdownColors = markdownColors(MaterialTheme.colorScheme.surface, bubble = false),
     header: (@Composable () -> Unit)? = null,
 ) {
+    if (header == null && (text.isBlank() || text.trim() == PRINTED_NOTHING)) return
     Column(modifier.fillMaxWidth().clip(TileShape).background(colors.chip)) {
         if (header != null) DisableSelection { header() }
         Text(

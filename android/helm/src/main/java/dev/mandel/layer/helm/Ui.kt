@@ -133,7 +133,6 @@ import androidx.compose.foundation.selection.toggleable
 import android.text.format.DateFormat
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.TextRange
@@ -153,13 +152,13 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.layout.PaddingValues
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LocalLayerSignals
 import dev.mandel.layer.design.PillSearch
 import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.SearchShape
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
-import dev.mandel.layer.design.SectionTitle
 import dev.mandel.layer.design.screenGutter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -565,7 +564,7 @@ private val IDEAS = listOf(
 
 @Composable
 private fun Ideas(modifier: Modifier = Modifier, onPick: (String) -> Unit) = Column(modifier) {
-    SectionTitle("Try", Modifier.padding(bottom = 4.dp))
+    HelmSectionTitle("Try", Modifier.padding(bottom = 4.dp))
     for (i in IDEAS) Box(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable { onPick(i) }, contentAlignment = Alignment.CenterStart) {
         Text(i, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
     }
@@ -1064,7 +1063,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
             contentPadding = PaddingValues(bottom = 24.dp),
         ) {
             item("sec-defaults") {
-                SectionTitle("Defaults for new chats", Modifier.padding(start = gutter, end = gutter, top = 12.dp, bottom = 4.dp))
+                HelmSectionTitle("Defaults for new chats", Modifier.padding(start = gutter, end = gutter, top = 12.dp, bottom = 4.dp))
             }
             item("default-model") {
                 Row(
@@ -1114,7 +1113,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
             }
             item("browser") {
                 HorizontalDivider(Modifier.padding(horizontal = gutter, vertical = 8.dp))
-                SectionTitle("Browser", Modifier.padding(horizontal = gutter))
+                HelmSectionTitle("Browser", Modifier.padding(horizontal = gutter))
                 Row(
                     Modifier.fillMaxWidth().clickable(enabled = !clearingBrowser) { confirmClear = true }
                         .padding(horizontal = gutter, vertical = 8.dp),
@@ -1132,7 +1131,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
             }
             item("div-shortcuts") {
                 HorizontalDivider(Modifier.padding(horizontal = gutter, vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                SectionTitle("Shortcuts", Modifier.padding(start = gutter, end = gutter, top = 8.dp, bottom = 4.dp))
+                HelmSectionTitle("Shortcuts", Modifier.padding(start = gutter, end = gutter, top = 8.dp, bottom = 4.dp))
             }
             item("power-button") {
                 Row(
@@ -1171,7 +1170,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(painterResource(LayerIcons.LayerMark), null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                    SectionTitle("Layer")
+                    HelmSectionTitle("Layer")
                 }
             }
             item("layer-phone") {
@@ -1271,7 +1270,7 @@ private fun DoneRow(c: Head, timestamp: String, segments: List<MetaSegment>, ind
     Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(onClick = onClick).padding(vertical = 9.dp),
     verticalArrangement = Arrangement.Center,
 ) {
-    val mutedMeta = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+    val mutedMeta = LocalLayerSignals.current.ink3
     val metaStyle = MaterialTheme.typography.labelSmall.tabular
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(c.title, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1307,8 +1306,7 @@ private fun DoneRow(c: Head, timestamp: String, segments: List<MetaSegment>, ind
                     fitted.forEachIndexed { i, seg ->
                         if (i > 0) withStyle(SpanStyle(color = mutedMeta)) { append(" · ") }
                         val color = when {
-                            seg.strong -> primary
-                            seg.accent -> primary.copy(alpha = 0.85f)
+                            seg.strong || seg.accent -> primary
                             else -> mutedMeta
                         }
                         val weight = if (seg.strong) FontWeight.Medium else null
@@ -1746,7 +1744,7 @@ private fun Asked(e: Entry, canEdit: Boolean, openFile: (Attached, Viewing?) -> 
     Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
         if (e.files.isNotEmpty()) FileRow(e.files, null, openFile, Alignment.End)
         if (e.text.isNotBlank()) Surface(
-            onClick = { menu = true }, shape = TileShape, color = MaterialTheme.colorScheme.secondaryContainer,
+            onClick = { menu = true }, Modifier.widthIn(max = 520.dp), shape = BubbleShape, color = MaterialTheme.colorScheme.surfaceContainer,
         ) {
             SelectableChatContent(e) {
                 Markdown(e.text, onCopy, Modifier.padding(horizontal = 16.dp, vertical = 12.dp), bubble = true)
@@ -1765,9 +1763,9 @@ private fun Rewrite(text: String, onCancel: () -> Unit, onSend: (String) -> Unit
     val scheme = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.End) {
         TextField(
-            t, { t = it }, Modifier.fillMaxWidth(), shape = TileShape,
+            t, { t = it }, Modifier.widthIn(max = 520.dp).fillMaxWidth(), shape = BubbleShape,
             colors = TextFieldDefaults.colors(
-                focusedContainerColor = scheme.secondaryContainer, unfocusedContainerColor = scheme.secondaryContainer,
+                focusedContainerColor = scheme.surfaceContainer, unfocusedContainerColor = scheme.surfaceContainer,
                 focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
             ),
         )
@@ -1909,6 +1907,14 @@ private fun Thought(e: Entry, live: Boolean, phaseAt: Long? = null) {
     }
 }
 
+/** What went wrong or cut a step short. Success says nothing: its raw output is one tap away. */
+internal fun toolNote(t: ToolRun): String? = when (t.state) {
+    ToolRun.State.FAILED -> t.output.removePrefix("error: ").lineSequence().firstOrNull { it.isNotBlank() }
+        ?.trim()?.takeIf { it != PRINTED_NOTHING }?.take(120) ?: "Didn't finish"
+    ToolRun.State.STOPPED -> cutShort(t.output)
+    else -> null
+}
+
 /** One tool call: what it's for, the code as it's written, its output as it comes, and all of it on a tap. */
 @Composable
 private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, onView: (Viewing) -> Unit) {
@@ -1924,26 +1930,20 @@ private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, on
             if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else icon,
             remember(t.args) { Tools.title(t) },
             when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
-            note = when {
-                t.state == ToolRun.State.FAILED -> t.output.removePrefix("error: ").lineSequence().firstOrNull()?.take(120) ?: "Didn't finish"
-                t.state == ToolRun.State.STOPPED -> cutShort(t.output)
-                busy || open -> null
-                else -> t.output.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.takeIf { !it.startsWith("Your screen") && !it.startsWith("(") }?.take(120)
-            },
-            quoted = t.state != ToolRun.State.STOPPED,
+            note = toolNote(t),
             trailing = elapsed,
         )
         val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
         if (open) {
             SelectableChatContent(e) {
                 Column(pad, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (body.isNotEmpty()) CodeBox(body)
-                    if (t.output.isNotEmpty()) CodeBox(t.output.take(6_000))
+                    CodeBox(body)
+                    CodeBox(t.output.take(6_000))
                 }
             }
         } else if (busy) {
             val tail = (if (t.output.isNotEmpty()) t.output else body).trimEnd().lines().takeLast(5).joinToString("\n")
-            if (tail.isNotBlank()) CodeBox(tail, pad, maxLines = 5)
+            CodeBox(tail, pad, maxLines = 5)
         }
         if (t.pictures.isNotEmpty()) Row(pad.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
             val shown = remember { mutableStateMapOf<String, ImageBitmap>() }
@@ -2014,7 +2014,7 @@ private fun LivePhaseLine(chatId: String, status: String, statusAt: Long) {
 }
 
 @Composable
-private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, quoted: Boolean = true, trailing: String? = null) = Row(
+private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, trailing: String? = null) = Row(
     Modifier.fillMaxWidth().heightIn(min = TouchMin).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -2033,7 +2033,7 @@ private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, 
             )
         }
         if (note != null) Text(
-            note, style = MaterialTheme.typography.bodySmall, fontFamily = if (tone == Tone.FAILED || !quoted) null else FontFamily.Monospace,
+            note, style = MaterialTheme.typography.bodySmall,
             color = if (tone == Tone.FAILED) scheme.error else scheme.onSurfaceVariant, maxLines = if (tone == Tone.FAILED) 3 else 1, overflow = TextOverflow.Ellipsis,
         )
     }

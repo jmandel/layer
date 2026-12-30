@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.mandel.layer.design.LocalLayerSignals
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -105,7 +106,7 @@ internal fun SpineHeader(
             val t = index.turns[i]
             val readout = remember(index, i, is24Hour) { index.masthead(i, is24Hour) }
             val colors = MaterialTheme.colorScheme
-            val dim = colors.onSurfaceVariant.copy(alpha = .55f)
+            val dim = LocalLayerSignals.current.ink3
             val style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum", fontSize = 11.sp)
             Surface(Modifier.matchParentSize().graphicsLayer { alpha = opacity }) {
                 when (cutout) {

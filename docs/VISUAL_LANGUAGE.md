@@ -37,9 +37,9 @@ Material You.
 | **Geometry carries identity** | Shared corner grammar (`25%` art, `16 dp` tiles, `28 dp` search pills), `2 dp` strokes, and unified silhouettes bind the suite even when wallpaper colors change. |
 | **One indicator per fact** | One progress hairline, badge, or status line per ongoing operation ([UX_MANIFESTO.md §8](UX_MANIFESTO.md)). |
 | **Immediate continuity** | Opaque first frame, zero black dips, stale-while-revalidate everywhere ([UX_MANIFESTO.md §2–3](UX_MANIFESTO.md)). |
-| **Pixel native** | Honor wallpaper Material You palette, system dark mode, system typography, edge-to-edge insets, and font scaling. |
+| **Pixel native** | Honor wallpaper Material You palette (except [Helm](#helm-the-neutral-instrument-layerpaletteinstrument)), system dark mode, system typography, edge-to-edge insets, and font scaling. |
 
-**Strict prohibitions:** zero emoji or Unicode dingbats rendered as UI icons (`🔍`, `⚙`, `⚡`, `✦`, `⟳` in `Text`), zero gradients, zero decorative drop shadows, zero ornamental card-wrapping of every list row, and zero per-app accent overrides inside ordinary UI.
+**Strict prohibitions:** zero emoji or Unicode dingbats rendered as UI icons (`🔍`, `⚙`, `⚡`, `✦`, `⟳` in `Text`), zero gradients, zero decorative drop shadows, zero ornamental card-wrapping of every list row, and zero per-app accent overrides inside ordinary UI. Helm's fixed palette is the one exception, defined in §3 rather than in the app.
 
 ---
 
@@ -84,6 +84,45 @@ Prefer tonal stepping over borders or drop shadows. Most screens use only 2–3 
 - **API 28–30 fallback:** One shared static M3 palette seeded from restrained slate blue `#506682` (matching Layer's launcher hue) in both light and dark modes.
 - Never hardcode text contrast; always pair `surface`/`*Container` with its matching `on*` role.
 
+### Helm: the neutral instrument (`LayerPalette.Instrument`)
+
+Helm reports the state of an agent acting on the owner's phone, so its colors
+have to mean the same thing on every wallpaper. A warm wallpaper turns every
+Material You surface one brown, and can put `primary` on the amber that says
+"waiting on you". Helm therefore uses fixed colors. Every other app keeps the
+default, `LayerPalette.Wallpaper`.
+
+`HelmTheme` selects `LayerPalette.Instrument` and `LayerTypography` (§5). Helm
+code calls `HelmTheme`, never `LayerTheme`.
+
+| Tier | M3 role | Dark | Light | Usage |
+|---|---|---|---|---|
+| `canvas` | `surface`, `background` | `#08090B` | `#FCFCFD` | Chat, reader, single-pane Home |
+| `rail` | `surfaceContainerLow` | `#111215` | `#F4F5F7` | Secondary panes, sheets |
+| `card` | `surfaceContainer` | `#202227` | `#ECEEF1` | The owner's messages, cards, code on canvas |
+| `control` | `surfaceContainerHigh`, `secondaryContainer` | `#2C2F36` | `#E2E5EA` | Selected rows and tabs, pills, menus |
+| `stroke` | `outlineVariant` | `#33363D` | `#D5D9DF` | `1 dp` hairlines |
+
+| Token | Compose | Dark | Light | Meaning |
+|---|---|---|---|---|
+| `ink` | `onSurface` | `#F2F3F5` | `#15171A` | Titles and prose |
+| `ink2` | `onSurfaceVariant` | `#B9BDC6` | `#454A53` | Previews, section headers, passive icons |
+| `ink3` | `LocalLayerSignals` | `#969BA5` | `#5D636E` | Timestamps, counts, quiet metadata |
+| `accent` | `primary` | `#9CC2FF` | `#2F5FA8` | Primary actions and links |
+| `attention` | `LocalLayerSignals` | `#FFB84D` | `#8A5200` | Waiting on the owner, and nothing else |
+| `running` | `LocalLayerSignals` | `#5FD4B1` | `#0B6B54` | Work under way |
+| `error` | `error` | `#FF8A80` | `#B3261E` | Failure and destructive actions |
+| `outline` | `outline` | `#737882` | `#767B85` | Borders that identify a control |
+
+- Every text and signal token reaches 4.5:1 on canvas, rail, card and control,
+  and `outline` reaches 3:1. `HelmThemeContrastTest` checks both themes.
+- Make text quieter with `ink3`, never with alpha. `onSurfaceVariant` at 72%
+  falls below 4.5:1 in light mode.
+- Section headers are `ink2`, not `primary`, so they stay quieter than the
+  titles under them.
+- Code chips are neutral: `card` on canvas; inside a message, `control` in dark
+  and `canvas` in light.
+
 ### Cold-start window continuity (`pl_window_bg`)
 
 Every standard full-screen activity binds `android:windowBackground` and API 31+ `android:windowSplashScreenBackground` to `@color/pl_window_bg` so cold launch → splash exit → frame 0 is one seamless opaque surface with zero white or black flash:
@@ -98,6 +137,7 @@ Every standard full-screen activity binds `android:windowBackground` and API 31+
 | `values-night-v34/` (API 34+ dark) | `@android:color/system_surface_dark` | Exact Pixel M3 dynamic dark `surface` (zero frame-0 tone shift) |
 
 **Explicit exemptions from opaque `pl_window_bg`:**
+- **Helm (`@style/Helm`):** Uses `helm_window_bg` (`#FCFCFD`, night `#08090B`) to match its fixed `surface`. It needs no `-v31` or `-v34` variants, because it never follows the wallpaper. The assistant sheet (`@style/Helm.Sheet`) stays transparent.
 - **Pass `AutofillAuthActivity` (`@style/Pass.Translucent`):** Must remain transparent so the biometric unlock prompt floats cleanly over the app being autofilled.
 - **Nightstand `NightDream` (`DreamService`) & `PreviewActivity`:** Pure `#000000` OLED instrument surfaces.
 
@@ -216,7 +256,8 @@ Unify Pods' `2 dp` `Hairline` and Codes/Pass's `3 dp` `TimeBar` into one draw-on
 
 ## 5. Typography, numerals & motion
 
-Use the Pixel system sans-serif family (no bundled custom fonts).
+Use the Pixel system sans-serif family (no bundled custom fonts). The table
+below is the default scale; Helm uses `LayerTypography`, described after it.
 
 | Suite role | M3 mapping | Size / Line height | Weight | Usage |
 |---|---|---|---:|---|
@@ -228,6 +269,33 @@ Use the Pixel system sans-serif family (no bundled custom fonts).
 | Caption | `labelMedium` / `bodySmall` | `12 / 16 sp` | 500 / 400 | Count badges, offline status, timestamps |
 | Primary TOTP code | Custom `FontFamily.Monospace` | `22–25 sp` (`28 sp` suggested) | 500 | Thin-space split (`123 456`), `-0.5 sp` tracking, damped above `1.3×` fontScale |
 | Inline TOTP / fingerprint | `FontFamily.Monospace` | `13–20 sp` | 400–500 | Pass inline OTP, vault key fingerprints |
+
+### Helm's scale (`LayerTypography`)
+
+Weight carries hierarchy: **600** names a thing, **500** labels a control or a
+title already read, and **400** is for reading. Styles ask for the device's
+`google-sans-flex` and fall back to the system default where it is missing.
+
+| Usage | Style | Size / Line height | Weight | Tracking |
+|---|---|---|---:|---:|
+| Markdown H1 | `headlineSmall` | `22 / 28 sp` | 600 | `-0.2 sp` |
+| Screen and sheet titles, H2 | `titleLarge` | `18 / 24 sp` | 600 | `-0.1 sp` |
+| Card title, H3 | `titleMedium` | `16 / 22 sp` | 600 | `0` |
+| Small card title, H4 and below | `titleSmall` | `14 / 20 sp` | 600 | `0` |
+| Chat prose, composer | `bodyLarge` | `16 / 25 sp` | 400 | `0` |
+| Tables, card body, code | `bodyMedium` | `14 / 20 sp` | 400 | `0` |
+| Top bar subtitle | `bodySmall` | `12 / 16 sp` | 400 | `0` |
+| Buttons, tabs | `labelLarge` | `14 / 20 sp` | 500 | `0` |
+| Pills, badges | `labelMedium` | `12 / 16 sp` | 500 | `0.1 sp` |
+| Timestamps, counts | `labelSmall` | `11 / 16 sp` | 500 | `0.2 sp` |
+| Row title, needs you or unread | `LayerText.rowStrong` | `15 / 20 sp` | 600 | `0` |
+| Row title, read | `LayerText.row` | `15 / 20 sp` | 500 | `0` |
+| Row second line | `LayerText.rowMeta` | `13 / 18 sp` | 400 | `0` |
+| Tool step or work summary | `LayerText.trace` | `14 / 20 sp` | 400 | `0` |
+| Section header | `LayerText.section` | `13 / 18 sp` | 500 | `0` |
+
+Markdown tables use a 600-weight header, `1 dp` `outlineVariant` lines between
+rows, and right-aligned `tnum` figures in columns that hold only numbers.
 
 ### Tabular numerals (`tnum`) vs monospace
 

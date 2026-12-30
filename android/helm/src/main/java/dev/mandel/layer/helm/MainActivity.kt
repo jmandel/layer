@@ -47,7 +47,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import dev.mandel.layer.client.LayerSession
-import dev.mandel.layer.design.LayerTheme
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -209,7 +208,7 @@ class MainActivity : HelmActivity() {
         setContent {
             val fullScreen by agent.fullScreen.collectAsState()
             androidx.compose.runtime.LaunchedEffect(fullScreen) { applySystemBars(fullScreen) }
-            LayerTheme {
+            HelmTheme {
                 androidx.compose.runtime.CompositionLocalProvider(LocalFullScreen provides fullScreen) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
                         HelmUi(host, boardDrafts, posture, navigation)
@@ -358,7 +357,7 @@ class AssistActivity : HelmActivity() {
             else runCatching { Phone.server.value?.seeOwner() }.getOrNull()?.takeIf { !it.startsWith("error") }?.take(8_000)
         }
         setContent {
-            LayerTheme {
+            HelmTheme {
                 var app by remember { mutableStateOf<String?>(null) }
                 val defaultChatModel by agent.model.collectAsState()
                 val defaultAssistModel by agent.assistModel.collectAsState()

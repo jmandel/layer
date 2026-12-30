@@ -1,5 +1,8 @@
 package dev.mandel.layer.helm
 
+/** What a model is told of a program with no output. It says nothing to the owner, so it is never shown. */
+internal const val PRINTED_NOTHING = "(It printed nothing.)"
+
 /** One program. Only shorten the automatic screen suffix, never anything explicitly printed. */
 internal class ScreenReport {
     var full = false
@@ -51,7 +54,7 @@ internal class ScreenReport {
         val required = full || failed || popped.isNotEmpty() || hasSensitiveControl(now)
         val lead = prefix(said, popped)
         if (!required && mode != "full" && !(mode == "auto" && navigated)) {
-            if (mode == "none") return lead.ifEmpty { "(It printed nothing.)" }
+            if (mode == "none") return lead.ifEmpty { PRINTED_NOTHING }
             if (before.isNotBlank() && still && before == now) return "$lead\n\nYour screen reads the same as before.".trim()
             if (mode == "summary" && before != now) {
                 val previous = before.lines().toSet()
