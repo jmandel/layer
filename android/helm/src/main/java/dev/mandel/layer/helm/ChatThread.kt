@@ -37,7 +37,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -93,8 +92,6 @@ import androidx.compose.ui.unit.toSize
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
-import dev.mandel.layer.helm.call.APPROVAL_EXPIRED
-import dev.mandel.layer.helm.call.CallState
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -121,10 +118,14 @@ internal fun ChatPane(
     val path = chat.path
     val deliveries = remember(path) { deliveryRows(path) }
     val compactions = remember(path) { CompactionSummary.Branch(path) }
+    val calls by agent.calls.allCalls.collectAsState()
+    val queuedAgents by agent.queuedAgents.collectAsState()
+    // A forked worker has its parent's entries, but not what they started.
+    val receipts = remember(calls, summary, queuedAgents, chat.id) {
+        if (link != null) emptyMap() else threadReceipts(calls.filter { it.chatId == chat.id }, summary, queuedAgents)
+    }
     val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
     val trialPreviews by agent.trialPreviews.collectAsState()
-    val watches by agent.watchViews.collectAsState()
-    val notices by agent.watches.notices.collectAsState()
     val trialPreview = trialPreviews[chat.id]
     var expandedCompactions by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
     val idle = run == null
@@ -209,7 +210,7 @@ internal fun ChatPane(
         else entry.text.length + (entry.tool?.let { t -> t.args.length + t.output.length } ?: 0)
     } ?: 0
     val interrupting = run?.status == "Interrupting"
-    LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
+    LaunchedEffect(chat.id, chat.leaf, end, grown, receipts.values.sumOf { it.size }, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
         if (newestJob != null) return@LaunchedEffect
         if (active != null) {
             if (follow || (active.focusHeading && !spine.visible)) state.scrollToItem(end)
@@ -315,6 +316,12 @@ internal fun ChatPane(
                                                 }
                                                 else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                                             }
+                                        }
+                                    }
+                                    // Outside the fold: what a step started is still there when the step is out of sight.
+                                    receipts[e.id]?.forEach { receipt ->
+                                        ReceiptRow(receipt, Modifier.reading()) {
+                                            if (receipt.callId == null) onOpenBoard() else onDetail(ChatDetail.Call(chat.id, receipt.callId))
                                         }
                                     }
                                     deliveries[e.id]?.let { DeliverableCards(it) { file, gallery -> openFile(file, gallery) } }
@@ -464,68 +471,9 @@ internal fun ChatPane(
             }
         }
         key(chat.id) {
-            var detail by remember { mutableStateOf<ActivityDetail?>(null) }
-            val notice = notices[chat.id]
-            val watch = watches[chat.id].orEmpty()
-            val checklist by remember(agent, chat.id, chat.leaf) { agent.observeChecklist(chat) }.collectAsState(null)
-            val previews by agent.linuxPreviews.active.collectAsState()
-            val live = previews.filter { it.chatId == chat.id }
-            val tasks by agent.linuxTasks.all.collectAsState()
-            val mine = tasks.filter { it.chatId == chat.id }
-            val calls by agent.calls.allCalls.collectAsState()
-            val history = calls.filter { it.chatId == chat.id }
-            val latest = history.firstOrNull { it.state != CallState.ENDED } ?: history.firstOrNull()
-            val callTarget = latest?.let { ChatDetail.Call(chat.id, it.id) }
-            val pending = history.filter { it.state == CallState.AWAITING_OWNER }
-            if (link == null && pending.isNotEmpty()) {
-                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                    for (row in pending) key(row.id) { CallConsentCard(agent, row, gutter) }
-                }
-            }
-            else if (link == null && latest?.endReason == APPROVAL_EXPIRED && chat.updatedAt <= (latest.endedAt ?: 0)) ExpiredApproval(agent, latest, gutter)
-            val browserTabs by agent.browser.tabs.collectAsState()
-            val chatBrowserTabs = browserTabs.filter { it.chatId == chat.id || agent.rootFor(it.chatId) == chat.id }
-            val now by produceState(System.currentTimeMillis(), mine) {
-                while (mine.any { it.active }) {
-                    value = System.currentTimeMillis()
-                    kotlinx.coroutines.delay(30_000)
-                }
-            }
-            // A worker's own page has only what went wrong. The rest belongs to the chat it's in.
-            val segments = if (link != null) listOfNotNull(notice?.segment()) else activitySegments(
-                watch, summary, now, is24Hour, zone, boardSelected = selected == ChatDetail.Board, checklist = checklist, idle = idle,
-                previewPorts = live.map { it.guestPort }, tasks = mine, tasksSelected = selected is ChatDetail.Tasks,
-                screenLive = screens.isNotEmpty(), screenNeedsYou = screens.any { it.ownership.awaitsOwner }, screenSelected = selected is ChatDetail.Screen,
-                browserTabs = chatBrowserTabs, browserSelected = selected is ChatDetail.Browser,
-                call = latest?.let { callSegment(it, selected == callTarget) }, notice = notice,
-            )
-            /** Goes there, or back when it's already beside the chat. */
-            fun openActivity(item: ActivitySegment) {
-                detail = null
-                fun toggle(to: ChatDetail?) = onDetail(if (item.selected) null else to)
-                when (item.kind) {
-                    ActivityKind.Alert -> detail = ActivityDetail.All
-                    ActivityKind.Plan -> detail = ActivityDetail.Plan
-                    ActivityKind.Watch -> detail = ActivityDetail.Watches
-                    ActivityKind.Call -> toggle(callTarget)
-                    ActivityKind.Board -> toggle(ChatDetail.Board)
-                    ActivityKind.Tasks -> toggle(ChatDetail.Tasks(chat.id, (live.map { it.id } + mine.filter { it.active }.map { it.id }).singleOrNull()))
-                    ActivityKind.Browser -> toggle(ChatDetail.Browser(chat.id,
-                        (chatBrowserTabs.firstOrNull { it.handoffReason != null } ?: chatBrowserTabs.firstOrNull())?.id))
-                    ActivityKind.Screen -> toggle(screens.singleOrNull()?.let { ChatDetail.Screen(it.chatId) } ?: ChatDetail.Board)
-                }
-            }
-            LiveDock(segments, ::openActivity, { detail = ActivityDetail.All },
+            ChatDock(agent, chat, idle, summary, selected, screens, gutter,
                 newest = { if (active == null && !spine.visible && !follow && newestJob == null && state.canScrollForward) ::toNewest else null },
-                modifier = Modifier.padding(horizontal = gutter).reading())
-            if (detail == ActivityDetail.All) ActivitySheet(segments, notice, ::openActivity,
-                onRestart = {
-                    detail = null
-                    agent.watches.dismissNotice(chat.id)
-                    follow = true
-                    agent.send(chat.id, "The watch stopped: ${notice?.message.orEmpty()} Start it again.")
-                }, onDismissNotice = { agent.watches.dismissNotice(chat.id) }) { detail = null }
-            else ActivitySheets(detail, agent, watch, checklist, idle, { agent.clearPlan(chat.id) }) { detail = null }
+                onDetail = onDetail) { follow = true; agent.send(chat.id, it) }
         }
         if (link != null) {
             ChildControls(agent, drafts, chat, memberState, gutter, ring)
@@ -710,6 +658,18 @@ private fun WorkSummary(run: WorkRun, open: Boolean, modifier: Modifier, toggle:
         Text(text, Modifier.weight(1f, fill = false), style = HelmText.trace.tabular, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (tail.isNotEmpty()) Text(tail, style = HelmText.trace.tabular, color = scheme.onSurfaceVariant, maxLines = 1, softWrap = false)
         Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.padding(start = 4.dp).size(18.dp).rotate(if (open) 90f else 0f), tint = scheme.onSurfaceVariant)
+    }
+}
+
+/** What a step started, and the way back to it. */
+@Composable
+private fun ReceiptRow(receipt: ThreadReceipt, modifier: Modifier, onOpen: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val kind = if (receipt.callId == null) ActivityKind.Board else ActivityKind.Call
+    Row(modifier.heightIn(min = TouchMin).clickable(role = Role.Button, onClick = onOpen), verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(kind.icon), null, Modifier.padding(end = 12.dp).size(18.dp), tint = HelmTheme.signals.ink3)
+        Text(receipt.text, Modifier.weight(1f, fill = false), style = HelmText.trace.tabular, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.padding(start = 4.dp).size(18.dp), tint = scheme.onSurfaceVariant)
     }
 }
 

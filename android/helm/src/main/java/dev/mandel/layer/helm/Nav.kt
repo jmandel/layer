@@ -66,9 +66,7 @@ internal sealed interface ChatDetail : DetailDest {
             else -> Files(folder.substringBeforeLast('/', ""))
         }
     }
-    data class Call(val sourceChatId: String, val callId: String) : ChatDetail {
-        override val up: ChatDetail? get() = null
-    }
+    data class Call(val sourceChatId: String, val callId: String, override val up: Files? = null) : ChatDetail
     data class Tasks(
         val sourceChatId: String,
         val focusedId: String? = null,
@@ -82,7 +80,7 @@ internal sealed interface ChatDetail : DetailDest {
         override val up: OpensSide? = null,
     ) : OpensArtifact, OpensScreen
     data class Browser(
-        val sourceChatId: String, val tabId: String? = null, override val up: OpensScreen? = null,
+        val sourceChatId: String, val tabId: String? = null, override val up: ChatDetail? = null,
     ) : ChatDetail
     data class Screen(
         val sourceChatId: String,

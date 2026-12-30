@@ -133,12 +133,13 @@ internal class CallTurn(sequences: Map<String, Long>) {
 
 internal suspend fun CallManager.dispatchCall(
     chatId: String, authority: TurnAuthority, off: Set<Tools.Group>, op: String, a: JSONObject, turn: CallTurn? = null,
+    originEntryId: String? = null,
 ): String {
     check(authority.coordinator && Tools.Group.CALLS !in off) { "Call tools unavailable" }
     val mine = allCalls.value.filter { it.chatId == chatId }
     when (op) {
         "callDial" -> {
-            val row = requestCall(chatId, a.spec())
+            val row = requestCall(chatId, a.spec(), originEntryId)
             return JSONObject().put("id", row.id).put("state", row.state.name).toString()
         }
         "callList" -> return JSONArray(mine.map { it.info() }).toString()

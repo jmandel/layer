@@ -115,7 +115,7 @@ class BoardProjectionTest {
         try {
             val restored = SwarmStore(reopened).groupSummary(root.id).value
             assertEquals(history, restored)
-            assertEquals("2 agents", activitySegments(emptyList(), restored, idle = true).single().full)
+            assertTrue(activitySegments(emptyList(), restored, idle = true).isEmpty())
         } finally {
             reopened.close()
         }

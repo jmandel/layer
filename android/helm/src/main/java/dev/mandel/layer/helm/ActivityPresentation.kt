@@ -1,10 +1,13 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.call.CallState
+import dev.mandel.layer.helm.call.CallSummary
+import dev.mandel.layer.helm.call.ongoing
 import dev.mandel.layer.helm.web.BrowserTabSummary
 import java.time.ZoneId
 
 internal sealed interface ActivityDetail {
-    data object All : ActivityDetail
+    data object Notice : ActivityDetail
     data object Plan : ActivityDetail
     data object Watches : ActivityDetail
 }
@@ -22,36 +25,10 @@ internal data class ActivitySegment(
     /** What there's to say about it where there's room. */
     val detail: String? = null,
     val wait: Wait? = null,
-    /** Short label used when multiple activity pills share the bottom bar. */
-    val compact: String = full,
-)
-
-/**
- * The widths of the leading activity pills to show side-by-side in [availableWidthDp], widest trimmed first and none
- * trimmed below [floorDp]. Any left out have room kept for a `+N` pill. There's always at least one.
- */
-internal fun fitActivityPills(
-    availableWidthDp: Float,
-    itemWidthsDp: List<Float>,
-    gapDp: Float,
-    overflowWidthDp: Float,
-    floorDp: Float,
-): List<Float> {
-    fun room(count: Int) =
-        availableWidthDp - gapDp * (count - 1) - if (count < itemWidthsDp.size) gapDp + overflowWidthDp else 0f
-    val count = (itemWidthsDp.size downTo 2).firstOrNull { n ->
-        itemWidthsDp.take(n).map { minOf(it, floorDp) }.sum() <= room(n)
-    } ?: 1
-    val shown = itemWidthsDp.take(count)
-    // Narrow pills leave what they don't need to the wider ones, which share it evenly.
-    var left = room(count).coerceAtLeast(0f)
-    var cap = Float.MAX_VALUE
-    shown.sorted().forEachIndexed { i, width ->
-        val share = left / (shown.size - i)
-        if (width > share) cap = minOf(cap, share)
-        left -= minOf(width, share)
-    }
-    return shown.map { minOf(it, cap) }
+    val spoken: String = presence.spoken,
+) {
+    /** Something the owner has to know of, even while it's out of sight. */
+    val urgent get() = presence == Presence.NeedsYou || presence == Presence.Failed
 }
 
 /** The time between two checks. */
@@ -112,28 +89,75 @@ internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24
         pending > 0 || renewable -> Presence.NeedsYou
         else -> Presence.Armed
     }
-    val short = when {
-        pending > 0 -> "Update ready"
-        renewable -> "Watch · Renew"
-        status == WatchStatus.Failed -> "Watch failed"
-        else -> "Watch"
-    }
     return ActivitySegment(ActivityKind.Watch, "Watch, ${mode.name}, $purpose, $label", label, presence,
-        detail = purpose, wait = wait, compact = short)
+        detail = purpose, wait = wait)
 }
 
-private fun GroupSummary.boardSegment(selected: Boolean): ActivitySegment {
-    val active = members.any { it.state.active }
+/** Pending requests have their own consent cards above the dock. */
+internal fun List<CallSummary>.dockCall(selectedId: String?): CallSummary? =
+    firstOrNull { it.ongoing } ?: firstOrNull {
+        it.id == selectedId && it.state == CallState.ENDED && it.connectedAt != null
+    }
+
+internal fun BrowserTabSummary.usedIn(run: Run?) = run != null && usedAt >= run.startedAt
+
+private fun GroupSummary.boardSegment(selected: Boolean, pending: Set<String>): ActivitySegment {
+    val (running, queued, waiting) = capacity(pending)
+    val active = running > 0 || queued > 0
+    val progress = buildList {
+        if (running > 0) add("$running working")
+        if (queued > 0) add("$queued queued")
+        if (waiting > 0) add("$waiting waiting")
+    }.joinToString(" · ")
     return ActivitySegment(
-        ActivityKind.Board, "Subagent board, $agentCount, ${counts()}",
+        ActivityKind.Board, "Subagent board, $agentCount, ${if (active) progress else counts()}",
         when {
-            active -> counts(activeOnly = true)
+            active -> progress
             hasSwarm -> "$agentCount · Board"
             else -> agentCount
         },
         if (active) Presence.Running else Presence.Idle, selected,
     )
 }
+
+/** What the dock's toggle says of the [hidden] items, the most urgent by name. */
+internal fun trayDescription(hidden: List<ActivitySegment>): String {
+    val urgent = hidden.firstOrNull { it.urgent } ?: return "${hidden.size} more"
+    val what = if (urgent.kind == ActivityKind.Alert) urgent.full else "${urgent.kind.name} ${urgent.presence.spoken.lowercase()}"
+    return "${hidden.size} more, $what"
+}
+
+/** A line under the step that started something, for as long as the step is there. [callId] is null for agents. */
+internal data class ThreadReceipt(val text: String, val callId: String? = null)
+
+/** How many agents, and how many of them wait when nothing else is moving. */
+internal fun GroupSummary.receipt(queued: Set<String>): String {
+    val now = capacity(queued)
+    return if (now.running + now.queued > 0 || now.waiting == 0) agentCount else "$agentCount · ${now.waiting} waiting"
+}
+
+internal val CallSummary.duration get() = endedAt?.let { workDuration(it - startedAt) }
+
+/** Receipts by the entry they belong under: agents from when they're spawned, a call once it was answered and is over. */
+internal fun threadReceipts(calls: List<CallSummary>, group: GroupSummary, queued: Set<String>): Map<String, List<ThreadReceipt>> {
+    val spawned = group.members.groupBy { it.originEntryId }.map { (origin, members) ->
+        origin to ThreadReceipt(group.copy(members = members).receipt(queued))
+    }
+    val called = calls.filter { it.state == CallState.ENDED && it.connectedAt != null }.sortedBy { it.startedAt }.map {
+        it.originEntryId to ThreadReceipt(listOfNotNull("Call", it.displayLabel, it.duration).joinToString(" · "), it.id)
+    }
+    return buildMap<String, List<ThreadReceipt>> {
+        for ((origin, receipt) in spawned + called) if (origin != null) put(origin, get(origin).orEmpty() + receipt)
+    }
+}
+
+/** What there is to look back at: calls under way and those that were answered, newest first. */
+internal fun List<CallSummary>.kept() = filter { it.ongoing || it.state == CallState.ENDED && it.connectedAt != null }
+    .sortedByDescending { it.startedAt }
+
+/** Whether the owner can close them all without taking a page from anyone. */
+internal fun List<BrowserTabSummary>.closable(runs: Map<String, Run>) = isNotEmpty() &&
+    none { it.usedIn(runs[it.chatId]) || it.handoffReason != null || it.ownerControl }
 
 /** What's going on in a chat, with what matters most to the owner first. */
 internal fun activitySegments(
@@ -144,6 +168,7 @@ internal fun activitySegments(
     screenLive: Boolean = false, screenNeedsYou: Boolean = false, screenSelected: Boolean = false, tasksSelected: Boolean = false,
     browserTabs: List<BrowserTabSummary> = emptyList(), browserSelected: Boolean = false,
     call: ActivitySegment? = null, notice: WatchNotice? = null,
+    queued: Set<String> = emptySet(), runs: Map<String, Run> = emptyMap(), held: ActivityKind? = null,
 ): List<ActivitySegment> = buildList {
     if (call != null) add(call)
     if (notice != null) add(notice.segment())
@@ -160,23 +185,17 @@ internal fun activitySegments(
         val presence = when {
             needsYou -> Presence.NeedsYou
             // A page that's only open isn't work.
-            browserTabs.any { it.loading } -> Presence.Running
+            browserTabs.any { it.loading || it.usedIn(runs[it.chatId]) } -> Presence.Running
             else -> Presence.Idle
         }
-        val short = when {
-            needsYou -> "Browser · Needs you"
-            host != null -> host
-            browserTabs.isNotEmpty() -> "${browserTabs.size} tabs"
-            else -> "Browser ended"
-        }
-        add(ActivitySegment(ActivityKind.Browser, label, label, presence, browserSelected, waiting?.handoffReason, compact = short))
+        add(ActivitySegment(ActivityKind.Browser, label, label, presence, browserSelected, waiting?.handoffReason))
     }
     if (screenLive || screenSelected) {
         val label = if (!screenLive) "Screen ended" else if (screenNeedsYou) "Screen · Needs you" else "Screen live"
         add(ActivitySegment(ActivityKind.Screen, label, label,
             if (!screenLive) Presence.Idle else if (screenNeedsYou) Presence.NeedsYou else Presence.Running, screenSelected))
     }
-    if (group.members.isNotEmpty()) add(group.boardSegment(boardSelected))
+    if (group.members.isNotEmpty()) add(group.boardSegment(boardSelected, queued))
     else if (boardSelected) add(ActivitySegment(ActivityKind.Board, "Board", "Board", Presence.Idle, selected = true))
     if (previewPorts.isNotEmpty() || tasks.isNotEmpty() || tasksSelected) {
         val live = tasks.filter { it.active }
@@ -188,8 +207,13 @@ internal fun activitySegments(
             tasks.isNotEmpty() -> tasks.first().let { "${it.title} · ${it.state}" }
             else -> "Preview ended"
         }
-        add(ActivitySegment(ActivityKind.Tasks, "Open or stop tasks, $label", label,
-            if (live.isNotEmpty()) Presence.Running else Presence.Idle, tasksSelected))
+        val presence = when {
+            live.isNotEmpty() -> Presence.Running
+            previewPorts.isNotEmpty() -> Presence.Armed
+            else -> Presence.Idle
+        }
+        add(ActivitySegment(ActivityKind.Tasks, "Open or stop tasks, $label", label, presence, tasksSelected,
+            spoken = if (presence == Presence.Armed) "Live" else presence.spoken))
     }
     if (watches.size == 1) add(watches.single().watchSegment(now, is24Hour, zone))
     else if (watches.isNotEmpty()) {
@@ -200,7 +224,7 @@ internal fun activitySegments(
     }
     checklist?.current?.let { step ->
         val label = "${checklist.progress} · ${step.text}"
-        add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, if (idle) Presence.Idle else Presence.Armed,
-            compact = "Plan · ${checklist.progress}"))
+        add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, if (idle) Presence.Idle else Presence.Armed))
     }
-}.sortedWith(compareBy({ it.rank }, { it.kind }))
+}.filter { it.presence != Presence.Idle || (it.selected && it.kind == held) }
+    .sortedWith(compareBy({ it.rank }, { it.kind }))

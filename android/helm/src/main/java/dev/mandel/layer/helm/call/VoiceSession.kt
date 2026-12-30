@@ -18,6 +18,7 @@ data class CallSummary(
     val driver: DriverConfig, val state: CallState, val driverState: DriverState,
     val phase: CallPhase, val control: AudioControl, val startedAt: Long,
     val endedAt: Long?, val endReason: String?, val maxDurationSec: Int,
+    val connectedAt: Long? = null, val originEntryId: String? = null,
 )
 
 internal val CallSummary.cellular get() = !normalizedNumber.startsWith(TEST_PREFIX)

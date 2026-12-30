@@ -139,8 +139,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..16) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 16 }
+            check(d.version in 0..17) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 17 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -244,6 +244,24 @@ class ChatDb(val file: File, private val old: File) {
                     execSQL("update chats set summary = ? where id = ?", arrayOf(better.sound(), id))
                 }
                 version = 16
+            }
+            if (d.version < 17) d.transact {
+                fun columns(table: String) = all("pragma table_info($table)") { getString(1) }
+                val calls = columns("voice_calls")
+                if (calls.isNotEmpty()) {
+                    if ("connected_at" !in calls) execSQL("alter table voice_calls add column connected_at integer")
+                    if ("origin_entry_id" !in calls) execSQL("alter table voice_calls add column origin_entry_id text")
+                    if (columns("voice_call_entries").isNotEmpty()) {
+                        // Whatever its state: one the update itself cut off is only marked as ended after this.
+                        execSQL("""update voice_calls set connected_at = started_at
+                            where connected_at is null and exists (
+                                select 1 from voice_call_entries where call_id = voice_calls.id and speaker = 'REMOTE')""")
+                    }
+                }
+                val members = columns("agent_members")
+                if (members.isNotEmpty() && "origin_entry_id" !in members)
+                    execSQL("alter table agent_members add column origin_entry_id text")
+                version = 17
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -399,10 +417,10 @@ class ChatDb(val file: File, private val old: File) {
         all("select id from chats where agent_root_id = ?", root) { getString(0) }
 
     fun upsertCall(call: CallSummary) = db {
-        execSQL("insert or replace into voice_calls values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", with(call) {
+        execSQL("insert or replace into voice_calls($CALL_COLUMNS) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", with(call) {
             arrayOf<Any?>(id, chatId, number, normalizedNumber, displayLabel, goal, JSONArray(sharedFacts).toString(),
                 driver.kind, driver.json(), state.name, driverState.name, phase.name, control.json(),
-                startedAt, endedAt, endReason, maxDurationSec)
+                startedAt, endedAt, endReason, maxDurationSec, connectedAt, originEntryId)
         })
     }
 
@@ -411,16 +429,17 @@ class ChatDb(val file: File, private val old: File) {
         return CallSummary(getString(0), getString(1), getString(2), getString(3), getString(4), getString(5),
             List(facts.length()) { facts.getString(it) }, decodeDriver(getString(7), getString(8)),
             CallState.valueOf(getString(9)), DriverState.valueOf(getString(10)), CallPhase.valueOf(getString(11)),
-            decodeControl(getString(12)), getLong(13), if (isNull(14)) null else getLong(14), getString(15), getInt(16))
+            decodeControl(getString(12)), getLong(13), if (isNull(14)) null else getLong(14), getString(15), getInt(16),
+            if (isNull(17)) null else getLong(17), getString(18))
     }
 
     fun listCalls(chatId: String? = null) = db {
-        if (chatId == null) all("select * from voice_calls order by started_at desc") { voiceCall() }
-        else all("select * from voice_calls where chat_id=? order by started_at desc", chatId) { voiceCall() }
+        if (chatId == null) all("select $CALL_COLUMNS from voice_calls order by started_at desc") { voiceCall() }
+        else all("select $CALL_COLUMNS from voice_calls where chat_id=? order by started_at desc", chatId) { voiceCall() }
     }
 
     fun getCall(callId: String) = db {
-        all("select * from voice_calls where id=?", callId) { voiceCall() }.singleOrNull()
+        all("select $CALL_COLUMNS from voice_calls where id=?", callId) { voiceCall() }.singleOrNull()
     }
 
     fun upsertCallEntry(callId: String, entry: TranscriptEntry) = db {
@@ -634,7 +653,8 @@ class ChatDb(val file: File, private val old: File) {
         private const val MEMBERS = """create table if not exists agent_members(root_id text not null, chat_id text primary key not null,
                 parent_id text not null, name text not null, kind text not null, role text not null,
                 state text not null, generation integer not null, wait_since integer,
-                mentions_only integer not null default 1, created_at integer not null, updated_at integer not null)"""
+                mentions_only integer not null default 1, created_at integer not null, updated_at integer not null,
+                origin_entry_id text)"""
         private const val LIVE_NAME = """create unique index if not exists live_agent_name
             on agent_members(root_id,name) where state != 'killed'"""
         private val COORDINATION = listOf(
@@ -677,12 +697,16 @@ class ChatDb(val file: File, private val old: File) {
             "create index if not exists artifact_comments_target on artifact_comments(chat_id, target, created_at)",
         )
 
+        // A partially upgraded database may have the last two columns in either order.
+        private const val CALL_COLUMNS = """id,chat_id,number,normalized_number,display_label,goal,shared_facts,
+            driver_kind,driver_config,state,driver_state,phase,control_json,started_at,ended_at,end_reason,
+            max_duration_sec,connected_at,origin_entry_id"""
         private val VOICE_SCHEMA = listOf(
             """create table if not exists voice_calls(id text primary key, chat_id text not null, number text not null,
                 normalized_number text not null, display_label text not null, goal text not null, shared_facts text not null,
                 driver_kind text not null, driver_config text not null, state text not null, driver_state text not null,
                 phase text not null, control_json text not null, started_at integer not null, ended_at integer,
-                end_reason text, max_duration_sec integer not null)""",
+                end_reason text, max_duration_sec integer not null, connected_at integer, origin_entry_id text)""",
             "create index if not exists voice_calls_chat on voice_calls(chat_id, started_at desc)",
             """create table if not exists voice_call_entries(call_id text not null, utterance_id text not null,
                 rev integer not null, speaker text not null, text text not null, status text not null, at_ms integer not null,

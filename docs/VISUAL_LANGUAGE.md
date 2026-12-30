@@ -176,7 +176,7 @@ Size by available window width (`maxWidth >= 600.dp` = Medium), never by device 
 | Two-pane list/detail split | Single pane | Activates at `>= 664 dp` (`24×2` gutters + `>= 280 dp` list + `16 dp` gap + `>= 320 dp` detail; fits `673 dp` unfolded Fold, collapses cleanly in split-screen) |
 | Minimum interactive target | `48 × 48 dp` | `48 × 48 dp` |
 
-Per-app unfolded behavior: **Codes** stays a centered single column (`maxWidth = 560 dp`) so TOTP digits keep predictable vertical scan alignment; **DingDong** centers controls (`maxWidth = 480 dp`); **Pass** and **Layer** use two-pane list/detail layouts when width and height allow; **Pods** splits 50/50 at `>= 664 dp` with a `1 dp` `outlineVariant` hinge line (shows | episodes, then episodes | episode), keeps cover-screen `12/16 dp` rails inside each `~336 dp` half, docks the player under the right half only, and marks the open row with `secondaryContainer`; **Helm** uses the 3-column workspace grammar ([UX_MANIFESTO.md §15](UX_MANIFESTO.md#15-spatial-navigation-discipline-3-column-left--right-progression)) — `[Home | Dashboard]` 50/50 at rest, `[Home | Active]` 38/62 when a chat/routine/skill/settings is open (the header's `Sidebar` button hides Home and brings it back as wide as it was), and `[Active | Detail]` 50/50 (always on the hinge when there is one) when Board, Files, SideChat, Artifact, Live Screen, or Trigger detail is open, with live agents/screens surfaced in the Live Pill rather than auto-opening panes; **Nightstand** recalculates clock size and drift bounds.
+Per-app unfolded behavior: **Codes** stays a centered single column (`maxWidth = 560 dp`) so TOTP digits keep predictable vertical scan alignment; **DingDong** centers controls (`maxWidth = 480 dp`); **Pass** and **Layer** use two-pane list/detail layouts when width and height allow; **Pods** splits 50/50 at `>= 664 dp` with a `1 dp` `outlineVariant` hinge line (shows | episodes, then episodes | episode), keeps cover-screen `12/16 dp` rails inside each `~336 dp` half, docks the player under the right half only, and marks the open row with `secondaryContainer`; **Helm** uses the 3-column workspace grammar ([UX_MANIFESTO.md §15](UX_MANIFESTO.md#15-spatial-navigation-discipline-3-column-left--right-progression)) — `[Home | Dashboard]` 50/50 at rest, `[Home | Active]` 38/62 when a chat/routine/skill/settings is open (the header's `Sidebar` button hides Home and brings it back as wide as it was), and `[Active | Detail]` 50/50 (always on the hinge when there is one) when Board, Files, SideChat, Artifact, Live Screen, or Trigger detail is open, with live agents/screens surfaced in the Dock rather than auto-opening panes; **Nightstand** recalculates clock size and drift bounds.
 
 ### Top Chrome & Header Grammar
 
@@ -458,9 +458,21 @@ All paths below have been visually rendered and inspected at `72 dp` (grid), `24
 | 26 | `Clock` | `pl_clock.xml` | **S** · `primary` / `onSurfaceVariant` | `M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 Z M12 7 V12 L15.5 14` |
 | 27 | `Sidebar` | `pl_sidebar.xml` | **S** · `onSurface` | `M5 4 H19 Q21 4 21 6 V18 Q21 20 19 20 H5 Q3 20 3 18 V6 Q3 4 5 4 Z M9 4 V20` |
 
-### Live Pill
+### Dock
 
-In Helm, one pill above the composer shows what matters most of all that's going on in a chat: a call under way, a call to approve, a failed or stopped watch, whatever else waits for the owner, then the browser, a live screen, agents, tasks, a watch and the plan. It's `40 dp` to look at in a `48 dp` target, `surfaceContainer` with a `1 dp` `outlineVariant` stroke. A tap opens what it names. `+N` is a target of its own, and opens a sheet with all of them; a watch that stopped can be restarted or dismissed there. A watch's next check draws near as a thin line at the pill's foot runs out, in the draw phase only. The button to the newest line sits beside the pill, never over the transcript.
+In Helm, one bar above the composer shows what's live in a chat, and only that. What's finished or only open has its place in Files, and its receipt in the thread.
+
+- **Bar:** `40 dp` to look at in a `48 dp` target, `surfaceContainer` with a `1 dp` `outlineVariant` stroke. One item has its whole label and a chevron. With more, the bar is split like the header's Files and More: the lead takes the width it's left and opens what it names, and a toggle that never shrinks shows `+N` and a chevron.
+- **Order:** a call under way, a failed or stopped watch, whatever else waits for the owner, what's running (browser, live screen, agents, tasks), then what's set to run (a preview, a watch, the plan). A call to approve has its own card above the dock instead.
+- **Attention:** the toggle has a mark only when something it hides needs the owner (circle) or failed (square). It's then also first in the tray. Shape and color say it together, never color alone.
+- **Tray:** opens upward from the bar in `180 ms`, without overshoot, with everything but the lead in `48 dp` rows of one line. It's at most `216 dp` or 35% of the screen high, whichever is less, and scrolls. The transcript gives way, so nothing is drawn over it. It closes on a choice, on Back, when the keyboard comes up, and when there's nothing left for it. Opening it sends the keyboard away.
+- **Speech:** the lead speaks up by itself only when it's urgent, and the toggle only when something it hides is ("2 more, Browser needs you"). Rows never do, and a call's clock isn't read out.
+- **Over, but still beside the chat:** what was live when its pane was open stays named ("Cedar Dental · Ended") until the pane closes.
+- A stopped watch opens a small sheet with why, Restart and Dismiss. A watch's next check draws near as a thin line at the lead's foot runs out, in the draw phase only. The button to the newest line sits beside the bar, never over the transcript.
+
+### Receipts
+
+A step that started something keeps a `48 dp` line under it: an icon, a few words and a chevron, in the thread's quiet ink. Agents have one from the moment they're spawned (`3 agents`, and `· 1 waiting` when none of them is running). A call has one once it was answered and is over (`Call · Cedar Dental · 4m`). It opens the board, or the call with its transcript. A receipt is part of its step's list item but outside the fold, so it stays when finished steps are folded.
 
 ### Chat and composer
 

@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import android.database.sqlite.SQLiteDatabase
+import dev.mandel.layer.helm.call.*
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -68,7 +69,7 @@ class ChatDbTest {
         }
         old.close()
         val db = db(dir)
-        assertEquals(16, db.db { version })
+        assertEquals(17, db.db { version })
         assertEquals(root, db.read(root.id)!!.copy(seenAt = 0))
         assertEquals("artifact_comments_target", one(db, "select name from sqlite_master where type='index' and tbl_name='artifact_comments' and name='artifact_comments_target'"))
         db.write(null, Chat("child", "Reader", agent = AgentLink("root", "root", "reader", AgentKind.DIRECT, "read")))
@@ -100,6 +101,52 @@ class ChatDbTest {
         assertEquals("e", pending.list("other", row.target).single().id)
     }
 
+    @Test fun versionSixteenBackfillsOnlyCallsWithRemoteSpeech() {
+        val root = folder()
+        val old = db(root)
+        val call = CallSummary("answered", "root", "123", "123", "Clinic", "Book", emptyList(),
+            DriverConfig.Script(), CallState.ENDED, DriverState.CLOSED, CallPhase.HUMAN, AudioControl(), 10, 40, "Done", 600)
+        old.upsertCall(call)
+        old.upsertCall(call.copy(id = "denied", endReason = "Denied"))
+        old.upsertCall(call.copy(id = "silent"))
+        old.upsertCall(call.copy(id = "active", state = CallState.ACTIVE, endedAt = null))
+        val remote = TranscriptEntry("turn", 1, TranscriptSpeaker.REMOTE, "Hello", TranscriptStatus.FINAL, 20)
+        old.upsertCallEntry("answered", remote)
+        old.upsertCallEntry("active", remote)
+        old.upsertCallEntry("silent", remote.copy(speaker = TranscriptSpeaker.AGENT))
+        old.db {
+            execSQL("alter table voice_calls drop column origin_entry_id")
+            execSQL("alter table voice_calls drop column connected_at")
+            execSQL("alter table agent_members drop column origin_entry_id")
+            version = 16
+        }
+        old.close()
+        val upgraded = db(root)
+        assertEquals(17, upgraded.db { version })
+        assertEquals(call.copy(connectedAt = 10), upgraded.getCall(call.id))
+        assertEquals("Cut off by the update, and ended by recovery next", 10L, upgraded.getCall("active")!!.connectedAt)
+        for (id in listOf("denied", "silent")) assertNull(upgraded.getCall(id)!!.connectedAt)
+        val saved = call.copy(connectedAt = 15, originEntryId = "step")
+        upgraded.upsertCall(saved)
+        val swarm = SwarmStore(upgraded)
+        val parent = Chat("root", "Research")
+        upgraded.write(null, parent)
+        swarm.register(Chat("worker", "Reader", agent = AgentLink("root", "root", "reader", AgentKind.SWARM, "read")),
+            parent.title, "read", originEntryId = "spawn")
+        upgraded.db {
+            // Simulate a partial upgrade with only origin_entry_id and no transcript table.
+            execSQL("alter table voice_calls drop column connected_at")
+            execSQL("drop table voice_call_entries")
+            version = 16
+        }
+        upgraded.close()
+        val reopened = db(root)
+        assertEquals(saved.copy(connectedAt = null), reopened.getCall(saved.id))
+        reopened.upsertCall(saved)
+        assertEquals(saved, reopened.listCalls("root").single { it.id == saved.id })
+        assertEquals("spawn", SwarmStore(reopened).groupSummary("root").value.members.single().originEntryId)
+    }
+
     /** As a Helm from before unread chats left it. */
     private fun toFifteen(db: ChatDb) = db.db {
         execSQL("alter table chats drop column answered_at")
@@ -122,7 +169,7 @@ class ChatDbTest {
         val before = System.currentTimeMillis()
         val db = db(root)
         val heads = db.heads()
-        assertEquals(16, db.db { version })
+        assertEquals(17, db.db { version })
         assertEquals(listOf("b", "a"), heads.map { it.id })
         for (head in heads) {
             assertFalse(head.unread)
@@ -206,7 +253,7 @@ class ChatDbTest {
         }
         old.close()
         db(root).db {
-            assertEquals(16, version)
+            assertEquals(17, version)
             val plan = all("EXPLAIN QUERY PLAN $ACTIVITY_SQL", "1", "2") { getString(3) }
             assertTrue(plan.toString(), plan.any { "SEARCH" in it && "turn_traces_started" in it })
         }
@@ -262,7 +309,7 @@ class ChatDbTest {
         original.close()
         val upgraded = db(root)
         val swarm = SwarmStore(upgraded)
-        assertEquals(16, upgraded.db { version })
+        assertEquals(17, upgraded.db { version })
         assertTrue(swarm.assignments().isEmpty())
         swarm.beginAssignment("root", "claim")
         assertEquals(listOf("root" to "claim"), swarm.assignments())
@@ -363,7 +410,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(16, it.version)
+            assertEquals(17, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'agent_%'"))
             assertEquals(back.copy(seenAt = 0), it.chat("test", true))
         }

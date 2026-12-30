@@ -22,7 +22,8 @@ internal data class BrowserTabSummary(
     val loading: Boolean = true, val error: String? = null, val crashed: Boolean = false,
     val ownerControl: Boolean = false, val handoffReason: String? = null,
     val ephemeral: Boolean = false, val openerId: String? = null,
-    val canGoBack: Boolean = false, val canGoForward: Boolean = false
+    val canGoBack: Boolean = false, val canGoForward: Boolean = false,
+    val usedAt: Long = System.currentTimeMillis(),
 ) {
     val hostOrTitle: String
         get() = runCatching { URI(url).host }.getOrNull() ?: title.ifBlank { "New tab" }
@@ -230,6 +231,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             check(live[id] === this) { "Tab closed" }
             check(!ownerControl) { "Owner took control of tab $id" }
             used = System.nanoTime()
+            info = info.copy(usedAt = System.currentTimeMillis())
+            publish()
             browserOperation(id, { ownerControl }, { live[id] === this }) {
                 work = coroutineContext.job
                 cancelPark()

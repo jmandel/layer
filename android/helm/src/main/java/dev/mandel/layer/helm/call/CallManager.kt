@@ -167,7 +167,7 @@ class CallManager internal constructor(
         removed.forEach { it.scope.launch { it.requestEnd("Chat closed", notify = false) } }
     }
 
-    suspend fun requestCall(chatId: String, spec: CallSpec): CallSummary = requestLock.withLock {
+    suspend fun requestCall(chatId: String, spec: CallSpec, originEntryId: String? = null): CallSummary = requestLock.withLock {
         val number = DialPolicy.normalize(spec.number)
         require(spec.maxDurationSec > 0)
         val now = System.currentTimeMillis()
@@ -177,7 +177,7 @@ class CallManager internal constructor(
         }
         val row = CallSummary(id, chatId, spec.number, number, label, spec.goal, spec.sharedFacts.toList(),
             spec.driver, CallState.AWAITING_OWNER, DriverState.IDLE, spec.phase, spec.control, now, null, null,
-            spec.maxDurationSec).run { copy(control = safe(control)) }
+            spec.maxDurationSec, originEntryId = originEntryId).run { copy(control = safe(control)) }
         sessions.values.filter { it.summary.chatId == chatId && it.summary.state == CallState.AWAITING_OWNER }
             .forEach { it.requestEnd("Superseded", pendingOnly = true, notify = false, automatic = true) }
         val flow = MutableStateFlow<CallDetailState?>(CallDetailState(row))
@@ -203,7 +203,7 @@ class CallManager internal constructor(
         val row = calls.value.firstOrNull { it.id == callId && it.endReason == APPROVAL_EXPIRED } ?: return
         // A second tap, or a newer request, is already waiting.
         if (calls.value.any { it.chatId == row.chatId && it.state != CallState.ENDED }) return
-        with(row) { requestCall(chatId, CallSpec(number, goal, sharedFacts, driver.withoutRecording(), displayLabel, maxDurationSec, phase, control)) }
+        with(row) { requestCall(chatId, CallSpec(number, goal, sharedFacts, driver.withoutRecording(), displayLabel, maxDurationSec, phase, control), originEntryId) }
     }
 
     /** Counters of a call's audio bridge. A test line has none. */
@@ -464,6 +464,7 @@ class CallManager internal constructor(
                         endedBeforeOpenCompleted = true
                         return@withLock
                     }
+                    save(summary.copy(connectedAt = System.currentTimeMillis()))
                     route.setControl(summary.control)
                     if (!preconnect) startDriver()
                     save(summary.copy(state = CallState.ACTIVE))

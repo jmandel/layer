@@ -14,7 +14,7 @@ internal val MemberState.label get() = if (this == MemberState.Stopped) "idle" e
 internal data class AgentMember(
     val rootId: String, val chatId: String, val parentId: String, val name: String,
     val kind: AgentKind, val role: String, val state: MemberState, val generation: Int,
-    val waitSince: Long?, val mentionsOnly: Boolean,
+    val waitSince: Long?, val mentionsOnly: Boolean, val originEntryId: String? = null,
 )
 
 internal data class GroupSummary(
@@ -88,11 +88,11 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         val group = all("select generation,title from agent_groups where root_id=?", root) {
             getInt(0) to getString(1)
         }.singleOrNull() ?: return GroupSummary()
-        val members = all("""select chat_id,parent_id,name,kind,role,state,generation,wait_since,mentions_only
+        val members = all("""select chat_id,parent_id,name,kind,role,state,generation,wait_since,mentions_only,origin_entry_id
             from agent_members where root_id=? order by created_at,name,chat_id""", root) {
             AgentMember(root, getString(0), getString(1), getString(2), AgentKind.valueOf(getString(3)),
                 getString(4), MemberState.valueOf(getString(5).replaceFirstChar { it.uppercase() }),
-                getInt(6), if (isNull(7)) null else getLong(7), getInt(8) != 0)
+                getInt(6), if (isNull(7)) null else getLong(7), getInt(8) != 0, getString(9))
         }
         return GroupSummary(group.first, members, lastSeq(root), group.second)
     }
@@ -128,7 +128,7 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
         count("select coalesce(max(seq),0) from agent_messages where root_id=?", root).toInt()
 
     /** Commit the role with its chat. Only active assignments create deliveries. */
-    fun register(child: Chat, title: String, task: String, idle: Boolean = false): Posted? = db.on {
+    fun register(child: Chat, title: String, task: String, idle: Boolean = false, originEntryId: String? = null): Posted? = db.on {
         val link = requireNotNull(child.agent)
         val root = link.rootId
         AgentPolicy.validateName(link.name)
@@ -148,9 +148,9 @@ internal class SwarmStore(private val db: ChatDb, private val store: Store? = nu
             check(allocated.none { it.name == link.name }) { "Agent name is already taken" }
             if (link.kind == AgentKind.DIRECT) checkCapacity(group)
             val initial = if (link.kind == AgentKind.SWARM) "stopped" else "working"
-            execSQL("""insert into agent_members(root_id,chat_id,parent_id,name,kind,role,state,generation,created_at,updated_at)
-                values(?,?,?,?,?,?,?,?,?,?)""",
-                arrayOf<Any?>(root, child.id, link.parentId, link.name, link.kind.name, link.role, initial, group.generation, now, now))
+            execSQL("""insert into agent_members(root_id,chat_id,parent_id,name,kind,role,state,generation,created_at,updated_at,origin_entry_id)
+                values(?,?,?,?,?,?,?,?,?,?,?)""",
+                arrayOf<Any?>(root, child.id, link.parentId, link.name, link.kind.name, link.role, initial, group.generation, now, now, originEntryId))
             if (link.forkEntryId != null) branched(link.parentId, child.id)
             posted = when {
                 idle -> null

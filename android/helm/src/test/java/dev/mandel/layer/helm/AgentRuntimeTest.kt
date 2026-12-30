@@ -106,7 +106,8 @@ class AgentRuntimeTest : World {
     @Test fun standingRolesKeepForkAndLimitsWithoutStartingRuns() {
         val model = ModelChoice("other", "cloud", "test")
         val spec = SwarmSpec("reader", "Read closely", model, fork = true, tools = ChildTools(web = false), idle = true)
-        val role = agents.swarmSpawn(root, spec)
+        val role = agents.swarmSpawn(root, spec, originEntryId = "spawn")
+        assertEquals("spawn", role.originEntryId)
         val chat = store.chat(role.chatId)!!
         assertEquals(model, chat.model)
         assertEquals(listOf("delegate", spec.brief), chat.path.map { it.text })

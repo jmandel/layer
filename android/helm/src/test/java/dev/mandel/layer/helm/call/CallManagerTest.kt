@@ -202,6 +202,8 @@ class CallManagerTest {
         try {
             manager.approveCall(first.id)
             assertEquals(CallState.ACTIVE, detail.value!!.summary.state)
+            val connected = checkNotNull(detail.value!!.summary.connectedAt)
+            assertEquals(connected, db.getCall(first.id)!!.connectedAt)
             val grant = detail.value!!.grant!!
             assertTrue(grant.consumed)
             assertEquals(DialPolicy.TTL_MS, grant.expiresAtMs - grant.issuedAtMs)
@@ -219,6 +221,8 @@ class CallManagerTest {
             assertEquals(spoken.atMs, meta.getLong("startMs"))
             assertTrue(meta.getLong("endMs") >= spoken.atMs)
             manager.hangupAllForChat("chat")
+            assertEquals(connected, db.getCall(first.id)!!.connectedAt)
+            assertNull(db.getCall(pending.id)!!.connectedAt)
             for (id in listOf(first.id, pending.id)) assertEquals(CallState.ENDED, db.getCall(id)!!.state)
             assertEquals(CallState.AWAITING_OWNER, db.getCall(other.id)!!.state)
             assertEquals(2, wake.size)
@@ -230,7 +234,7 @@ class CallManagerTest {
 
     @Test fun aRequestLeftOpenByARestartExpiresAndCanBeAskedAgain() = runBlocking {
         val facts = spec.copy(driver = DriverConfig.Script(TtsVoice.RECORDED_CLONE), sharedFacts = listOf("Name"), displayLabel = "Clinic", maxDurationSec = 120)
-        val old = newManager().requestCall("chat", facts)
+        val old = newManager().requestCall("chat", facts, originEntryId = "step")
         val manager = newManager()
         withTimeout(5000) { manager.allCalls.first { rows -> rows.any { it.id == old.id && it.endReason == APPROVAL_EXPIRED } } }
         try {
@@ -238,6 +242,8 @@ class CallManagerTest {
             manager.requestAgain(old.id)
             val asked = manager.allCalls.value.single { it.state == CallState.AWAITING_OWNER }
             assertEquals(TtsVoice.DEFAULT, asked.driver.tts)
+            assertNull(db.getCall(old.id)!!.connectedAt)
+            assertEquals("step", asked.originEntryId)
             assertEquals(facts.sharedFacts, asked.sharedFacts)
             assertEquals("Clinic", asked.displayLabel)
             assertEquals(120, asked.maxDurationSec)
@@ -256,6 +262,7 @@ class CallManagerTest {
             val ended = manager.detail(old.id).value!!.summary
             assertEquals(CallState.ENDED, ended.state)
             assertEquals("Superseded", ended.endReason)
+            assertNull(ended.connectedAt)
             assertEquals(ended, db.getCall(old.id))
             assertTrue(runCatching { manager.approveCall(old.id) }.isFailure)
             assertEquals(setOf(next.id, other.id), manager.allCalls.value
@@ -416,6 +423,7 @@ class CallManagerTest {
         val manager = newManager()
         val denied = manager.requestCall("chat", spec)
         manager.denyCall(denied.id)
+        assertNull(db.getCall(denied.id)!!.connectedAt)
         assertEquals(CallState.ENDED, manager.detail(denied.id).value!!.summary.state)
         assertTrue(runCatching { manager.approveCall(denied.id) }.isFailure)
         val unsupported = manager.requestCall("chat", spec)
@@ -423,6 +431,7 @@ class CallManagerTest {
         val failed = db.getCall(unsupported.id)!!
         assertEquals(DriverState.FAILED, failed.driverState)
         assertEquals("Provider driver not yet configured", failed.endReason)
+        assertNull(failed.connectedAt)
         assertEquals(2, wake.size)
     }
 
@@ -1455,7 +1464,7 @@ class CallManagerTest {
         }
         db.close()
         db = openDb()
-        assertEquals(16, db.db { version })
+        assertEquals(17, db.db { version })
         val manager = newManager()
         val call = manager.requestCall("chat", spec.copy(driver = DriverConfig.Cascade("fast")))
         val partial = TranscriptEntry("turn", 1, TranscriptSpeaker.REMOTE, "te", TranscriptStatus.PARTIAL, 1)
@@ -1523,6 +1532,30 @@ class CallManagerTest {
         assertTrue(manager.wakesOnRemoteFinalOrEnded(id))
     }
 
+    @Test fun restartKeepsPickupAndOriginOnInterruptedCalls() = runBlocking {
+        val row = newManager().requestCall("chat", spec, originEntryId = "step")
+        db.upsertCall(row.copy(state = CallState.ACTIVE, connectedAt = 42))
+        val recovered = withTimeout(5000) { newManager().allCalls.first { it.isNotEmpty() }.single() }
+        assertEquals(CallState.ENDED, recovered.state)
+        assertEquals(42L, recovered.connectedAt)
+        assertEquals("step", recovered.originEntryId)
+        assertEquals(recovered, db.getCall(row.id))
+    }
+
+    @Test fun failureAfterPickupKeepsConnectionTime() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val line = object : CallLine by TestLine() {
+            override suspend fun setControl(control: AudioControl) = error("control failed")
+        }
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
+            speech = LiveSpeechSource { flow { awaitCancellation() } }, synthFactory = { TestSynth() })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100")).id
+        manager.approveCall(id)
+        val ended = db.getCall(id)!!
+        assertEquals(CallState.ENDED, ended.state)
+        assertNotNull(ended.connectedAt)
+    }
+
     @Test fun directPrewarmsBeforeDialAndClosesOnFailure() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
         var warmed = false
@@ -1542,6 +1575,7 @@ class CallManagerTest {
         val id = manager.requestCall("chat", spec.copy(number = "+12125550100")).id
         manager.approveCall(id)
         assertTrue(readyAtDial && closed)
+        assertNull(db.getCall(id)!!.connectedAt)
         assertEquals(CallState.ENDED, manager.detail(id).value!!.summary.state)
     }
 
@@ -1680,6 +1714,7 @@ class CallManagerTest {
         withTimeout(2_000) { openEntered.await() }
         assertEquals(HangupOutcome.ENDED, manager.hangup(id))
         approving.join()
+        assertNull(db.getCall(id)!!.connectedAt)
         val endedWakes = wakes.filter { "ended" in it }
         assertEquals("Expected exactly one ended wake, got $endedWakes", 1, endedWakes.size)
         assertTrue("Expected Hung up wake, got ${endedWakes.single()}", endedWakes.single().contains("Hung up"))

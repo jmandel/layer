@@ -75,6 +75,32 @@ class HomeBucketTest {
         assertEquals(HeaderTabs.Menu, headerTabs(336f, widths, 219f))
     }
 
+    /** A finger gone [degrees] from level, toward the start unless [toEnd]. */
+    private fun intent(degrees: Double, distance: Float = 40f, open: Boolean = false, toEnd: Boolean = false): SwipeIntent {
+        val angle = Math.toRadians(degrees)
+        val across = (distance * Math.cos(angle)).toFloat()
+        return classifySwipeIntent(if (toEnd) across else -across, (distance * Math.sin(angle)).toFloat(), touchSlop = 18f, open = open)
+    }
+
+    @Test
+    fun onlyAClearlySidewaysDragPeeksAtARow() {
+        assertEquals(SwipeIntent.Swipe, intent(0.0))
+        assertEquals(SwipeIntent.Swipe, intent(15.0))
+        for (degrees in listOf(30.0, 45.0, 60.0, 90.0)) for (open in listOf(false, true)) for (way in listOf(1, -1)) {
+            assertEquals("$degrees", SwipeIntent.Yield, intent(degrees * way, open = open))
+            assertEquals("$degrees", SwipeIntent.Yield, intent(degrees * way, open = open, toEnd = true))
+        }
+        assertEquals("Not yet past the slop", SwipeIntent.Undecided, intent(0.0, distance = 17f))
+        assertEquals(SwipeIntent.Undecided, intent(90.0, distance = 17f))
+    }
+
+    @Test
+    fun aClosedRowLeavesDragsTowardTheEndToTheList() {
+        assertEquals(SwipeIntent.Yield, intent(0.0, toEnd = true))
+        assertEquals(SwipeIntent.Swipe, intent(0.0, toEnd = true, open = true))
+        assertEquals(SwipeIntent.Swipe, intent(0.0, open = true))
+    }
+
     @Test
     fun chatSwipeRevealsTwoActionsOrArmsFullArchive() {
         val reveal = 116f

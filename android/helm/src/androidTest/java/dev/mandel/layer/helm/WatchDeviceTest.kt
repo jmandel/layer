@@ -13,9 +13,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -49,59 +54,81 @@ class WatchFixture : Activity() {
 class WatchComposerTest {
     @get:Rule val compose = createComposeRule()
 
-    /** The pill as the chat has it, with its sheets left to the test. */
+    /** The dock as the chat has it, with its sheets left to the test. */
     @Composable
-    private fun Pill(segments: List<ActivitySegment>, onMore: () -> Unit = {}, onOpen: (ActivitySegment) -> Unit) =
-        LiveDock(segments, onOpen, onMore, newest = { null }, Modifier.padding(horizontal = 16.dp))
+    private fun Dock(segments: List<ActivitySegment>, onOpen: (ActivitySegment) -> Unit) =
+        LiveDock(segments, onOpen, newest = { null }, Modifier.padding(horizontal = 16.dp))
 
     private fun ActivitySegment.sheet() = if (kind == ActivityKind.Plan) ActivityDetail.Plan else ActivityDetail.Watches
 
-    @Test fun pillShowsTheFirstAndOpensTheRestAtBothWidths() {
-        val watch = WatchView("root", "watch", "News", WatchTrigger.Poll(30), "return false", Long.MAX_VALUE)
-        val member = AgentMember("root", "child", "root", "agent", AgentKind.SWARM, "read", MemberState.Working, 1, null, true)
+    private val watch = WatchView("root", "watch", "News", WatchTrigger.Poll(30), "return false", Long.MAX_VALUE)
+    private val member = AgentMember("root", "child", "root", "agent", AgentKind.SWARM, "read", MemberState.Working, 1, null, true)
+
+    private val expanded = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Expanded")
+    private val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
+
+    @Test fun theBarOpensTheFirstAndItsTrayTheRestAtBothWidths() {
         val all = activitySegments(listOf(watch), GroupSummary(members = listOf(member)),
             checklist = Checklist(listOf(Checklist.Step("x".repeat(120)))), screenLive = true, previewPorts = listOf(8080))
         val width = mutableStateOf(360.dp)
         val shown = mutableStateOf(all)
         val opened = mutableListOf<ActivityKind>()
-        val more = mutableStateOf(0)
         compose.setContent {
-            Column(Modifier.width(width.value)) { Pill(shown.value, { more.value++ }) { opened += it.kind } }
+            Column(Modifier.width(width.value)) { Dock(shown.value) { opened += it.kind } }
         }
         for (size in listOf(220, 360)) for (from in all.indices) {
             val visible = all.drop(from)
-            compose.runOnIdle { width.value = size.dp; shown.value = visible; opened.clear(); more.value = 0 }
-            val main = compose.onNodeWithContentDescription(visible.first().description)
-            main.assertIsDisplayed().assertHeightIsEqualTo(48.dp).performClick()
+            compose.runOnIdle { width.value = size.dp; shown.value = visible; opened.clear() }
+            val lead = compose.onNodeWithContentDescription(visible.first().description)
+            lead.assertIsDisplayed().assertHeightIsEqualTo(48.dp).performClick()
             compose.runOnIdle { assertEquals(listOf(visible.first().kind), opened) }
-            val rest = compose.onNodeWithContentDescription("${visible.size - 1} more")
-            if (visible.size == 1) rest.assertDoesNotExist() else {
-                rest.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).performClick()
-                compose.runOnIdle { assertEquals(1, more.value); assertEquals(1, opened.size) }
-                assertTrue(main.fetchSemanticsNode().boundsInRoot.right <= rest.fetchSemanticsNode().boundsInRoot.left)
+            val toggle = compose.onNodeWithContentDescription("${visible.size - 1} more")
+            if (visible.size == 1) { toggle.assertDoesNotExist(); continue }
+            toggle.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            assertTrue(lead.fetchSemanticsNode().boundsInRoot.right <= toggle.fetchSemanticsNode().boundsInRoot.left)
+            for (item in visible.drop(1)) {
+                compose.onNodeWithContentDescription(item.description).assertDoesNotExist()
+                toggle.performClick().assert(expanded)
+                compose.onNodeWithContentDescription(item.description).performScrollTo().assertHeightIsEqualTo(48.dp).performClick()
+                compose.runOnIdle { assertEquals(item.kind, opened.last()) }
+                toggle.assert(!expanded)
             }
         }
     }
 
-    @Test fun finishedDirectFooterOpensAndTogglesAtBothWidths() {
-        val member = AgentMember("root", "child", "root", "agent", AgentKind.DIRECT, "read", MemberState.Stopped, 1, null, false)
-        val width = mutableStateOf(360.dp)
-        val selected = mutableStateOf(false)
+    @Test fun theTrayClosesOnBackAndWhenThereIsNothingLeftForIt() {
+        val all = activitySegments(listOf(watch), GroupSummary(members = listOf(member)))
+        val shown = mutableStateOf(all)
+        var left = 0
+        lateinit var back: OnBackPressedDispatcher
         compose.setContent {
-            Column(Modifier.width(width.value)) {
-                Pill(activitySegments(emptyList(), GroupSummary(members = listOf(member)), boardSelected = selected.value, idle = true)) {
-                    selected.value = !selected.value
-                }
-            }
+            back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
+            BackHandler { left++ } // As the root has.
+            Dock(shown.value) {}
         }
-        for (size in listOf(360, 220)) {
-            compose.runOnIdle { width.value = size.dp }
-            val footer = compose.onNodeWithContentDescription("1 agent", substring = true)
-            footer.assertIsDisplayed().assertHeightIsEqualTo(48.dp).assertIsNotSelected()
-            footer.performTouchInput { click() }
-            footer.assertIsSelected().performTouchInput { click() }
-            footer.assertIsNotSelected()
-        }
+        val toggle = compose.onNodeWithContentDescription("1 more")
+        toggle.performClick().assert(expanded)
+        compose.runOnIdle { back.onBackPressed() }
+        toggle.assert(!expanded)
+        compose.runOnIdle { assertEquals(0, left); back.onBackPressed(); assertEquals(1, left) }
+        toggle.performClick().assert(expanded)
+        compose.runOnIdle { shown.value = all.take(1) }
+        toggle.assertDoesNotExist()
+        compose.runOnIdle { shown.value = all }
+        toggle.assert(!expanded)
+    }
+
+    @Test fun onlyUrgentThingsSpeakUpAndOnlyFromTheBar() {
+        val call = ActivitySegment(ActivityKind.Call, "Call, Clinic", "Clinic · 00:01", Presence.Running)
+        val notice = WatchNotice("It failed.", WatchNotice.Kind.Ended)
+        val shown = mutableStateOf(activitySegments(listOf(watch), GroupSummary(), call = call))
+        compose.setContent { Dock(shown.value) {} }
+        compose.onAllNodes(polite).assertCountEquals(0)
+        compose.runOnIdle { shown.value = activitySegments(listOf(watch), GroupSummary(), call = call, notice = notice) }
+        val toggle = compose.onNodeWithContentDescription("2 more, Watch stopped")
+        toggle.assert(polite).performClick()
+        compose.onNodeWithContentDescription("Watch stopped. It failed.").assertIsDisplayed()
+        compose.onAllNodes(polite).assertCountEquals(1)
     }
 
     @Test fun checklistStaysOpenOnCompletionAndClearRequiresIdle() {
@@ -110,7 +137,7 @@ class WatchComposerTest {
         val idle = mutableStateOf(false)
         val detail = mutableStateOf<ActivityDetail?>(null)
         compose.setContent {
-            Pill(activitySegments(emptyList(), GroupSummary(), checklist = plan.value, idle = idle.value)) { detail.value = it.sheet() }
+            Dock(activitySegments(emptyList(), GroupSummary(), checklist = plan.value, idle = idle.value)) { detail.value = it.sheet() }
             ActivitySheets(detail.value, app.agent, emptyList(), plan.value, idle.value, { plan.value = null }) {
                 detail.value = null
             }
@@ -134,7 +161,7 @@ class WatchComposerTest {
         val watches = mutableStateOf(listOf(poll, screen))
         val detail = mutableStateOf<ActivityDetail?>(null)
         compose.setContent {
-            Pill(activitySegments(watches.value, GroupSummary())) { detail.value = it.sheet() }
+            Dock(activitySegments(watches.value, GroupSummary())) { detail.value = it.sheet() }
             if (detail.value != null && watches.value.isNotEmpty()) {
                 WatchSheet(app.agent, watches.value, { detail.value = null }) { w ->
                     watches.value = watches.value.filterNot { it.id == w.id }
@@ -168,7 +195,7 @@ class WatchComposerTest {
         compose.setContent {
             Column {
                 val watch = view.takeIf { watching.value }
-                Pill(activitySegments(listOfNotNull(watch), GroupSummary())) { detail.value = it.sheet() }
+                Dock(activitySegments(listOfNotNull(watch), GroupSummary())) { detail.value = it.sheet() }
                 if (watch != null && detail.value == ActivityDetail.Watches) {
                     WatchSheet(app.agent, listOf(watch), { detail.value = null }) { watching.value = false }
                 }

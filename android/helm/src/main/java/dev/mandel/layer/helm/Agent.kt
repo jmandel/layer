@@ -2318,13 +2318,13 @@ class Agent(private val app: Context) {
             return synchronized(worker.lock) {
                 checkAgentCall()
                 when (what) {
-                    "agentSpawn" -> agents.describe(agents.spawnDirect(id, a.directSpec(resolved)))
+                    "agentSpawn" -> agents.describe(agents.spawnDirect(id, a.directSpec(resolved), desks[id]?.entry))
                     "swarmTitle" -> {
                         agents.swarmTitle(id, a.getString("title"))
                         agents.swarmStatus(id)
                     }
-                    "swarmSpawn" -> agents.describe(agents.swarmSpawn(id, a.swarmSpec(resolved)))
-                    "swarmSpawnMany" -> JSONArray(agents.swarmSpawnMany(id, a.swarmSpec(resolved, many = true)).map(agents::describe))
+                    "swarmSpawn" -> agents.describe(agents.swarmSpawn(id, a.swarmSpec(resolved), desks[id]?.entry))
+                    "swarmSpawnMany" -> JSONArray(agents.swarmSpawnMany(id, a.swarmSpec(resolved, many = true), desks[id]?.entry).map(agents::describe))
                     "swarmStatus" -> agents.swarmStatus(id)
                     "swarmModel" -> JSONObject().put("changed", JSONArray(agents.swarmModel(id,
                         a.getString("name"), requireNotNull(resolved) { "Expected a model" })))
@@ -2402,7 +2402,7 @@ class Agent(private val app: Context) {
         if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
         if (authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true)
             check(what !in setOf("sh", "shs", "read", "write", "http", "web", "copy") && what !in Tools.LINUX_COMMANDS)
-        if (what in Tools.CALL_CALLS) return calls.dispatchCall(id, authority, without(id), what, a, callTurns[id])
+        if (what in Tools.CALL_CALLS) return calls.dispatchCall(id, authority, without(id), what, a, callTurns[id], desks[id]?.entry)
         if (what in Tools.TASK_CALLS) {
             check(authority == TurnAuthority.Interactive && worker.working(id)) { "Tasks require an interactive coordinator" }
             return when (what) {

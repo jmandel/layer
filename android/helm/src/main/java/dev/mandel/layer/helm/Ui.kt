@@ -386,7 +386,7 @@ private fun ChatColumn(
             detail is ChatDetail.Artifact -> ArtifactDestination(agent, host, chat, detail.target, gutter, width >= 600f, fill, view, ::back)
             detail is ChatDetail.Files -> {
                 val jobs by LocalContext.current.jobs.list.collectAsState()
-                ChatFiles(agent, chat, jobs.plans, gutter, detail, ::show, fill, view, ::artifact,
+                ChatFiles(agent, chat, group, run == null, jobs.plans, gutter, detail, ::show, fill, view, ::artifact,
                     { go(nav.follow(ActiveDest.Routine(it))) }, host.copy, ::back)
             }
             detail == ChatDetail.Info -> ChatDetails(host, agent, chat, gutter, fill, ::back)
@@ -411,7 +411,8 @@ private fun ChatColumn(
             }
             else -> {
                 if (chat.agent == null) MarkSeen(agent, chat)
-                val selected = owner.chain.lastOrNull()
+                // Opened from Files or from the dock, it's the same thing beside the chat.
+                val selected = owner.chain.lastOrNull { it !is ChatDetail.Files }
                 val screens = runs.values.filter { it.rootId == root && it.screen != null }
                 ChatPane(host, drafts, reveals[source], { reveals.remove(source) }, chat, run, group, selected,
                     screens, gutter, fill.then(onPaneTouch(owner.detail is ChatDetail.Screen) { agent.handBack() }),

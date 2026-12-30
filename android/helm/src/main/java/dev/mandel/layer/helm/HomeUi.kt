@@ -8,9 +8,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -56,6 +55,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -73,6 +79,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
@@ -81,7 +88,9 @@ import dev.mandel.layer.design.PillSearch
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.TouchMin
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sign
 
 // ---- the one row on top ----
 
@@ -246,6 +255,73 @@ private val SWIPE_ACTION_SHAPE = RoundedCornerShape(14.dp)
 
 internal enum class SwipeOutcome { Closed, Revealed, FullArchive }
 
+internal enum class SwipeIntent { Undecided, Swipe, Yield }
+
+/** How much further across than along a finger has to go before a row takes it: within about 30° of level. */
+private const val SWIPE_DOMINANCE = 1.75f
+
+/**
+ * Whether a finger that's gone [dx] toward the end and [dy] down wants the row or the list. Only [open] rows can go
+ * toward the end, so a closed one leaves that to the list too. Once yielded, a gesture is never asked about again.
+ */
+internal fun classifySwipeIntent(dx: Float, dy: Float, touchSlop: Float, open: Boolean): SwipeIntent = when {
+    abs(dx) < touchSlop && abs(dy) < touchSlop -> SwipeIntent.Undecided
+    abs(dx) <= SWIPE_DOMINANCE * abs(dy) -> SwipeIntent.Yield
+    dx > 0f && !open -> SwipeIntent.Yield
+    else -> SwipeIntent.Swipe
+}
+
+/** A finger that's still for this long before it lifts has no speed left. */
+private const val SWIPE_REST_MS = 40L
+
+/** What [id] does next. Null once it lifts, or someone else has the gesture. */
+private suspend fun AwaitPointerEventScope.nextMove(id: PointerId): PointerInputChange? =
+    awaitPointerEvent().changes.firstOrNull { it.id == id }?.takeIf { it.pressed && !it.isConsumed }
+
+/** Sideways swipes, with everything else left to the list. Distances and speeds are toward the end. */
+private suspend fun PointerInputScope.detectRowSwipes(
+    rtl: Boolean, open: () -> Boolean, onStart: () -> Unit, onDrag: (Float) -> Unit, onStop: (velocity: Float) -> Unit,
+) = awaitEachGesture {
+    val down = awaitFirstDown(requireUnconsumed = false)
+    // The row moves under the finger, so speed is told from how far the finger went and not from where it is in the row.
+    val tracker = VelocityTracker().apply { addPosition(down.uptimeMillis, Offset.Zero) }
+    var gone = Offset.Zero
+    var movedAt = down.uptimeMillis
+    fun follow(change: PointerInputChange) {
+        val step = change.positionChange()
+        if (step == Offset.Zero) return
+        gone += if (rtl) Offset(-step.x, step.y) else step
+        movedAt = change.uptimeMillis
+        tracker.addPosition(movedAt, gone)
+    }
+    val slop = viewConfiguration.touchSlop
+    var change = down
+    var intent = SwipeIntent.Undecided
+    while (intent == SwipeIntent.Undecided) {
+        change = nextMove(down.id) ?: return@awaitEachGesture
+        follow(change)
+        intent = classifySwipeIntent(gone.x, gone.y, slop, open())
+    }
+    if (intent == SwipeIntent.Yield) return@awaitEachGesture
+    var velocity = 0f
+    onStart()
+    try {
+        var at = gone.x.sign * slop // It starts from under the finger, not a slop behind.
+        while (true) {
+            change.consume()
+            onDrag(gone.x - at)
+            at = gone.x
+            change = nextMove(down.id) ?: break
+            follow(change)
+        }
+        val lifted = currentEvent.changes.firstOrNull { it.id == down.id }
+        if (lifted != null && !lifted.isConsumed && lifted.uptimeMillis - movedAt <= SWIPE_REST_MS) {
+            val most = viewConfiguration.maximumFlingVelocity
+            velocity = tracker.calculateVelocity(Velocity(most, most)).x
+        }
+    } finally { onStop(velocity) }
+}
+
 /** Drag distance at which Archive takes over the full revealed tray as the default action. */
 internal fun fullSwipeThresholdPx(rowWidthPx: Float, revealPx: Float): Float {
     if (rowWidthPx <= 0f) return revealPx * 1.55f
@@ -400,7 +476,13 @@ private fun SwipeChatRow(
         settle(0f)
     }
 
-    val drag = rememberDraggableState { delta ->
+    fun start() {
+        dragging = true
+        travel.stop()
+        startedRevealed = revealed
+        latestRevealChange(true)
+    }
+    fun drag(delta: Float) {
         val next = (travel.at + delta).coerceIn(-width.toFloat(), 0f)
         val nextArmed = isFullSwipeArmed(-next, armed, fullThresholdPx)
         if (nextArmed != armed) {
@@ -413,6 +495,38 @@ private fun SwipeChatRow(
         }
         travel.move(next)
     }
+    fun stop(velocity: Float) {
+        dragging = false
+        val outcome = settleChatSwipe(
+            dragPx = -travel.at,
+            velocityPxPerSec = -velocity,
+            revealPx = revealPx,
+            fullThresholdPx = fullThresholdPx,
+            flingPxPerSec = flingPx,
+            wasRevealed = startedRevealed,
+            armed = armed,
+        )
+        armed = false
+        when (outcome) {
+            SwipeOutcome.FullArchive -> {
+                latestRevealChange(false)
+                latestArchive()
+                settle(0f, velocity)
+            }
+            SwipeOutcome.Revealed -> {
+                latestRevealChange(true)
+                settle(-revealPx, velocity, revealLimitPx(-travel.at, revealPx, fullThresholdPx))
+            }
+            SwipeOutcome.Closed -> {
+                latestRevealChange(false)
+                settle(0f, velocity)
+            }
+        }
+    }
+    val latestRevealed by rememberUpdatedState(revealed)
+    val latestStart by rememberUpdatedState(::start)
+    val latestDrag by rememberUpdatedState(::drag)
+    val latestStop by rememberUpdatedState(::stop)
 
     Box(Modifier.fillMaxWidth().onSizeChanged { width = it.width }) {
         if (moved) {
@@ -482,45 +596,11 @@ private fun SwipeChatRow(
                         drawRect(surface, topLeft = Offset(left, 0f), size = Size((size.width - insetPx).coerceAtLeast(0f), size.height))
                     }
                 }
-                .draggable(
-                    drag, Orientation.Horizontal,
-                    // Offsets already count from the start, but drags don't.
-                    reverseDirection = layoutDirection == LayoutDirection.Rtl,
-                    onDragStarted = {
-                        dragging = true
-                        travel.stop()
-                        startedRevealed = revealed
-                        latestRevealChange(true)
-                    },
-                    onDragStopped = { velocity ->
-                        dragging = false
-                        val outcome = settleChatSwipe(
-                            dragPx = -travel.at,
-                            velocityPxPerSec = -velocity,
-                            revealPx = revealPx,
-                            fullThresholdPx = fullThresholdPx,
-                            flingPxPerSec = flingPx,
-                            wasRevealed = startedRevealed,
-                            armed = armed,
-                        )
-                        armed = false
-                        when (outcome) {
-                            SwipeOutcome.FullArchive -> {
-                                latestRevealChange(false)
-                                latestArchive()
-                                settle(0f, velocity)
-                            }
-                            SwipeOutcome.Revealed -> {
-                                latestRevealChange(true)
-                                settle(-revealPx, velocity, revealLimitPx(-travel.at, revealPx, fullThresholdPx))
-                            }
-                            SwipeOutcome.Closed -> {
-                                latestRevealChange(false)
-                                settle(0f, velocity)
-                            }
-                        }
-                    },
-                ),
+                .pointerInput(layoutDirection) {
+                    // One still on its way shut can be caught and thrown either way.
+                    detectRowSwipes(layoutDirection == LayoutDirection.Rtl, { latestRevealed || moved },
+                        { latestStart() }, { latestDrag(it) }, { latestStop(it) })
+                },
         ) { content() }
     }
 }

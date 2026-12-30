@@ -36,6 +36,7 @@ import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.TouchMin
+import dev.mandel.layer.helm.call.ongoing
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -259,6 +260,8 @@ internal fun android.content.Context.openLivePreview(id: String) {
 internal fun ChatFiles(
     agent: Agent,
     chat: Chat,
+    group: GroupSummary,
+    idle: Boolean,
     plans: List<Plan>,
     gutter: Dp,
     filesDetail: ChatDetail.Files,
@@ -294,6 +297,16 @@ internal fun ChatFiles(
     val scratch by produceState(emptyList<Pair<String, String>>(), chat.id, tool?.id, tool?.tool?.state, revision, scratchRev) {
         value = withContext(Dispatchers.IO) { runCatching { agent.chatScratch(chat) }.getOrDefault(emptyList()) }
     }
+    val queued by agent.queuedAgents.collectAsState()
+    val runs by agent.runs.collectAsState()
+    val browserTabs by agent.browser.tabs.collectAsState()
+    val tabs = browserTabs.filter { it.chatId == chat.id || agent.rootFor(it.chatId) == chat.id }
+    val checklist by remember(agent, chat.id, chat.leaf) { agent.observeChecklist(chat) }.collectAsState(null)
+    val allCalls by agent.calls.allCalls.collectAsState()
+    val calls = remember(allCalls, chat.id) { allCalls.filter { it.chatId == chat.id }.kept() }
+    val is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current)
+    val scope = rememberCoroutineScope()
+    var planning by remember(chat.id) { mutableStateOf(false) }
     var advanced by rememberSaveable(chat.id) { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<String?>(null) }
@@ -306,9 +319,36 @@ internal fun ChatFiles(
                 Modifier.fillMaxSize(), state = listState,
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 12.dp),
             ) {
+                if (group.members.isNotEmpty()) item {
+                    ReviewRow("Agents & board", group.receipt(queued)) { show(ChatDetail.Board) }
+                }
+                if (tabs.isNotEmpty()) item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val detail = tabs.singleOrNull()?.hostOrTitle?.removePrefix("www.")?.ifBlank { "New tab" } ?: "${tabs.size} tabs"
+                        Box(Modifier.weight(1f)) {
+                            ReviewRow("Browser", detail) { show(ChatDetail.Browser(chat.id, tabs.singleOrNull()?.id, filesDetail)) }
+                        }
+                        if (tabs.closable(runs)) TextButton({ scope.launch { agent.browser.closeTabs(tabs.map { it.id }) } },
+                            Modifier.heightIn(min = TouchMin)) { Text("Close all") }
+                    }
+                }
+                checklist?.let { plan ->
+                    item {
+                        ReviewRow("Plan", listOfNotNull("${plan.completed} of ${plan.steps.size}", plan.current?.text).joinToString(" · ")) {
+                            planning = true
+                        }
+                    }
+                }
                 if (resources.isNotEmpty()) item {
                     ReviewRow("Tasks", resources.size.toString()) {
                         show(ChatDetail.Tasks(chat.id, resources.singleOrNull(), filesDetail))
+                    }
+                }
+                if (calls.isNotEmpty()) item { SectionHeader("Calls", calls.size.toString()) }
+                items(calls, key = { it.id }) { call ->
+                    val time = formatHumanTime(call.startedAt, is24Hour = is24Hour)
+                    ReviewRow(call.displayLabel, listOfNotNull(if (call.ongoing) "Ongoing" else call.duration, time).joinToString(" · ")) {
+                        show(ChatDetail.Call(chat.id, call.id, filesDetail))
                     }
                 }
                 for ((purpose, label) in listOf(FilePurpose.DELIVERABLE to "Results", FilePurpose.ATTACHMENT to "Your attachments")) {
@@ -349,7 +389,8 @@ internal fun ChatFiles(
                 items(linked) { plan ->
                     ReviewRow(plan.spec.name, formatCadence(plan.spec)) { onOpenJob(plan.id) }
                 }
-                if (resources.isEmpty() && files.isEmpty() && pictures.isEmpty() && captures.isEmpty() && scratch.isEmpty() && linked.isEmpty()) item {
+                if (group.members.isEmpty() && tabs.isEmpty() && checklist == null && calls.isEmpty() &&
+                    resources.isEmpty() && files.isEmpty() && pictures.isEmpty() && captures.isEmpty() && scratch.isEmpty() && linked.isEmpty()) item {
                     Text("Nothing here yet. What you attach and what Helm makes will be.", Modifier.padding(vertical = 12.dp),
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -364,6 +405,9 @@ internal fun ChatFiles(
             }
         }
     }
+    if (planning) checklist?.let { plan ->
+        ChecklistSheet(plan, idle, { agent.clearPlan(chat.id) }) { planning = false }
+    } ?: LaunchedEffect(Unit) { planning = false }
     if (clearing) ClearConfirmation({ clearing = false }) { agent.clearWorkingData(chat.id); revision += 1 }
     removing?.let { key ->
         ConfirmRemoval("Delete working value?", "Remove “$key” from every branch of this chat?", "Delete",

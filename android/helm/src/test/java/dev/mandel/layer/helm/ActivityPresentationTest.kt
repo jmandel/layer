@@ -1,5 +1,6 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.call.*
 import dev.mandel.layer.helm.web.BrowserTabSummary
 import java.time.Instant
 import java.time.ZoneId
@@ -19,21 +20,57 @@ class ActivityPresentationTest {
     private fun segments(watches: List<WatchView> = emptyList(), board: GroupSummary = GroupSummary()) =
         activitySegments(watches, board, now, true, zone)
 
+    @Test fun consentCardsOwnPendingCallsAndOnlyConnectedCallsCanBeHeld() {
+        val pending = CallSummary("pending", "root", "123", "123", "Clinic", "Book", emptyList(),
+            DriverConfig.Script(), CallState.AWAITING_OWNER, DriverState.IDLE, CallPhase.HUMAN, AudioControl(), 1, null, null, 600)
+        assertNull(listOf(pending).dockCall(pending.id))
+        val ended = pending.copy(id = "old", state = CallState.ENDED, connectedAt = 2)
+        assertNull(listOf(ended).dockCall(null))
+        assertNull(listOf(ended.copy(connectedAt = null)).dockCall(ended.id))
+        assertEquals(ended, listOf(pending, ended).dockCall(ended.id))
+        for (state in listOf(CallState.PREPARING, CallState.DIALING, CallState.RINGING, CallState.ACTIVE, CallState.DRAINING)) {
+            val live = pending.copy(id = "live", state = state)
+            assertEquals(live, listOf(pending, ended, live).dockCall(ended.id))
+            val segment = callSegment(live, false, 1)
+            assertEquals(Presence.Running, segment.presence)
+            assertEquals(segment.description, callSegment(live, false, 2).description)
+            if (state == CallState.ACTIVE) assertEquals("Clinic · 00:01", segment.full)
+        }
+        fun dock(selected: Boolean, held: ActivityKind?) = activitySegments(emptyList(), group(),
+            call = callSegment(ended, selected, 0), held = held)
+        assertTrue(dock(true, null).isEmpty())
+        assertTrue(dock(true, ActivityKind.Board).isEmpty())
+        assertTrue(dock(false, ActivityKind.Call).isEmpty())
+        assertEquals("Clinic · Ended", dock(true, ActivityKind.Call).single().full)
+    }
+
+    @Test fun browserUsesTheRunOfItsOwnWorker() {
+        val tab = BrowserTabSummary("a", "worker", loading = false, usedAt = now)
+        fun show(vararg runs: Run) = activitySegments(emptyList(), group(), browserTabs = listOf(tab),
+            runs = runs.associateBy { it.chatId })
+        val worker = Run("worker", now, "Reading", statusAt = 0)
+        assertTrue(show().isEmpty())
+        assertTrue(show(worker.copy(chatId = "root")).isEmpty())
+        assertTrue(show(worker.copy(startedAt = now + 1)).isEmpty())
+        assertEquals(Presence.Running, show(worker).single().presence)
+    }
+
     @Test fun browserLabelsAndHandoffPriority() {
         val tab = BrowserTabSummary("a", "root", "https://example.org/path", "Title", loading = false)
         val second = tab.copy(id = "b", url = "")
         fun segment(vararg tabs: BrowserTabSummary, selected: Boolean = false, idle: Boolean = false) =
-            activitySegments(emptyList(), group(), browserTabs = tabs.toList(), browserSelected = selected, idle = idle).single()
+            activitySegments(emptyList(), group(), browserTabs = tabs.toList(), browserSelected = selected, idle = idle,
+                runs = if (idle) emptyMap() else mapOf("root" to Run("root", 1, "Reading", statusAt = 0)),
+                held = if (selected) ActivityKind.Browser else null).single()
         val single = segment(tab)
         assertEquals(ActivityKind.Browser, single.kind)
         assertEquals("Browser · example.org", single.full)
         for (idle in listOf(false, true)) {
-            assertEquals("A page left open isn't work", Presence.Idle, segment(tab, idle = idle).presence)
+            assertTrue(activitySegments(emptyList(), group(), browserTabs = listOf(tab), idle = idle).isEmpty())
             assertEquals(Presence.Running, segment(tab, second.copy(loading = true), idle = idle).presence)
         }
         val www = segment(tab.copy(url = "https://www.example.org/"))
         assertEquals("Browser · example.org", www.full)
-        assertEquals("example.org", www.compact)
         assertEquals("Browser · Title", segment(second).full)
         assertEquals("Browser · 2 tabs", segment(tab, second).full)
         for (request in listOf(second.copy(handoffReason = "Sign in"), second.copy(ownerControl = true))) {
@@ -55,7 +92,7 @@ class ActivityPresentationTest {
         val segment = show(plan, false).single()
         assertEquals("1/2 · Find", segment.full)
         assertEquals(Presence.Armed, segment.presence)
-        assertEquals(Presence.Idle, show(plan, true).single().presence)
+        assertTrue(show(plan, true).isEmpty())
         assertTrue(show(Checklist(plan.steps.map { it.copy(done = true) }), true).isEmpty())
     }
 
@@ -112,8 +149,13 @@ class ActivityPresentationTest {
         val active = segments(board = mixed).single()
         assertEquals("2 working · 1 waiting", active.full)
         assertEquals(Presence.Running, active.presence)
-        assertEquals("1 waiting", segments(board = group(MemberState.Waiting, MemberState.Stopped)).single().full)
-        val history = segments(board = group(MemberState.Killed, MemberState.Stopped)).single()
+        val waiting = group(MemberState.Waiting, MemberState.Stopped)
+        assertTrue(segments(board = waiting).isEmpty())
+        val queued = activitySegments(emptyList(), waiting, queued = setOf("id1")).single()
+        assertEquals(Presence.Running, queued.presence)
+        assertEquals("1 queued · 1 waiting", queued.full)
+        val history = activitySegments(emptyList(), group(MemberState.Killed, MemberState.Stopped),
+            boardSelected = true, held = ActivityKind.Board).single()
         assertEquals(Presence.Idle, history.presence)
         assertEquals("2 agents · Board", history.full)
         assertTrue(history.description.contains("1 killed"))
@@ -123,7 +165,8 @@ class ActivityPresentationTest {
         for (state in listOf(MemberState.Killed, MemberState.Stopped)) {
             val direct = group(state).members.single().copy(kind = AgentKind.DIRECT)
             val group = GroupSummary(members = listOf(direct), lastSeq = 2)
-            val segment = activitySegments(emptyList(), group, idle = true).single()
+            assertTrue(activitySegments(emptyList(), group, idle = true, boardSelected = true).isEmpty())
+            val segment = activitySegments(emptyList(), group, idle = true, boardSelected = true, held = ActivityKind.Board).single()
             assertEquals(ActivityKind.Board, segment.kind)
             assertEquals(Presence.Idle, segment.presence)
             assertEquals("1 agent", segment.full)
@@ -139,10 +182,12 @@ class ActivityPresentationTest {
             assertFalse(normal.any { it.selected })
             assertEquals(normal.first(), selected.first())
             assertEquals(Presence.NeedsYou, selected.first().presence)
-            assertEquals(normal.last().copy(selected = true), selected.last())
-            assertEquals(if (state.active) Presence.Running else Presence.Idle, selected.last().presence)
+            if (state == MemberState.Working) {
+                assertEquals(normal.last().copy(selected = true), selected.last())
+                assertEquals(Presence.Running, selected.last().presence)
+            } else assertEquals(listOf(normal.first()), selected)
         }
-        val empty = activitySegments(listOf(watch), group(), now, true, zone, boardSelected = true)
+        val empty = activitySegments(listOf(watch), group(), now, true, zone, boardSelected = true, held = ActivityKind.Board)
         assertEquals(ActivityKind.Board, empty.last().kind)
         assertTrue(empty.last().selected)
     }
@@ -153,7 +198,15 @@ class ActivityPresentationTest {
             previewPorts = ports.toList(), tasks = listOf(task)).single().full
         assertEquals("Build · 12m", label())
         assertEquals("2 tasks", label(8137))
-        val done = activitySegments(emptyList(), group(), tasks = listOf(task.copy(state = "done")), tasksSelected = true).single()
+        val finished = listOf(task.copy(state = "done"))
+        assertTrue(activitySegments(emptyList(), group(), tasks = finished, tasksSelected = true).isEmpty())
+        val preview = activitySegments(emptyList(), group(), tasks = finished, previewPorts = listOf(8137)).single()
+        assertEquals(Presence.Armed, preview.presence)
+        assertEquals("Live", preview.spoken)
+        val running = activitySegments(emptyList(), group(), tasks = listOf(task), previewPorts = listOf(8137)).single()
+        assertEquals(Presence.Running, running.presence)
+        assertEquals("Running", running.spoken)
+        val done = activitySegments(emptyList(), group(), tasks = finished, tasksSelected = true, held = ActivityKind.Tasks).single()
         assertTrue(done.selected)
         assertEquals("Build · done", done.full)
     }
@@ -162,10 +215,11 @@ class ActivityPresentationTest {
         val live = activitySegments(emptyList(), group(), previewPorts = listOf(8137), screenLive = true)
         assertEquals(listOf("Screen live", "Live :8137"), live.map { it.full })
         assertTrue(live.none { it.selected })
-        val ended = activitySegments(emptyList(), group(), screenSelected = true).single()
+        assertTrue(activitySegments(emptyList(), group(), screenSelected = true).isEmpty())
+        val ended = activitySegments(emptyList(), group(), screenSelected = true, held = ActivityKind.Screen).single()
         assertEquals("Screen ended", ended.full)
         assertTrue(ended.selected)
-        val expired = activitySegments(emptyList(), group(), tasksSelected = true).single()
+        val expired = activitySegments(emptyList(), group(), tasksSelected = true, held = ActivityKind.Tasks).single()
         assertEquals(ActivityKind.Tasks, expired.kind)
         assertTrue(expired.selected)
     }
@@ -191,16 +245,62 @@ class ActivityPresentationTest {
         assertEquals("Check back at 16:35", segments(listOf(timer)).single().full)
     }
 
-    @Test fun activityPillsTrimTheWidestBeforeOverflowing() {
-        fun fit(available: Float, vararg widths: Float) = fitActivityPills(available, widths.toList(), 6f, 48f, 96f)
-        assertEquals(emptyList<Float>(), fit(360f))
-        assertEquals("One takes what there is", listOf(100f), fit(100f, 140f))
-        assertEquals("Nothing is trimmed when all fit", listOf(200f, 110f), fit(380f, 200f, 110f))
-        assertEquals("Only the widest gives way", listOf(118f, 100f, 98f), fit(328f, 130f, 100f, 98f))
-        assertEquals("The widest share evenly", listOf(115f, 115f, 86f), fit(328f, 140f, 120f, 86f))
-        assertEquals("All stay down to the floor", listOf(96f, 96f, 96f), fit(300f, 140f, 120f, 110f))
-        assertEquals("Then the last goes", listOf(122f, 117f), fit(299f, 140f, 117f, 110f))
-        assertEquals("A pill under the floor keeps its width", listOf(96f, 96f, 60f), fit(264f, 140f, 120f, 60f))
-        assertEquals("At least one stays", listOf(126f), fit(180f, 140f, 110f, 110f))
+    @Test fun theToggleNamesTheMostUrgentOfWhatItHides() {
+        val tab = BrowserTabSummary("a", "root", "https://example.org", loading = true)
+        fun hidden(tab: BrowserTabSummary, notice: WatchNotice? = null) = activitySegments(listOf(watch), group(MemberState.Working), now, true, zone,
+            browserTabs = listOf(tab), call = ActivitySegment(ActivityKind.Call, "Call", "Call", Presence.Running), notice = notice).drop(1)
+        assertEquals("3 more", trayDescription(hidden(tab)))
+        assertEquals("3 more, Browser needs you", trayDescription(hidden(tab.copy(handoffReason = "Sign in"))))
+        val stopped = hidden(tab.copy(handoffReason = "Sign in"), WatchNotice("It failed.", WatchNotice.Kind.Ended))
+        assertEquals("4 more, Watch stopped", trayDescription(stopped))
+        assertEquals("What's urgent comes first", listOf(true, true, false, false), stopped.map { it.urgent })
+    }
+
+    private val call = CallSummary("c", "root", "123", "123", "Cedar Dental", "Book", emptyList(), DriverConfig.Script(),
+        CallState.ENDED, DriverState.CLOSED, CallPhase.HUMAN, AudioControl(), now, now + 4 * 60_000, "Done", 600, now + 5_000, "dial")
+
+    @Test fun callsLeaveAReceiptOnceTheyWereAnsweredAndAreOver() {
+        fun receipts(vararg calls: CallSummary) = threadReceipts(calls.toList(), GroupSummary(), emptySet())
+        assertEquals(mapOf("dial" to listOf(ThreadReceipt("Call · Cedar Dental · 4m", "c"))), receipts(call))
+        assertTrue(receipts(call.copy(state = CallState.ACTIVE, endedAt = null), call.copy(connectedAt = null), call.copy(originEntryId = null)).isEmpty())
+        assertEquals("Too short to tell", "Call · Cedar Dental", receipts(call.copy(endedAt = now + 10)).getValue("dial").single().text)
+        val again = call.copy(id = "again", startedAt = now + HOUR, endedAt = now + HOUR + 30_000)
+        assertEquals("In the order they were made", listOf("c", "again"), receipts(again, call).getValue("dial").map { it.callId })
+    }
+
+    @Test fun eachSpawningStepHasOneReceiptThatNeverGoes() {
+        fun of(vararg members: Pair<MemberState, String?>, queued: Set<String> = emptySet()) = threadReceipts(emptyList(),
+            GroupSummary(members = members.mapIndexed { i, (state, origin) ->
+                AgentMember("root", "id$i", "root", "a$i", AgentKind.SWARM, "read", state, 1, null, true, origin)
+            }), queued).mapValues { (_, lines) -> lines.single().text }
+        val working = MemberState.Working
+        val waiting = MemberState.Waiting
+        assertEquals(mapOf("x" to "2 agents", "y" to "1 agent"), of(working to "x", waiting to "x", working to "y", working to null))
+        assertEquals("Another step's agents don't count", mapOf("x" to "2 agents · 1 waiting", "y" to "1 agent"),
+            of(MemberState.Stopped to "x", waiting to "x", working to "y"))
+        assertEquals(mapOf("x" to "2 agents"), of(waiting to "x", waiting to "x", queued = setOf("id0")))
+        assertEquals(mapOf("x" to "2 agents"), of(MemberState.Killed to "x", MemberState.Killed to "x"))
+    }
+
+    @Test fun aStepCanLeaveBothKindsOfReceipt() {
+        val member = AgentMember("root", "id", "root", "a", AgentKind.SWARM, "read", MemberState.Stopped, 1, null, true, "dial")
+        assertEquals(listOf(null, "c"), threadReceipts(listOf(call), GroupSummary(members = listOf(member)), emptySet()).getValue("dial").map { it.callId })
+    }
+
+    @Test fun filesKeepsOngoingAndAnsweredCallsNewestFirst() {
+        val live = call.copy(id = "live", state = CallState.ACTIVE, startedAt = now + HOUR, endedAt = null, connectedAt = null)
+        val calls = listOf(call, live, call.copy(id = "denied", connectedAt = null), call.copy(id = "asked", state = CallState.AWAITING_OWNER, connectedAt = null))
+        assertEquals(listOf("live", "c"), calls.kept().map { it.id })
+    }
+
+    @Test fun tabsInUseAreNotClosedFromFiles() {
+        val tab = BrowserTabSummary("a", "worker", loading = false, usedAt = now)
+        val run = Run("worker", now, "Reading", statusAt = 0)
+        assertTrue(listOf(tab).closable(emptyMap()))
+        assertTrue("Left from an earlier run", listOf(tab).closable(mapOf("worker" to run.copy(startedAt = now + 1))))
+        assertFalse(listOf(tab, tab.copy(id = "b", chatId = "root")).closable(mapOf("worker" to run)))
+        assertFalse(listOf(tab.copy(handoffReason = "Sign in")).closable(emptyMap()))
+        assertFalse(listOf(tab.copy(ownerControl = true)).closable(emptyMap()))
+        assertFalse(emptyList<BrowserTabSummary>().closable(emptyMap()))
     }
 }

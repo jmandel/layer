@@ -96,6 +96,33 @@ class UiGrammarTest {
         assertFalse(Regex("""\bitem\(""").containsMatchIn(code.substringAfter("LazyColumn(").substringBefore("itemsIndexed(")))
     }
 
+    @Test fun receiptsAreInsideTheirEntryAndOutsideTheFold() {
+        val code = source("ChatThread")
+        val item = code.substringAfter("itemsIndexed(path").substringBefore("items(approvals")
+        val fold = item.indexOf("if (work == null || opened)")
+        val receipts = item.indexOf("receipts[e.id]")
+        assertTrue(fold in 0 until receipts && receipts < item.indexOf("deliveries[e.id]"))
+        // The indent of the fold itself, so not within its braces.
+        fun indent(at: Int) = at - item.lastIndexOf('\n', at)
+        assertTrue(indent(fold) == indent(receipts))
+        assertTrue(Regex("""LaunchedEffect\(chat\.id, chat\.leaf[^\n]*receipts""").containsMatchIn(code))
+    }
+
+    @Test fun theDockIsOneBarWithATrayThatTakesBackOnlyWhileOpen() {
+        val dock = source("ActivityUi")
+        assertTrue(Regex("""BackHandler\s*[({]""").findAll(dock).count() == 1)
+        assertTrue("if (open) BackHandler {" in dock)
+        assertFalse("callSegment(" in source("ChatThread"))
+        assertFalse("spring(" in dock)
+        val gone = Regex("""\b(?:fitActivityPills|ActivityPillBar|OverflowPill|ActivitySheet|PILL_\w+)\b|ActivityDetail\.All\b""")
+        everySource { name, code -> assertFalse(name, gone.containsMatchIn(code)) }
+    }
+
+    @Test fun aRowTakesASidewaysDragOnlyByItsOwnRule() {
+        assertFalse(".draggable(" in source("HomeUi"))
+        assertTrue("classifySwipeIntent(" in source("HomeUi").substringAfter("fun PointerInputScope.detectRowSwipes("))
+    }
+
     @Test fun barsHaveNoLineUntilSomethingScrollsUnderThem() {
         val bar = source("HelmComponents").substringAfter("internal fun DetailBar(").substringBefore("\n}")
         assertFalse("HorizontalDivider(" in bar)

@@ -49,18 +49,21 @@ Three controls have distinct, non-overlapping meanings:
 
 ## 3. Bottom Context Expandables (Zero Auto-Open)
 
-Background runtime events (**swarms, live screens, live previews, background tasks, sync**) **never** call `navigate(...)` or move panes. They light compact expandable pills (48 dp touch target) above the chat composer:
+Background runtime events (**swarms, live screens, live previews, background tasks, sync**) **never** call `navigate(...)` or move panes. They light the [Dock](VISUAL_LANGUAGE.md#dock) above the chat composer: the lead item on the bar, the rest in the tray its toggle opens. Only what's live is there.
 
-| Pill | Opens in Detail | Notes |
+| Item | Opens in Detail | Notes |
 |---|---|---|
-| `2 working` / `8 agents` | `Board` | Live worker count & board activity |
+| `2 working · 1 queued` | `Board` | While any agent runs or is queued |
 | `Screen live` | `Screen(sourceChatId)` | Follows new sessions of the same chat. If multiple screens exist, opens `Board` |
-| `Transcode · 12m` / `Live :8137` / `N tasks` | `Tasks(sourceChatId, focusedId)` | One pill for background Linux tasks and previews. Shows elapsed time, live log tails, **Stop**, preview expiry, **Open in browser**, **Close preview** and recent exits. |
+| `Transcode · 12m` / `Live :8137` / `N tasks` | `Tasks(sourceChatId, focusedId)` | One item for background Linux tasks and previews. Shows elapsed time, live log tails, **Stop**, preview expiry, **Open in browser**, **Close preview** and recent exits. |
 | Plan / Watch | Existing bottom sheets | Lightweight transient overlays, not Detail |
 
-- **Unfolded:** Tapping a pill opens that Detail root (collapsing Home) and highlights the pill in `secondaryContainer`. Tapping a highlighted pill collapses Detail; tapping a different pill replaces Detail.
-- **Folded:** Tapping a pill pushes full-screen Detail over the chat.
-- A selected pill stays visible while its Detail is open even if the underlying screen/task finishes, so `"Screen ended"` / `"Task finished"` remains coherent until dismissed.
+- **Unfolded:** Tapping an item opens that Detail root (collapsing Home) and highlights the item in `surfaceContainerHigh`. Tapping a highlighted item collapses Detail; tapping a different one replaces Detail.
+- **Folded:** Tapping an item pushes full-screen Detail over the chat.
+- An item that was live while its Detail was open stays until that Detail closes, so `"Screen ended"` / `"Cedar Dental · Ended"` remains coherent. Something already over, opened from elsewhere, never enters the dock.
+- The open tray takes Back first, and only while it's open.
+
+**Finished and parked things** are at the top of `Files`, each only when there's something: `Agents & board`, `Browser` (with **Close all** unless a tab is in use by a run, waits for the owner or is under their control), `Plan`, `Tasks`, and `Calls` (under way, and those that were answered). `Call`, `Browser` and `Tasks` opened there have `up = Files`, so Back returns to it. `Board` has no `up`, so Back from it closes Detail. Receipts in the thread open `Board` and `Call` with nothing above them.
 
 ## 4. Typed Navigation State (`Nav.kt`)
 

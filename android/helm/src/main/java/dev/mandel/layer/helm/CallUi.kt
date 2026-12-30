@@ -69,17 +69,21 @@ internal fun callSegment(call: CallSummary, selected: Boolean): ActivitySegment 
             delay(1000)
         }
     }
+    return callSegment(call, selected, elapsed)
+}
+
+internal fun callSegment(call: CallSummary, selected: Boolean, elapsed: Long): ActivitySegment {
     val status = when (call.state) {
         CallState.AWAITING_OWNER -> "Pending"
         CallState.DRAINING -> "Ending…"
         CallState.ENDED -> "Ended"
         else -> callTime(elapsed)
     }
-    return ActivitySegment(ActivityKind.Call, "Call, ${call.displayLabel}, $status", "${call.displayLabel} · $status", when (call.state) {
+    return ActivitySegment(ActivityKind.Call, "Call, ${call.displayLabel}", "${call.displayLabel} · $status", when (call.state) {
             CallState.AWAITING_OWNER -> Presence.NeedsYou
             CallState.ENDED -> Presence.Idle
             else -> Presence.Running
-        }, selected, compact = "Call · $status")
+        }, selected)
 }
 
 private val DriverConfig.label get() = when (this) {

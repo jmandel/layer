@@ -39,11 +39,11 @@ internal class AgentRuntime(
         return chat
     }
 
-    fun spawnDirect(parentId: String, spec: DirectSpec): AgentMember = synchronized(worker.lock) {
-        spawn(root(parentId), spec, AgentKind.DIRECT)
+    fun spawnDirect(parentId: String, spec: DirectSpec, originEntryId: String? = null): AgentMember = synchronized(worker.lock) {
+        spawn(root(parentId), spec, AgentKind.DIRECT, originEntryId = originEntryId)
     }
 
-    private fun spawn(parent: Chat, spec: DirectSpec, kind: AgentKind, idle: Boolean = false): AgentMember {
+    private fun spawn(parent: Chat, spec: DirectSpec, kind: AgentKind, idle: Boolean = false, originEntryId: String? = null): AgentMember {
         val parentId = parent.id
         worker.checkAssignment(parentId)
         AgentPolicy.validateName(spec.name)
@@ -65,7 +65,7 @@ internal class AgentRuntime(
             off = AgentPolicy.disabled(parent, spec.tools) + swarm.limits(parentId).effective, updatedAt = System.currentTimeMillis(),
             originRoutineId = null, originRunId = null,
             spent = 0, tokensIn = 0, tokensOut = 0)
-        swarm.register(child, parent.title, spec.task, idle)?.let { dispatch(parentId, it) }
+        swarm.register(child, parent.title, spec.task, idle, originEntryId)?.let { dispatch(parentId, it) }
         return member(parentId, child.id)
     }
 
@@ -127,18 +127,18 @@ internal class AgentRuntime(
         swarm.setGroupTitle(root(rootId).id, title)
     }
 
-    fun swarmSpawn(rootId: String, spec: SwarmSpec): AgentMember {
+    fun swarmSpawn(rootId: String, spec: SwarmSpec, originEntryId: String? = null): AgentMember {
         require(spec.tasks == null && spec.n == null) { "Use swarm.spawnMany for tasks or n" }
-        return spawnWorkers(rootId, spec).single()
+        return spawnWorkers(rootId, spec, originEntryId).single()
     }
 
-    fun swarmSpawnMany(rootId: String, spec: SwarmSpec): List<AgentMember> {
+    fun swarmSpawnMany(rootId: String, spec: SwarmSpec, originEntryId: String? = null): List<AgentMember> {
         require(spec.tasks != null || spec.n != null) { "swarm.spawnMany requires tasks or n" }
         require(!spec.idle) { "Use swarm.spawn for idle workers" }
-        return spawnWorkers(rootId, spec)
+        return spawnWorkers(rootId, spec, originEntryId)
     }
 
-    private fun spawnWorkers(rootId: String, spec: SwarmSpec): List<AgentMember> = synchronized(worker.lock) {
+    private fun spawnWorkers(rootId: String, spec: SwarmSpec, originEntryId: String?): List<AgentMember> = synchronized(worker.lock) {
         val parent = root(rootId)
         require(spec.tasks == null || spec.n == null) { "Choose tasks or n" }
         AgentPolicy.validateName(spec.name)
@@ -160,7 +160,7 @@ internal class AgentRuntime(
             AgentPolicy.validateBody("@$name $task")
             DirectSpec(name, task, spec.model, spec.fork, spec.tools)
         }
-        specs.map { spawn(parent, it, AgentKind.SWARM, spec.idle) }
+        specs.map { spawn(parent, it, AgentKind.SWARM, spec.idle, originEntryId) }
     }
 
     fun capacity(rootId: String): JSONObject = synchronized(worker.lock) {

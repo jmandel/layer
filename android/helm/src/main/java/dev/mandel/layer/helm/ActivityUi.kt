@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+import android.text.format.DateFormat
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -18,24 +20,33 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.min
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.LayerMotion
 import dev.mandel.layer.design.PillShape
+import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
+import dev.mandel.layer.helm.call.APPROVAL_EXPIRED
+import dev.mandel.layer.helm.call.CallState
 
 internal val ActivityKind.icon get() = when (this) {
     ActivityKind.Call -> R.drawable.ic_helm_mic
@@ -54,17 +65,98 @@ private fun ActivityMark(item: ActivitySegment) {
     else Icon(painterResource(item.kind.icon), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
+/** All that's asked and going on in [chat], above its composer. A call's clock ticks in here, not in the thread. */
+@Composable
+internal fun ChatDock(
+    agent: Agent, chat: Chat, idle: Boolean, summary: GroupSummary, selected: DetailDest?, screens: List<Run>, gutter: Dp,
+    newest: () -> (() -> Unit)?, onDetail: (ChatDetail?) -> Unit, onAsk: (String) -> Unit,
+) {
+    var detail by remember { mutableStateOf<ActivityDetail?>(null) }
+    val worker = chat.agent != null
+    val notices by agent.watches.notices.collectAsState()
+    val notice = notices[chat.id]
+    val watches by agent.watchViews.collectAsState()
+    val watch = watches[chat.id].orEmpty()
+    val checklist by remember(agent, chat.id, chat.leaf) { agent.observeChecklist(chat) }.collectAsState(null)
+    val previews by agent.linuxPreviews.active.collectAsState()
+    val live = previews.filter { it.chatId == chat.id }
+    val tasks by agent.linuxTasks.all.collectAsState()
+    val mine = tasks.filter { it.chatId == chat.id }
+    val calls by agent.calls.allCalls.collectAsState()
+    val history = calls.filter { it.chatId == chat.id }
+    val latest = history.firstOrNull { it.state != CallState.ENDED } ?: history.firstOrNull()
+    val selectedCall = (selected as? ChatDetail.Call)?.callId
+    val dockCall = history.dockCall(selectedCall)
+    val pending = history.filter { it.state == CallState.AWAITING_OWNER }
+    if (!worker && pending.isNotEmpty()) {
+        Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+            for (row in pending) key(row.id) { CallConsentCard(agent, row, gutter) }
+        }
+    }
+    else if (!worker && latest?.endReason == APPROVAL_EXPIRED && chat.updatedAt <= (latest.endedAt ?: 0)) ExpiredApproval(agent, latest, gutter)
+    val queued by agent.queuedAgents.collectAsState()
+    val runs by agent.runs.collectAsState()
+    // What was live beside the chat stays named here until its pane closes, though it's over.
+    var held by remember(selected) { mutableStateOf<ActivityKind?>(null) }
+    val browserTabs by agent.browser.tabs.collectAsState()
+    val tabs = browserTabs.filter { it.chatId == chat.id || agent.rootFor(it.chatId) == chat.id }
+    val now by produceState(System.currentTimeMillis(), mine) {
+        while (mine.any { it.active }) {
+            value = System.currentTimeMillis()
+            kotlinx.coroutines.delay(30_000)
+        }
+    }
+    // A worker's own page has only what went wrong. The rest belongs to the chat it's in.
+    val segments = if (worker) listOfNotNull(notice?.segment()) else activitySegments(
+        watch, summary, now, DateFormat.is24HourFormat(LocalContext.current),
+        boardSelected = selected == ChatDetail.Board, checklist = checklist, idle = idle,
+        previewPorts = live.map { it.guestPort }, tasks = mine, tasksSelected = selected is ChatDetail.Tasks,
+        screenLive = screens.isNotEmpty(), screenNeedsYou = screens.any { it.ownership.awaitsOwner }, screenSelected = selected is ChatDetail.Screen,
+        browserTabs = tabs, browserSelected = selected is ChatDetail.Browser,
+        call = dockCall?.let { callSegment(it, selectedCall == it.id) }, notice = notice,
+        queued = queued, runs = runs, held = held,
+    )
+    segments.firstOrNull { it.selected && it.presence != Presence.Idle }?.let { SideEffect { held = it.kind } }
+    /** Goes there, or back when it's already beside the chat. */
+    fun open(item: ActivitySegment) {
+        fun toggle(to: ChatDetail?) = onDetail(if (item.selected) null else to)
+        when (item.kind) {
+            ActivityKind.Alert -> detail = ActivityDetail.Notice
+            ActivityKind.Plan -> detail = ActivityDetail.Plan
+            ActivityKind.Watch -> detail = ActivityDetail.Watches
+            ActivityKind.Call -> toggle(dockCall?.let { ChatDetail.Call(chat.id, it.id) })
+            ActivityKind.Board -> toggle(ChatDetail.Board)
+            ActivityKind.Tasks -> toggle(ChatDetail.Tasks(chat.id, (live.map { it.id } + mine.filter { it.active }.map { it.id }).singleOrNull()))
+            ActivityKind.Browser -> toggle(ChatDetail.Browser(chat.id, (tabs.firstOrNull { it.handoffReason != null } ?: tabs.firstOrNull())?.id))
+            ActivityKind.Screen -> toggle(screens.singleOrNull()?.let { ChatDetail.Screen(it.chatId) } ?: ChatDetail.Board)
+        }
+    }
+    LiveDock(segments, ::open, newest, Modifier.padding(horizontal = gutter).reading())
+    if (detail == ActivityDetail.Notice) NoticeSheet(notice, onRestart = {
+        agent.watches.dismissNotice(chat.id)
+        onAsk("The watch stopped: ${notice?.message.orEmpty()} Start it again.")
+    }, onDismissNotice = { agent.watches.dismissNotice(chat.id) }) { detail = null }
+    else ActivitySheets(detail, agent, watch, checklist, idle, { agent.clearPlan(chat.id) }) { detail = null }
+}
+
 /**
- * Shows as many active [segments] side-by-side as fit cleanly above the composer, collapsing only
- * genuine overflow into a compact `+N` pill. [newest] sits beside them so it never covers chat text.
- * It's asked for here, so that scrolling away from the end redraws the dock and not the chat.
+ * One bar for what's going on: the first of [segments] by name, and the rest in a tray that opens above it. The
+ * transcript gives way to the tray, so nothing is drawn over it. [newest] sits beside the bar for the same reason, and
+ * is asked for here, so that scrolling away from the end redraws the dock and not the chat.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LiveDock(
-    segments: List<ActivitySegment>, onOpen: (ActivitySegment) -> Unit, onMore: () -> Unit,
+    segments: List<ActivitySegment>, onOpen: (ActivitySegment) -> Unit,
     newest: () -> (() -> Unit)?, modifier: Modifier = Modifier,
 ) {
     val toNewest = newest()
+    var expanded by remember { mutableStateOf(false) }
+    val open = expanded && segments.size > 1
+    val focus = LocalFocusManager.current
+    // Opening it sends the keyboard away. Only one that comes up after that closes it.
+    val keyboard = WindowInsets.isImeVisible
+    LaunchedEffect(keyboard, segments.size > 1) { if (keyboard || segments.size <= 1) expanded = false }
     AnimatedVisibility(
         visible = segments.isNotEmpty() || toNewest != null, modifier = modifier,
         enter = expandVertically(tween(LayerMotion.Standard)), exit = shrinkVertically(tween(LayerMotion.Standard)),
@@ -74,12 +166,21 @@ internal fun LiveDock(
         val leaving = segments.isEmpty() && toNewest == null
         if (!leaving) SideEffect { previous = segments }
         val items = if (leaving) previous else segments
-        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-            if (items.isEmpty()) Spacer(Modifier.weight(1f))
-            else ActivityPillBar(items, onOpen, onMore, !leaving, Modifier.weight(1f))
-            if (toNewest != null) NewestButton(toNewest)
+        val choose = { item: ActivitySegment -> expanded = false; onOpen(item) }
+        Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+            ActivityTray(items.drop(1), open, choose)
+            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                if (items.isEmpty()) Spacer(Modifier.weight(1f))
+                else ActivityBar(items.first(), items.drop(1), open, !leaving, choose, Modifier.weight(1f)) {
+                    if (!open) focus.clearFocus()
+                    expanded = !open
+                }
+                if (toNewest != null) NewestButton(toNewest)
+            }
         }
     }
+    // Composed only while it's open, so it's the last to ask for Back and the first to get it.
+    if (open) BackHandler { expanded = false }
 }
 
 @Composable
@@ -92,121 +193,104 @@ private fun NewestButton(onClick: () -> Unit) = Box(
     }
 }
 
-private val PILL_GAP = 6.dp
-private val PILL_CHROME_DP = 53f // 12 start + 20 mark + 8 gap + 12 end, and 1 for rounding to pixels
-private val PILL_MAX_FULL_DP = 220f
-private val PILL_FLOOR_DP = 96f
+/** 40 dp to look at inside a 48 dp touch target. The line goes over what's inside. */
+private fun Modifier.capsule(fill: Color, line: Color) = heightIn(min = TouchMin).clip(PillShape).drawWithContent {
+    val inset = 4.dp.toPx()
+    val stroke = 1.dp.toPx()
+    val box = Size(size.width, size.height - 2 * inset)
+    val radius = CornerRadius(box.height / 2)
+    drawRoundRect(fill, Offset(0f, inset), box, radius)
+    drawContent()
+    drawRoundRect(line, Offset(stroke / 2, inset + stroke / 2), Size(box.width - stroke, box.height - stroke), radius, style = Stroke(stroke))
+}
 
-/** 40 dp visual pill inside a 48 dp touch target. */
-private fun Modifier.pillSurface(fill: androidx.compose.ui.graphics.Color, border: androidx.compose.ui.graphics.Color) =
-    heightIn(min = TouchMin).drawBehind {
-        val inset = 4.dp.toPx()
-        val line = 1.dp.toPx()
-        val box = Size(size.width, size.height - 2 * inset)
-        val radius = CornerRadius(box.height / 2)
-        drawRoundRect(fill, Offset(0f, inset), box, radius)
-        drawRoundRect(border, Offset(line / 2, inset + line / 2), Size(box.width - line, box.height - line),
-            radius, style = Stroke(line))
+/** Says what [item] is and how it stands. Only what's on the bar speaks up by itself, when it's [polite]. */
+private fun Modifier.activityTarget(item: ActivitySegment, enabled: Boolean, polite: Boolean, onClick: () -> Unit) =
+    clickable(enabled = enabled, role = Role.Button, onClick = onClick).clearAndSetSemantics {
+        contentDescription = item.description
+        role = Role.Button
+        selected = item.selected
+        if (item.presence != Presence.Idle) stateDescription = item.spoken
+        if (polite) liveRegion = LiveRegionMode.Polite
+        if (enabled) onClick { onClick(); true }
     }
 
 @Composable
-private fun ActivityPillBar(
-    items: List<ActivitySegment>, onOpen: (ActivitySegment) -> Unit, onMore: () -> Unit, enabled: Boolean, modifier: Modifier,
+private fun RowScope.ActivityLabel(item: ActivitySegment, chevron: Boolean) {
+    val scheme = MaterialTheme.colorScheme
+    ActivityMark(item)
+    Text(
+        item.full, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge.tabular,
+        maxLines = 1, overflow = TextOverflow.Ellipsis,
+        color = when (item.presence) {
+            Presence.NeedsYou, Presence.Failed -> item.presence.metaColor
+            Presence.Idle -> scheme.onSurfaceVariant
+            else -> scheme.onSurface
+        },
+    )
+    if (chevron) Chevron(Modifier.size(18.dp))
+}
+
+/** [lead] by name and, when there's more, a toggle that never gives up its width to it. */
+@Composable
+private fun ActivityBar(
+    lead: ActivitySegment, hidden: List<ActivitySegment>, open: Boolean, enabled: Boolean,
+    onOpen: (ActivitySegment) -> Unit, modifier: Modifier, onToggle: () -> Unit,
 ) {
-    if (items.size == 1) {
-        ActivityPill(items.single(), items.single().full, showChevron = true, enabled = enabled,
-            modifier = modifier.fillMaxWidth(), onClick = { onOpen(items.single()) })
-        return
-    }
-    val style = MaterialTheme.typography.labelLarge.tabular
-    val measurer = rememberTextMeasurer()
-    val density = LocalDensity.current
-    BoxWithConstraints(modifier) {
-        val available = maxWidth.value
-        fun measureWidth(label: String): Float {
-            val textDp = with(density) { measurer.measure(label, style, maxLines = 1).size.width.toDp().value }
-            return (textDp + PILL_CHROME_DP).coerceAtLeast(TouchMin.value)
-        }
-        val fullWidths = items.map { measureWidth(it.full).coerceAtMost(PILL_MAX_FULL_DP) }
-        val allFullFit = fullWidths.sum() + PILL_GAP.value * (items.size - 1) <= available
-        val overflowWidth = with(density) {
-            (measurer.measure("+${items.size}", style, maxLines = 1).size.width.toDp().value + 24f).coerceAtLeast(TouchMin.value)
-        }
-        val widths = if (allFullFit) fullWidths
-            else fitActivityPills(available, items.map { measureWidth(it.compact) }, PILL_GAP.value, overflowWidth, PILL_FLOOR_DP)
-        val hidden = items.size - widths.size
-        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(PILL_GAP), Alignment.CenterVertically) {
-            if (widths.size == 1) {
-                val item = items.first()
-                ActivityPill(item, item.full, showChevron = false, enabled = enabled,
-                    modifier = Modifier.weight(1f), onClick = { onOpen(item) })
-            } else {
-                for ((item, width) in items.zip(widths)) {
-                    ActivityPill(item, if (allFullFit) item.full else item.compact, showChevron = false, enabled = enabled,
-                        modifier = Modifier.widthIn(max = width.dp), onClick = { onOpen(item) })
+    val scheme = MaterialTheme.colorScheme
+    Row(modifier.capsule(scheme.surfaceContainer, scheme.outlineVariant), verticalAlignment = Alignment.CenterVertically) {
+        val shape = if (hidden.isEmpty()) PillShape else RoundedCornerShape(topStartPercent = 50, bottomStartPercent = 50)
+        Row(
+            Modifier.weight(1f).heightIn(min = TouchMin).waitLine(lead.wait)
+                .activityTarget(lead, enabled, polite = lead.urgent) { onOpen(lead) }
+                .padding(vertical = 4.dp)
+                .then(if (lead.selected) Modifier.background(scheme.surfaceContainerHigh, shape) else Modifier)
+                .heightIn(min = 40.dp).padding(horizontal = 12.dp),
+            Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
+        ) { ActivityLabel(lead, chevron = hidden.isEmpty()) }
+        if (hidden.isEmpty()) return@Row
+        Box(Modifier.size(1.dp, 18.dp).background(scheme.outlineVariant))
+        val urgent = hidden.firstOrNull { it.urgent }
+        Row(
+            Modifier.heightIn(min = TouchMin).widthIn(min = TouchMin)
+                .clickable(enabled = enabled, role = Role.Button, onClick = onToggle)
+                .clearAndSetSemantics {
+                    contentDescription = trayDescription(hidden)
+                    stateDescription = if (open) "Expanded" else "Collapsed"
+                    role = Role.Button
+                    if (urgent != null) liveRegion = LiveRegionMode.Polite
+                    if (enabled) onClick(if (open) "Hide" else "Show all") { onToggle(); true }
                 }
-            }
-            if (hidden > 0) OverflowPill(hidden, enabled, onMore)
+                .padding(start = 10.dp, end = 12.dp),
+            Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally), Alignment.CenterVertically,
+        ) {
+            if (urgent != null) PresenceMark(urgent.presence)
+            Text("+${hidden.size}", style = MaterialTheme.typography.labelLarge.tabular, color = scheme.onSurfaceVariant, maxLines = 1)
+            Chevron(Modifier.size(18.dp).rotate(if (open) 90f else -90f))
         }
     }
 }
 
+/** Everything the bar doesn't name, most urgent first. A row cut off at its foot says there's more. */
 @Composable
-private fun ActivityPill(
-    item: ActivitySegment, label: String, showChevron: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit,
+private fun ActivityTray(items: List<ActivitySegment>, open: Boolean, onOpen: (ActivitySegment) -> Unit) = AnimatedVisibility(
+    visible = open, enter = expandVertically(tween(LayerMotion.Standard)), exit = shrinkVertically(tween(LayerMotion.Standard)),
 ) {
+    var previous by remember { mutableStateOf(items) }
+    if (open) SideEffect { previous = items }
     val scheme = MaterialTheme.colorScheme
-    val fill = if (item.selected) scheme.surfaceContainerHigh else scheme.surfaceContainer
-    val style = MaterialTheme.typography.labelLarge.tabular
-    Row(
-        modifier
-            .pillSurface(fill, scheme.outlineVariant)
-            .waitLine(item.wait)
-            .clip(PillShape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .clearAndSetSemantics {
-                contentDescription = item.description
-                role = Role.Button
-                selected = item.selected
-                if (item.presence != Presence.Idle) stateDescription = item.presence.spoken
-                if (item.presence == Presence.NeedsYou || item.presence == Presence.Failed) liveRegion = LiveRegionMode.Polite
-                if (enabled) onClick { onClick(); true }
-            }
-            .padding(horizontal = 12.dp),
-        Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
-    ) {
-        ActivityMark(item)
-        Text(
-            label,
-            Modifier.weight(1f, fill = showChevron),
-            style = style,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            color = when (item.presence) {
-                Presence.NeedsYou, Presence.Failed -> item.presence.metaColor
-                Presence.Idle -> scheme.onSurfaceVariant
-                else -> scheme.onSurface
-            },
-        )
-        if (showChevron) Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.size(18.dp), tint = scheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun OverflowPill(hidden: Int, enabled: Boolean, onMore: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    val style = MaterialTheme.typography.labelLarge.tabular
-    Row(
-        Modifier
-            .sizeIn(minWidth = TouchMin, minHeight = TouchMin)
-            .pillSurface(scheme.surfaceContainer, scheme.outlineVariant)
-            .clip(PillShape)
-            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Show all", onClick = onMore)
-            .semantics(mergeDescendants = true) { contentDescription = "$hidden more" }
-            .padding(horizontal = 12.dp),
-        Arrangement.Center, Alignment.CenterVertically,
-    ) {
-        Text("+$hidden", Modifier.clearAndSetSemantics {}, style = style, color = scheme.onSurfaceVariant, maxLines = 1)
+    val room = min(216.dp, (LocalConfiguration.current.screenHeightDp * .35f).dp)
+    Column(Modifier.fillMaxWidth().padding(bottom = 4.dp).heightIn(max = room).clip(TileShape)
+        .background(scheme.surfaceContainer).border(1.dp, scheme.outlineVariant, TileShape).verticalScroll(rememberScrollState())) {
+        for (item in if (open) items else previous) key(item.kind) {
+            Row(
+                Modifier.fillMaxWidth().height(TouchMin)
+                    .then(if (item.selected) Modifier.background(scheme.surfaceContainerHigh) else Modifier)
+                    .activityTarget(item, enabled = open, polite = false) { onOpen(item) }
+                    .padding(horizontal = 12.dp),
+                Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
+            ) { ActivityLabel(item, chevron = true) }
+        }
     }
 }
 
@@ -235,41 +319,20 @@ private fun Modifier.waitLine(wait: Wait?): Modifier {
     }
 }
 
-/** All that's going on in the chat. [onRestart] is for a watch that has stopped. */
+/** Why a watch stopped, and what can be done about it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ActivitySheet(
-    segments: List<ActivitySegment>, notice: WatchNotice?, onOpen: (ActivitySegment) -> Unit,
-    onRestart: () -> Unit, onDismissNotice: () -> Unit, dismiss: () -> Unit,
-) {
-    if (segments.isEmpty()) return LaunchedEffect(Unit) { dismiss() }
+private fun NoticeSheet(notice: WatchNotice?, onRestart: () -> Unit, onDismissNotice: () -> Unit, dismiss: () -> Unit) {
+    if (notice == null) return LaunchedEffect(Unit) { dismiss() }
     val scheme = MaterialTheme.colorScheme
-    ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = scheme.surfaceContainerLow) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 12.dp)) {
-            Text("Activity", Modifier.padding(horizontal = 24.dp, vertical = 8.dp).semantics { heading() },
-                style = MaterialTheme.typography.titleLarge)
-            for (item in segments) key(item.kind) {
-                val alert = item.kind == ActivityKind.Alert
-                Column(Modifier.fillMaxWidth()
-                    .then(if (alert) Modifier else Modifier.clickable(role = Role.Button) { onOpen(item) })
-                    .heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 8.dp), Arrangement.Center) {
-                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
-                        ActivityMark(item)
-                        Column(Modifier.weight(1f)) {
-                            Text(item.full, style = HelmText.row.tabular, color = scheme.onSurface,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            item.detail?.takeUnless { it in item.full }?.let {
-                                Text(it, style = HelmText.rowMeta, color = scheme.onSurfaceVariant)
-                            }
-                        }
-                        if (!alert) Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.size(20.dp), tint = scheme.onSurfaceVariant)
-                    }
-                    if (alert) Row(Modifier.padding(start = 20.dp)) {
-                        if (notice?.kind == WatchNotice.Kind.Ended) TextButton(onRestart, Modifier.heightIn(min = TouchMin)) { Text("Restart") }
-                        TextButton(onDismissNotice, Modifier.heightIn(min = TouchMin)) { Text("Dismiss", color = scheme.onSurfaceVariant) }
-                    }
-                }
+    ModalBottomSheet(dismiss, containerColor = scheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 8.dp), Arrangement.spacedBy(8.dp)) {
+            Text(notice.kind.label, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+            Text(notice.message, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth(), Arrangement.End) {
+                TextButton({ dismiss(); onDismissNotice() }, Modifier.heightIn(min = TouchMin)) { Text("Dismiss", color = scheme.onSurfaceVariant) }
+                if (notice.kind == WatchNotice.Kind.Ended) TextButton({ dismiss(); onRestart() }, Modifier.heightIn(min = TouchMin)) { Text("Restart") }
             }
         }
     }
@@ -285,13 +348,13 @@ internal fun ActivitySheets(
             else WatchSheet(agent, watches, dismiss)
         ActivityDetail.Plan -> if (checklist == null) LaunchedEffect(detail) { dismiss() }
             else ChecklistSheet(checklist, idle, onClear, dismiss)
-        ActivityDetail.All, null -> Unit
+        ActivityDetail.Notice, null -> Unit
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ChecklistSheet(checklist: Checklist, idle: Boolean, onClear: () -> Unit, dismiss: () -> Unit) {
+internal fun ChecklistSheet(checklist: Checklist, idle: Boolean, onClear: () -> Unit, dismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = colors.surfaceContainerLow) {
