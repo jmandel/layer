@@ -89,7 +89,11 @@ class WebPageTest {
         assertEquals(1, page.find("/^search/i").length())
         assertEquals(1, page.wait("/^Go$/", 1.0).length())
         assertEquals(0, page.wait("absent", 0.08).length())
+        // Same-document SPA replaceState/pushState keeps live DOM refs valid.
         page.event("Page.navigatedWithinDocument", json("frameId" to "main"))
+        assertEquals("Example", page.click("@1").getString("title"))
+        // Full document navigation invalidates prior refs.
+        page.event("Page.frameNavigated", json("frame" to json("id" to "main")))
         val failure = runCatching { page.click("@1") }.exceptionOrNull()
         assertEquals("stale ref @1 — call web.see(tab) for fresh refs", failure?.message)
         assertTrue(page.see().contains("@4 button Go"))

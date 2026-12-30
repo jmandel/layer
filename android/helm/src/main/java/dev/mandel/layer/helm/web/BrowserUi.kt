@@ -87,6 +87,33 @@ internal fun BrowserPane(agent: Agent, detail: ChatDetail.Browser, gutter: Dp, b
             singleTab = tabs.size == 1,
             onBack = back,
         )
+        if (!tab.crashed && tab.ephemeral && tab.ownerControl) {
+            Row(
+                Modifier.fillMaxWidth().background(colors.tertiaryContainer)
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "Guest tab — sign-ins won’t save when closed",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.onTertiaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            runCatching { browser.openInSavedBrowserFromUi(tab.id) }
+                                .onSuccess { selected = it }
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp),
+                ) { Text("Saved browser", style = MaterialTheme.typography.labelMedium) }
+            }
+        }
         if (!tab.crashed && !tab.handoffReason.isNullOrBlank()) {
             Row(
                 Modifier.fillMaxWidth().background(colors.secondaryContainer)

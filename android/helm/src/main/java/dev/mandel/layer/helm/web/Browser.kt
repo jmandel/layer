@@ -80,6 +80,21 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     private val summaries = MutableStateFlow<List<BrowserTabSummary>>(emptyList())
     val tabs = summaries.asStateFlow()
     private var clearing = false
+    private var idleSweeper: Job? = null
+
+    private fun ensureIdleSweeper() {
+        if (idleSweeper?.isActive == true || live.isEmpty()) return
+        idleSweeper = scope.launch {
+            while (live.isNotEmpty()) {
+                delay(5 * 60_000L)
+                val cutoff = System.nanoTime() - 20L * 60 * 1_000_000_000L
+                live.values.filter {
+                    it.used < cutoff && canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi)
+                }.toList().forEach { dispose(it, "Closed after 20 min idle") }
+            }
+            idleSweeper = null
+        }
+    }
 
     private fun publish() {
         summaries.value = live.values.map { it.info } + history.values.map { it.second }.filter { it.crashed }
@@ -224,6 +239,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 throw e
             }
             live[tab.id] = tab
+            ensureIdleSweeper()
             publish()
             return tab
         } finally {
@@ -241,10 +257,15 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         tab.ownerChrome = null
         tab.work?.cancel()
         tab.connection?.let { scope.launch(Dispatchers.IO) { it.close() } }
+        if (!tab.info.ephemeral) runCatching { host.flushCookies(tab.profile) }
         // A renderer exit is shared by multiple views. Always acknowledge each callback.
         runCatching { display.detach(tab.view) }
         runCatching { tab.view.destroy() }
-        if (live.isEmpty()) WebView.setWebContentsDebuggingEnabled(false)
+        if (live.isEmpty()) {
+            WebView.setWebContentsDebuggingEnabled(false)
+            idleSweeper?.cancel()
+            idleSweeper = null
+        }
         publish()
         // Interactive guest profiles last only while the chat has guest tabs.
         if (tab.info.ephemeral && tab.owner.access == BrowserAccess.PERSISTENT)
@@ -405,9 +426,21 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         live[tabId]?.takeIf { ownsContainer(it.attachedContainer, it.view.parent, container) }?.let {
             it.attachedContainer = null
             it.ownerChrome = null
+            if (!it.info.ephemeral) runCatching { host.flushCookies(it.profile) }
             display.returnToHeadless(it.view)
         }
         Unit
+    }
+
+    suspend fun openInSavedBrowserFromUi(tabId: String): String = withContext(main) {
+        val current = checkNotNull(live[tabId])
+        check(!clearing && current.owner.access == BrowserAccess.PERSISTENT)
+        val url = validateHttpUrl(current.view.url ?: current.info.url)
+        val owner = current.owner.copy(ownerKey = current.owner.chatId)
+        val result = open(owner, json("url" to url, "ephemeral" to false)) as JSONObject
+        val replacement = live.getValue(result.getString("tab"))
+        control(replacement, true)
+        replacement.id
     }
 
     suspend fun reopenFromUi(tabId: String): String = withContext(main) {

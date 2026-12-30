@@ -28,12 +28,14 @@ internal class WebPage(private val session: CdpSession) {
                 val frame = params.optJSONObject("frame") ?: return
                 if (frame.has("parentId")) return
                 mainFrameId = frame.getString("id")
+                epoch.incrementAndGet()
+                awaitingCommit = false
             }
-            "Page.navigatedWithinDocument" -> if (params.optString("frameId") != mainFrameId) return
-            else -> return
+            "Page.navigatedWithinDocument" -> {
+                if (params.optString("frameId") != mainFrameId) return
+                awaitingCommit = false
+            }
         }
-        epoch.incrementAndGet()
-        awaitingCommit = false
     }
 
     suspend fun navigate(url: String) {
@@ -128,16 +130,17 @@ internal class WebPage(private val session: CdpSession) {
         return result
     }
 
+    private fun isTransient(message: String): Boolean =
+        !message.contains("selector", true) && listOf("Cannot find context", "Execution context",
+            "context destroyed", "No node with given id", "Could not find node", "Frame", "detached",
+            "Inspected target navigated", "Page changed during snapshot").any { message.contains(it, true) }
+
     suspend fun wait(query: Any, seconds: Double = 10.0): JSONArray =
         withTimeoutOrNull((seconds.coerceIn(0.01, 120.0) * 1000).toLong()) {
             suspend fun poll() = try {
                 find(query)
             } catch (e: CdpError) {
-                val message = e.message.orEmpty()
-                if (message.contains("selector", true) || listOf("Cannot find context", "Execution context",
-                        "context destroyed", "No node with given id", "Could not find node", "Frame", "detached",
-                        "Inspected target navigated", "Page changed during snapshot").none { message.contains(it, true) })
-                    throw e
+                if (!isTransient(e.message.orEmpty())) throw e
                 JSONArray()
             } catch (e: IllegalStateException) {
                 if (!e.message.orEmpty().startsWith("Page changed during snapshot")) throw e
@@ -175,7 +178,12 @@ internal class WebPage(private val session: CdpSession) {
         if (resolved is WebTarget.Point) return resolved
         val id = backend(resolved)
         val params = json("backendNodeId" to id)
-        session.call("DOM.scrollIntoViewIfNeeded", params)
+        try {
+            session.call("DOM.scrollIntoViewIfNeeded", params)
+        } catch (e: CdpError) {
+            if (isTransient(e.message.orEmpty())) error("Element detached — call web.see(tab) for fresh refs")
+            throw e
+        }
         val quad = try {
             session.call("DOM.getContentQuads", params).optJSONArray("quads")?.optJSONArray(0)
         } catch (_: CdpError) { null }
