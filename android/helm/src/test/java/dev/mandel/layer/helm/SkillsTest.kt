@@ -115,7 +115,12 @@ class SkillsTest {
         assertFalse("using-apps" in privateWake)
 
         val noCalls = Skills.hiddenFor(setOf(Tools.Group.CALLS))
-        assertTrue("calls" in noCalls)
+        val restricted = Skills.hiddenFor(emptySet(), TurnAuthority.Restricted)
+        for (slug in listOf("calls", "voice-phishing-drill")) {
+            assertTrue("$slug:" in index)
+            assertFalse(slug in Skills.hiddenFor(emptySet()))
+            assertTrue(slug in noCalls && slug in restricted && slug in privateWake)
+        }
     }
 
     @Test fun scheduledGuidesAndCapabilitiesAgree() {

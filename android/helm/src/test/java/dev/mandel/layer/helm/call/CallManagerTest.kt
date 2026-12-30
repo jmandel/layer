@@ -946,6 +946,78 @@ class CallManagerTest {
         } finally { live.hangup(lid) }
     }
 
+    private fun pickup(test: suspend (CallManager, String, VoicePeer) -> Unit) = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer,
+            cellularFactory = { TestLine() }, pickupGreetingTimeoutMs = 150)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GeminiLive("", ""))).id
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                manager.detail(id).filterNotNull().first {
+                    it.summary.state == CallState.ACTIVE && it.summary.driverState == DriverState.READY
+                }
+                test(manager, id, peer)
+                // A phase command marks the end of the window without a blocking negative read.
+                delay(350)
+                manager.setPhase(id, CallPhase.HOLD)
+                assertEquals(LiveVoiceWire.encodePhase("HOLD"), peer.control())
+            }
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun quietPickupGreetsOnce() = pickup { _, _, peer ->
+        val start = System.nanoTime()
+        assertEquals(LiveVoiceWire.encodeNote(PICKUP_GREETING_NUDGE, "INTERRUPT"), peer.control())
+        assertTrue(System.nanoTime() - start >= 120_000_000L)
+    }
+
+    @Test fun remoteSpeechCancelsPickup() = pickup { _, _, peer ->
+        peer.send(LiveVoiceEvent.TranscriptDelta("hi", 1, "remote", "Hello?", "final", System.currentTimeMillis()))
+    }
+
+    @Test fun agentSpeechCancelsPickup() = pickup { _, _, peer ->
+        peer.send(LiveVoiceEvent.TranscriptDelta("hi", 1, "agent", "Hello", "partial", System.currentTimeMillis()))
+    }
+
+    @Test fun ownerControlCancelsPickup() = pickup { manager, id, _ -> manager.takeOver(id) }
+
+    @Test fun automatedPhasesCancelPickup() {
+        for (phase in listOf(CallPhase.IVR, CallPhase.HOLD)) pickup { manager, id, peer ->
+            manager.setPhase(id, phase)
+            assertEquals(LiveVoiceWire.encodePhase(phase.name), peer.control())
+        }
+    }
+
+    @Test fun watchdogRechecksBriefPickupNoiseWithoutSkippingTimeouts() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer,
+            cellularFactory = { line }, silenceTimeoutMs = 400)
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GeminiLive("", ""))).id
+        try {
+            manager.approveCall(id)
+            withTimeout(5000) {
+                peer.send(LiveVoiceEvent.Ready("s", "", ""))
+                peer.send(LiveVoiceEvent.TranscriptDelta("rx", 1, "remote", "Hello?", "final", System.currentTimeMillis()))
+                manager.detail(id).filterNotNull().first { it.entries.isNotEmpty() && it.summary.state == CallState.ACTIVE }
+                val session = line.port as VoiceSession
+                session.sampleLevels(.03f, 0f, System.currentTimeMillis())
+                delay(550)
+                assertNull(session.nudgedUtteranceId)
+                session.sampleLevels(0f, 0f, System.currentTimeMillis())
+                withTimeout(400) {
+                    assertEquals(LiveVoiceWire.encodeNote(WATCHDOG_NUDGE, "INTERRUPT"), peer.control())
+                }
+            }
+        } finally { manager.hangup(id) }
+    }
+
     @Test fun liveWatchdogOnlyNudgesOncePerUnansweredHumanTurn() = runBlocking {
         val ctx = RuntimeEnvironment.getApplication()
         val peer = VoicePeer()

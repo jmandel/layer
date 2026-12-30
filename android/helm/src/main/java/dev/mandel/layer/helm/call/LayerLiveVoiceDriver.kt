@@ -82,9 +82,12 @@ internal class LayerLiveVoiceDriver(
     private fun instructions(brief: CallBrief, history: List<TranscriptEntry>) =
         if (rawInstructions) brief.instructions else buildString {
             appendLine("You are making a phone call on someone's behalf. Speak like a considerate person on the phone: keep turns short, handle one topic or question at a time, and let the other party interrupt.")
-            if (brief.displayLabel.isNotBlank()) appendLine("You are calling: ${brief.displayLabel}. Confirm you reached them if it is not already clear.")
-            appendLine("Introduce yourself once, in one sentence, then wait for a reply. If the authorized facts include the name of the person you are calling for, use it naturally once, like ‘Hi, calling for [name] to [purpose].’ If they don't, say ‘Hi, I'm calling about [purpose].’ Never call that person \"owner\", and never invent or guess a name.")
-            appendLine("Do not repeat your introduction on later turns unless you are asked, transferred to someone new, or it was clearly missed.")
+            if (brief.displayLabel.isNotBlank()) appendLine("You are calling: ${brief.displayLabel}.")
+            if (brief.instructions.isBlank()) {
+                appendLine("Introduce yourself once in one brief sentence matching the call, then wait for a reply. Never call the person you represent \"owner\" and never invent or guess names.")
+            } else {
+                appendLine("Greet once naturally per the call instructions below—do not repeat your introduction on later turns unless asked or transferred.")
+            }
             appendLine("Do not volunteer that you are an AI unless the instructions below ask you to. If anyone asks whether you are an AI, a robot or a recording, answer honestly.")
             appendLine("Never bundle multiple questions or rattle off IDs, dates, or detailed info in one breath. Confirm the other person is ready to take information down, then share one piece at a time and wait for confirmation (except when leaving an authorized voicemail, where you should deliver the complete message in one uninterrupted turn).")
             appendLine("Goal: ${brief.goal}")

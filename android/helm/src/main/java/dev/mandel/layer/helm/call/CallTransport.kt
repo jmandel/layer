@@ -64,7 +64,8 @@ internal class CellularRxLeveler(
         private set
     var noiseFloor: Float = 0.001f
         private set
-    private var speechActive = false
+    var speechActive = false
+        private set
     private var quietFrames = 0
 
     fun reset() {
@@ -259,7 +260,8 @@ class CellularCallTransport : CallLine {
                                 val sent = writeUplinkFrame(bytes)
                                 val actualTxRms = if (sent) txRms else 0f
                                 lastTxRms = actualTxRms
-                                port.levels(leveledRxRms, actualTxRms)
+                                // Residual gain can keep background noise above the burst threshold.
+                                port.levels(if (rxLeveler.speechActive) leveledRxRms else 0f, actualTxRms)
                                 // Keep raw RX in diagnostic recordings; never record dropped TX frames as sent.
                                 port.sent(seq++, rawRx, if (sent) tx else silence, rawRxRms, actualTxRms)
                             }

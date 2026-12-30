@@ -1,4 +1,4 @@
-In-room family voice-clone demos: choose who to call, agree on a prepared dialogue script together, place the call, and debrief.
+Run a consensual family voice-clone drill in the room. Choose a recipient, agree on a script, call and debrief.
 
 ## How to run a session
 

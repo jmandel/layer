@@ -101,15 +101,24 @@ class LayerLiveVoiceDriverTest {
         val instructions = incoming.request.instructions
         assertFalse(instructions.contains("the owner", ignoreCase = true))
         assertFalse(instructions.contains("AI assistant", ignoreCase = true))
-        for (part in listOf("Introduce yourself once", "calling for [name]", "I'm calling about [purpose]",
-            "Do not repeat your introduction", "Do not volunteer that you are an AI", "answer honestly"))
+        for (part in listOf("Introduce yourself once", "never invent or guess names",
+            "Do not volunteer that you are an AI", "answer honestly"))
             assertTrue(part, part in instructions)
         assertFalse("You are calling:" in instructions)
+    }
+
+    @Test fun customGreetingUsesRecipientAsContextOnly() = runBlocking {
         val peer = VoicePeer()
         val named = LayerLiveVoiceDriver("gemini_live", "", "", "{}", sink, peer, closeSink = false)
         try {
-            named.start(CallBrief("id", "+9995550102", "Book a visit", emptyList(), displayLabel = "Cedar Street Dental"))
-            assertTrue("You are calling: Cedar Street Dental." in peer.request.instructions)
+            val greeting = "Say Hi Sam, then ask about dinner."
+            named.start(CallBrief("id", "+9995550102", "Dinner", listOf("Sam Rivera."),
+                instructions = greeting, displayLabel = "Sam"))
+            val prompt = peer.request.instructions
+            for (part in listOf("You are calling: Sam.", greeting, "do not repeat your introduction",
+                "Do not volunteer that you are an AI", "answer honestly")) assertTrue(part, part in prompt)
+            for (part in listOf("calling for [name]", "Confirm you reached them", "Introduce yourself"))
+                assertFalse(part, part in prompt)
         } finally { named.close() }
     }
 
@@ -308,6 +317,7 @@ class LayerLiveVoiceDriverTest {
             leveler.process(out)
         }
         assertTrue("Expected agcGain > 4.5x, got ${leveler.agcGain}", leveler.agcGain > 4.5f)
+        assertTrue(leveler.speechActive)
         val boostedPeak = out.maxOf { kotlin.math.abs(it.toInt()) }
         assertTrue("Boosted peak should be well above original: $boostedPeak", boostedPeak > 1_500)
         assertTrue("Boosted peak must stay below ceiling: $boostedPeak", boostedPeak <= 28_000)
@@ -339,6 +349,7 @@ class LayerLiveVoiceDriverTest {
         val steadyNoiseLeveler = CellularRxLeveler()
         val noise48 = ShortArray(FRAME) { if (it % 2 == 0) 130 else -130 }
         repeat(450) { steadyNoiseLeveler.process(noise48.copyOf()) }
+        assertFalse(steadyNoiseLeveler.speechActive)
         assertTrue("Steady -48 dBFS line noise must release back toward unity, got ${steadyNoiseLeveler.agcGain}",
             steadyNoiseLeveler.agcGain < 1.5f)
     }

@@ -502,7 +502,10 @@ class Skills internal constructor(
             if (Tools.Group.PHONE in off && (Tools.Group.WEB in off || privateData)) add("signing-in-and-codes")
             if (privateData || (Tools.Group.PHONE in off && Tools.Group.WEB in off)) add("shopping")
             if (!authority.coordinator) add("subagents")
-            if (!authority.coordinator || Tools.Group.CALLS in off || privateData) add("calls")
+            if (!authority.coordinator || Tools.Group.CALLS in off || privateData) {
+                add("calls")
+                add("voice-phishing-drill")
+            }
             if (!authority.manageAutomation) {
                 add("scheduled-jobs")
                 add("watches")

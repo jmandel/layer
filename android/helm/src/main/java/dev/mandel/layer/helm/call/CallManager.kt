@@ -41,6 +41,9 @@ internal fun fastVoiceModel(model: ModelChoice?): ModelChoice? {
 /** Helm restarted while it was still asking, and an approval is only good for the request it was shown with. */
 internal const val APPROVAL_EXPIRED = "Approval expired"
 
+internal const val PICKUP_GREETING_NUDGE =
+    "The call has connected and the line is quiet. Give your brief, natural opening greeting now."
+
 internal const val WATCHDOG_NUDGE =
     "If the other party is waiting for an answer, respond briefly. Stay quiet during a greeting, menu, transfer, or requested hold. " +
         "If an authorized voicemail recording has started, leave the complete message now. Do not repeat a message already delivered."
@@ -80,6 +83,7 @@ class CallManager internal constructor(
     private val liveVoice: LiveVoiceTransport = LayerLiveVoiceTransport(inference),
     speech: LiveSpeechSource? = null,
     private val silenceTimeoutMs: Long = 3_000L,
+    private val pickupGreetingTimeoutMs: Long = 1_800L,
     private val synthFactory: ((Float) -> SpeechSynthesizer)? = null,
     private val capabilities: suspend () -> Capabilities? = { inference.capabilities() },
     private val displayedSynthesis: (() -> List<SynthesisCapability>)? = null,
@@ -133,7 +137,13 @@ class CallManager internal constructor(
         // Always commit to the session's private detail flow so a detached/forgotten session
         // immediately observes ENDED and can never dial with a stale summary.
         detail.value = state.copy(summary = row)
-        if (!canNudge()) silenceTimer?.cancel()
+        if (canNudge()) {
+            if (!pickupClosed && pickupTimer == null) armPickupGreeting()
+        } else {
+            pickupTimer?.cancel()
+            pickupTimer = null
+            silenceTimer?.cancel()
+        }
         if (details[row.id] !== detail) return@synchronized
         calls.update { rows ->
             if (rows.none { it.id == row.id }) listOf(row) + rows
@@ -559,7 +569,24 @@ class CallManager internal constructor(
             phase == CallPhase.HUMAN && !ownerInControl && current.delegations.isEmpty()
     }
 
+    private fun VoiceSession.armPickupGreeting() {
+        pickupTimer = scope.launch {
+            while (true) {
+                delay(pickupGreetingTimeoutMs)
+                lock.withLock {
+                    if (!isActive || !canNudge() || pickupClosed ||
+                        lastAgentActivityMs != 0L || lastRemoteFinalMs != 0L) return@launch
+                    if (remoteAudioActive || sink.stats.bufferedSamples > 0) return@withLock
+                    driver?.note(PICKUP_GREETING_NUDGE, Urgency.INTERRUPT)
+                    closePickup()
+                    return@launch
+                }
+            }
+        }
+    }
+
     private fun VoiceSession.agentActivity() {
+        closePickup()
         lastAgentActivityMs = System.currentTimeMillis()
         silenceTimer?.cancel()
         silenceTimer = null
@@ -577,23 +604,18 @@ class CallManager internal constructor(
         }
         silenceTimer = scope.launch {
             var waitMs = silenceTimeoutMs - elapsed
-            var played = false
             while (true) {
                 delay(waitMs)
-                waitMs = silenceTimeoutMs
-                while (sink.stats.bufferedSamples > 0) {
-                    delay(100)
-                    played = true
-                }
-                // Require a full quiet interval after the last buffered frame.
-                if (played) {
-                    played = false
+                if (sink.stats.bufferedSamples > 0) {
+                    while (sink.stats.bufferedSamples > 0) delay(100)
+                    waitMs = silenceTimeoutMs
                     continue
                 }
                 lock.withLock {
                     if (!isActive || !canNudge() || !unanswered()) return@launch
+                    // Playback needs a fresh quiet interval. A brief RX spike only needs to clear.
                     if (remoteAudioActive || sink.stats.bufferedSamples > 0) {
-                        played = true
+                        waitMs = 100L
                         return@withLock
                     }
                     nudgedUtteranceId = lastRemoteUtteranceId
@@ -672,6 +694,7 @@ class CallManager internal constructor(
             when (event) {
                 DriverEvent.AgentAudio -> agentActivity()
                 is DriverEvent.SpeechStarted -> {
+                    closePickup()
                     bargeIn(event.generation)
                     flushLine(event.generation, InterruptReason.BARGE_IN)
                     armWatchdog(restartTimeout = true)
@@ -720,6 +743,7 @@ class CallManager internal constructor(
                         TranscriptSpeaker.AGENT, TranscriptSpeaker.TOOL -> agentActivity()
                         TranscriptSpeaker.REMOTE -> if (changed && entry.text.isNotBlank() &&
                             entry.status != TranscriptStatus.INTERRUPTED) {
+                            closePickup()
                             // Late text identifies the same turn that may already have been nudged.
                             if (burst != null && nudgedUtteranceId == "rx-${burst.startMs}") {
                                 nudgedUtteranceId = entry.utteranceId

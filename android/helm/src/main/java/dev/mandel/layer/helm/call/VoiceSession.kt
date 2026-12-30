@@ -113,6 +113,15 @@ internal class VoiceSession(
     var lastRemoteFinalMs = 0L
     @Volatile var lastAgentActivityMs = 0L
     var silenceTimer: Job? = null
+    @Volatile var pickupTimer: Job? = null
+    @Volatile var pickupClosed = false
+        private set
+
+    fun closePickup() {
+        pickupClosed = true
+        pickupTimer?.cancel()
+    }
+
     val broker = CallToolBroker()
     val current get() = checkNotNull(detail.value)
     val summary get() = current.summary
@@ -208,6 +217,7 @@ internal class VoiceSession(
             remoteTurn = RemoteBurst(if (merge) turn.startMs else onset, now)
             activeBurst = RemoteBurst(burst?.startMs ?: onset, now)
             remoteBurstMs += 100L
+            if (remoteBurstMs == 300L) closePickup()
         } else if (burst != null && now - burst.endMs >= 500L) {
             val speech = remoteBurstMs >= 300L
             val turn = checkNotNull(remoteTurn)
