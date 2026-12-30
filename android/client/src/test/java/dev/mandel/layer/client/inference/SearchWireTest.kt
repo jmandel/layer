@@ -37,6 +37,11 @@ class SearchWireTest {
                 SearchWire.decodeRequestJson(JSONObject(base).put(key, value).toString())
             }
         }
+        val badOpt = assertThrows(IllegalArgumentException::class.java) {
+            SearchWire.decodeRequestJson(JSONObject(base).put("limit", 4).toString())
+        }
+        assertTrue(badOpt.message!!.contains("limit"))
+        assertTrue(badOpt.message!!.contains("count"))
         assertThrows(IllegalArgumentException::class.java) { SearchRequest("x", SearchKind.IMAGES, freshness = "week") }
         assertThrows(IllegalArgumentException::class.java) { SearchRequest("x", SearchKind.CONTEXT, offset = 1) }
         assertThrows(IllegalArgumentException::class.java) { SearchWire.decodeRequestJson(base + " ".repeat(8192)) }

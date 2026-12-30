@@ -8,7 +8,8 @@ object SearchWire {
     private const val TASK = "search"
     private const val RESULT = "search_result"
     private const val MAX_RESULT = 64 * 1024
-    private val fields = setOf("query", "kind", "count", "freshness", "country", "offset", "provider")
+    private val optionFields = listOf("kind", "count", "freshness", "country", "offset", "provider")
+    private val fields = optionFields.toSet() + "query"
 
     fun isSearchRequest(bundle: Bundle) = bundle.getString("task") == TASK
 
@@ -33,7 +34,10 @@ object SearchWire {
 
     /** Shared by the JS bridge and the service. JSONObject getters otherwise coerce strings and fractions. */
     fun fromArgs(obj: JSONObject): SearchRequest {
-        require(obj.keys().asSequence().all { it in fields }) { "Unknown web.search option." }
+        val unknown = obj.keys().asSequence().filter { it !in fields }.sorted().toList()
+        require(unknown.isEmpty()) {
+            "Unknown web.search option: ${unknown.joinToString(", ")}. Valid options: ${optionFields.joinToString(", ")}."
+        }
         fun string(key: String): String? = if (!obj.has(key)) null else obj.opt(key) as? String
             ?: throw IllegalArgumentException("$key must be a string.")
         fun integer(key: String, default: Int): Int {
