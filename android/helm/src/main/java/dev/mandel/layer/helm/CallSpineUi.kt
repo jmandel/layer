@@ -44,7 +44,7 @@ internal fun CallSpineHeader(spine: SpineState, index: CallSpine, gutter: Dp, he
                     else Modifier.weight(1f)
                     Column(left) {
                         Text("${readout.position}  ${spine.gear.badge}", style = style, color = colors.primary,
-                            fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1)
+                            fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1)
                         Text(readout.active, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     if (cutout is CutoutLayout.Center) Spacer(Modifier.width((cutout.gapDp + 12f).dp))

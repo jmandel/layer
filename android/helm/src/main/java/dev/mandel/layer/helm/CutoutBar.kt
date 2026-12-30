@@ -77,9 +77,9 @@ internal fun resolveCutoutLayout(
     val leftSpace = localLeft
     val rightSpace = widthDp - localRight
     return when {
-        leftSpace >= 56f && rightSpace >= 56f -> CutoutLayout.Center(leftSpace, localRight - localLeft, rightSpace, heightDp)
-        leftSpace < 56f && rightSpace >= 56f -> CutoutLayout.Leading(localRight, heightDp)
-        rightSpace < 56f && leftSpace >= 56f -> CutoutLayout.Trailing(widthDp - localLeft, heightDp)
+        leftSpace >= 96f && rightSpace >= 96f -> CutoutLayout.Center(leftSpace, localRight - localLeft, rightSpace, heightDp)
+        leftSpace < 96f && rightSpace >= 96f -> CutoutLayout.Leading(localRight, heightDp)
+        rightSpace < 96f && leftSpace >= 96f -> CutoutLayout.Trailing(widthDp - localLeft, heightDp)
         else -> CutoutLayout.None
     }
 }

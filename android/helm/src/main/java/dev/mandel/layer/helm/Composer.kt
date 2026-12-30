@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -185,7 +186,7 @@ internal fun ContextRing(usage: ContextUsage?, onClick: () -> Unit) {
         Canvas(Modifier.size(16.dp)) {
             val width = if (usage?.level == ContextLevel.TIGHT) 2.5.dp.toPx() else 2.dp.toPx()
             val radius = (size.minDimension - width) / 2
-            drawCircle(scheme.onSurfaceVariant.copy(alpha = 0.18f), radius, style = Stroke(width))
+            drawCircle(scheme.surfaceContainerHighest, radius, style = Stroke(width))
             usage?.fill?.let {
                 drawArc(arc, -90f, 360f * it, false, Offset(width / 2, width / 2),
                     Size(radius * 2, radius * 2), style = Stroke(width))
@@ -203,6 +204,32 @@ internal fun ContextDetails(usage: ContextUsage, chat: Chat, path: List<Entry>, 
     ContextSheet(usage, chat, lastSummary, onDismiss, if (index < 0) null else ({ onView(index) }))
 }
 
+/** "40K", "42.9M": as much of a count as anyone can use. */
+internal fun compactCount(n: Long): String {
+    fun scaled(unit: Double, name: String): String {
+        val value = n / unit
+        return (if (value < 10) String.format(Locale.US, "%.1f", value).removeSuffix(".0") else if (name == "K") value.roundToInt().toString()
+            else String.format(Locale.US, "%.1f", value).removeSuffix(".0")) + name
+    }
+    return when {
+        n < 1_000 -> n.toString()
+        n < 999_500 -> scaled(1e3, "K")
+        n < 999_950_000 -> scaled(1e6, "M")
+        else -> scaled(1e9, "B")
+    }
+}
+
+/** How full it is, and whether that's anything to think about. */
+internal fun contextHeadline(usage: ContextUsage): String {
+    if (usage.fill == null) return "Limit unknown"
+    return "${usage.percent} used · " + when (usage.level) {
+        ContextLevel.QUIET -> "plenty of room"
+        ContextLevel.GETTING_FULL -> "getting full"
+        ContextLevel.TIGHT -> "little room left"
+        ContextLevel.FULL -> "full"
+    }
+}
+
 internal fun requestSize(bytes: Int) = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "${(bytes / 1024f).roundToInt()} KiB"
@@ -211,8 +238,8 @@ internal fun requestSize(bytes: Int) = when {
 }
 
 @Composable
-private fun ContextLine(name: String, value: String) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+private fun ContextLine(name: String, value: String, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(value, style = MaterialTheme.typography.bodyMedium.tabular)
     }
@@ -227,22 +254,21 @@ private fun ContextSheet(
     onDismiss: () -> Unit,
     onView: (() -> Unit)?,
 ) {
-    fun count(n: Number) = String.format(Locale.US, "%,d", n)
+    // Rounded until the owner asks for more.
+    var exact by rememberSaveable { mutableStateOf(false) }
+    fun count(n: Number) = if (exact) String.format(Locale.US, "%,d", n) else compactCount(n.toLong())
+    val precise = Modifier.clip(TileShape).clickable(role = Role.Button, onClickLabel = if (exact) "Show rounded counts" else "Show exact counts") { exact = !exact }
     val scheme = MaterialTheme.colorScheme
     ModalBottomSheet(onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = scheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()
             .padding(horizontal = 24.dp).padding(bottom = 24.dp), Arrangement.spacedBy(12.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(usage.title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                if (usage.fill != null) Text(usage.percent, style = MaterialTheme.typography.titleLarge.tabular)
-            }
-            val active = "~${count(usage.activeTokens)}"
-            Text(usage.tokenLimit?.let { "$active of ${count(it)} tokens" } ?: "$active tokens · limit unknown", style = MaterialTheme.typography.bodyLarge.tabular)
+            Text(usage.title, style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
+            Text(contextHeadline(usage), style = MaterialTheme.typography.titleLarge.tabular)
             val barRatio = usage.fill ?: usage.tokenRatio
             barRatio?.let { ratio ->
                 val fill = ratio.coerceIn(0f, 1f)
-                val barColor = scheme.primary
+                val barColor = if (usage.level == ContextLevel.FULL) scheme.error else scheme.primary
                 val trackColor = scheme.surfaceContainerHighest
                 Canvas(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(trackColor)) {
                     val w = if (fill > 0f) maxOf(size.width * fill, 3.dp.toPx()).coerceAtMost(size.width) else 0f
@@ -251,6 +277,8 @@ private fun ContextSheet(
                     }
                 }
             }
+            Text(usage.tokenLimit?.let { "${count(usage.activeTokens)} of ${count(it)} tokens" } ?: "${count(usage.activeTokens)} tokens · limit unknown",
+                precise.fillMaxWidth().heightIn(min = TouchMin).wrapContentHeight(), style = MaterialTheme.typography.bodyMedium.tabular, color = scheme.onSurfaceVariant)
             if (usage.routineContext || usage.wireRatio >= 0.5f || usage.limiting == ContextConstraint.WIRE) {
                 val label = if (usage.limiting == ContextConstraint.WIRE) "Request size (limiting)" else "Request size"
                 ContextLine(label, "${requestSize(usage.wireBytes)} / ${requestSize(usage.wireLimit)}")
@@ -281,15 +309,12 @@ private fun ContextSheet(
                         if (delta != null) Text(delta, style = MaterialTheme.typography.bodyMedium.tabular)
                         if (changes.isNotEmpty()) Text(changes, style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
                     }
-                    if (onView != null) {
-                        Text("View", style = MaterialTheme.typography.labelLarge, color = scheme.primary)
-                    }
+                    if (onView != null) Chevron()
                 }
             }
-            HorizontalDivider()
-            Text("Whole chat", style = MaterialTheme.typography.titleMedium)
-            ContextLine("Input", "${count(chat.tokensIn)} tokens")
-            ContextLine("Output", "${count(chat.tokensOut)} tokens")
+            HorizontalDivider(color = scheme.outlineVariant)
+            ContextLine("Whole chat", "${count(chat.tokensIn)} in · ${count(chat.tokensOut)} out",
+                precise.heightIn(min = TouchMin).wrapContentHeight())
             if (chat.spent > 0) ContextLine("Reported cost", String.format(Locale.US, "$%.2f", chat.spent / 1_000_000.0))
         }
     }
@@ -458,6 +483,25 @@ private fun MessageField(value: TextFieldValue, onValue: (TextFieldValue) -> Uni
     }
 }
 
+/**
+ * The same box where only words go: a side chat, or a note to the agent on a call. While something is
+ * under way ([onStop]) that can be stopped from here, and [enabled] says whether what's written may be sent.
+ */
+@Composable
+internal fun CompactComposer(
+    value: TextFieldValue, onValue: (TextFieldValue) -> Unit, hint: String, modifier: Modifier = Modifier,
+    enabled: Boolean = true, field: Modifier = Modifier, onStop: (() -> Unit)? = null, onSend: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(modifier.fillMaxWidth(), shape = SearchShape, color = scheme.surfaceContainer, border = BorderStroke(1.dp, scheme.outlineVariant)) {
+        Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.Bottom) {
+            MessageField(value, onValue, hint, Modifier.weight(1f).then(field))
+            if (onStop != null) StopButton(onStop)
+            else if (value.text.isNotBlank()) SendButton(null, enabled) { onSend() }
+        }
+    }
+}
+
 /** With [warn], a dot says that something here needs the owner, though what it is isn't shown. */
 @Composable
 private fun AddButton(warn: Boolean, onClick: () -> Unit) = Box {
@@ -486,21 +530,22 @@ private fun Named(text: String, description: String, lines: Int = 1, onClick: ()
 /** Sends as [usual], or when held asks when. With no [usual] the chat is idle, so there's nothing to ask. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun SendButton(usual: How?, onSend: (How?) -> Unit) {
+private fun SendButton(usual: How?, enabled: Boolean = true, onSend: (How?) -> Unit) {
     var choosing by remember { mutableStateOf(false) }
     val feel = LocalHapticFeedback.current
     val scheme = MaterialTheme.colorScheme
     Box(
         Modifier.size(TouchMin).clip(CircleShape).combinedClickable(
-            role = Role.Button, onLongClickLabel = if (usual != null) "Choose delivery time" else null,
+            enabled, role = Role.Button, onLongClickLabel = if (usual != null) "Choose delivery time" else null,
             onLongClick = if (usual != null) ({ feel.performHapticFeedback(HapticFeedbackType.LongPress); choosing = true }) else null,
         ) { onSend(null) }.semantics {
             if (usual != null) customActions = HOWS.filter { it != usual }.map { h -> CustomAccessibilityAction(h.sending) { onSend(h); true } }
         },
         Alignment.Center,
     ) {
-        Box(Modifier.size(40.dp).background(scheme.primary, CircleShape), Alignment.Center) {
-            Icon(painterResource(R.drawable.ic_helm_send), usual?.sending ?: "Send", Modifier.size(24.dp), tint = scheme.onPrimary)
+        Box(Modifier.size(40.dp).background(if (enabled) scheme.primary else scheme.surfaceContainerHigh, CircleShape), Alignment.Center) {
+            Icon(painterResource(R.drawable.ic_helm_send), usual?.sending ?: "Send", Modifier.size(24.dp),
+                tint = if (enabled) scheme.onPrimary else LocalLayerSignals.current.ink3)
         }
         if (usual != null) SendMenu(choosing, usual, { choosing = false }, onSend)
     }

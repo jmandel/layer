@@ -84,6 +84,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -91,6 +92,7 @@ import androidx.compose.ui.unit.toSize
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
+import dev.mandel.layer.helm.call.APPROVAL_EXPIRED
 import dev.mandel.layer.helm.call.CallState
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
@@ -439,6 +441,7 @@ internal fun ChatPane(
                     for (row in pending) key(row.id) { CallConsentCard(agent, row, gutter) }
                 }
             }
+            else if (link == null && latest?.endReason == APPROVAL_EXPIRED && chat.updatedAt <= (latest.endedAt ?: 0)) ExpiredApproval(agent, latest, gutter)
             val browserTabs by agent.browser.tabs.collectAsState()
             val chatBrowserTabs = browserTabs.filter { it.chatId == chat.id }
             val now by produceState(System.currentTimeMillis(), mine) {
@@ -601,7 +604,7 @@ private fun Versions(all: List<Entry>, shown: Entry, enabled: Boolean, modifier:
 
 @Composable
 private fun SmallAction(icon: Int, description: String, enabled: Boolean = true, onClick: () -> Unit) = IconButton(onClick, Modifier.size(TouchMin), enabled) {
-    Icon(painterResource(icon), description, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.3f))
+    Icon(painterResource(icon), description, Modifier.size(20.dp), tint = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.outlineVariant)
 }
 
 /** All that can be done with the [latest] answer. An earlier one has Copy, when it was, and the rest in a menu. */
@@ -685,12 +688,13 @@ private fun AgentMessageCard(agent: AgentLink?, entry: Entry, host: Host) {
     Surface(
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
         shape = TileShape,
-        color = if (header.private) colors.secondaryContainer.copy(alpha = 0.35f) else colors.surfaceContainerLow,
+        color = colors.surfaceContainerLow,
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (entry.sender.isNotBlank() && entry.sender != "Helm") AgentAvatar(entry.sender)
                 if (header.private) Icon(painterResource(LayerIcons.Lock), null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
-                Text(header.label, style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                Text(header.label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
                 if (header.private) Text("Private", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
             }
             SelectableChatContent(entry) { Markdown(entry.text, host.copy) }

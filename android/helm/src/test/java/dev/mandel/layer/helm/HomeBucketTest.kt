@@ -68,13 +68,10 @@ class HomeBucketTest {
     }
 
     @Test
-    fun tabsGoRoundTheCameraAndCollapseInANarrowRail() {
+    fun tabsStayTogetherOrCollapseInANarrowRail() {
         val widths = listOf(62f, 98f, 60f)
-        assertEquals(HeaderTabs.Row, headerTabs(336f, widths, 280f, null))
-        assertEquals(HeaderTabs.Menu, headerTabs(299f, widths, 280f, null))
-        assertEquals(HeaderTabs.Menu, headerTabs(336f, widths, 219f, null))
-        assertEquals(HeaderTabs.AroundCamera, headerTabs(411f, widths, 176f, 120f))
-        assertEquals(HeaderTabs.Menu, headerTabs(411f, widths, 150f, 120f))
-        assertEquals(HeaderTabs.Menu, headerTabs(411f, widths, 176f, 40f))
+        assertEquals(HeaderTabs.Row, headerTabs(336f, widths, 280f))
+        assertEquals(HeaderTabs.Menu, headerTabs(299f, widths, 280f))
+        assertEquals(HeaderTabs.Menu, headerTabs(336f, widths, 219f))
     }
 }

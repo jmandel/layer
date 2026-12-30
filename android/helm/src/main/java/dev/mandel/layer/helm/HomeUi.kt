@@ -77,17 +77,20 @@ private val TAB_PAD = 12.dp
 /** Below this a rail names only the tab it's on. */
 private val TABS_MIN = 300.dp
 
-internal enum class HeaderTabs { Row, AroundCamera, Menu }
+internal enum class HeaderTabs { Row, Menu }
 
-/** How the tabs, [widths] wide, fit a header of [width] with [room] free at its start, and with a camera in its middle [beyond] it. */
-internal fun headerTabs(width: Float, widths: List<Float>, room: Float, beyond: Float?): HeaderTabs = when {
-    width < TABS_MIN.value -> HeaderTabs.Menu
-    beyond == null -> if (widths.sum() <= room) HeaderTabs.Row else HeaderTabs.Menu
-    widths.dropLast(1).sum() <= room && widths.last() <= beyond -> HeaderTabs.AroundCamera
-    else -> HeaderTabs.Menu
+/** How the tabs, [widths] wide, fit a header of [width] with [room] free beside the trailing actions. */
+internal fun headerTabs(width: Float, widths: List<Float>, room: Float): HeaderTabs =
+    if (width >= TABS_MIN.value && widths.sum() <= room) HeaderTabs.Row else HeaderTabs.Menu
+
+internal fun cutoutTopPadding(cutout: CutoutLayout): Dp = when (cutout) {
+    is CutoutLayout.Center -> cutout.heightDp.dp
+    is CutoutLayout.Leading -> cutout.heightDp.dp
+    is CutoutLayout.Trailing -> cutout.heightDp.dp
+    CutoutLayout.None -> 0.dp
 }
 
-/** Home's tabs and Settings, going round the camera where the pane has one. [counts] stand beside a tab when above zero. */
+/** Home's tabs, Search and Settings in one even row, placed cleanly below any overlapping camera cutout. */
 @Composable
 internal fun HomeHeader(
     tab: HomeTab, onTab: (HomeTab) -> Unit, counts: Map<HomeTab, Int>, gutter: Dp,
@@ -98,43 +101,24 @@ internal fun HomeHeader(
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     fun label(t: HomeTab) = t.title + (counts[t]?.takeIf { it > 0 }?.let { " ·$it" } ?: "")
-    BoxWithConstraints(measure.fillMaxWidth()) {
+    BoxWithConstraints(measure.fillMaxWidth().padding(top = cutoutTopPadding(cutout))) {
         val widths = HomeTab.entries.map { t ->
             with(density) { measurer.measure(label(t), style, maxLines = 1).size.width.toDp() }.value + 2 * TAB_PAD.value
         }
-        val center = cutout as? CutoutLayout.Center
         // The words sit on the rail, and so do the trailing icons in their larger targets.
         val edge = (gutter - TAB_PAD).coerceAtLeast(0.dp)
-        val start = edge + ((cutout as? CutoutLayout.Leading)?.insetDp ?: 0f).dp
-        val end = edge + ((cutout as? CutoutLayout.Trailing)?.insetDp ?: 0f).dp
         val trailingWidth = TouchMin * 2
-        val room = if (center != null) center.leftWidthDp - start.value - 4f
-            else (maxWidth - start - end - trailingWidth).value
-        val shape = headerTabs(maxWidth.value, widths, room, center?.let { it.rightWidthDp - 4f - (end + trailingWidth).value })
-        val height = when (cutout) {
-            is CutoutLayout.Center -> cutout.heightDp
-            is CutoutLayout.Leading -> cutout.heightDp
-            is CutoutLayout.Trailing -> cutout.heightDp
-            CutoutLayout.None -> 0f
-        }.dp
+        val room = (maxWidth - edge - edge - trailingWidth).value
+        val shape = headerTabs(maxWidth.value, widths, room)
         Row(
-            Modifier.fillMaxWidth().heightIn(min = maxOf(HEADER, height)).padding(start = start, end = end),
+            Modifier.fillMaxWidth().heightIn(min = HEADER).padding(start = edge, end = edge),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                if (center != null) Modifier.width(room.coerceAtLeast(0f).dp) else Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 when (shape) {
                     HeaderTabs.Menu -> TabMenu(tab, onTab, ::label)
                     HeaderTabs.Row -> Tabs(HomeTab.entries, tab, onTab, ::label)
-                    HeaderTabs.AroundCamera -> Tabs(HomeTab.entries.dropLast(1), tab, onTab, ::label)
                 }
-            }
-            if (center != null) {
-                Spacer(Modifier.width((center.gapDp + 8f).dp))
-                if (shape == HeaderTabs.AroundCamera) Tabs(HomeTab.entries.takeLast(1), tab, onTab, ::label)
-                Spacer(Modifier.weight(1f))
             }
             LayerIconButton(LayerIcons.Search, tab.searchHint, onClick = onSearch)
             LayerIconButton(LayerIcons.Settings, "Settings", onClick = onSettings)

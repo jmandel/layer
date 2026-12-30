@@ -92,4 +92,36 @@ class RoutinePresentationTest {
         assertEquals("Pickup time", humanizeFieldKey("pickup_time"))
         assertEquals("Estimated dropoff", humanizeFieldKey("estimatedDropoff"))
     }
+
+    private fun trigger(id: String, at: Long, state: TriggerState, summary: String = "", job: String = "job-1") =
+        Occurrence(id, job, 1, id, at, at, state, null, 1, "Hourly ride", summary = summary)
+
+    @Test
+    fun repeatedFailuresAreOneRowUntilSomethingElseHappens() {
+        val all = listOf(
+            trigger("e", 5, TriggerState.Failed, "Timed out"), trigger("d", 4, TriggerState.Failed, "Timed out"),
+            trigger("other", 4, TriggerState.Failed, "Timed out", job = "job-2"),
+            trigger("c", 3, TriggerState.Resolved, "Fine"), trigger("b", 2, TriggerState.Failed, "Timed out"),
+            trigger("a", 1, TriggerState.NeedsOwner, "Which one?"),
+        )
+        val rows = joinFailures(all.filter { it.state.attention }, all)
+        assertEquals(listOf(listOf("e", "d"), listOf("other"), listOf("b"), listOf("a")), rows.map { row -> row.runs.map { it.id } })
+        assertEquals(listOf(listOf("a")), joinFailures(listOf(all.last()), emptyList()).map { row -> row.runs.map { it.id } })
+    }
+
+    @Test
+    fun aRunAndItsTriggerAreOneLineWithTheOutcomeFirst() {
+        val triggers = listOf(trigger("r3", 30, TriggerState.Failed), trigger("r2", 20, TriggerState.Resolved, "Two rides found"))
+        val records = listOf(
+            Record("r3", "job-1", 29, Outcome(ResultKind.Failed, "Timed out\nstack")),
+            Record("r2", "job-1", 19, Outcome(ResultKind.Success, "ok")),
+            Record("r1", "job-1", 10, Outcome(ResultKind.Success, "")),
+        )
+        val runs = routineTimeline(triggers, records)
+        assertEquals(listOf("Timed out", "Two rides found", "Done"), runs.map { it.latest.outcome })
+        assertEquals(listOf("Failed", "", ""), runs.map { it.latest.state })
+        assertEquals(records[0], runs[0].latest.record)
+        val twice = routineTimeline(emptyList(), listOf(records[0], records[0].copy(id = "r0", at = 5)))
+        assertEquals(2, twice.single().count)
+    }
 }

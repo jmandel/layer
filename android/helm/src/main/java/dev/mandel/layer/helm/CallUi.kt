@@ -1,5 +1,3 @@
-@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-
 package dev.mandel.layer.helm
 
 import android.Manifest
@@ -7,39 +5,57 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.mandel.layer.design.LocalLayerSignals
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.helm.call.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private fun callTime(seconds: Long) =
@@ -66,13 +82,6 @@ internal fun callSegment(call: CallSummary, selected: Boolean): ActivitySegment 
         }, selected)
 }
 
-@Composable
-private fun CallBadge(label: String) {
-    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
-        Text(label, Modifier.padding(horizontal = 9.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall)
-    }
-}
-
 private val DriverConfig.label get() = when (this) {
     is DriverConfig.Cascade -> "Fast voice"
     DriverConfig.Script -> "This chat"
@@ -83,11 +92,11 @@ private val DriverConfig.label get() = when (this) {
 
 private fun driverRoleSummary(driver: DriverConfig): String = when (driver) {
     is DriverConfig.Cascade ->
-        "On-device voice handles live turns; this chat stays in charge of lookups (ask_helm), whispers, and wrap-up."
+        "On-device voice handles live turns; this chat stays in charge of lookups, notes, and wrap-up."
     DriverConfig.Script ->
         "This chat drives every turn directly — each remote utterance wakes this chat to reply or press keypad tones."
     is DriverConfig.GptLive, is DriverConfig.GeminiLive, is DriverConfig.OpenAiRealtime ->
-        "Cloud live voice handles speech; this chat stays in charge of tools, private lookups, whispers, and wrap-up."
+        "Cloud live voice handles speech; this chat stays in charge of tools, private lookups, notes, and wrap-up."
 }
 
 @Composable
@@ -110,47 +119,82 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
     val defaultFastLabel = remember(models, row.chatId) {
         selectCallModel(agent.chat(row.chatId)?.model, models)?.label
     }
+    val name = recipientName(row.displayLabel)
+    var voices by rememberSaveable(row.id) { mutableStateOf(false) }
+    var instructions by rememberSaveable(row.id) { mutableStateOf(false) }
     HelmCard(Modifier.padding(horizontal = gutter, vertical = 6.dp), asks = true) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Voice call approval", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            if (row.normalizedNumber.startsWith(TEST_PREFIX)) CallBadge("+999 Test")
-            CallBadge("Max ${callTime(row.maxDurationSec.toLong())}")
-        }
-        Text("${row.displayLabel} · ${row.normalizedNumber}", style = MaterialTheme.typography.titleSmall)
-        val detailsModifier = if (expanded) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(max = 110.dp).verticalScroll(rememberScrollState())
-        Column(detailsModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Call ${name.ifEmpty { row.normalizedNumber }}?", style = MaterialTheme.typography.titleMedium)
+        Text(listOfNotNull(
+            row.normalizedNumber.takeIf { name.isNotEmpty() }, "test line".takeIf { !row.cellular },
+            "up to " + pluralize((row.maxDurationSec + 59) / 60, "minute"),
+        ).joinToString(" · ").replaceFirstChar(Char::uppercase), style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
+        val details = if (expanded) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState())
+        Column(details, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(row.goal, style = MaterialTheme.typography.bodyMedium)
             if (row.sharedFacts.isNotEmpty()) {
-                Text("Shared facts: " + row.sharedFacts.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                Text("Will share", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
+                for (fact in row.sharedFacts) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(painterResource(LayerIcons.Check), null, Modifier.padding(top = 2.dp).size(16.dp), tint = scheme.onSurfaceVariant)
+                    Text(fact, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                }
             }
             if (selected.systemPrompt.isNotBlank()) {
-                Text("Instructions: ${selected.systemPrompt}", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                DisclosureRow("Instructions for the voice", instructions, { instructions = !instructions })
+                if (instructions) Text(selected.systemPrompt, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             }
         }
-        HorizontalDivider()
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = TouchMin)
+            .semantics { stateDescription = if (voices) "Expanded" else "Collapsed" }
+            .clickable(role = Role.Button, onClickLabel = "Choose the voice") { voices = !voices },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Voice: ${selected.label}", style = MaterialTheme.typography.labelLarge)
+            Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.size(20.dp).rotate(if (voices) 180f else 0f), tint = scheme.onSurfaceVariant)
+        }
+        if (voices) Column(Modifier.selectableGroup()) {
             for (config in drivers) {
-                FilterChip(selected == config, { selected = config }, { Text(config.label) },
-                    enabled = available(config))
+                val usable = available(config)
+                Row(Modifier.fillMaxWidth().heightIn(min = TouchMin)
+                    .selectable(selected == config, enabled = usable, role = Role.RadioButton) { selected = config }
+                    .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    RadioButton(selected == config, null, enabled = usable)
+                    Column(Modifier.weight(1f)) {
+                        Text(config.label, style = MaterialTheme.typography.bodyLarge,
+                            color = if (usable) scheme.onSurface else scheme.onSurfaceVariant)
+                        val model = (config as? DriverConfig.Cascade)?.let {
+                            it.modelSelector.takeUnless { name -> name in setOf("", "fast", "fast-local") } ?: defaultFastLabel
+                        }
+                        Text(when {
+                            usable -> model?.let { "Using $it. " }.orEmpty() + driverRoleSummary(config)
+                            config is DriverConfig.GptLive -> "Add an OpenAI API key or ChatGPT account in Layer, under AI & Models."
+                            config is DriverConfig.GeminiLive -> "Add a Gemini API key in Layer, under AI & Models."
+                            else -> "Not available yet."
+                        }, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                    }
+                }
             }
-        }
-        val fastModel = (selected as? DriverConfig.Cascade)?.let {
-            it.modelSelector.takeUnless { name -> name in setOf("", "fast", "fast-local") } ?: defaultFastLabel
-        }
-        val roleText = fastModel?.let { "Using $it. " }.orEmpty() + driverRoleSummary(selected)
-        Text(roleText, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-        if ("gpt_live" !in providers) Text("Add an OpenAI API key or ChatGPT account in Layer → AI & Models",
-            style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-        if ("gemini_live" !in providers) Text("Add a Gemini API key in Layer → AI & Models",
-            style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        } else if (!available(selected)) Text("${selected.label} isn't set up. Choose another voice.",
+            style = MaterialTheme.typography.bodySmall, color = scheme.error)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button({
                 val driver = selected
                 agent.callAction { approveCall(row.id, driver) }
-            }, enabled = available(selected)) { Text("Approve & Dial") }
-            TextButton({ agent.callAction { denyCall(row.id) } }) { Text("Deny", color = scheme.onSurfaceVariant) }
+            }, Modifier.heightIn(min = TouchMin), enabled = available(selected)) { Text("Approve & dial") }
+            TextButton({ agent.callAction { denyCall(row.id) } }, Modifier.heightIn(min = TouchMin)) { Text("Deny", color = scheme.onSurface) }
         }
     }
+}
+
+/** What's left of a request nobody answered in time. */
+@Composable
+internal fun ExpiredApproval(agent: Agent, row: CallSummary, gutter: Dp) = Row(
+    Modifier.fillMaxWidth().padding(horizontal = gutter).heightIn(min = TouchMin)
+        .clickable(role = Role.Button, onClickLabel = "Request again") { agent.callAction { requestAgain(row.id) } },
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    val style = MaterialTheme.typography.bodyMedium
+    Text("Approval expired · ", style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text("Request again", style = style, color = MaterialTheme.colorScheme.primary)
 }
 
 @Composable
@@ -191,9 +235,10 @@ internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, spineLe
                     CallSpineHeader(spine, index, gutter) { CallStatusRow(agent.calls, row, gutter, back) }
                     if (!pending) CallTranscript(index, row, list, spine, spineLeft, spineRight,
                         Modifier.weight(1f).heightIn(min = 160.dp))
-                    HorizontalDivider()
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     if (row.ongoing) CallControls(agent, row, gutter)
                     else if (pending) CallConsentCard(agent, row, gutter, expanded = true)
+                    else if (row.endReason == APPROVAL_EXPIRED) ExpiredApproval(agent, row, gutter)
                     else Text(row.endReason ?: "Call ended", Modifier.padding(gutter),
                         style = MaterialTheme.typography.bodyMedium)
                 }
@@ -202,28 +247,110 @@ internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, spineLe
     }
 }
 
-@Composable
-private fun CallStatusRow(manager: CallManager, row: CallSummary, gutter: Dp, back: () -> Unit) {
-    val meters by remember(manager, row.id, row.endedAt) { manager.meters(row.id) }.collectAsState()
-    DetailBar(row.displayLabel, gutter, "${row.normalizedNumber} · ${callTime(meters.durationSec)}", back)
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = gutter, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-        CallBadge(row.state.name.replace('_', ' '))
-        CallBadge(row.driverState.name)
-        if (row.ongoing) {
-            Level("RX", meters.rxLevel)
-            Level("TX", meters.txLevel)
-        }
-        CallBadge(row.driver.label)
-        CallBadge(row.phase.name)
+/** "Live · 02:00 · Gemini Live": whether it's on, for how long, and what speaks. */
+internal fun callSubtitle(row: CallSummary, seconds: Long): String {
+    val owner = !row.control.agentOutput && !row.control.agentListen
+    val state = when (row.state) {
+        CallState.AWAITING_OWNER -> return "Waiting for your approval"
+        CallState.PREPARING -> "Connecting"
+        CallState.DIALING -> "Dialing"
+        CallState.RINGING -> "Ringing"
+        CallState.ACTIVE -> if (row.driverState == DriverState.RECONNECTING) "Reconnecting" else if (owner) "You're talking" else "Live"
+        CallState.DRAINING -> "Ending"
+        CallState.ENDED -> "Ended"
     }
+    return "$state · ${callTime(seconds)} · ${row.driver.label}"
 }
 
 @Composable
-private fun Level(name: String, level: Float) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(name, style = MaterialTheme.typography.labelSmall)
-        LinearProgressIndicator(progress = { (level * 5f).coerceIn(0f, 1f) }, modifier = Modifier.width(40.dp))
+private fun CallStatusRow(manager: CallManager, row: CallSummary, gutter: Dp, back: () -> Unit) {
+    val meters = remember(manager, row.id, row.endedAt) { manager.meters(row.id) }
+    val seconds by remember(meters) { meters.map { it.durationSec }.distinctUntilChanged() }.collectAsState(meters.value.durationSec)
+    var details by rememberSaveable(row.id) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    DetailBar(row.displayLabel, gutter, callSubtitle(row, seconds), back, buildList {
+        // Only a test line has something to listen to here. A real call is on the phone's own speaker.
+        if (row.ongoing && !row.cellular) add((if (row.control.monitor) "Stop listening in" else "Listen in") to {
+            scope.launch { runCatching { manager.toggleMonitor(row.id) } }; Unit
+        })
+        add("Call details" to { details = true })
+    })
+    if (row.ongoing) CallWaveform(meters, Modifier.padding(horizontal = gutter).padding(bottom = 6.dp))
+    if (details) CallDetails(manager, row, seconds) { details = false }
+}
+
+private const val WAVE_BARS = 28
+
+/** The last few seconds of both sides: what they say goes out to the left, what Helm says to the right. */
+@Composable
+private fun CallWaveform(meters: StateFlow<CallMeters>, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val heard = remember(meters) { FloatArray(WAVE_BARS) }
+    val said = remember(meters) { FloatArray(WAVE_BARS) }
+    var newest by remember(meters) { mutableIntStateOf(0) }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(meters, owner) {
+        owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                val now = meters.value
+                val next = (newest + 1) % WAVE_BARS
+                heard[next] = (now.rxLevel * 5f).coerceIn(0f, 1f)
+                said[next] = (now.txLevel * 5f).coerceIn(0f, 1f)
+                newest = next
+                delay(90)
+            }
+        }
+    }
+    Canvas(modifier.fillMaxWidth().height(24.dp).semantics { contentDescription = "Sound level, them on the left, Helm on the right" }) {
+        val middle = size.width / 2
+        val step = middle / WAVE_BARS
+        val width = (step * .55f).coerceAtMost(3.dp.toPx())
+        fun bars(levels: FloatArray, side: Int, color: Color) {
+            for (age in 0 until WAVE_BARS) {
+                val level = levels[(newest - age + WAVE_BARS) % WAVE_BARS]
+                val x = middle + side * step * (age + .75f)
+                val half = (size.height - width) * level / 2
+                drawLine(if (level < .02f) colors.outlineVariant else color, Offset(x, size.height / 2 - half),
+                    Offset(x, size.height / 2 + half), width, StrokeCap.Round)
+            }
+        }
+        bars(heard, -1, colors.onSurface)
+        bars(said, 1, colors.primary)
+    }
+}
+
+/** What the line is made of, for when something's wrong with it. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CallDetails(manager: CallManager, row: CallSummary, seconds: Long, close: () -> Unit) {
+    ModalBottomSheet(close, containerColor = MaterialTheme.colorScheme.surface) {
+        SelectionContainer {
+            Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Call details", style = MaterialTheme.typography.titleMedium)
+                val bridge by produceState(manager.bridgeState(row.id), row.id, row.ongoing) {
+                    while (true) {
+                        value = manager.bridgeState(row.id)
+                        if (!row.ongoing) break
+                        delay(1000)
+                    }
+                }
+                fun words(name: String) = name.lowercase().replace('_', ' ').replaceFirstChar(Char::uppercase)
+                for ((label, value) in listOfNotNull(
+                    "Number" to row.normalizedNumber,
+                    "Time" to "${callTime(seconds)} of ${callTime(row.maxDurationSec.toLong())}",
+                    "Voice" to row.driver.label,
+                    "Engine" to words(row.driverState.name),
+                    "Line" to words(row.state.name),
+                    "Phase" to if (row.phase == CallPhase.IVR) "Phone menu" else words(row.phase.name),
+                    row.endReason?.let { "Ended" to it },
+                    bridge?.let { "Audio bridge" to it },
+                )) Column {
+                    Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(value, style = MaterialTheme.typography.bodyMedium.tabular)
+                }
+            }
+        }
     }
 }
 
@@ -260,7 +387,7 @@ private fun CallTranscript(
                     when (item) {
                         is CallRow.Entry -> TranscriptRun(item, index.start)
                         is CallRow.Gap -> GapDivider(item)
-                        is CallRow.DeadAir -> DeadAirBand(item.gap, index.start)
+                        is CallRow.DeadAir -> if (item.gap.open) DeadAirBand(item.gap) else GapDivider(item.gap)
                     }
                 }
             }
@@ -281,38 +408,23 @@ private fun CallTranscript(
 @Composable
 private fun TranscriptRun(row: CallRow.Entry, start: Long) {
     val colors = MaterialTheme.colorScheme
-    val tint = when (row.role) {
-        CallRole.REMOTE -> colors.onSurface
-        CallRole.AGENT -> colors.primary
-        CallRole.WHISPER -> colors.tertiary
-        else -> colors.secondary
-    }
-    val mark = when (row.role) {
-        CallRole.ASK, CallRole.NOTE -> "◇ "
-        CallRole.ANSWER -> "◆ "
-        CallRole.WHISPER -> "● "
+    // The two on the line are the conversation. Everything else is said beside it.
+    val aside = row.role != CallRole.REMOTE && row.role != CallRole.AGENT
+    val tint = if (row.role == CallRole.AGENT) colors.primary else if (aside) colors.onSurfaceVariant else colors.onSurface
+    val status = when (row.entry.status) {
+        TranscriptStatus.INTERRUPTED -> " · interrupted"
+        TranscriptStatus.PARTIAL -> "…"
         else -> ""
     }
-    val suffix = when (row.entry.status) {
-        TranscriptStatus.INTERRUPTED -> " ⟋"
-        TranscriptStatus.PARTIAL -> " …"
-        else -> ""
-    }
-    Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth().padding(start = if (aside) 24.dp else 0.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(mark + row.label + suffix, style = MaterialTheme.typography.labelLarge, color = tint)
-            if (row.role.audible) {
-                val bar = Modifier.height(6.dp).width((row.endMs - row.startMs).div(180f).coerceIn(5f, 54f).dp)
-                Spacer(when (row.role) {
-                    CallRole.DTMF -> Modifier.size(10.dp).border(1.5.dp, tint)
-                    CallRole.REMOTE -> bar.border(1.dp, tint, CircleShape)
-                    else -> bar.background(tint, CircleShape)
-                })
-            }
-            Spacer(Modifier.weight(1f))
+            Text(buildAnnotatedString {
+                withStyle(SpanStyle(color = tint, fontWeight = if (aside) FontWeight.Medium else FontWeight.SemiBold)) { append(row.label) }
+                append(status)
+            }, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
             val time = elapsed(row.startMs - start)
             Text(if (row.role.audible) "$time · ${row.duration}" else time, color = colors.onSurfaceVariant,
-                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"))
+                style = MaterialTheme.typography.labelMedium.tabular)
         }
         val text = when (row.role) {
             CallRole.ASK -> row.entry.text.removePrefix("ask_helm: ").removePrefix("ASK_HELM ")
@@ -320,86 +432,74 @@ private fun TranscriptRun(row: CallRow.Entry, start: Long) {
             CallRole.NOTE -> row.entry.text.removePrefix("Supervisor note ")
             else -> row.entry.text
         }
-        Text(text, style = MaterialTheme.typography.bodyMedium)
+        Text(text, style = MaterialTheme.typography.bodyMedium, color = if (aside) colors.onSurfaceVariant else colors.onSurface)
     }
 }
 
-@Composable
-private fun Modifier.lookupHatch(gap: CallRow.Gap): Modifier {
-    if (!gap.kind.lookup) return this
-    val tint = if (gap.kind.dead) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
-    return clipToBounds().drawBehind {
-        var x = 0f
-        while (x < size.width + size.height) {
-            drawLine(tint.copy(alpha = .12f), Offset(x, 0f), Offset(x - size.height, size.height), 2.dp.toPx())
-            x += 8.dp.toPx()
-        }
-    }
-}
-
+/** A silence that's over. Red says it was too long, and a dashed rule that something was looked up. */
 @Composable
 private fun GapDivider(gap: CallRow.Gap) {
     val colors = MaterialTheme.colorScheme
-    val strong = gap.kind == GapKind.AWKWARD
-    val tint = when {
-        gap.kind.lookup -> colors.secondary
-        strong -> colors.onSurface
-        else -> LocalLayerSignals.current.ink3
-    }
-    Row(Modifier.fillMaxWidth().lookupHatch(gap), verticalAlignment = Alignment.CenterVertically) {
-        val rule = Modifier.weight(1f).height(2.dp).drawBehind {
+    val dead = gap.kind.dead
+    val tint = if (dead) colors.error else colors.onSurfaceVariant
+    val line = if (dead) colors.error else colors.outlineVariant
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        val rule = Modifier.weight(1f).height(1.dp).drawBehind {
             val dash = if (gap.kind.lookup) PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 3.dp.toPx())) else null
-            drawLine(tint.copy(alpha = if (strong) .5f else .25f), Offset.Zero, Offset(size.width, 0f),
-                if (strong) 2.dp.toPx() else 1.dp.toPx(), pathEffect = dash)
+            drawLine(line, Offset(0f, size.height / 2), Offset(size.width, size.height / 2), 1.dp.toPx(), pathEffect = dash)
         }
         Spacer(rule)
-        Text((if (gap.kind.lookup) "◇ Lookup pause · " else "") + gap.duration, Modifier.padding(horizontal = 8.dp),
-            color = tint, style = MaterialTheme.typography.labelMedium, fontWeight = if (strong) FontWeight.Bold else null)
+        Text(if (dead || gap.kind.lookup) "${gap.label} · ${gap.duration}" else gap.duration, Modifier.padding(horizontal = 8.dp),
+            color = tint, style = MaterialTheme.typography.labelMedium.tabular)
         Spacer(rule)
     }
 }
 
+/** Nobody is talking right now, and it's been too long. */
 @Composable
-private fun DeadAirBand(gap: CallRow.Gap, start: Long) {
+private fun DeadAirBand(gap: CallRow.Gap) {
     val colors = MaterialTheme.colorScheme
-    val label = "${elapsed(gap.startMs - start)} · ${gap.label} · ${gap.waitingFor} · ${gap.duration}"
-    Text(label, Modifier.fillMaxWidth().background(colors.errorContainer).lookupHatch(gap)
-        .semantics { contentDescription = label }.padding(10.dp), color = colors.error,
-        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
+    Text("${gap.label} · ${gap.waitingFor} · ${gap.duration}",
+        Modifier.fillMaxWidth().background(colors.errorContainer, TileShape).padding(horizontal = 12.dp, vertical = 10.dp),
+        color = colors.onErrorContainer, style = MaterialTheme.typography.labelLarge.tabular)
 }
 
 @Composable
 private fun CallControls(agent: Agent, row: CallSummary, gutter: Dp) {
     val id = row.id
     val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
     val owner = !row.control.agentOutput && !row.control.agentListen
     val muted = if (owner) !row.control.localMic else !row.control.agentOutput
-    val virtual = row.normalizedNumber.startsWith(TEST_PREFIX)
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) agent.callAction { takeOver(id) }
     }
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = gutter),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Button({ agent.callAction { hangup(id) } }, colors = ButtonDefaults.buttonColors(
-            containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError
-        )) { Text("Hang up") }
-        FilterChip(owner, {
-            if (!owner && virtual && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+    if (row.state == CallState.ACTIVE) {
+        var note by rememberSaveable(id, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+        CompactComposer(note, { note = it }, "Tell the agent…", Modifier.padding(horizontal = gutter).padding(top = 8.dp)) {
+            val text = note.text.trim()
+            agent.callAction { whisper(id, text, Urgency.INTERRUPT) }
+            note = TextFieldValue()
+        }
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val pad = PaddingValues(horizontal = 12.dp)
+        Button({ agent.callAction { hangup(id) } }, Modifier.weight(1f).heightIn(min = TouchMin), contentPadding = pad,
+            colors = ButtonDefaults.buttonColors(scheme.error, scheme.onError)) { Text("Hang up", maxLines = 1) }
+        Button({
+            if (!owner && !row.cellular && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
                 permission.launch(Manifest.permission.RECORD_AUDIO)
             else agent.callAction { toggleTakeOver(id) }
-        }, { Text(if (owner) "Hand back" else "Take over") })
-        FilterChip(muted, { agent.callAction { toggleMute(id) } }, { Text(if (muted) "Unmute" else "Mute") })
-        if (virtual) FilterChip(row.control.monitor, { agent.callAction { toggleMonitor(id) } }, { Text("Monitor") })
-    }
-    if (row.state == CallState.ACTIVE) {
-        var note by remember(id) { mutableStateOf("") }
-        Row(Modifier.padding(horizontal = gutter, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(note, { note = it }, Modifier.weight(1f), placeholder = { Text("Tell the agent…") }, singleLine = true)
-            TextButton({
-                val text = note.trim()
-                agent.callAction { whisper(id, text, Urgency.INTERRUPT) }
-                note = ""
-            }, Modifier.heightIn(min = TouchMin), enabled = note.isNotBlank()) { Text("Send") }
+        }, Modifier.weight(1f).heightIn(min = TouchMin), contentPadding = pad,
+            colors = ButtonDefaults.buttonColors(scheme.inverseSurface, scheme.inverseOnSurface)) {
+            Text(if (owner) "Hand back" else "Take over", maxLines = 1)
+        }
+        FilledIconToggleButton(muted, { agent.callAction { toggleMute(id) } }, Modifier.size(TouchMin),
+            colors = IconButtonDefaults.filledIconToggleButtonColors(scheme.surfaceContainerHigh, scheme.onSurface,
+                checkedContainerColor = scheme.secondaryContainer, checkedContentColor = scheme.onSecondaryContainer)) {
+            Icon(painterResource(if (muted) R.drawable.ic_helm_mic_off else R.drawable.ic_helm_mic),
+                if (owner) "Mute yourself" else "Mute the agent", Modifier.size(24.dp))
         }
     }
 }

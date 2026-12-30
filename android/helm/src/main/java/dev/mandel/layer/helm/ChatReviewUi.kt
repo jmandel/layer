@@ -116,7 +116,7 @@ internal fun ChatMenu(
         ChatOptions(state, agent, head, onBack, onClear) {
             if (onWorkspace != null) {
                 SideMenuItem(head.id, close)
-                DropdownMenuItem({ Text("Files & workspace") }, { close(); onWorkspace() })
+                DropdownMenuItem({ Text("Files") }, { close(); onWorkspace() })
                 if (onBoard != null) DropdownMenuItem({ Text("Agents & board") }, { close(); onBoard() })
                 DropdownMenuItem({ Text("Chat details & export") }, { close(); onDetails?.invoke() })
                 HorizontalDivider()
@@ -186,11 +186,11 @@ internal fun ChatActions(
     }, verticalAlignment = Alignment.CenterVertically) {
         Row(
             Modifier.sizeIn(minHeight = TouchMin, minWidth = TouchMin).clip(PillShape)
-                .clickable(role = Role.Button, onClickLabel = "Files & workspace") { show(ChatDetail.Files()) }
+                .clickable(role = Role.Button, onClickLabel = "Files") { show(ChatDetail.Files()) }
                 .padding(horizontal = 12.dp),
             Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally), Alignment.CenterVertically,
         ) {
-            Icon(painterResource(R.drawable.ic_helm_file), "Files & workspace", Modifier.size(20.dp), tint = scheme.onSurfaceVariant)
+            Icon(painterResource(R.drawable.ic_helm_file), "Files", Modifier.size(20.dp), tint = scheme.onSurfaceVariant)
             if (fileCount > 0) Text(fileCount.toString(), style = MaterialTheme.typography.labelMedium.tabular, color = scheme.onSurfaceVariant)
         }
         Box(Modifier.size(1.dp, 20.dp).background(scheme.outlineVariant))
@@ -205,7 +205,6 @@ internal fun ChatActions(
 }
 
 private fun dateTime(ms: Long) = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(ms))
-private fun bytes(n: Long) = String.format(Locale.getDefault(), "%,d bytes", n)
 
 @Composable
 private fun ReviewRow(title: String, detail: String, open: (() -> Unit)? = null) {
@@ -248,12 +247,13 @@ internal fun ChatFiles(
     onView: (Viewing) -> Unit,
     onOpenArtifact: (ArtifactTarget) -> Unit,
     onOpenJob: (String) -> Unit,
+    copy: (String) -> Unit,
     dismiss: () -> Unit,
 ) {
     val folder = filesDetail.folder
     val listState = rememberLazyListState()
     if (folder != null) {
-        LinuxBrowser(agent.linux, chat.id, folder, gutter, modifier, dismiss,
+        LinuxBrowser(agent.linux, chat.id, folder, gutter, modifier, copy, dismiss,
             openFolder = { show(ChatDetail.Files(it)) }, onOpenArtifact = onOpenArtifact)
         return
     }
@@ -274,12 +274,13 @@ internal fun ChatFiles(
     val scratch by produceState(emptyList<Pair<String, String>>(), chat.id, tool?.id, tool?.tool?.state, revision, scratchRev) {
         value = withContext(Dispatchers.IO) { runCatching { agent.chatScratch(chat) }.getOrDefault(emptyList()) }
     }
+    var advanced by rememberSaveable(chat.id) { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<String?>(null) }
 
     Surface(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-            DetailBar("Files & workspace", gutter, chat.head.title, dismiss, scrolled = { listState.canScrollBackward },
+            DetailBar("Files", gutter, chat.head.title, dismiss, scrolled = { listState.canScrollBackward },
                 destructive = if (scratch.isEmpty()) emptyList() else listOf("Clear working data" to { clearing = true }))
             LazyColumn(
                 Modifier.fillMaxSize(), state = listState,
@@ -292,16 +293,17 @@ internal fun ChatFiles(
                 }
                 for ((purpose, label) in listOf(FilePurpose.DELIVERABLE to "Results", FilePurpose.ATTACHMENT to "Your attachments")) {
                     val group = files.filter { it.purpose == purpose }
+                    if (group.isEmpty()) continue
                     item { SectionHeader(label, group.size.toString()) }
                     items(group, key = { it.id }) { file ->
-                        ReviewRow(file.displayTitle, "${fileBadge(file)} · ${bytes(file.size)}") {
+                        ReviewRow(file.displayTitle, "${fileBadge(file)} · ${Attached.sizeText(file.size)}") {
                             openChatFile(chat.id, file, onView, onOpenArtifact)
                         }
                     }
                 }
                 if (pictures.isNotEmpty() || captures.isNotEmpty()) item { SectionHeader("What Helm saw") }
                 itemsIndexed(pictures) { i, id ->
-                    ReviewRow("Picture ${i + 1}", "Tool screenshot · $id") {
+                    ReviewRow("Picture ${i + 1}", "Screenshot") {
                         onView(Viewing(pictures.mapIndexed { n, picture ->
                             Shot("Picture ${n + 1}", agent.chats.sharpest(picture)) { Rect.Zero }
                         }, i))
@@ -312,12 +314,7 @@ internal fun ChatFiles(
                         onView(Viewing(listOf(Shot("Capture ${i + 1}", file) { Rect.Zero }), 0))
                     }
                 }
-                item {
-                    HorizontalDivider(Modifier.padding(top = 12.dp))
-                    ReviewRow("Linux folder", "/work/${chat.id}") { show(ChatDetail.Files("")) }
-                    HorizontalDivider()
-                    SectionHeader("Working data", scratch.size.toString())
-                }
+                if (scratch.isNotEmpty()) item { SectionHeader("Working data", scratch.size.toString()) }
                 items(scratch) { (key, json) ->
                     Row(Modifier.padding(vertical = 6.dp)) {
                         Column(Modifier.weight(1f)) {
@@ -325,15 +322,24 @@ internal fun ChatFiles(
                             Text(remember(json) { prettyValue(json) }, style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace, maxLines = 6, overflow = TextOverflow.Ellipsis)
                         }
-                        LayerIconButton(LayerIcons.Trash, "Delete $key", onClick = { removing = key }, tint = MaterialTheme.colorScheme.error)
+                        LayerIconButton(LayerIcons.Trash, "Delete $key", onClick = { removing = key }, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                item {
-                    HorizontalDivider(Modifier.padding(top = 12.dp))
-                    SectionHeader("Linked routines", linked.size.toString())
-                }
+                if (linked.isNotEmpty()) item { SectionHeader("Linked routines", linked.size.toString()) }
                 items(linked) { plan ->
                     ReviewRow(plan.spec.name, formatCadence(plan.spec)) { onOpenJob(plan.id) }
+                }
+                if (resources.isEmpty() && files.isEmpty() && pictures.isEmpty() && captures.isEmpty() && scratch.isEmpty() && linked.isEmpty()) item {
+                    Text("Nothing here yet. What you attach and what Helm makes will be.", Modifier.padding(vertical = 12.dp),
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                item {
+                    DisclosureRow("Advanced", advanced, { advanced = !advanced }, Modifier.padding(top = 12.dp))
+                    if (advanced) Row(verticalAlignment = Alignment.CenterVertically) {
+                        val path = "/work/${chat.id}"
+                        Box(Modifier.weight(1f)) { ReviewRow("Linux folder", path) { show(ChatDetail.Files("")) } }
+                        LayerIconButton(LayerIcons.Copy, "Copy path", { copy(path) }, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }
@@ -347,7 +353,7 @@ internal fun ChatFiles(
 
 @Composable
 private fun LinuxBrowser(
-    linux: Linux, chatId: String, folder: String, gutter: Dp, modifier: Modifier, up: () -> Unit,
+    linux: Linux, chatId: String, folder: String, gutter: Dp, modifier: Modifier, copy: (String) -> Unit, up: () -> Unit,
     openFolder: (String) -> Unit, onOpenArtifact: (ArtifactTarget) -> Unit,
 ) {
     var hidden by rememberSaveable(chatId) { mutableStateOf(false) }
@@ -356,8 +362,9 @@ private fun LinuxBrowser(
     Surface(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().navigationBarsPadding()) {
             DetailBar(folder.substringAfterLast('/').ifEmpty { "Linux folder" }, gutter,
-                "/work/$chatId" + if (folder.isEmpty()) "" else "/$folder", up,
-                actions = listOf("Refresh" to { refresh++ }))
+                folder.substringBeforeLast('/', "").ifEmpty { null }, up,
+                actions = listOf("Refresh" to { refresh++ },
+                    "Copy path" to { copy("/work/$chatId" + if (folder.isEmpty()) "" else "/$folder") }))
             key(folder) {
                 val listing by produceState<LinuxDirListing?>(null, state, hidden, refresh) {
                     value = linux.listDirectory(chatId, folder, hidden)
@@ -382,7 +389,7 @@ private fun LinuxBrowser(
                         if (entries.isEmpty()) continue
                         item { SectionHeader(if (directory) "Folders" else "Files", entries.size.toString()) }
                         items(entries, key = { it.path }) { entry ->
-                            ReviewRow(entry.name, if (directory) "Folder" else "${bytes(entry.size)} · ${dateTime(entry.mtimeMs)}") {
+                            ReviewRow(entry.name, if (directory) "Folder" else "${Attached.sizeText(entry.size)} · ${dateTime(entry.mtimeMs)}") {
                                 if (directory) openFolder(entry.path)
                                 else onOpenArtifact(ArtifactTarget.File(chatId, ArtifactFileSource.Linux(entry.path)))
                             }
@@ -437,8 +444,8 @@ private fun SideMenuItem(chatId: String, dismiss: () -> Unit) {
     val threads by LocalContext.current.agent.sideChats(chatId).threads.collectAsState()
     val active = threads.orEmpty().filter { it.archivedAt == null }
     val count = if (active.isEmpty()) "" else " (${active.size})"
-    val unread = if (active.any { it.unread }) " •" else ""
-    DropdownMenuItem({ Text("Side chats$count$unread") }, { dismiss(); open(null) })
+    DropdownMenuItem({ Text("Side chats$count") }, { dismiss(); open(null) },
+        trailingIcon = if (active.any { it.unread }) ({ PresenceMark(Presence.Unread) }) else null)
 }
 
 @Composable

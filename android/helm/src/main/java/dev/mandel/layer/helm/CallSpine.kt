@@ -18,9 +18,9 @@ internal enum class GapKind {
 }
 
 internal enum class CallRole(val label: String) {
-    REMOTE("Remote"), AGENT("Agent"), DTMF("DTMF"), ASK("ask_helm"), ANSWER("Supervisor answer"),
+    REMOTE("Remote"), AGENT("Agent"), DTMF("Keypad"), ASK("Asked Helm"), ANSWER("Helm answered"),
     CANCELLED("Lookup cancelled"),
-    NOTE("Supervisor note"), WHISPER("Owner whisper"), SYSTEM("System"), TOOL("Tool");
+    NOTE("Note from Helm"), WHISPER("Your note"), SYSTEM("System"), TOOL("Tool");
     val audible get() = this == REMOTE || this == AGENT || this == DTMF
 }
 
@@ -43,6 +43,8 @@ internal sealed interface CallRow {
     data class Gap(
         override val key: String, override val startMs: Long, override val endMs: Long,
         override val estimated: Boolean, val kind: GapKind, val waitingFor: String,
+        /** Nobody has spoken since, and the call is still on. */
+        val open: Boolean = false,
     ) : CallRow {
         override val label get() = when (kind) {
             GapKind.LOOKUP_DEAD_AIR -> "Lookup dead air"
@@ -158,7 +160,8 @@ internal class CallSpine(
                 else -> GapKind.CRISP
             }
             add(CallRow.Gap("gap:${after.key}", a, b, after.estimated || before?.estimated == true, kind,
-                if (after.role == CallRole.REMOTE) "Agent's turn" else "Remote's turn"))
+                if (after.role == CallRole.REMOTE) "Agent's turn" else "Remote's turn",
+                open = before == null && summary.ongoing))
         }
         // Keep the furthest audible end across overlapping utterances and barge-ins.
         var last: CallRow.Entry? = null

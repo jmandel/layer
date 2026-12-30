@@ -2,8 +2,9 @@ package dev.mandel.layer.helm
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,11 +13,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -34,14 +39,22 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.TileShape
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -66,10 +79,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
     if (term.isEmpty() && data.notes.isNotEmpty()) {
         item("skills-about") { SectionHeader("About you", data.notes.size.toString(), topPad = 12.dp) }
         items(data.notes, key = { "note:$it" }) { note ->
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(note, Modifier.weight(1f).padding(vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
-                LayerIconButton(LayerIcons.Trash, "Delete note", onClick = { onForgetNote(note) }, tint = MaterialTheme.colorScheme.error)
-            }
+            NoteRow(note) { onForgetNote(note) }
         }
     }
     if (rows.isEmpty()) {
@@ -88,13 +98,31 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
         if (group.isEmpty()) continue
         item("skills-sec-$learned") { SectionHeader(if (learned) "Learned" else "Built in", group.size.toString()) }
         items(group, key = { "skill:${it.name}" }) { skill ->
-            Column(Modifier.fillMaxWidth().clickable { onSelect(skill.name) }.padding(vertical = 12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(skillTitle(skill.name), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                    if (skill.source == SkillSource.CUSTOMIZED) Badge(skill.source)
-                }
-                Text(skill.about, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            HelmRow(skillTitle(skill.name), listOfNotNull(provenance(skill.source).takeIf { skill.source == SkillSource.CUSTOMIZED },
+                skill.about.lineSequence().firstOrNull(String::isNotBlank)?.trim()).joinToString(" · "),
+                Presence.Idle, null, selected = false, { onSelect(skill.name) }, null, gutter = 0.dp)
+        }
+    }
+}
+
+/** Something Helm remembers about the owner. Holding it offers to forget it, and Home then offers to undo that. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun NoteRow(note: String, forget: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    var whole by rememberSaveable(note) { mutableStateOf(false) }
+    val feel = LocalHapticFeedback.current
+    Box {
+        Text(note, Modifier.bleed(8.dp).fillMaxWidth().clip(TileShape)
+            .semantics { customActions = listOf(CustomAccessibilityAction("Delete note") { forget(); true }) }
+            .combinedClickable(onLongClickLabel = "Note options", onLongClick = {
+                feel.performHapticFeedback(HapticFeedbackType.LongPress)
+                menu = true
+            }) { whole = !whole }
+            .heightIn(min = 48.dp).wrapContentHeight().padding(8.dp),
+            style = MaterialTheme.typography.bodyMedium, maxLines = if (whole) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
+        DropdownMenu(menu, { menu = false }) {
+            DropdownMenuItem({ Text("Delete note", color = MaterialTheme.colorScheme.error) }, { menu = false; forget() })
         }
     }
 }
@@ -211,9 +239,6 @@ private fun provenance(source: SkillSource) = when (source) {
 }
 
 @Composable
-private fun Badge(source: SkillSource) = StatusBadge(provenance(source))
-
-@Composable
 private fun ConflictRow(conflict: SkillConflict, resolve: (Boolean) -> Unit) {
     var review by remember(conflict) { mutableStateOf(false) }
     InlineAction("Review sync conflict · " + skillTitle(conflict.name)) { review = true }
@@ -256,8 +281,7 @@ private fun SkillReader(
             if (!original) TextButton(edit) { Text("Edit") }
         }
         SelectionContainer {
-            Text(text, Modifier.verticalScroll(rememberScrollState()).padding(gutter, 16.dp),
-                style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+            Markdown(text, copy, Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(gutter, 16.dp), measure = ReadingMeasure)
         }
     }
     if (confirm == skill.revision) AlertDialog(

@@ -71,7 +71,7 @@ internal fun formatCadence(
     return when (val t = spec.time) {
         is Schedule.Once -> "Once"
         is Schedule.Interval -> when {
-            t.period == 3_600_000L -> "Hourly"
+            t.period == 3_600_000L -> if (compact) "Hourly" else "Every hour"
             t.period % 3_600_000L == 0L -> {
                 val h = t.period / 3_600_000L
                 if (compact) "Every ${h}h" else "Every $h hours"
@@ -96,3 +96,27 @@ internal fun formatCadence(
 
 internal fun pluralize(count: Int, singular: String, plural: String = "${singular}s"): String =
     if (count == 1) "1 $singular" else "$count $plural"
+
+/** "12 min ago". Past a week, the date says more than a count of days. */
+internal fun formatAgo(
+    at: Long, now: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault(), is24Hour: Boolean = false,
+): String {
+    val minutes = (now - at) / 60_000L
+    return when {
+        minutes < 1 -> "Just now"
+        minutes < 60 -> "$minutes min ago"
+        minutes < 24 * 60 -> "${minutes / 60} h ago"
+        minutes < 7 * 24 * 60 -> "${pluralize((minutes / (24 * 60)).toInt(), "day")} ago"
+        else -> formatHumanTime(at, now, zone, is24Hour).substringBefore(" · ")
+    }
+}
+
+internal fun nextRunIn(at: Long, now: Long = System.currentTimeMillis()): String {
+    val minutes = (at - now + 59_999) / 60_000L
+    return when {
+        minutes < 1 -> "Next run due now"
+        minutes < 60 -> "Next run in $minutes min"
+        minutes < 24 * 60 -> "Next run in ${minutes / 60} h" + if (minutes % 60 > 0) " ${minutes % 60} min" else ""
+        else -> "Next run in ${pluralize((minutes / (24 * 60)).toInt(), "day")}"
+    }
+}

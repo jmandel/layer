@@ -35,6 +35,74 @@ internal fun runLogSummary(records: List<Record>): String {
     return if (failed > 0) "$total · $failed failed" else total
 }
 
+/** One line per outcome, however many runs in a row had it. [runs] go from newest to oldest. */
+internal data class Repeated<T>(val runs: List<T>) {
+    val latest get() = runs.first()
+    val count get() = runs.size
+}
+
+/** Joins neighbors that [same] can't tell apart, when nothing else happened between them. */
+internal fun <T> List<T>.joinRepeats(same: (T, T) -> Boolean): List<Repeated<T>> {
+    val out = mutableListOf<MutableList<T>>()
+    for (item in this) {
+        val last = out.lastOrNull()
+        if (last != null && same(last.last(), item)) last += item else out += mutableListOf(item)
+    }
+    return out.map { Repeated(it) }
+}
+
+/** What waits on the owner, with a routine's run of the same failure as one. [all] is every trigger, newest first. */
+internal fun joinFailures(rows: List<Occurrence>, all: List<Occurrence>): List<Repeated<Occurrence>> {
+    val kept = rows.mapTo(mutableSetOf()) { it.id }
+    val order = rows.withIndex().associate { it.value.id to it.index }
+    return (all + rows.filter { row -> all.none { it.id == row.id } }).groupBy { it.job }.values
+        .flatMap { it.joinRepeats { a, b -> a.state == TriggerState.Failed && b.state == a.state && a.needDetail == b.needDetail && a.id in kept && b.id in kept } }
+        .filter { it.latest.id in kept }
+        .sortedBy { order.getValue(it.latest.id) }
+}
+
+/** A run of a routine: what came of it, when, and where the rest is. */
+internal data class RoutineRun(
+    val id: String, val at: Long, val outcome: String, val state: String, val presence: Presence,
+    val trigger: Occurrence? = null, val record: Record? = null, val muted: Boolean = false,
+)
+
+/** A trigger and the log of its run share an id. Together they're one line. Newest first. */
+internal fun routineTimeline(triggers: List<Occurrence>, records: List<Record>): List<Repeated<RoutineRun>> {
+    val logs = records.associateBy { it.id }
+    fun line(text: String) = text.lineSequence().map(String::trim).firstOrNull(String::isNotEmpty).orEmpty()
+    val runs = triggers.map { t ->
+        val log = logs[t.id]
+        val said = line(t.summary).ifEmpty { line(log?.result?.text.orEmpty()) }
+        RoutineRun(t.id, t.updated, said.ifEmpty { triggerStateLabel(t.state) },
+            if (t.state == TriggerState.Resolved || said.isEmpty()) "" else triggerStateLabel(t.state),
+            t.need ?: if (t.state.executing) Presence.Running else Presence.Idle, t, log, muted = t.state.closed && t.quiet)
+    } + records.filter { r -> triggers.none { it.id == r.id } }.map { r ->
+        val said = line(r.result.text)
+        RoutineRun(r.id, r.at, said.ifEmpty { r.result.kind.label }, if (r.result.kind == ResultKind.Success || said.isEmpty()) "" else r.result.kind.label,
+            when (r.result.kind) {
+                ResultKind.Failed -> Presence.Failed
+                ResultKind.Running -> Presence.Running
+                else -> Presence.Idle
+            }, record = r, muted = r.quiet)
+    }
+    return runs.sortedByDescending { it.at }.joinRepeats { a, b -> a.presence == Presence.Failed && b.presence == a.presence && a.outcome == b.outcome }
+}
+
+internal val ResultKind.label get() = when (this) {
+    ResultKind.Success -> "Done"
+    else -> name
+}
+
+/** How a routine stands with the owner. [claimed] is whether it runs now. */
+internal fun Plan.presence(claimed: Boolean, issue: Attention?, access: Boolean): Presence = when {
+    claimed || state == JobState.Claimed -> Presence.Running
+    active && requiresExactAlarm && !access -> Presence.NeedsYou
+    reason != null || issue != null || state == JobState.Failed || state == JobState.Paused && failures >= 3 -> Presence.Failed
+    active -> Presence.Armed
+    else -> Presence.Idle
+}
+
 internal fun triggerStateLabel(state: TriggerState): String =
     when (state) {
         TriggerState.NeedsOwner -> "Needs you"

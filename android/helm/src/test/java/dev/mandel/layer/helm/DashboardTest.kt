@@ -140,14 +140,14 @@ class DashboardTest {
         val interval = plan.copy(spec = spec("""{"everySeconds":3600}"""), failures = 1, next = 3_600_000L)
         val failedRec = Record("r1", interval.id, 1000, Outcome(ResultKind.Failed, "timeout"))
         val stoppedRec = Record("r2", interval.id, 2000, Outcome(ResultKind.Stopped, "Interrupted"))
-        assertTrue(planStatus(interval, failedRec, null, false).startsWith("Last run failed · Next ~"))
-        assertTrue(planStatus(interval, stoppedRec, null, false).startsWith("Previous run failed · Next ~"))
+        assertTrue(planStatus(interval, failedRec, null, false).startsWith("Last run failed · next "))
+        assertTrue(planStatus(interval, stoppedRec, null, false).startsWith("Previous run failed · next "))
         val notifSpec = JobSpec.parse(
             org.json.JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""), source = "source",
         )
         val notifPlan = plan.copy(spec = notifSpec, failures = 1, next = 0, matches = 4)
         val notifStatus = planStatus(notifPlan, failedRec, null, false)
         assertEquals("Last run failed · On com.example.shop notification · 4 matches", notifStatus)
-        assertFalse(notifStatus.contains("Next"))
+        assertFalse(notifStatus.contains("next"))
     }
 }

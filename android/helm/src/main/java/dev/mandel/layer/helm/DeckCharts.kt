@@ -70,49 +70,23 @@ private fun Bars(buckets: List<List<Long>>, colors: List<Color>, height: Dp, des
 }
 
 @Composable
-internal fun ActivityCard(data: ActivitySnapshot, clock: Boolean, compact: Boolean) {
+internal fun ActivityCard(data: ActivitySnapshot, clock: Boolean) {
     val scheme = MaterialTheme.colorScheme
-    val hours = if (compact) data.today else data.hourly
+    val hours = data.hourly
     val turns = hours.sumOf { it.turns }
-    val tools = hours.sumOf { it.toolCalls }
-    val summary = buildList {
-        add(pluralize(turns, "turn"))
-        if (!compact) add(pluralize(data.activeChats24h, "chat"))
-        add(pluralize(tools, "tool"))
-    }.joinToString(" · ")
-    Bento(if (compact) "TODAY" else "ACTIVITY · 24 h") {
-        Text(if (!compact && turns == 0) "No chat activity in 24 h" else summary,
+    val summary = listOf(pluralize(turns, "turn"), pluralize(data.activeChats24h, "chat"),
+        pluralize(hours.sumOf { it.toolCalls }, "tool")).joinToString(" · ")
+    Bento("Activity · 24 h") {
+        Text(if (turns == 0) "No chat activity in 24 h" else summary,
             style = MaterialTheme.typography.titleMedium.tabular)
-        val bars = hours.map {
-            if (compact) listOf(it.turns.toLong(), it.toolCalls.toLong()) else listOf(it.turns.toLong())
-        }
         val peak = hours.maxByOrNull { it.turns }?.takeIf { it.turns > 0 }
         val detail = peak?.let { ". Most turns at ${formatClockTime(it.startedAt, is24Hour = clock)}" }.orEmpty()
-        Bars(bars, listOf(scheme.primary, scheme.secondary), if (compact) 24.dp else 72.dp,
+        Bars(hours.map { listOf(it.turns.toLong()) }, listOf(scheme.primary), 72.dp,
             "Hourly activity, $summary, ${hours.sumOf { it.modelCalls }} model calls$detail")
-        if (!compact) Axis(hours.filterIndexed { i, _ -> i % 6 == 0 }.map {
+        Axis(hours.filterIndexed { i, _ -> i % 6 == 0 }.map {
             val hour = Instant.ofEpochMilli(it.startedAt).atZone(ZoneId.systemDefault()).hour
             if (clock) hour.toString().padStart(2, '0') else "${(hour + 11) % 12 + 1}${if (hour < 12) "a" else "p"}"
         } + "Now")
-    }
-}
-
-@Composable
-internal fun NextUp(deck: Deck, now: Long, clock: Boolean, job: (String) -> Unit, routines: () -> Unit,
-    modifier: Modifier = Modifier) {
-    val wakes = deck.wakes.filter { it.at > now }
-    val next = wakes.firstOrNull()
-    Bento("NEXT UP", modifier, { next?.let { job(it.job) } ?: routines() }) {
-        if (next != null) {
-            val whenDue = formatHumanTime(next.at, now, is24Hour = clock)
-            Text(whenDue.substringAfterLast(" · "), style = MaterialTheme.typography.headlineMedium.tabular)
-            if (" · " in whenDue) Text(whenDue.substringBeforeLast(" · "), style = MaterialTheme.typography.labelMedium)
-            Text(next.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        } else Text("No scheduled wake", style = MaterialTheme.typography.titleMedium)
-        val then = wakes.getOrNull(1)?.let { "then ${formatHumanTime(it.at, now, is24Hour = clock)} · " }.orEmpty()
-        Text("$then${deck.listening} listening", style = MaterialTheme.typography.bodySmall.tabular)
-        Text("${deck.active} active · ${deck.paused} paused", style = MaterialTheme.typography.bodySmall.tabular,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -133,7 +107,7 @@ internal fun TokensCard(data: ActivitySnapshot, modifier: Modifier = Modifier) {
             else -> scheme.secondary
         }
     }
-    Bento("CHAT TOKENS · 7 d", modifier) {
+    Bento("Chat tokens · 7 d", modifier) {
         Text(tokenLabel(data.tokens7dTotal), style = MaterialTheme.typography.headlineSmall.tabular)
         val daily = data.dailyTokens7d
         val labels = daily.map { it.day.dayOfWeek.getDisplayName(TextStyle.NARROW, Locale.getDefault()) }
@@ -166,7 +140,7 @@ internal fun TokensCard(data: ActivitySnapshot, modifier: Modifier = Modifier) {
 @Composable
 internal fun RoutineCard(deck: Deck, now: Long, job: (String) -> Unit, routines: () -> Unit) {
     val merged = deck.busy || deck.lanes.isEmpty()
-    Bento("ROUTINES · 24 h", open = if (merged) routines else null) {
+    Bento("Routines · 24 h", open = if (merged) routines else null) {
         val counts = deck.routines.counts24h
         val summary = buildList {
             add("${counts.ok} ok")

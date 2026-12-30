@@ -144,46 +144,38 @@ internal fun HelmDeck(
         deck.running.filter { it.routineId != null }.forEach { jobs.stopUnit(it) }
         agent.stopAllRunning(deck.running.filter { it.routineId == null }.map { it.id })
     }
+    fun open(need: Need) = when (need.target) {
+        NeedTarget.Chat -> onChat(need.id)
+        NeedTarget.Job -> onRoutine(ActiveDest.Routine(need.id, need.trigger))
+        NeedTarget.Routines -> routines()
+        NeedTarget.Phone -> host.startControl()
+        NeedTarget.Model -> host.allowModels()
+        NeedTarget.Settings -> onOpenSettings()
+    }
     BoxWithConstraints(modifier.navigationBarsPadding().imePadding()) {
         val tier = DeckWidthTier.at(maxWidth.value / LocalDensity.current.fontScale)
         val narrow = tier == DeckWidthTier.Narrow
-        val stack = maxWidth < 340.dp || LocalDensity.current.fontScale > 1.25f
         val gutter = if (narrow) 8.dp else 16.dp
         Column(Modifier.fillMaxSize()) {
             CutoutTopBar(deck.title, gutter, trailing = {
-                if (!deck.busy) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val color = MaterialTheme.colorScheme.tertiary
-                        Canvas(Modifier.size(8.dp)) { drawCircle(color) }
-                        Text(if (deck.firstRun) "First run" else "All clear", style = MaterialTheme.typography.labelMedium)
-                    }
-                } else if (deck.running.isNotEmpty()) {
-                    if (narrow) LayerIconButton(R.drawable.ic_helm_stop, "Stop all runs", stop)
-                    else TextButton(stop) { Text("Stop all runs") }
-                }
+                ActionMenu(listOf("Runtime" to { runtime = true }),
+                    if (deck.running.size > 1) listOf("Stop all runs" to stop) else emptyList())
             })
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(horizontal = gutter, vertical = 8.dp)) {
                 if (deck.needs.isNotEmpty()) {
-                    item("attention") { SectionHeader("NEEDS YOU", deck.needs.size.toString()) }
-                    items(if (expanded) deck.needs else deck.needs.take(3), key = { "need/${it.key}" }) { need ->
-                        DeckLink(need.title, need.detail, need.presence) {
-                            when (need.target) {
-                                NeedTarget.Chat -> onChat(need.id)
-                                NeedTarget.Job -> onRoutine(ActiveDest.Routine(need.id, need.trigger))
-                                NeedTarget.Routines -> routines()
-                                NeedTarget.Phone -> host.startControl()
-                                NeedTarget.Model -> host.allowModels()
-                                NeedTarget.Settings -> onOpenSettings()
-                            }
-                        }
+                    val rest = deck.needs.drop(1)
+                    item("attention") { SectionHeader("Needs you", deck.needs.size.toString()) }
+                    item("need/first") { deck.needs.first().let { need -> HeroNeed(need) { open(need) } } }
+                    items(if (expanded) rest else rest.take(2), key = { "need/${it.key}" }) { need ->
+                        HelmRow(need.title, need.detail, need.presence, null, selected = false, { open(need) }, null, gutter = 0.dp)
                     }
-                    if (deck.needs.size > 3) item("disclosure") {
-                        DisclosureRow(if (expanded) "Show less" else "${deck.needs.size - 3} more", expanded,
+                    if (rest.size > 2) item("disclosure") {
+                        DisclosureRow(if (expanded) "Show less" else "${rest.size - 2} more", expanded,
                             { expanded = !expanded })
                     }
                 }
-                if (deck.running.isNotEmpty()) item("now") { SectionHeader("RUNNING") }
+                if (deck.running.isNotEmpty()) item("now") { SectionHeader("Running", deck.running.size.toString()) }
                 items(deck.running, key = { "unit/${it.id}" }) { unit ->
                     Surface(shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainer) {
                         UnitRow(unit, tier, now, clock, onChat, openScreen, onOpenBoard, onOpenJob)
@@ -196,48 +188,64 @@ internal fun HelmDeck(
                     DeckLink("Set up a routine", open = routines)
                     DeckLink("Explore skills") { onOpenTab(HomeTab.SKILLS) }
                 } else {
-                    if (deck.quiet) {
-                        item("activity") { ActivityCard(deck.activity, clock, compact = false) }
-                        item("next") {
-                            if (stack) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                NextUp(deck, now, clock, onOpenJob, routines)
-                                TokensCard(deck.activity)
-                            } else Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                NextUp(deck, now, clock, onOpenJob, routines, Modifier.weight(1f).fillMaxHeight())
-                                TokensCard(deck.activity, Modifier.weight(1f).fillMaxHeight())
-                            }
+                    if (deck.quiet) item("quiet") {
+                        Text(quietLine(deck, now, is24Hour = clock), Modifier.padding(vertical = 8.dp),
+                            style = MaterialTheme.typography.bodyLarge.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    val upcoming = deck.upcoming.filter { it.at > now }.take(3)
+                    if (upcoming.isNotEmpty()) {
+                        item("upcoming") { SectionHeader("Upcoming") }
+                        items(upcoming, key = { "wake/${it.job}" }) { wake ->
+                            HelmRow(wake.title, formatHumanTime(wake.at, now, is24Hour = clock), Presence.Armed, null,
+                                selected = false, { onOpenJob(wake.job) }, null, gutter = 0.dp)
                         }
                     }
-                    item("horizon") { RoutineCard(deck, now, onOpenJob, routines) }
-                    if (deck.busy) item("today") { ActivityCard(deck.activity, clock, compact = true) }
-                    items(deck.units.filterNot { it.running }, key = { "unit/${it.id}" }) { unit ->
+                    val resources = deck.units.filterNot { it.running }
+                    if (resources.isNotEmpty()) item("resources") { SectionHeader("Also on") }
+                    items(resources, key = { "unit/${it.id}" }) { unit ->
                         UnitRow(unit, tier, now, clock, onChat, openScreen, onOpenBoard, onOpenJob)
+                    }
+                    // How it's been going is for when nothing else is.
+                    if (deck.quiet) {
+                        item("activity") { SectionHeader("Lately", bottomPad = 8.dp); ActivityCard(deck.activity, clock) }
+                        item("horizon") { RoutineCard(deck, now, onOpenJob, routines) }
+                        item("tokens") { TokensCard(deck.activity) }
                     }
                 }
             }
-            HorizontalDivider()
-            val watches = deck.units.sumOf { it.watches.size }
-            val previews = deck.units.sumOf { it.previews.size }
-            Text("${deck.health.phoneLabel} · ${deck.health.linuxLabel} · " +
-                "${pluralize(watches, "watch", "watches")} · ${pluralize(previews, "preview")}",
-                Modifier.fillMaxWidth().clickable { runtime = true }.heightIn(min = TouchMin)
-                    .wrapContentHeight().padding(horizontal = gutter),
-                style = MaterialTheme.typography.labelMedium.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (deck.health.degraded) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(Modifier.fillMaxWidth().clickable(onClickLabel = "Show runtime") { runtime = true }.heightIn(min = TouchMin).padding(horizontal = gutter),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(listOfNotNull(deck.health.phoneLabel, deck.health.linuxLabel, "Layer needs an update".takeIf { deck.health.needsUpdate },
+                        "No model access".takeIf { deck.health.needsModel }).joinToString(" · "), Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelMedium.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Chevron()
+                }
+            }
         }
     }
     if (runtime) RuntimeSheet(deck, agent, { runtime = false }, onOpenSettings)
 }
 
+/** What waits first, with what to do about it. Only what waits on the owner has the amber edge. */
 @Composable
-private fun DeckLink(title: String, detail: String? = null, presence: Presence? = null, open: () -> Unit) {
-    Row(Modifier.fillMaxWidth().semantics { presence?.let { stateDescription = it.spoken } }
-        .clickable(onClick = open).heightIn(min = TouchMin).padding(vertical = 8.dp),
+private fun HeroNeed(need: Need, open: () -> Unit) = HelmCard(asks = need.presence == Presence.NeedsYou) {
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(need.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        PresenceMark(need.presence)
+    }
+    Text(need.detail, style = MaterialTheme.typography.bodyMedium.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 3, overflow = TextOverflow.Ellipsis)
+    Button(open, Modifier.heightIn(min = TouchMin)) { Text(need.action) }
+}
+
+@Composable
+private fun DeckLink(title: String, open: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = open).heightIn(min = TouchMin).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            detail?.let { DeckDetail(it) }
-        }
-        if (presence != null) PresenceMark(presence) else Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        Chevron()
     }
 }
 
@@ -276,25 +284,16 @@ private fun UnitRow(
                 val detail = listOfNotNull(status, elapsed).joinToString(" · ")
                 if (detail.isNotEmpty()) DeckDetail(detail)
             }
+            if (unit.running) LayerIconButton(R.drawable.ic_helm_stop, "Stop ${unit.title}", stop)
             ActionMenu(
                 actions = buildList {
+                    unit.routine?.takeIf { unit.running && it.canPause }?.let { plan ->
+                        add("Stop & pause" to { jobs.changeRoutine(plan, "pause"); Unit })
+                    }
                     if (unit.workers.isNotEmpty()) add("Open board" to board)
                 },
                 destructive = if (routineId != null) emptyList() else listOf("Stop agents & servers" to { agent.shutDownAllActive(listOf(unit.id)) }),
             )
-        }
-        if (unit.running) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(stop) {
-                    Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_helm_stop), null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Stop run")
-                }
-                unit.routine?.takeIf { it.canPause }?.let { plan ->
-                    TextButton({ jobs.changeRoutine(plan, "pause") }) { Text("Stop & pause") }
-                }
-                TextButton({ routineId?.let(onOpenJob) ?: onChat(unit.id) }) { Text("Open") }
-            }
         }
         val screens = unit.runs.filter { it.screen != null }
         if (screens.isNotEmpty()) BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -312,7 +311,7 @@ private fun UnitRow(
         }
         if (unit.workers.isNotEmpty()) SwarmRow(unit, tier, board)
         for (call in unit.calls) key(call.id) {
-            val status = if (call.state == CallState.AWAITING_OWNER) "Awaiting approval" else call.state.name.lowercase()
+            val status = if (call.state == CallState.AWAITING_OWNER) "waiting for approval" else call.state.name.lowercase()
             DeckDetail("Call · ${call.displayLabel} · $status")
         }
         for (task in unit.tasks) key(task.id) {
@@ -321,7 +320,7 @@ private fun UnitRow(
                     DeckDetail(task.title)
                     DeckDetail("Linux task · ${compactElapsed(task.started, now) ?: "<1m"}")
                 }
-                TextButton({ agent.stopTask(unit.id, task.id) }) { Text("Stop") }
+                ActionMenu(emptyList(), listOf("Stop task" to { agent.stopTask(unit.id, task.id) }))
             }
         }
         for (preview in unit.previews) key(preview.id) {
@@ -331,18 +330,14 @@ private fun UnitRow(
             val title = preview.title.ifBlank { "Live preview" }
             val meta = ":${preview.port} · $expiry"
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f).clickable(onClickLabel = "Open preview", onClick = { open() }).heightIn(min = TouchMin), verticalArrangement = Arrangement.Center) {
                     if (tier == DeckWidthTier.Wide) DeckDetail("$title · $meta")
                     else {
                         Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         DeckDetail(meta)
                     }
                 }
-                if (narrow) ActionMenu(listOf("Open" to open), listOf("Stop" to close))
-                else {
-                    TextButton(open) { Text("Open") }
-                    TextButton(close) { Text("Stop", color = MaterialTheme.colorScheme.error) }
-                }
+                ActionMenu(listOf("Open" to open), listOf("Stop preview" to close))
             }
         }
         for ((watch) in unit.watches) key(watch.id) {
@@ -352,8 +347,7 @@ private fun UnitRow(
                     contentAlignment = Alignment.CenterStart) {
                     DeckDetail(watch.watchSegment(now, clock).full)
                 }
-                if (narrow) ActionMenu(emptyList(), listOf("Stop watching" to close))
-                else TextButton(close) { Text("Stop") }
+                ActionMenu(emptyList(), listOf("Stop watching" to close))
             }
         }
     }
@@ -403,7 +397,7 @@ private fun SwarmRow(unit: WorkUnit, tier: DeckWidthTier, open: () -> Unit) {
             }
             Text("$count running$queued",
                 Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium.tabular)
-            Text("›")
+            Chevron()
         }
         if (tier == DeckWidthTier.Wide) for (worker in unit.workers.take(3)) {
             val status = if (worker.queued) "queued" else unit.runs.find { it.chatId == worker.chatId }?.status ?: worker.state.label

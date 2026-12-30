@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -36,6 +37,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -124,6 +126,24 @@ internal fun SectionHeader(
     }
 }
 
+/** A solid button that isn't the one to press first. */
+@Composable
+internal fun neutralColors() = ButtonDefaults.buttonColors(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurface)
+
+/** Something opens from here. */
+@Composable
+internal fun Chevron(modifier: Modifier = Modifier, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant) =
+    Icon(painterResource(R.drawable.ic_helm_next), null, modifier.size(20.dp), tint = tint)
+
+/** Reaches [by] outside its place at both sides, into the padding of the list it's in. */
+internal fun Modifier.bleed(by: Dp) = layout { measurable, constraints ->
+    val extra = by.roundToPx()
+    if (!constraints.hasBoundedWidth || extra <= 0) return@layout measurable.measure(constraints).let { layout(it.width, it.height) { it.placeRelative(0, 0) } }
+    val width = constraints.maxWidth + 2 * extra
+    val child = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
+    layout(constraints.maxWidth, child.height) { child.placeRelative(-extra, 0) }
+}
+
 /** Canonical disclosure row: stable noun title, optional muted summary, rotating chevron, min 48dp touch target. */
 @Composable
 internal fun DisclosureRow(
@@ -162,32 +182,29 @@ internal fun DisclosureRow(
                 maxLines = 1,
             )
         }
-        Icon(
-            painterResource(LayerIcons.Back),
-            contentDescription = null,
-            modifier = Modifier.size(18.dp).rotate(if (expanded) 90f else -90f),
-            tint = scheme.onSurfaceVariant,
-        )
+        Chevron(Modifier.rotate(if (expanded) -90f else 90f))
     }
 }
 
 /**
  * One thing to scan: what it is, the line that matters most now, and at the end either its mark or, when nothing
  * is asked of the owner, its [time]. What else can be done is behind a long press, and in [customActions] for TalkBack.
- * [gutter] is the rail the text sits on. The row itself reaches 8 dp outside it.
+ * [gutter] is the rail the text sits on, or 0 in a list that already keeps to it. The row itself reaches 8 dp outside it.
+ * [extra] goes before the mark: a small picture of what led up to it, or its one button.
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun HelmRow(
     title: String, meta: String, presence: Presence, time: String?, selected: Boolean,
-    onClick: () -> Unit, onLongClick: () -> Unit, modifier: Modifier = Modifier, gutter: Dp = 16.dp,
-    customActions: List<CustomAccessibilityAction> = emptyList(),
+    onClick: () -> Unit, onLongClick: (() -> Unit)?, modifier: Modifier = Modifier, gutter: Dp = 16.dp,
+    customActions: List<CustomAccessibilityAction> = emptyList(), longClickLabel: String = "Chat options",
+    extra: (@Composable () -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     val feel = LocalHapticFeedback.current
     Box(
         modifier
-            .padding(horizontal = gutter - 8.dp)
+            .then(if (gutter < 8.dp) Modifier.bleed(8.dp - gutter) else Modifier.padding(horizontal = gutter - 8.dp))
             .fillMaxWidth()
             .heightIn(min = 56.dp)
             .clip(RoundedCornerShape(14.dp))
@@ -197,10 +214,8 @@ internal fun HelmRow(
                 if (selected) this.selected = true
                 this.customActions = customActions
             }
-            .combinedClickable(onLongClickLabel = "Chat options", onClick = onClick, onLongClick = {
-                feel.performHapticFeedback(HapticFeedbackType.LongPress)
-                onLongClick()
-            })
+            .combinedClickable(onLongClickLabel = longClickLabel.takeIf { onLongClick != null }, onClick = onClick,
+                onLongClick = onLongClick?.let { { feel.performHapticFeedback(HapticFeedbackType.LongPress); it() } })
             .padding(8.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -214,6 +229,7 @@ internal fun HelmRow(
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (extra != null) Box(Modifier.align(Alignment.CenterVertically)) { extra() }
             if (presence != Presence.Idle) PresenceMark(presence)
             else if (time != null) Text(time, Modifier.padding(top = 2.dp), maxLines = 1,
                 style = MaterialTheme.typography.labelSmall.tabular, color = LocalLayerSignals.current.ink3)
@@ -261,4 +277,11 @@ internal fun ActionMenu(actions: List<MenuAction>, destructive: List<MenuAction>
             }
         }
     }
+}
+
+/** Rows that belong together, on one card under a quiet label. The rows bring their own 16 dp sides. */
+@Composable
+internal fun HelmGroup(title: String, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) = Column(modifier) {
+    SectionHeader(title, bottomPad = 8.dp, modifier = Modifier.padding(horizontal = 16.dp))
+    Surface(Modifier.fillMaxWidth(), shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainer) { Column(content = content) }
 }

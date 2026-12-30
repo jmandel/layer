@@ -97,6 +97,7 @@ import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.TileShape
+import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.screenGutter
 import dev.mandel.layer.helm.web.BrowserPane
@@ -208,8 +209,8 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         val density = LocalDensity.current
         val bars = if (stage.tabletop) 0f else WindowInsets.navigationBars.getBottom(density) / density.density
         val bounds = stage.secondary ?: stage.primary
-        val room = Shape.filling((bounds.width - 32).coerceAtLeast(1f),
-            (bounds.height - bars - 56 - 16 - CAPTION.value - 48).coerceAtLeast(48f))
+        val room = Shape.filling((bounds.width - 32 - 3).coerceAtLeast(1f),
+            (bounds.height - bars - 56 - 16 - SCREEN_BAR.value - 3).coerceAtLeast(48f))
         SideEffect { agent.stage = room }
         var focused by remember { mutableStateOf(false) }
         val raised = layout.raiseEditor(WindowInsets.ime.getBottom(density) / density.density, focused)
@@ -349,17 +350,17 @@ private fun ChatColumn(
             detail is ChatDetail.Screen -> if (!expanded) {
                 ScreenPane(detail, run, gutter, ::back, expand) { show(detail.copy(sessionId = it.displaySession)) }
             }
-            detail is ChatDetail.Browser -> BrowserPane(agent, detail, gutter, ::back)
+            detail is ChatDetail.Browser -> BrowserPane(agent, detail, gutter, width >= 600f, ::back)
             detail is ChatDetail.Call -> CallPane(agent, detail, gutter, left, right, ::back)
             detail is ChatDetail.Tasks -> TasksPane(agent, detail, gutter, ::back)
             source != root && summary != null && group.members.none { it.chatId == source } ->
                 Column { DetailBar("Agent", gutter, "No longer available", ::back) }
             chat == null -> Unread(source in lost, gutter, fill, ::back)
-            detail is ChatDetail.Artifact -> ArtifactDestination(agent, host, chat, detail.target, gutter, fill, view, ::back)
+            detail is ChatDetail.Artifact -> ArtifactDestination(agent, host, chat, detail.target, gutter, width >= 600f, fill, view, ::back)
             detail is ChatDetail.Files -> {
                 val jobs by LocalContext.current.jobs.list.collectAsState()
                 ChatFiles(agent, chat, jobs.plans, gutter, detail, ::show, fill, view, ::artifact,
-                    { go(nav.follow(ActiveDest.Routine(it))) }, ::back)
+                    { go(nav.follow(ActiveDest.Routine(it))) }, host.copy, ::back)
             }
             detail == ChatDetail.Info -> ChatDetails(host, agent, chat, gutter, fill, ::back)
             detail is ChatDetail.SideChats || detail is ChatDetail.SideThread -> {
@@ -432,8 +433,8 @@ private fun ScreenPane(
     }
 }
 
-/** Room for the line above a live screen. */
-private val CAPTION = 48.dp
+/** Room for who has the live screen, above it. */
+private val SCREEN_BAR = 52.dp
 
 /** Observe a deliberate touch without consuming the child's scroll, selection or click. */
 @Composable
@@ -459,29 +460,49 @@ private fun onPaneTouch(protectSelection: Boolean = false, onTouch: () -> Unit):
 }
 
 @Composable
-private fun Caption(text: String) = Box(Modifier.heightIn(min = CAPTION), contentAlignment = Alignment.Center) {
-    Text(text, style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-}
-
-@Composable
-private fun StageScreen(run: Run, use: androidx.compose.runtime.MutableLongState) = Box(Modifier.fillMaxSize()) {
-    val screen = run.screen ?: return@Box
+private fun StageScreen(run: Run, use: androidx.compose.runtime.MutableLongState) {
+    val screen = run.screen ?: return
+    val agent = LocalContext.current.agent
+    val driver = when {
+        run.ownership.awaitsOwner && run.transfer != null -> Driver.NeedsYou
+        run.ownership == ScreenOwnership.OwnerPreview -> Driver.You
+        else -> Driver.Helm
+    }
     if (run.transfer != null) {
-        OwnershipRow(run, Modifier.align(Alignment.Center))
-    } else {
-        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-            if (run.preview == PreviewAvailability.Visible) {
-                Caption(if (run.ownership == ScreenOwnership.OwnerPreview) run.ownerStatus else "Live. Touch it to take over.")
+        Box(Modifier.fillMaxSize().ownershipFrame(driver, TileShape), Alignment.Center) {
+            HelmCard(Modifier.padding(16.dp), asks = driver == Driver.NeedsYou) { OwnershipRow(run) }
+        }
+        return
+    }
+    val visible = run.preview == PreviewAvailability.Visible
+    val context = LocalContext.current
+    val app = remember(run.screenApp) {
+        run.screenApp?.let { Apps.label(context, it) }
+            ?: "Phone screen"
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val narrow = maxWidth < 480.dp
+        Column(Modifier.fillMaxSize().ownershipFrame(driver, TileShape), horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(Modifier.fillMaxWidth().height(SCREEN_BAR).background(MaterialTheme.colorScheme.surfaceContainerLow).padding(start = 12.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.weight(1f)) {
+                    OwnershipLabel(driver, app)
+                    if (driver == Driver.You) Text("Helm goes on when you stop", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                // In words when Helm is having trouble with the app, or the app can't be shown here.
+                if (HandoffHint.shouldSuggest(run.preview, run.screenErrors)) OpenOnPhone(run)
+                else LayerIconButton(R.drawable.ic_helm_open_phone, "Open on phone", { agent.handoffToOwner(run.chatId) })
+                if (visible || driver == Driver.You) OwnershipButton(driver, "Take over", short = narrow) {
+                    if (driver == Driver.You) agent.handBack() else use.longValue = System.currentTimeMillis()
+                }
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                val fit = if (run.preview == PreviewAvailability.Visible)
-                    Modifier.aspectRatio(run.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > run.shape.ratio)
+                val fit = if (visible) Modifier.aspectRatio(run.shape.ratio, matchHeightConstraintsFirst = maxWidth / maxHeight > run.shape.ratio)
                 else Modifier.fillMaxSize()
-                DrivenScreen(screen, run.shape, fit.clip(TileShape), use, run.preview, manageLifetime = false)
+                DrivenScreen(screen, run.shape, fit, use, run.preview, manageLifetime = false)
             }
-            OpenOnPhone(run)
-            if (run.preview == PreviewAvailability.Visible) FieldBox(screen, use)
+            if (visible) FieldBox(screen, use)
         }
     }
 }
@@ -570,12 +591,15 @@ private fun Home(
     var skillReload by remember { mutableIntStateOf(0) }
     var skillError by remember { mutableStateOf<String?>(null) }
     var library by remember { mutableStateOf<SkillLibrary?>(null) }
+    var forgetting by remember { mutableStateOf<String?>(null) }
+    // Deleted for the owner, though perhaps not yet in what was last read.
+    var gone by remember { mutableStateOf(emptySet<String>()) }
     LaunchedEffect(skillRev, skillReload) {
         runCatching {
             withContext(Dispatchers.IO) {
                 SkillLibrary(agent.chats.notes(), agent.skills.all(), agent.skills.conflicts())
             }
-        }.onSuccess { library = it }.onFailure { skillError = it.message }
+        }.onSuccess { read -> library = read; gone = gone.filterTo(mutableSetOf()) { it in read.notes } }.onFailure { skillError = it.message }
     }
     fun mutateSkills(block: () -> Unit) {
         scope.launch {
@@ -685,7 +709,8 @@ private fun Home(
     Column(modifier.navigationBarsPadding().imePadding()) {
         ScrollAwayScaffold(state, Modifier.weight(1f), pinned = searchOpen, header = {
             if (searchOpen) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 6.dp)) {
+                val (measure, cutout) = rememberBarCutout()
+                Column(measure.fillMaxWidth().padding(top = cutoutTopPadding(cutout)).padding(horizontal = gutter, vertical = 6.dp)) {
                     DockSearch(query, onQuery, tab.searchHint, beginSearch, { beginSearch = false }, ::closeSearch)
                     if (tab == HomeTab.CHATS) ChatFilterBar(chatFilter, filterCounts, { chatFilter = it }, Modifier.padding(top = 4.dp))
                 }
@@ -770,9 +795,9 @@ private fun Home(
                             val data = library
                             if (data != null) {
                                 skillsListItems(
-                                    data, query,
+                                    data.copy(notes = data.notes - gone), query,
                                     onSelect = { onOpenSkill(ActiveDest.Skill(it)) },
-                                    onForgetNote = { note -> mutateSkills { agent.forgetNote(note) } },
+                                    onForgetNote = { note -> gone = gone + note; forgetting = note },
                                     onResolveConflict = { conflict, keep -> mutateSkills { agent.resolveSkill(conflict, keep) } },
                                 )
                             }
@@ -787,6 +812,28 @@ private fun Home(
         }
         undo?.let{item->
             androidx.compose.material3.Snackbar(action={TextButton({jobs.scope.launch{jobs.restore(item)}}){Text("Undo")}}){Text(item.label)}
+        }
+        forgetting?.let { note ->
+            key(note) {
+                val wait = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(5_000, containsText = true, containsControls = true) ?: 5_000
+                val kept = remember { booleanArrayOf(false) }
+                LaunchedEffect(Unit) { kotlinx.coroutines.delay(wait); forgetting = null }
+                // A synced deletion can't be taken back, so nothing is deleted while it still can be undone.
+                DisposableEffect(Unit) {
+                    onDispose {
+                        if (!kept[0]) jobs.scope.launch {
+                            runCatching { withContext(Dispatchers.IO) { agent.forgetNote(note) } }
+                                .onSuccess { skillReload++ }
+                                .onFailure { gone = gone - note; skillError = it.message ?: "Couldn't delete the note" }
+                        }
+                    }
+                }
+                androidx.compose.material3.Snackbar(Modifier.padding(horizontal = gutter, vertical = 4.dp), action = {
+                    TextButton({ kept[0] = true; gone = gone - note; forgetting = null }) {
+                        Text("Undo", color = MaterialTheme.colorScheme.inversePrimary)
+                    }
+                }) { Text("Note deleted") }
+            }
         }
         archivedNow?.let { head ->
             val wait = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(5_000, containsText = true, containsControls = true) ?: 5_000
@@ -947,53 +994,50 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
     val state = rememberLazyListState()
     val fullScreen by agent.fullScreen.collectAsState()
     Column(modifier.navigationBarsPadding()) {
-        DetailBar("Settings", gutter, "Helm", onBack, scrolled = { state.canScrollBackward })
+        DetailBar("Settings", gutter, null, onBack, scrolled = { state.canScrollBackward })
         LazyColumn(
             Modifier.fillMaxSize(), state,
-            contentPadding = PaddingValues(bottom = 24.dp),
+            contentPadding = PaddingValues(start = gutter, end = gutter, bottom = 24.dp),
         ) {
-            item("sec-defaults") {
-                HelmSectionTitle("Defaults for new chats", Modifier.padding(start = gutter, end = gutter, top = 12.dp, bottom = 4.dp))
-            }
-            item("default-model") {
-                Row(
-                    Modifier.fillMaxWidth().clickable { pickingModel = true }.heightIn(min = 60.dp).padding(horizontal = gutter, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Model", style = MaterialTheme.typography.bodyLarge)
-                        Text(model.label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            item("defaults") {
+                HelmGroup("Defaults for new chats") {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { pickingModel = true }.heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Model", style = MaterialTheme.typography.bodyLarge)
+                            Text(model.label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Chevron()
                     }
-                    Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(
+                        Modifier.fillMaxWidth().clickable { pickingAssistModel = true }.heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Assistant / Power button", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                assistModel?.label ?: "Same as default (${model.label.substringBefore(" · ").substringAfter(": ")})",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Chevron()
+                    }
                 }
             }
-            item("assist-model") {
-                Row(
-                    Modifier.fillMaxWidth().clickable { pickingAssistModel = true }.heightIn(min = 60.dp).padding(horizontal = gutter, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Assistant / Power button", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            assistModel?.label ?: "Same as default (${model.label.substringBefore(" · ").substringAfter(": ")})",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Icon(painterResource(R.drawable.ic_helm_down), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            for (g in Tools.Group.entries) if (g != Tools.Group.LINUX || linux != Linux.State.NONE) {
-                item("tool-${g.name}") {
-                    ToolGroupRow(
+            item("tools") {
+                HelmGroup("Tools in new chats") {
+                    for (g in Tools.Group.entries) if (g != Tools.Group.LINUX || linux != Linux.State.NONE) ToolGroupRow(
                         g = g,
                         enabled = g !in off,
                         linux = linux,
                         phoneUnavailable = phoneUnavailable,
                         shell = shell,
-                        horizontalPadding = gutter,
+                        horizontalPadding = 16.dp,
                         showAccessAction = false,
                         onPhoneFix = host.startControl,
                         onLinux = host.allowLinux,
@@ -1002,114 +1046,99 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
                 }
             }
             item("browser") {
-                HorizontalDivider(Modifier.padding(horizontal = gutter, vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                HelmSectionTitle("Browser", Modifier.padding(start = gutter, end = gutter, top = 8.dp, bottom = 4.dp))
-                Row(
-                    Modifier.fillMaxWidth().clickable(enabled = !clearingBrowser) { confirmClear = true }
-                        .heightIn(min = 60.dp)
-                        .padding(horizontal = gutter, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(if (clearingBrowser) "Clearing browser data…" else "Clear browser data",
-                            style = MaterialTheme.typography.bodyLarge)
-                        Text("Clear cookies, storage, and signed-in sessions for Helm’s built-in browser",
-                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                HelmGroup("Browser") {
+                    Row(
+                        Modifier.fillMaxWidth().clickable(enabled = !clearingBrowser) { confirmClear = true }
+                            .heightIn(min = 60.dp)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(if (clearingBrowser) "Clearing browser data…" else "Clear browser data",
+                                style = MaterialTheme.typography.bodyLarge)
+                            Text("Clear cookies, storage, and signed-in sessions for Helm’s built-in browser",
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                 }
             }
-            item("div-shortcuts") {
-                HorizontalDivider(Modifier.padding(horizontal = gutter, vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                HelmSectionTitle("Shortcuts", Modifier.padding(start = gutter, end = gutter, top = 8.dp, bottom = 4.dp))
-            }
-            item("power-button") {
-                Row(
-                    Modifier.fillMaxWidth().clickable { host.usePowerButton() }.heightIn(min = 60.dp).padding(horizontal = gutter, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Power button", style = MaterialTheme.typography.bodyLarge)
-                        Text("Hold to open Helm", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            item("shortcuts") {
+                HelmGroup("Shortcuts") {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { host.usePowerButton() }.heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Power button", style = MaterialTheme.typography.bodyLarge)
+                            Text("Hold to open Helm", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .toggleable(fullScreen, role = Role.Switch) { agent.setFullScreen(it) }
+                            .heightIn(min = 60.dp)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Full screen", style = MaterialTheme.typography.bodyLarge)
+                            Text("Hide the Android status bar; swipe down from the top to peek",
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = fullScreen, onCheckedChange = null)
                     }
                 }
             }
-            item("full-screen") {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .toggleable(fullScreen, role = Role.Switch) { agent.setFullScreen(it) }
-                        .heightIn(min = 60.dp)
-                        .padding(horizontal = gutter, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Full screen", style = MaterialTheme.typography.bodyLarge)
-                        Text("Hide the Android status bar; swipe down from the top to peek",
-                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            item("layer") {
+                HelmGroup("Layer") {
+                    val problem = phoneUnavailable
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Phone bridge", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                when {
+                                    connected != null -> "Connected automatically"
+                                    shell == LayerShell.State.HELPER_STOPPED -> "Stopped after restart — start in Layer"
+                                    shell == LayerShell.State.NOT_ALLOWED -> "Not allowed in Layer"
+                                    shell == LayerShell.State.OLD_LAYER -> "Update Layer to connect"
+                                    else -> "Connecting…"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (problem) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (problem && shell != LayerShell.State.OLD_LAYER) {
+                            FilledTonalButton(host.startControl, Modifier.heightIn(min = 48.dp)) { Text("Open Layer") }
+                        }
                     }
-                    Switch(checked = fullScreen, onCheckedChange = null)
-                }
-            }
-            item("div-layer") {
-                HorizontalDivider(Modifier.padding(horizontal = gutter, vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    Modifier.fillMaxWidth().padding(start = gutter, end = gutter, top = 8.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(painterResource(LayerIcons.LayerMark), null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                    HelmSectionTitle("Layer")
-                }
-            }
-            item("layer-phone") {
-                val problem = phoneUnavailable
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = gutter, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Phone bridge", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            when {
-                                connected != null -> "Connected automatically"
-                                shell == LayerShell.State.HELPER_STOPPED -> "Stopped after restart — start in Layer"
-                                shell == LayerShell.State.NOT_ALLOWED -> "Not allowed in Layer"
-                                shell == LayerShell.State.OLD_LAYER -> "Update Layer to connect"
-                                else -> "Connecting…"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (problem) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (problem && shell != LayerShell.State.OLD_LAYER) {
-                        FilledTonalButton(host.startControl, Modifier.heightIn(min = 48.dp)) { Text("Open Layer") }
-                    }
-                }
-            }
-            item("layer-linux") {
-                val linuxProblem = linux == Linux.State.NOT_ALLOWED
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = gutter, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Linux container", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            when (linux) {
-                                Linux.State.READY -> "Ready"
-                                Linux.State.SETTING_UP -> "Setting up in Layer…"
-                                Linux.State.NOT_ALLOWED -> "Not allowed in Layer"
-                                Linux.State.NONE -> "Not installed in Layer"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (linuxProblem) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (linuxProblem) {
-                        FilledTonalButton(host.allowLinux, Modifier.heightIn(min = 48.dp)) { Text("Open Layer") }
+                    val linuxProblem = linux == Linux.State.NOT_ALLOWED
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Linux container", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                when (linux) {
+                                    Linux.State.READY -> "Ready"
+                                    Linux.State.SETTING_UP -> "Setting up in Layer…"
+                                    Linux.State.NOT_ALLOWED -> "Not allowed in Layer"
+                                    Linux.State.NONE -> "Not installed in Layer"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (linuxProblem) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (linuxProblem) {
+                            FilledTonalButton(host.allowLinux, Modifier.heightIn(min = 48.dp)) { Text("Open Layer") }
+                        }
                     }
                 }
             }

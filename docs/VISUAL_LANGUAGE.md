@@ -193,8 +193,8 @@ trailing `48 × 48 dp` `LayerIconButton` targets. Keep persistent actions
 such as More beside the pill. Inside it, Clear replaces any trailing action
 while typing. **Never put a vanity app-name bar above or in place of search.**
 
-**Helm is the exception.** Its Home has one `52 dp` row of tabs with Settings, and
-Search is a `48 dp` button in the bottom dock that turns the dock into the field.
+**Helm is the exception.** Its Home has one `52 dp` row (`HomeHeader`) with the tabs,
+Search and Settings, so the composer at the bottom has the full width.
 Rows (`HelmRow`) are grouped by state and carry one `PresenceMark` at the end, or
 the time when nothing is asked of the owner. They have no pills, dividers or buttons.
 The list fades out over the dock, the one gradient allowed.
@@ -468,6 +468,44 @@ In Helm, one pill above the composer shows what matters most of all that's going
 - **Width:** prose stops at `640 dp`, centered. Tables, code and deliverables use the whole pane.
 - **Bars:** no line under a header until something has scrolled beneath it.
 
+- **Words only:** where nothing can be attached, as in a side chat or a note to the agent on a call, `CompactComposer` is the same box in one row.
+- **Swarm:** `AgentAvatar` gives each agent a `24 dp` monogram whose tint follows from its name. Only the avatar is tinted, in hues no signal has.
+
+### Who has it: browser and live screen
+
+A page and a phone screen that Helm drives share one frame (`Ownership.kt`). It's always `1.5 dp` wide, so nothing resizes as it changes hands.
+
+| Driver | Frame | Says | Solid button |
+|---|---|---|---|
+| Helm | `accent` | Live · the site or app | **Take control** (page), **Take over** (screen) |
+| Needs you | `attention` | The reason, on `attentionContainer` | **Take control** |
+| You | `stroke` | The editable address, or "You're in control" | **Return to Helm**, neutral |
+
+- There's one way to change hands at a time. Taking control answers the request, so it's never beside a second button that ends it.
+- The browser has one `52 dp` bar with `48 dp` targets. Back a page, Forward, Reload and Close tab are in its overflow. Below `600 dp` the tabs are behind an "N tabs" button; from there up they're a strip.
+- The live screen goes back to Helm a few seconds after the last touch, and says so.
+
+### Calls
+
+- The bar says `Live · 02:00 · Gemini Live`. Under it is the sound of the last few seconds, theirs going left in `ink` and Helm's right in `accent`. The engine, line, phase and bridge counters are in Call details.
+- Who speaks is in weight 600. Notes and lookups are indented and `ink2`.
+- A silence that was too long is a thin red rule with its length. Only one that's still going has `errorContainer`.
+- To approve a call: "Call <name>?", what will be shared, the voice behind one row, then **Approve & dial** and **Deny**. A request left open when Helm restarts becomes one line, "Approval expired · Request again".
+
+### Deck, routines and lists
+
+- What needs the owner comes first. The first is a card with its action; the rest are rows. The card has the amber edge only when it waits on the owner, not when something failed.
+- A running card opens on tap and has one Stop. Everything else about it is in its overflow.
+- With nothing going on, one line in `ink2` says what's next. The health line shows only when something Helm depends on is missing.
+- A routine's row has its cadence, its next run and small ticks for its last runs, red where one failed. The same failure several times in a row is one row with a count. Ages in lists are relative; the routine's own page has exact times.
+- A routine's page leads with when it runs next, then **Run now** and **Pause**. What it runs with is under Setup. Its runs are one timeline, with the outcome first.
+- Empty sections aren't shown. Paths and other internals are under Advanced.
+- Settings are `16 dp` cards (`HelmGroup`) under quiet labels, with no lines between them.
+
+### Artifacts
+
+Prose, images and PDF pages are in the pane itself. Copy is the one icon in the bar. Unfolded, a comment is written under the document, whose passage stays marked in `primaryContainer`; folded, in a sheet. What's been written waits in a solid pill, `N comments · Send review`.
+
 ### Compose & View consumption (single source of truth)
 
 **Android `VectorDrawable` XML is the one canonical authored format.**
@@ -565,7 +603,7 @@ android/design/
 ## 9. Review checklist
 
 - [ ] Each pane uses one [canonical header](#top-chrome--header-grammar). Check both scroll directions, search, TalkBack and the status inset.
-- [ ] No emoji or Unicode dingbats used as UI icons anywhere (`Text(...)` or XML).
+- [ ] No emoji or Unicode dingbats used as UI icons anywhere (`Text(...)` or XML). In Helm, `UiGrammarTest` fails on them, and on raw colors, stock `Card`, faded text, labels in capitals and rows with buttons in Home.
 - [ ] Every clickable icon/chip/pill has a `>= 48 dp` interactive target even when visual chrome is smaller.
 - [ ] `primary` is used for user action/active progress, `secondaryContainer` for selected segments/chips and calm counts, and `tertiary` for automatic/ambient state.
 - [ ] All full-screen activities (explicitly exempting Pass `AutofillAuthActivity` translucent overlay and Nightstand `NightDream`/`PreviewActivity` OLED surfaces) bind `android:windowBackground` and `windowSplashScreenBackground` to `@color/pl_window_bg` (with `values-v34` exact system surface tokens).

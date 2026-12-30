@@ -80,7 +80,13 @@ internal data class WorkUnit(
 
 internal enum class NeedTarget { Chat, Job, Routines, Phone, Model, Settings }
 internal data class Need(val key: String, val title: String, val detail: String, val target: NeedTarget, val id: String = "",
-    val trigger: RoutineDetail.Trigger? = null, val presence: Presence = Presence.NeedsYou)
+    val trigger: RoutineDetail.Trigger? = null, val presence: Presence = Presence.NeedsYou,
+    /** What its button says. */
+    val action: String = when (target) {
+        NeedTarget.Chat -> "Open chat"
+        NeedTarget.Job, NeedTarget.Routines -> "Review"
+        NeedTarget.Phone, NeedTarget.Model, NeedTarget.Settings -> "Fix this"
+    })
 
 /** How a routine's trigger stands with the owner, for the Deck and Home alike. Null when it asks nothing of them. */
 internal val Occurrence.need: Presence? get() = when (state) {
@@ -102,7 +108,9 @@ internal data class HorizonTick(val fraction: Float, val failed: Boolean)
 
 internal data class Deck(
     val ready: Boolean = false, val firstRun: Boolean = false, val units: List<WorkUnit> = emptyList(),
-    val needs: List<Need> = emptyList(), val wakes: List<Wake> = emptyList(), val listening: Int = 0,
+    val needs: List<Need> = emptyList(), val wakes: List<Wake> = emptyList(),
+    /** [wakes] and the runs that needn't be on time. */
+    val upcoming: List<Wake> = emptyList(), val listening: Int = 0,
     val health: Health = Health(), val activity: ActivitySnapshot = ActivitySnapshot(),
     val routines: RoutineActivitySnapshot = RoutineActivitySnapshot(),
     val tasks: List<LinuxTask> = emptyList(),
@@ -124,22 +132,22 @@ internal data class Deck(
 private fun DeckInput.attention(data: Dashboard): List<Need> {
     val needs = linkedMapOf<String, Need>()
     fun add(key: String, title: String, detail: String, target: NeedTarget, id: String = "",
-        trigger: RoutineDetail.Trigger? = null, presence: Presence = Presence.NeedsYou) {
-        needs.putIfAbsent(key, Need(key, title, detail, target, id, trigger, presence))
+        trigger: RoutineDetail.Trigger? = null, presence: Presence = Presence.NeedsYou, action: String? = null) {
+        needs.putIfAbsent(key, Need(key, title, detail, target, id, trigger, presence).let { if (action == null) it else it.copy(action = action) })
     }
-    fun chat(id: String, detail: String, presence: Presence = Presence.NeedsYou) =
-        add("chat/$id", data.titles[id] ?: "Chat", detail, NeedTarget.Chat, id, presence = presence)
+    fun chat(id: String, detail: String, presence: Presence = Presence.NeedsYou, action: String? = null) =
+        add("chat/$id", data.titles[id] ?: "Chat", detail, NeedTarget.Chat, id, presence = presence, action = action)
     fun trigger(t: Occurrence) = add(t.chat?.let { "chat/$it" } ?: "trigger/${t.id}", t.name, t.needDetail,
         NeedTarget.Job, t.job, RoutineDetail.Trigger(t.id), t.need ?: Presence.NeedsYou)
 
     // All that waits for the owner goes before all that failed, so a chat with both is under the first, as in Home.
 
     for (call in calls) if (call.state == CallState.AWAITING_OWNER)
-        chat(call.chatId, "Approve call · ${call.displayLabel}")
+        chat(call.chatId, "Approve call · ${call.displayLabel}", action = "Review call")
     data.handoffs.forEach { chat(it, HANDOFF_DETAIL) }
     for (head in inventory.orEmpty()) if (head.asks) {
         val question = head.summary.removePrefix("Question · ").ifBlank { "Question for you" }
-        add("chat/${head.id}", question, "${head.title} · Question", NeedTarget.Chat, head.id)
+        add("chat/${head.id}", question, "${head.title} · Question", NeedTarget.Chat, head.id, action = "Answer")
     }
     data.needsOwner.filter { it.state == TriggerState.NeedsOwner }.forEach(::trigger)
     for (proposal in data.proposals) {
@@ -200,6 +208,9 @@ internal fun deck(input: DeckInput): Deck = with(input) {
     val wakes = armed.mapNotNull { p ->
         p.alarmDue?.takeIf { it > 0 }?.let { Deck.Wake(p.id, p.spec.name, it) }
     }.sortedBy { it.at }
+    val upcoming = armed.filter { it.spec.phased || it.notification == null }.mapNotNull { p ->
+        (if (p.spec.phased) p.timeoutAt else p.next)?.takeIf { it > 0 }?.let { Deck.Wake(p.id, p.spec.name, it) }
+    }.sortedBy { it.at }
     val needs = attention(data)
     val recent = routines.runs24h
     val lanes = (recent.keys.mapNotNull(plans::get) + wakes.mapNotNull { plans[it.job] } + armed)
@@ -207,10 +218,19 @@ internal fun deck(input: DeckInput): Deck = with(input) {
     Deck(ready = true, firstRun = heads.isEmpty() && jobs.plans.isEmpty() && jobs.pending.isEmpty() &&
         jobs.history.isEmpty() && jobs.triggers.isEmpty() && units.isEmpty() && needs.isEmpty() &&
         !activity.hasHistory && routines.counts7d.total == 0,
-        units = units, needs = needs, wakes = wakes, listening = armed.count { it.notification != null },
+        units = units, needs = needs, wakes = wakes, upcoming = upcoming, listening = armed.count { it.notification != null },
         health = health, activity = activity, routines = routines, lanes = lanes,
         active = jobs.plans.count { it.active }, paused = jobs.plans.count { it.state == JobState.Paused })
 }
+
+/** Nothing is asked of the owner and nothing runs. What comes next, if anything does. */
+internal fun quietLine(deck: Deck, now: Long, zone: ZoneId = ZoneId.systemDefault(), is24Hour: Boolean = false): String {
+    val next = deck.upcoming.firstOrNull { it.at > now } ?: return "All clear · Nothing scheduled"
+    return "All clear · Next: ${next.title}, ${formatHumanTime(next.at, now, zone, is24Hour)}"
+}
+
+/** Something Helm depends on isn't there. Linux being off is not that: it starts when it's needed. */
+internal val Health.degraded get() = !connected || phoneIssue != null || needsModel || needsUpdate
 
 private const val HALF_WINDOW = 12 * HOUR
 
@@ -243,6 +263,7 @@ internal fun nextBoundaryMs(deck: Deck, now: Long): Long? {
         unit.previews.forEach { consider(it.expiresAt) }
         unit.watches.forEach { it.view.due?.let(::consider) }
     }
+    deck.upcoming.forEach { consider(it.at) }
     for (wake in deck.wakes) {
         consider(wake.at)
         consider(wake.at - HALF_WINDOW)

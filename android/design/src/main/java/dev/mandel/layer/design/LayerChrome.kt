@@ -168,9 +168,10 @@ fun LayerIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     tint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    enabled: Boolean = true,
 ) {
-    IconButton(onClick = onClick, modifier = modifier.size(TouchMin)) {
-        Icon(painterResource(icon), contentDescription = description, tint = tint, modifier = Modifier.size(24.dp))
+    IconButton(onClick = onClick, modifier = modifier.size(TouchMin), enabled = enabled) {
+        Icon(painterResource(icon), contentDescription = description, tint = if (enabled) tint else MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.size(24.dp))
     }
 }
 

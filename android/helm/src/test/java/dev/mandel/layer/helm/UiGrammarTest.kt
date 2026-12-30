@@ -3,6 +3,7 @@ package dev.mandel.layer.helm
 import java.io.File
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class UiGrammarTest {
@@ -87,5 +88,50 @@ class UiGrammarTest {
         assertFalse("HorizontalDivider(" in bar)
         assertTrue("scrolledLine" in bar)
         assertTrue("scrolledLine { state.canScrollBackward }" in source("ChatThread"))
+    }
+
+    private fun everySource(check: (String, String) -> Unit) {
+        for (file in root.walkTopDown().filter { it.extension == "kt" }) check(file.name, file.readText())
+    }
+
+    @Test fun rawColorsAreOnlyWhereTheThemeCantReach() {
+        // Code tokens, and what's drawn over someone else's picture.
+        val allowed = setOf("Markdown.kt", "Live.kt")
+        everySource { name, code -> if (name !in allowed) assertFalse(name, "Color(0x" in code) }
+    }
+
+    @Test fun textIsQuietByRoleAndCardsAreHelms() {
+        everySource { name, code ->
+            if (name != "HelmTheme.kt") assertFalse(name, "LayerTheme(" in code)
+            assertFalse(name, Regex("""onSurface.*\.copy\(alpha""").containsMatchIn(code))
+            assertFalse(name, Regex("""(?<!\w)Card\(""").containsMatchIn(code))
+        }
+    }
+
+    @Test fun signsAreDrawnNotTyped() {
+        val typed = Regex(""""[^"\n]*[◇◆●○›↓⟋][^"\n]*"""")
+        everySource { name, code -> typed.find(code)?.let { fail("$name types ${it.value}") } }
+    }
+
+    @Test fun sectionLabelsAreInSentenceCase() {
+        val shouted = Regex("""(?:SectionHeader|HelmSectionTitle|Bento|HelmGroup)\(\s*"[A-Z]{2,}[A-Z ·]*"""")
+        everySource { name, code -> shouted.find(code)?.let { fail("$name shouts ${it.value}") } }
+    }
+
+    @Test fun pageAndScreenSayWhoHasThemTheSameWay() {
+        for (name in listOf("web/BrowserUi", "Ui")) {
+            assertTrue(name, listOf("ownershipFrame(", "OwnershipLabel(", "OwnershipButton(").all { it in source(name) })
+        }
+    }
+
+    @Test fun wordsAloneGoInTheCompactComposer() {
+        for (name in listOf("CallUi", "SideChatUi")) assertTrue(name, "CompactComposer(" in source(name))
+        assertFalse("OutlinedTextField(" in source("CallUi"))
+    }
+
+    @Test fun searchStaysInHomesHeader() {
+        val home = source("Ui").substringAfter("private fun Home(").substringBefore("internal fun <T> SegPill(")
+        assertTrue("remember(tab," in home)
+        assertTrue("Search" in source("HomeUi").substringAfter("fun HomeHeader("))
     }
 }

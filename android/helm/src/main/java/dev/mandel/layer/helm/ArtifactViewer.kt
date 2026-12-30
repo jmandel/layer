@@ -4,42 +4,51 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.selection.DisableSelection
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalTextToolbar
-import androidx.compose.ui.text.style.TextOverflow
-import kotlinx.coroutines.launch
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.mandel.layer.design.LayerIconButton
+import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.TileShape
+import dev.mandel.layer.design.TouchMin
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -70,13 +79,14 @@ private fun chartStyle(width: Float): ChartStyle {
 @Composable
 internal fun ArtifactDestination(
     agent: Agent, host: Host, chat: Chat?, target: ArtifactTarget, gutter: Dp,
-    modifier: Modifier, onView: (Viewing) -> Unit, onClose: () -> Unit,
+    /** Whether a comment is written under the document rather than over it. */
+    docked: Boolean, modifier: Modifier, onView: (Viewing) -> Unit, onClose: () -> Unit,
 ) = key(target) {
     Surface(modifier) {
         Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
             val branch = chat?.takeIf { it.id == target.chatId }
             when (target) {
-                is ArtifactTarget.File -> FileDestination(agent, host, branch, target, gutter, onView, onClose)
+                is ArtifactTarget.File -> FileDestination(agent, host, branch, target, gutter, docked, onView, onClose)
                 is ArtifactTarget.Chart -> {
                     val entry = branch?.path?.find { it.id == target.entryId && it.kind == Entry.Kind.SAY }
                     val block by produceState<Result<Block.Code>?>(null, entry) {
@@ -100,7 +110,7 @@ internal fun ArtifactDestination(
 
 @Composable
 private fun FileDestination(
-    agent: Agent, host: Host, chat: Chat?, target: ArtifactTarget.File, gutter: Dp,
+    agent: Agent, host: Host, chat: Chat?, target: ArtifactTarget.File, gutter: Dp, docked: Boolean,
     onView: (Viewing) -> Unit, close: () -> Unit,
 ) {
     val source = target.source
@@ -137,15 +147,82 @@ private fun FileDestination(
         return
     }
     if (content.pages > 0 || isRasterImageMime(file.mime)) {
-        DetailBar(name, gutter, null, close)
-        TextButton({
-            val shots = if (content.pages == 0) listOf(Shot(name, content.disk) { Rect.Zero })
-                else List(content.pages) { i -> Shot("$name, page ${i + 1}", content.disk, i) { Rect.Zero } }
-            onView(Viewing(shots, 0))
-        }) { Text("Open viewer") }
+        PictureReader(agent, source, content, name, gutter, onView, close)
         return
     }
-    FileReader(agent, host, chat, source, content, gutter, close)
+    FileReader(agent, host, chat, source, content, gutter, docked, close)
+}
+
+/** The pages of a file that's all pictures, one under the other. Tapping one opens it to zoom. */
+@Composable
+private fun PictureReader(
+    agent: Agent, source: ArtifactFileSource, content: ArtifactContent, name: String, gutter: Dp,
+    onView: (Viewing) -> Unit, close: () -> Unit,
+) {
+    val context = LocalContext.current
+    val state = rememberLazyListState()
+    val badge = if (content.pages > 0) "PDF · ${pluralize(content.pages, "page")}" else fileBadge(content.file)
+    val files = fileActions(context, agent, source, content)
+    DetailBar(name, gutter, "$badge · ${Attached.sizeText(content.file.size)}", close,
+        actions = listOf(files.share, files.save, files.open), scrolled = { state.canScrollBackward })
+    val shots = remember(content) {
+        if (content.pages == 0) listOf(Shot(name, content.disk) { Rect.Zero })
+        else List(content.pages) { i -> Shot("$name, page ${i + 1}", content.disk, i) { Rect.Zero } }
+    }
+    LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(gutter, 8.dp, gutter, 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        itemsIndexed(shots) { i, shot ->
+            val image by produceState<Result<ImageBitmap>?>(null, shot) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching { requireNotNull(if (content.pages == 0) DisplayPictures.read(content.disk, 2048) else pdfPage(content.disk, i, 1600)) }
+                }
+            }
+            val shown = image?.getOrNull()
+            Box(Modifier.fillMaxWidth().heightIn(min = if (shown == null) 240.dp else 0.dp), Alignment.Center) {
+                when {
+                    shown != null -> Image(shown, shots[i].about, Modifier.reading(shown.width.dp.coerceAtLeast(ReadingMeasure))
+                        .aspectRatio(shown.width.toFloat() / shown.height).clip(MaterialTheme.shapes.small)
+                        .clickable(onClickLabel = "Zoom") { onView(Viewing(shots, i)) })
+                    image == null -> CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                    else -> Text("Couldn’t show this", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+private fun pdfPage(file: java.io.File, page: Int, side: Int): ImageBitmap =
+    android.graphics.pdf.PdfRenderer(android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)).use { pdf ->
+        pdf.openPage(page).use { p ->
+            val k = side.toFloat() / maxOf(p.width, p.height)
+            Bitmap.createBitmap((p.width * k).toInt().coerceAtLeast(1), (p.height * k).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888).also {
+                it.eraseColor(android.graphics.Color.WHITE)
+                p.render(it, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            }.asImageBitmap()
+        }
+    }
+
+private class FileActions(val share: MenuAction, val save: MenuAction, val open: MenuAction)
+
+private fun fileActions(context: android.content.Context, agent: Agent, source: ArtifactFileSource, content: ArtifactContent): FileActions {
+    val file = content.file
+    fun handoff(action: String) {
+        if (source is ArtifactFileSource.Stored) {
+            if (action == Intent.ACTION_SEND) shareFile(context, agent.chats, file)
+            else openExternalFile(context, agent.chats, file)
+        } else if (!openStagedFile(context, content.disk, file.name, file.mime, action)) {
+            Toast.makeText(context, "Couldn’t open file", Toast.LENGTH_SHORT).show()
+        }
+    }
+    return FileActions(
+        "Share" to { handoff(Intent.ACTION_SEND) },
+        "Save to Downloads" to {
+            saveToDownloads(context, ensureExtension(file.name, file.mime), file.mime) { out ->
+                content.disk.inputStream().use { it.copyTo(out) }
+            }
+        },
+        "Open in another app" to { handoff(Intent.ACTION_VIEW) },
+    )
 }
 
 private fun copyText(context: android.content.Context, host: Host, text: String) {
@@ -156,7 +233,7 @@ private fun copyText(context: android.content.Context, host: Host, text: String)
 
 @Composable
 private fun FileReader(
-    agent: Agent, host: Host, chat: Chat, source: ArtifactFileSource, content: ArtifactContent, gutter: Dp, close: () -> Unit,
+    agent: Agent, host: Host, chat: Chat, source: ArtifactFileSource, content: ArtifactContent, gutter: Dp, docked: Boolean, close: () -> Unit,
 ) {
     val context = LocalContext.current
     val file = content.file
@@ -166,21 +243,8 @@ private fun FileReader(
     var wrap by rememberSaveable { mutableStateOf(plain) }
     var reload by remember { mutableIntStateOf(0) }
     val target = source.reviewTarget(chat.agent?.rootId ?: chat.id)
-    fun handoff(action: String) {
-        if (source is ArtifactFileSource.Stored) {
-            if (action == Intent.ACTION_SEND) shareFile(context, agent.chats, file)
-            else openExternalFile(context, agent.chats, file)
-        } else if (!openStagedFile(context, content.disk, file.name, file.mime, action)) {
-            Toast.makeText(context, "Couldn’t open file", Toast.LENGTH_SHORT).show()
-        }
-    }
-    val open = { handoff(Intent.ACTION_VIEW) }
-    val share = { handoff(Intent.ACTION_SEND) }
-    val save = {
-        saveToDownloads(context, ensureExtension(file.name, file.mime), file.mime) { out ->
-            content.disk.inputStream().use { it.copyTo(out) }
-        }
-    }
+    val files = fileActions(context, agent, source, content)
+    val open = files.open.second
     val formatted = when (format) {
         FileFormat.Html -> "View rendered"
         FileFormat.Markdown -> "View formatted"
@@ -191,7 +255,7 @@ private fun FileReader(
     val lines = raw || plain || largeTable || format == FileFormat.Code
     val subtitle = when {
         raw -> if (format == FileFormat.Table) "Raw text" else "Source"
-        format == FileFormat.Html -> "Interactive HTML · Offline"
+        format == FileFormat.Html -> "Interactive HTML · ${Attached.sizeText(file.size)}"
         else -> "${fileBadge(file)} · ${Attached.sizeText(file.size)}"
     }
     DetailBar(file.name, gutter, subtitle, close, actions = buildList {
@@ -201,11 +265,10 @@ private fun FileReader(
         }
         if (format == FileFormat.Html && !raw) add("Reload" to { reload++ })
         if (lines) add((if (wrap) "Don’t wrap lines" else "Wrap lines") to { wrap = !wrap })
-        content.text?.let { text -> add("Copy" to { copyText(context, host, text) }) }
         add((if (source is ArtifactFileSource.Stored) "Copy link" else "Copy path") to { host.copy(target) })
-        add("Share" to share)
-        add("Save to Downloads" to save)
-        add("Open in another app" to open)
+        addAll(listOf(files.share, files.save, files.open))
+    }, primary = content.text?.let { text ->
+        { LayerIconButton(LayerIcons.Copy, "Copy", { copyText(context, host, text) }) }
     })
     if (content.text != null && file.size > TEXT_LIMIT && (format != FileFormat.Html || raw)) {
         Column(Modifier.padding(horizontal = gutter)) {
@@ -216,10 +279,10 @@ private fun FileReader(
     if (largeTable) Text("This table is too large to format. Showing raw text.", Modifier.padding(gutter))
     if (content.review != null) {
         val rendered = !lines && format == FileFormat.Markdown
-        ArtifactReview(agent, chat, target, content, rendered) { items, focus, comment ->
+        ArtifactReview(agent, chat, target, content, rendered, docked) { items, marked, focus, comment ->
             when {
                 lines || rendered -> key(rendered) {
-                    ReviewText(content, rendered, wrap, plain, gutter, host.copy, items, focus, comment)
+                    ReviewText(content, rendered, wrap, plain, gutter, host.copy, items, marked, focus, comment)
                 }
                 format == FileFormat.Html -> SandboxedHtmlBody(requireNotNull(content.origin), content.disk, reload) { reload++ }
                 else -> FormattedTable(content, gutter)
@@ -231,15 +294,15 @@ private fun FileReader(
         Text(file.name, style = MaterialTheme.typography.titleMedium)
         Text("${file.mime} · ${Attached.sizeText(file.size)}")
         FilledTonalButton(open) { Text("Open with…") }
-        OutlinedButton(share) { Text("Share") }
+        OutlinedButton(files.share.second) { Text("Share") }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ArtifactReview(
-    agent: Agent, chat: Chat, target: String, content: ArtifactContent, rendered: Boolean,
-    body: @Composable (List<ReviewItem>, (String) -> Unit, (Int, String) -> Unit) -> Unit,
+    agent: Agent, chat: Chat, target: String, content: ArtifactContent, rendered: Boolean, docked: Boolean,
+    body: @Composable (List<ReviewItem>, Int?, (String) -> Unit, (Int, String) -> Unit) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -277,47 +340,83 @@ private fun ArtifactReview(
         store.delete(batch.map { it.row.id })
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f)) {
-            body(items, { focus = it }) { near, quote ->
-                if (quote.isNotBlank()) change {
-                    editing = withContext(Dispatchers.Default) { document.anchor(chat.id, target, rendered, near, quote) }
-                }
-            }
-        }
-        if (items.isNotEmpty()) TextButton({ focus = items.first().row.id }, Modifier.fillMaxWidth()) {
-            Text("${items.size} ${if (items.size == 1) "comment" else "comments"} · Review & send")
-        }
-    }
-
     val draft = editing
     val allowed = chat.canSendReview()
-    if (draft != null || (focus != null && items.isNotEmpty())) {
-        ModalBottomSheet(onDismissRequest = { if (!busy) { editing = null; focus = null } },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-            if (draft != null) {
-                CommentEditor(draft, allowed, busy) { text, immediate ->
-                    val row = draft.copy(comment = text)
-                    change {
-                        withContext(Dispatchers.IO) {
-                            if (draft.comment.isEmpty()) store.insert(row) else store.update(row.id, text)
-                        }
-                        editing = null
-                        if (immediate) send(listOf(row))
+    val open = draft != null || (focus != null && items.isNotEmpty())
+    // Where the words under discussion are, so they stay marked while they're written about.
+    val marked by produceState<Int?>(null, draft, focus, items, rendered) {
+        value = if (draft == null) items.firstOrNull { it.row.id == focus }?.block
+            else withContext(Dispatchers.Default) { runCatching { document.review(listOf(draft), rendered).firstOrNull()?.block }.getOrNull() }
+    }
+    fun dismiss() { if (!busy) { if (editing != null) editing = null else focus = null } }
+    val panel: @Composable () -> Unit = {
+        if (draft != null) {
+            CommentEditor(draft, allowed, busy) { text, immediate ->
+                val row = draft.copy(comment = text)
+                change {
+                    withContext(Dispatchers.IO) {
+                        if (draft.comment.isEmpty()) store.insert(row) else store.update(row.id, text)
+                    }
+                    editing = null
+                    if (immediate) send(listOf(row))
+                }
+            }
+        } else ReviewTray(items, focus, allowed, busy, edit = { editing = it }, delete = { id ->
+            change {
+                val last = items.size == 1
+                withContext(Dispatchers.IO) { store.delete(id) }
+                if (last) focus = null
+            }
+        }, send = {
+            change {
+                send(items.map { it.row })
+                focus = null
+            }
+        })
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val most = maxHeight * .55f
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f)) {
+                body(items, marked, { focus = it }) { near, quote ->
+                    if (quote.isNotBlank()) change {
+                        editing = withContext(Dispatchers.Default) { document.anchor(chat.id, target, rendered, near, quote) }
                     }
                 }
-            } else ReviewTray(items, focus, allowed, busy, edit = { editing = it }, delete = { id ->
-                change {
-                    val last = items.size == 1
-                    withContext(Dispatchers.IO) { store.delete(id) }
-                    if (last) focus = null
+            }
+            if (open && docked) {
+                BackHandler { dismiss() }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Surface(Modifier.fillMaxWidth().heightIn(max = most), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                    Box {
+                        panel()
+                        LayerIconButton(LayerIcons.Close, "Close", ::dismiss, Modifier.align(Alignment.TopEnd).padding(4.dp))
+                    }
                 }
-            }, send = {
-                change {
-                    send(items.map { it.row })
-                    focus = null
-                }
-            })
+            } else if (items.isNotEmpty()) ReviewPill(items.size, allowed && !busy, { focus = items.first().row.id }) {
+                change { send(items.map { it.row }) }
+            }
+        }
+    }
+    if (open && !docked) ModalBottomSheet(onDismissRequest = { if (!busy) { editing = null; focus = null } },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) { panel() }
+}
+
+/** What's been written so far, and the way to send it. */
+@Composable
+private fun ReviewPill(count: Int, ready: Boolean, review: () -> Unit, send: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), Alignment.Center) {
+        Surface(shape = CircleShape, color = scheme.primary, contentColor = scheme.onPrimary) {
+            Row(Modifier.height(TouchMin), verticalAlignment = Alignment.CenterVertically) {
+                val style = MaterialTheme.typography.labelLarge.tabular
+                Box(Modifier.fillMaxHeight().clickable(role = Role.Button, onClickLabel = "Review comments", onClick = review)
+                    .padding(start = 20.dp, end = 6.dp), Alignment.Center) { Text(pluralize(count, "comment"), style = style) }
+                Text("·", style = style)
+                // When it can't be sent now, the list says why.
+                Box(Modifier.fillMaxHeight().clickable(role = Role.Button, onClick = if (ready) send else review)
+                    .padding(start = 6.dp, end = 20.dp), Alignment.Center) { Text("Send review", style = style) }
+            }
         }
     }
 }
@@ -382,12 +481,20 @@ private fun ReviewTray(
 @Composable
 private fun ReviewText(
     content: ArtifactContent, rendered: Boolean, wrap: Boolean, plain: Boolean, gutter: Dp,
-    copy: (String) -> Unit, items: List<ReviewItem>, focus: (String) -> Unit, comment: (Int, String) -> Unit,
+    copy: (String) -> Unit, items: List<ReviewItem>, marked: Int?, focus: (String) -> Unit, comment: (Int, String) -> Unit,
 ) {
     val state = rememberLazyListState()
     var top by remember { mutableFloatStateOf(0f) }
     val badges = remember(items) { items.withIndex().groupBy { it.value.block } }
     val toolbar = LocalTextToolbar.current
+    // The comment box takes some of the document's height.
+    LaunchedEffect(marked) {
+        if (marked == null) return@LaunchedEffect
+        delay(100)
+        val shown = state.layoutInfo.run { visibleItemsInfo.any { it.index == marked && it.offset < viewportEndOffset - 48 } }
+        if (!shown) state.animateScrollToItem(marked)
+    }
+    val mark = MaterialTheme.colorScheme.primaryContainer
     SelectableContent("Comment", { text, rect ->
         val layout = state.layoutInfo
         val y = rect.top - top + layout.viewportStartOffset
@@ -400,7 +507,7 @@ private fun ReviewText(
             contentPadding = PaddingValues(gutter, if (rendered) 16.dp else 12.dp),
             verticalArrangement = Arrangement.spacedBy(if (rendered) 10.dp else 0.dp)) {
             items(if (rendered) content.blocks.size else content.lines.size) { index ->
-                Row {
+                Row(if (index == marked) Modifier.background(mark, MaterialTheme.shapes.extraSmall) else Modifier) {
                     badges[index]?.let { group ->
                         DisableSelection {
                             Column(Modifier.padding(end = 6.dp)) {
@@ -411,12 +518,12 @@ private fun ReviewText(
                             }
                         }
                     }
-                    if (!rendered) LineText(content.lines[index], wrap, plain)
+                    if (!rendered) LineText(content.lines[index], wrap, plain, if (plain && wrap) Modifier.weight(1f).reading() else Modifier)
                     else {
                         val block = content.blocks[index]
                         if (block is Block.Table) CompositionLocalProvider(LocalTextToolbar provides toolbar) {
-                            SelectionContainer { Markdown(listOf(block), copy) }
-                        } else Markdown(listOf(block), copy)
+                            SelectionContainer(Modifier.weight(1f)) { Markdown(listOf(block), copy) }
+                        } else Markdown(listOf(block), copy, Modifier.weight(1f), measure = ReadingMeasure)
                     }
                 }
             }
@@ -425,8 +532,8 @@ private fun ReviewText(
 }
 
 @Composable
-private fun LineText(line: String, wrap: Boolean, plain: Boolean) {
-    Text(line, softWrap = wrap, fontFamily = if (plain) null else FontFamily.Monospace,
+private fun LineText(line: String, wrap: Boolean, plain: Boolean, modifier: Modifier = Modifier) {
+    Text(line, modifier, softWrap = wrap, fontFamily = if (plain) null else FontFamily.Monospace,
         style = if (plain) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall)
 }
 
@@ -516,10 +623,10 @@ internal fun VegaChartCard(raw: String, blockIndex: Int, closed: Boolean) {
         }
         val bitmap = result?.getOrNull()
         val scheme = MaterialTheme.colorScheme
-        Card(
+        Surface(
             onClick = { host.open(ArtifactTarget.Chart(host.chat.id, host.entry.id, blockIndex)) },
             enabled = bitmap != null,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth(), shape = TileShape, color = scheme.surfaceContainer,
         ) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(summary, style = MaterialTheme.typography.labelLarge)

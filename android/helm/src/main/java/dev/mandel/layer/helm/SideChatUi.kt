@@ -1,23 +1,27 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 
 package dev.mandel.layer.helm
 
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
@@ -26,10 +30,9 @@ import androidx.compose.ui.unit.dp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.TileShape
-import kotlinx.coroutines.launch
-import java.text.DateFormat
-import java.util.Date
+import dev.mandel.layer.design.TouchMin
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun SideChatDestination(
@@ -39,7 +42,8 @@ internal fun SideChatDestination(
 ) {
     val threads by manager.threads.collectAsState()
     val active = threads?.find { it.sideId == selected }
-    Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+    // Raised a step from the chat it's beside.
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLow) { Column(Modifier.navigationBarsPadding().imePadding()) {
         DetailBar(if (active == null) "Side chats" else "Side chat", 16.dp, active?.title,
             back = back,
         ) {
@@ -53,7 +57,7 @@ internal fun SideChatDestination(
                 if (onScreen != null) ActionMenu(listOf("Live screen" to onScreen))
             }
         }
-        Box(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+        Box(Modifier.weight(1f).padding(horizontal = 16.dp)) {
             when {
                 threads == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
                 active == null && selected != null -> Text("No longer available")
@@ -61,7 +65,7 @@ internal fun SideChatDestination(
                 else -> SideDialogue(host, drafts, chat, manager, active, focus, onClose, onReveal)
             }
         }
-    }
+    } }
 }
 
 @Composable
@@ -79,22 +83,11 @@ private fun SideList(threads: List<SideThread>, manager: SideChatManager, select
 
 @Composable
 private fun SideRow(thread: SideThread, manager: SideChatManager, open: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = open), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text((if (thread.unread) "● " else "") + thread.title.ifBlank { "New side chat" },
-                style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val preview = thread.busy ?: thread.draft.ifBlank { thread.messages.lastOrNull()?.text.orEmpty() }
-            if (preview.isNotBlank()) Text(preview.take(200), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodyMedium)
-            val date = remember(thread.updatedAt) {
-                DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(thread.updatedAt))
-            }
-            Text("${thread.messages.size} messages · $date", style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        SideMenu(thread, manager)
-    }
-    HorizontalDivider()
+    val said = thread.busy ?: thread.draft.ifBlank { thread.messages.lastOrNull()?.text.orEmpty() }
+    HelmRow(thread.title.ifBlank { "New side chat" },
+        listOf(formatAgo(thread.updatedAt), outcomeLine(said).take(200)).filter(String::isNotBlank).joinToString(" · "),
+        if (thread.busy != null) Presence.Running else if (thread.unread) Presence.Unread else Presence.Idle,
+        null, selected = false, open, null, gutter = 0.dp, extra = { SideMenu(thread, manager) })
 }
 
 @Composable
@@ -153,7 +146,10 @@ private fun SideDialogue(
     val path = remember(chat.leaf) { chat.path.mapTo(hashSetOf()) { it.id } }
     LaunchedEffect(thread.handoff != null) { if (thread.handoff != null) state.scrollToItem(0) }
     LaunchedEffect(thread.unread) { if (thread.unread) manager.read(id) }
+    // What it's about stays in sight, however long the talk gets.
+    val about = thread.draftAnchor ?: thread.messages.lastOrNull { it.owner && it.anchor != null }?.anchor
     Column(Modifier.fillMaxSize()) {
+        if (about != null && about.selectedText.isNotBlank()) AboutStrip(about.selectedText, about.entryId.takeIf { it in path }?.let { { reveal(it) } })
         Box(Modifier.weight(1f)) {
             // Reverse layout pins a growing reply at the bottom until the owner scrolls away.
             LazyColumn(Modifier.fillMaxSize(), state, reverseLayout = true, contentPadding = PaddingValues(vertical = 12.dp),
@@ -179,18 +175,17 @@ private fun SideDialogue(
                             if (message.status != null && message.status != STREAMING)
                                 Text(message.status, color = MaterialTheme.colorScheme.error)
                             if (message.status != STREAMING) Row {
-                                TextButton({ host.copy(message.text) }, enabled = message.text.isNotEmpty()) { Text("Copy") }
-                                if (!archived) TextButton({ manager.send(id, retry = message.id) }, enabled = thread.busy == null) {
-                                    Text("Retry")
-                                }
+                                LayerIconButton(LayerIcons.Copy, "Copy", { host.copy(message.text) }, enabled = message.text.isNotEmpty(), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (!archived) LayerIconButton(LayerIcons.Refresh, "Retry", { manager.send(id, retry = message.id) }, enabled = thread.busy == null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
                 }
             }
             val away by remember { derivedStateOf { state.canScrollBackward } }
-            if (away) FilledTonalButton({ scope.launch { state.animateScrollToItem(0) } }, Modifier.align(Alignment.BottomCenter)) {
-                Text("↓ Latest")
+            if (away) Surface({ scope.launch { state.animateScrollToItem(0) } }, Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).size(TouchMin),
+                shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                Box(contentAlignment = Alignment.Center) { Icon(painterResource(R.drawable.ic_helm_down), "Latest", Modifier.size(24.dp)) }
             }
         }
         thread.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -225,14 +220,24 @@ private fun SideComposer(thread: SideThread, manager: SideChatManager, focus: In
             thread.draftAnchor?.let { typed = value.copy(selection = TextRange(it.quote.length.coerceAtMost(value.text.length))) }
         }
     }
-    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(value, {
-            typed = it
-            if (it.text != thread.draft) manager.edit(id, it.text)
-        }, Modifier.weight(1f).focusRequester(requester), placeholder = { Text("Ask a question") },
-            maxLines = 5, shape = TileShape)
-        if (thread.busy != null) TextButton({ manager.stop(id) }) { Text("Stop") }
-        else TextButton(send, enabled = value.text.isNotBlank()) { Text("Send") }
+    CompactComposer(value, {
+        typed = it
+        if (it.text != thread.draft) manager.edit(id, it.text)
+    }, "Ask on the side…", Modifier.padding(vertical = 8.dp), field = Modifier.focusRequester(requester),
+        onStop = if (thread.busy != null) ({ manager.stop(id); Unit }) else null, onSend = send)
+}
+
+/** The words in the main chat this is about. */
+@Composable
+private fun AboutStrip(quote: String, reveal: (() -> Unit)?) {
+    val scheme = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().clip(TileShape).background(scheme.surfaceContainer)
+        .then(if (reveal == null) Modifier else Modifier.clickable(onClickLabel = "Show in main", onClick = reveal))
+        .heightIn(min = TouchMin).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("About: “${quote.replace(Regex("\\s+"), " ").trim()}”", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            color = scheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (reveal != null) Chevron()
     }
 }
 
@@ -251,15 +256,7 @@ private fun Handoff(drafts: BoardDrafts, chat: Chat, manager: SideChatManager, t
                 LayerIconButton(LayerIcons.Close, "Discard summary", { manager.handoff(id, null) })
             }
             OutlinedTextField(text, { manager.handoff(id, it) }, Modifier.fillMaxWidth(), maxLines = 8)
-            TextButton({
-                if (link == null) agent.drafts.add(chat.id, text)
-                else {
-                    val draft = drafts.editor("direct/${chat.id}")
-                    val combined = listOf(draft.value.text, text).filter { it.isNotBlank() }.joinToString("\n\n")
-                    draft.edit(TextFieldValue(combined, TextRange(combined.length)))
-                }
-                done()
-            }, enabled = text.isNotBlank()) { Text("Put in draft") }
+            FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button({
                 runCatching {
                     check(agent.open.value[chat.id] != null) { "Chat deleted" }
@@ -268,7 +265,17 @@ private fun Handoff(drafts: BoardDrafts, chat: Chat, manager: SideChatManager, t
                 }.onSuccess { done() }.onFailure {
                     Toast.makeText(context, it.message ?: "Couldn't send", Toast.LENGTH_LONG).show()
                 }
-            }, enabled = text.isNotBlank()) { Text("Send to main") }
+            }, Modifier.heightIn(min = TouchMin), enabled = text.isNotBlank()) { Text("Send to main") }
+            TextButton({
+                if (link == null) agent.drafts.add(chat.id, text)
+                else {
+                    val draft = drafts.editor("direct/${chat.id}")
+                    val combined = listOf(draft.value.text, text).filter { it.isNotBlank() }.joinToString("\n\n")
+                    draft.edit(TextFieldValue(combined, TextRange(combined.length)))
+                }
+                done()
+            }, Modifier.heightIn(min = TouchMin), enabled = text.isNotBlank()) { Text("Edit in draft") }
+            }
         }
     }
 }

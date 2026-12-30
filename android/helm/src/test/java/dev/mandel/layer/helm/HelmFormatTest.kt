@@ -82,7 +82,7 @@ class HelmFormatTest {
             val once = JobSpec.parse(JSONObject("""{"name":"Remind","when":{"inSeconds":300},"ask":{"prompt":"Ping"}}"""), source = "chat")
             val notif = JobSpec.parse(JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""), source = "chat")
 
-            assertEquals("Hourly", formatCadence(hourly))
+            assertEquals("Every hour", formatCadence(hourly))
             assertEquals("Hourly", formatCadence(hourly, compact = true))
             assertEquals("Every 3 hours", formatCadence(every3h))
             assertEquals("Every 3h", formatCadence(every3h, compact = true))
@@ -102,5 +102,19 @@ class HelmFormatTest {
         } finally {
             Locale.setDefault(prev)
         }
+    }
+
+    @Test fun agesAndCountdownsUseTheirLargestUnits() {
+        val now = 1_800_000_000_000L
+        val min = 60_000L
+        assertEquals("Just now", formatAgo(now - 30_000, now))
+        assertEquals("12 min ago", formatAgo(now - 12 * min, now))
+        assertEquals("3 h ago", formatAgo(now - 200 * min, now))
+        assertEquals("1 day ago", formatAgo(now - 30 * 60 * min, now))
+        assertEquals("Next run due now", nextRunIn(now - min, now))
+        assertEquals("Next run in 1 min", nextRunIn(now + 5_000, now))
+        assertEquals("Next run in 1 h", nextRunIn(now + 60 * min, now))
+        assertEquals("Next run in 1 h 5 min", nextRunIn(now + 65 * min, now))
+        assertEquals("Next run in 2 days", nextRunIn(now + 50 * 60 * min, now))
     }
 }

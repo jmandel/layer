@@ -289,7 +289,10 @@ private fun BoardMessageRow(host: Host, message: AgentMessage, members: List<Age
             Text(message.badge, color = muted, style = MaterialTheme.typography.labelSmall.tabular)
             Box(Modifier.weight(1f).clickable { onOpen(message.conversationId) }.heightIn(min = TouchMin),
                 contentAlignment = Alignment.CenterStart) {
-                Text(message.byline, color = primary, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (message.senderId != "owner") AgentAvatar(message.sender)
+                    Text(message.byline, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             Text(time, Modifier.weight(0.8f, fill = false), color = muted, style = MaterialTheme.typography.labelSmall.tabular,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)

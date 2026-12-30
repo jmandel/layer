@@ -24,7 +24,10 @@ internal fun fastVoiceModel(model: ModelChoice?): ModelChoice? {
     return model
 }
 
-private val fixedEndReasons = setOf("Hung up", "Remote hangup", "Maximum duration reached", "Call setup failed",
+/** Helm restarted while it was still asking, and an approval is only good for the request it was shown with. */
+internal const val APPROVAL_EXPIRED = "Approval expired"
+
+private val fixedEndReasons = setOf(APPROVAL_EXPIRED, "Hung up", "Remote hangup", "Maximum duration reached", "Call setup failed",
     "Denied by owner", "Superseded", "Session interrupted", "Chat closed", "Provider driver not yet configured")
 
 /** The agent writes some end reasons itself, and those can describe the conversation. */
@@ -85,7 +88,7 @@ class CallManager internal constructor(
             val recovered = db.listCalls().map { row ->
                 if (row.state == CallState.ENDED) row else row.copy(state = CallState.ENDED,
                     driverState = DriverState.CLOSED, endedAt = System.currentTimeMillis(),
-                    endReason = "Session interrupted").also(db::upsertCall)
+                    endReason = if (row.state == CallState.AWAITING_OWNER) APPROVAL_EXPIRED else "Session interrupted").also(db::upsertCall)
             }
             calls.update { live -> live + recovered.filterNot { row -> live.any { it.id == row.id } } }
         }
@@ -163,6 +166,17 @@ class CallManager internal constructor(
         session.save(row)
         row
     }
+
+    /** Asks the owner anew, with what the expired request said. */
+    suspend fun requestAgain(callId: String) {
+        val row = calls.value.firstOrNull { it.id == callId && it.endReason == APPROVAL_EXPIRED } ?: return
+        // A second tap, or a newer request, is already waiting.
+        if (calls.value.any { it.chatId == row.chatId && it.state != CallState.ENDED }) return
+        with(row) { requestCall(chatId, CallSpec(number, goal, sharedFacts, driver, displayLabel, maxDurationSec, phase, control)) }
+    }
+
+    /** Counters of a call's audio bridge. A test line has none. */
+    internal fun bridgeState(callId: String): String? = sessions[callId]?.lastBridge?.let(::bridgeSummary)
 
     private fun session(id: String) = checkNotNull(sessions[id]) { "Call is not open" }
 

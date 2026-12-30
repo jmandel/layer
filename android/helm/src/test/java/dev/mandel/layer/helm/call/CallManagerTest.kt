@@ -89,6 +89,24 @@ class CallManagerTest {
         }
     }
 
+    @Test fun aRequestLeftOpenByARestartExpiresAndCanBeAskedAgain() = runBlocking {
+        val facts = spec.copy(sharedFacts = listOf("Name"), displayLabel = "Clinic", maxDurationSec = 120)
+        val old = newManager().requestCall("chat", facts)
+        val manager = newManager()
+        withTimeout(5000) { manager.allCalls.first { rows -> rows.any { it.id == old.id && it.endReason == APPROVAL_EXPIRED } } }
+        try {
+            manager.requestAgain(old.id)
+            manager.requestAgain(old.id)
+            val asked = manager.allCalls.value.single { it.state == CallState.AWAITING_OWNER }
+            assertEquals(facts.sharedFacts, asked.sharedFacts)
+            assertEquals("Clinic", asked.displayLabel)
+            assertEquals(120, asked.maxDurationSec)
+            assertTrue(wake.isEmpty())
+        } finally {
+            manager.hangupAllForChat("chat")
+        }
+    }
+
     @Test fun onlyPendingRequestsInTheSameChatAreSupersededWithoutWaking() = runBlocking {
         val manager = newManager()
         val other = manager.requestCall("other", spec)
