@@ -48,4 +48,44 @@ class UiGrammarTest {
             assertFalse(file.name, Regex("""onSurfaceVariant\.copy\(alpha = 0?\.7""").containsMatchIn(code))
         }
     }
+
+    @Test fun chatAndComposerAreTheirOwnFilesAndTakeTheirColorsFromTheTheme() {
+        val ui = source("Ui")
+        for (name in listOf("Composer", "SendButton", "SendMenu", "AddSheet", "ToolSheet", "ContextRing", "ContextSheet", "ModelSheet")) {
+            val declared = Regex("""fun $name\(""")
+            assertTrue(name, declared.containsMatchIn(source("Composer")))
+            assertFalse(name, declared.containsMatchIn(ui))
+        }
+        for (name in listOf("ChatPane", "Thought", "ToolRow", "AnswerActions", "Asked", "Rewrite", "AgentMessageCard")) {
+            val declared = Regex("""fun $name\(""")
+            assertTrue(name, declared.containsMatchIn(source("ChatThread")))
+            assertFalse(name, declared.containsMatchIn(ui))
+        }
+        for (name in listOf("Composer", "ChatThread", "Deliverables", "WorkRuns", "ActivityUi", "ActivityPresentation")) {
+            assertFalse(name, "Color(0x" in source(name))
+        }
+    }
+
+    @Test fun statusIsAMarkNeverACharacterOrASlidingLine() {
+        for (name in listOf("ActivityPresentation", "ActivityUi", "WatchUi", "Composer", "ChatThread", "WorkRuns")) {
+            assertFalse(name, source(name).any { it in "●○◇◆›⏺" })
+        }
+        assertFalse("Hairline(" in source("ChatThread"))
+        for (file in root.walkTopDown().filter { it.extension == "kt" }) assertFalse(file.name, "ChatActivityStripe" in file.readText())
+    }
+
+    /** The spine, reveal and following all scroll to a place in the path, so nothing may be left out of the list. */
+    @Test fun theThreadHasOneItemForEachEntry() {
+        val code = source("ChatThread")
+        assertTrue("itemsIndexed(path, key = { _, e -> e.id })" in code)
+        assertTrue(code.indexOf("itemsIndexed(") > code.indexOf("LazyColumn("))
+        assertFalse(Regex("""\bitem\(""").containsMatchIn(code.substringAfter("LazyColumn(").substringBefore("itemsIndexed(")))
+    }
+
+    @Test fun barsHaveNoLineUntilSomethingScrollsUnderThem() {
+        val bar = source("HelmComponents").substringAfter("internal fun DetailBar(").substringBefore("\n}")
+        assertFalse("HorizontalDivider(" in bar)
+        assertTrue("scrolledLine" in bar)
+        assertTrue("scrolledLine { state.canScrollBackward }" in source("ChatThread"))
+    }
 }

@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -8,9 +9,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -34,9 +37,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.mandel.layer.design.LayerTopBar
-import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.LayerIconButton
+import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.LayerTopBar
 import kotlin.math.roundToInt
 
 internal val LocalFullScreen = compositionLocalOf { false }
@@ -115,8 +118,10 @@ internal fun CutoutTopBar(
     onLeadingClick: (() -> Unit)? = null,
     leadingTint: Color = MaterialTheme.colorScheme.onSurface,
     height: Dp = 56.dp,
+    leadingBadge: Color? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
+    val home = LocalHomeToggle.current
     val chrome = LocalPaneChrome.current?.takeIf { leadingIcon == LayerIcons.Back }
     val replace = chrome != null && (chrome.active || !chrome.hasUp)
     val icon = when {
@@ -132,6 +137,8 @@ internal fun CutoutTopBar(
     val click = if (replace) chrome.collapse else onLeadingClick
     val extra: (@Composable () -> Unit)? = if (chrome != null && !replace) {
         { LayerIconButton(LayerIcons.Close, "Collapse detail", chrome.collapse) }
+    } else if (home?.shown == false && leadingIcon == LayerIcons.Back) {
+        { HomeToggleButton(home) }
     } else null
     val (measure, cutout) = rememberBarCutout()
     Box(measure.fillMaxWidth()) {
@@ -144,6 +151,7 @@ internal fun CutoutTopBar(
                 leadingDescription = description,
                 onLeadingClick = click,
                 leadingTint = leadingTint,
+                leadingBadge = leadingBadge,
                 afterLeading = extra,
                 height = height,
                 trailing = trailing,
@@ -157,6 +165,7 @@ internal fun CutoutTopBar(
                     leadingDescription = description,
                     onLeadingClick = click,
                     leadingTint = leadingTint,
+                    leadingBadge = leadingBadge,
                     afterLeading = extra,
                     height = maxOf(height, cutout.heightDp.dp),
                     trailing = trailing,
@@ -171,6 +180,7 @@ internal fun CutoutTopBar(
                     leadingDescription = description,
                     onLeadingClick = click,
                     leadingTint = leadingTint,
+                    leadingBadge = leadingBadge,
                     afterLeading = extra,
                     height = maxOf(height, cutout.heightDp.dp),
                     trailing = trailing,
@@ -193,19 +203,23 @@ internal fun CutoutTopBar(
                     ) {
                         if (icon != null && click != null) {
                             IconButton(onClick = click, modifier = Modifier.size(48.dp)) {
-                                Icon(
-                                    painterResource(icon),
-                                    contentDescription = description,
-                                    tint = leadingTint,
-                                    modifier = Modifier.size(22.dp),
-                                )
+                                Box {
+                                    Icon(
+                                        painterResource(icon),
+                                        contentDescription = description,
+                                        tint = leadingTint,
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                    if (leadingBadge != null) Box(Modifier.align(Alignment.TopEnd).offset(3.dp, (-3).dp)
+                                        .size(8.dp).background(leadingBadge, CircleShape))
+                                }
                             }
                         }
                         extra?.invoke()
-                        Column(Modifier.weight(1f).padding(start = if (leadingIcon != null) 2.dp else 0.dp)) {
+                        Column(Modifier.weight(1f).padding(start = if (leadingIcon != null) 4.dp else 0.dp)) {
                             Text(
                                 title,
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.titleLarge,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.semantics { heading() },
@@ -213,7 +227,7 @@ internal fun CutoutTopBar(
                             if (subtitle != null) {
                                 Text(
                                     subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,

@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
@@ -10,15 +11,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.SaveableStateHolder
-import androidx.compose.foundation.focusGroup
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
+import dev.mandel.layer.design.LayerIconButton
+import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.TwoPaneMin
 
@@ -34,8 +40,9 @@ internal fun BoxWithConstraintsScope.workspaceLayout(
         homeOnLeft, fraction, posture, density.density, inset)
 }
 
+/** [resize] follows the finger, and [settle] is where it ends, or null for the default. */
 @Composable
-internal fun WorkspaceDivider(layout: PaneLayout, resizable: Boolean, resize: (Float?) -> Unit) {
+internal fun WorkspaceDivider(layout: PaneLayout, resizable: Boolean, resize: (Float) -> Unit, settle: (Float?) -> Unit) {
     val line = layout.divider ?: return
     val colors = MaterialTheme.colorScheme
     if (line.width > 0f) Box(line.modifier().background(colors.outlineVariant))
@@ -46,9 +53,10 @@ internal fun WorkspaceDivider(layout: PaneLayout, resizable: Boolean, resize: (F
     val onLeft = collapsed || layout.primary.x > side.x
     val pane = if (onLeft) "Home" else "detail"
     val density = LocalDensity.current.density
-    val latestCollapsed by rememberUpdatedState(collapsed)
     val latestRoom by rememberUpdatedState(room)
     var drag by remember(onLeft) { mutableStateOf<Float?>(null) }
+    // Hidden, Home comes back from the top bar. The handle stays only until the finger that hid it lifts.
+    if (collapsed && drag == null) return
     val state = rememberDraggableState { delta ->
         val r = latestRoom
         val change = if (onLeft) delta else -delta
@@ -58,38 +66,31 @@ internal fun WorkspaceDivider(layout: PaneLayout, resizable: Boolean, resize: (F
         drag = next
         resize(next)
     }
-    val handleX = if (collapsed) 0f else (line.x - 23.5f).coerceAtLeast(0f)
-    val handleWidth = if (collapsed) 28.dp else TouchMin
+    val handleX = (line.x - 23.5f).coerceAtLeast(0f)
     Box(
-        Modifier.absoluteOffset(handleX.dp, (line.height / 2 - 36).dp).size(handleWidth, 72.dp)
+        Modifier.absoluteOffset(handleX.dp, (line.height / 2 - 36).dp).size(TouchMin, 72.dp)
             .draggable(state, Orientation.Horizontal, onDragStopped = {
                 val current = drag
                 drag = null
-                if (onLeft && current != null) resize(snapHomeFraction(current, latestRoom))
+                if (current != null) settle(if (onLeft) snapHomeFraction(current, latestRoom) else current)
             })
             .pointerInput(onLeft) {
-                detectTapGestures(
-                    onTap = { if (latestCollapsed) resize(null) },
-                    onDoubleTap = { resize(null) },
-                )
+                detectTapGestures(onDoubleTap = { settle(null) })
             }
             .semantics {
-                contentDescription = if (collapsed) "Show $pane" else "Resize $pane"
+                contentDescription = "Resize $pane"
                 customActions = buildList {
-                    add(CustomAccessibilityAction("Reset panes") { resize(null); true })
-                    add(CustomAccessibilityAction("Widen $pane") { resize(.65f); true })
-                    add(CustomAccessibilityAction("Narrow $pane") { resize(.35f); true })
-                    if (onLeft) add(CustomAccessibilityAction(if (collapsed) "Show Home" else "Hide Home") {
-                        resize(if (collapsed) null else 0f); true
-                    })
+                    add(CustomAccessibilityAction("Reset panes") { settle(null); true })
+                    add(CustomAccessibilityAction("Widen $pane") { settle(.65f); true })
+                    add(CustomAccessibilityAction("Narrow $pane") { settle(.35f); true })
+                    if (onLeft) add(CustomAccessibilityAction("Hide Home") { settle(0f); true })
                 }
             },
-        contentAlignment = if (collapsed) Alignment.CenterStart else Alignment.Center,
+        contentAlignment = Alignment.Center,
     ) {
         Box(
             Modifier
-                .padding(start = if (collapsed) 3.dp else 0.dp)
-                .size(if (collapsed) 4.dp else 5.dp, if (collapsed) 44.dp else 36.dp)
+                .size(4.dp, 36.dp)
                 .background(if (drag == null) colors.outline else colors.primary, CircleShape)
         )
     }
@@ -97,6 +98,33 @@ internal fun WorkspaceDivider(layout: PaneLayout, resizable: Boolean, resize: (F
 
 internal data class PaneChrome(val collapse: () -> Unit, val active: Boolean, val hasUp: Boolean)
 internal val LocalPaneChrome = compositionLocalOf<PaneChrome?> { null }
+
+/** Hides or shows Home beside what's open. [attention] is for what waits in it while it's hidden. */
+internal data class HomeToggle(val shown: Boolean, val attention: Boolean, val toggle: () -> Unit) {
+    val description get() = when {
+        shown -> "Hide Home"
+        attention -> "Show Home. Another chat needs you"
+        else -> "Show Home"
+    }
+}
+internal val LocalHomeToggle = compositionLocalOf<HomeToggle?> { null }
+
+@Composable
+internal fun HomeToggleButton(home: HomeToggle) = Box {
+    LayerIconButton(LayerIcons.Sidebar, home.description, home.toggle, tint = MaterialTheme.colorScheme.onSurface)
+    if (home.attention) AttentionDot(Modifier.align(Alignment.TopEnd).padding(top = 9.dp, end = 9.dp))
+}
+
+/** How far a pane's content has been scrolled by hand, for a bar that isn't told by the list itself. */
+internal class PaneScroll : NestedScrollConnection {
+    private var above by mutableFloatStateOf(0f)
+    val scrolled get() = above > 0f
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        above = (above - consumed.y).coerceAtLeast(0f)
+        return Offset.Zero
+    }
+}
+internal val LocalPaneScroll = compositionLocalOf<PaneScroll?> { null }
 
 internal class OwnerNavigation(initial: Nav, private val changed: (Nav) -> Unit) {
     var nav by mutableStateOf(initial)
@@ -172,10 +200,17 @@ internal fun WorkspacePanes(
                 Pane.Active -> requireNotNull(active).entityKey
                 Pane.Detail -> requireNotNull(detail).entityKey(requireNotNull(active))
             }
-            Box(modifier) {
-                CompositionLocalProvider(LocalPaneChrome provides chrome) {
-                    slots.SaveableStateProvider(stateKey) {
-                        content(pane, rect)
+            val scroll = remember(stateKey) { PaneScroll() }
+            // Beside something, Home is the quieter surface. Whatever it draws on "surface" follows.
+            val colors = MaterialTheme.colorScheme
+            val rail = remember(colors) { colors.copy(surface = colors.surfaceContainerLow, background = colors.surfaceContainerLow) }
+            val scheme = if (pane == Pane.Home && layout.split) rail else colors
+            Box(modifier.background(scheme.surface).nestedScroll(scroll)) {
+                MaterialTheme(colorScheme = scheme) {
+                    CompositionLocalProvider(LocalPaneChrome provides chrome, LocalPaneScroll provides scroll) {
+                        slots.SaveableStateProvider(stateKey) {
+                            content(pane, rect)
+                        }
                     }
                 }
             }

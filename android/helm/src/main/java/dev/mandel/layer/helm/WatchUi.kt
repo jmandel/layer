@@ -36,8 +36,8 @@ internal fun WatchSheet(
                 HorizontalDivider()
                 val trigger = when (val on = watch.on) {
                     is WatchTrigger.Poll -> watch.liveUntil?.let {
-                        "● Every ${on.seconds}s · Live for ${((it - now + 59999) / 60000).coerceAtLeast(0)} more min"
-                    } ?: "○ Coasting · About every 15 minutes"
+                        "Every ${on.seconds}s · Live for ${((it - now + 59999) / 60000).coerceAtLeast(0)} more min"
+                    } ?: "Coasting · About every 15 minutes"
                     is WatchTrigger.Notification -> "Notifications from ${on.filter.packageName}"
                     is WatchTrigger.Timer -> "Check back at ${formatHumanTime(watch.due ?: on.due, now, is24Hour = clock)}"
                     WatchTrigger.Screen -> "Screen changes in ${watch.app}"

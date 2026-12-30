@@ -1,43 +1,49 @@
 package dev.mandel.layer.helm
 
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.PillShape
+import dev.mandel.layer.design.TouchMin
+import java.io.File
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.text.DateFormat
-import java.util.Date
-import java.util.Locale
 
 private enum class ChatDialog { Rename, Clear, Delete, Purge }
 
@@ -172,32 +178,22 @@ internal fun ChatActions(
     val agent = LocalContext.current.agent
     val fileCount = remember(chat.path) { chat.branchFiles().size }
     val clear = { agent.clearWorkingData(chat.id) }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        if (fileCount > 0) {
-            Row(
-                Modifier
-                    .sizeIn(minHeight = 48.dp, minWidth = 48.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .clickable(onClickLabel = "Files & workspace") { show(ChatDetail.Files()) }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Icon(
-                    painterResource(LayerIcons.Archive),
-                    contentDescription = "Files & workspace ($fileCount)",
-                    modifier = Modifier.size(20.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    fileCount.toString(),
-                    style = MaterialTheme.typography.labelMedium.tabular,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        } else {
-            LayerIconButton(LayerIcons.Archive, "Files & workspace", onClick = { show(ChatDetail.Files()) })
+    val scheme = MaterialTheme.colorScheme
+    // One pill for both, drawn 40 dp high in their 48 dp targets.
+    Row(Modifier.padding(end = 8.dp).drawBehind {
+        val inset = 4.dp.toPx()
+        drawRoundRect(scheme.surfaceContainer, Offset(0f, inset), Size(size.width, size.height - 2 * inset), CornerRadius(size.height / 2))
+    }, verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.sizeIn(minHeight = TouchMin, minWidth = TouchMin).clip(PillShape)
+                .clickable(role = Role.Button, onClickLabel = "Files & workspace") { show(ChatDetail.Files()) }
+                .padding(horizontal = 12.dp),
+            Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally), Alignment.CenterVertically,
+        ) {
+            Icon(painterResource(R.drawable.ic_helm_file), "Files & workspace", Modifier.size(20.dp), tint = scheme.onSurfaceVariant)
+            if (fileCount > 0) Text(fileCount.toString(), style = MaterialTheme.typography.labelMedium.tabular, color = scheme.onSurfaceVariant)
         }
+        Box(Modifier.size(1.dp, 20.dp).background(scheme.outlineVariant))
         ChatMenu(
             agent, chat.head, onLeaveChat,
             onWorkspace = { show(ChatDetail.Files()) },
@@ -283,7 +279,7 @@ internal fun ChatFiles(
 
     Surface(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-            DetailBar("Files & workspace", gutter, chat.head.title, dismiss,
+            DetailBar("Files & workspace", gutter, chat.head.title, dismiss, scrolled = { listState.canScrollBackward },
                 destructive = if (scratch.isEmpty()) emptyList() else listOf("Clear working data" to { clearing = true }))
             LazyColumn(
                 Modifier.fillMaxSize(), state = listState,
@@ -464,8 +460,8 @@ internal fun TasksPane(agent: Agent, detail: ChatDetail.Tasks, gutter: Dp, back:
         val all by agent.linuxTasks.all.collectAsState()
         val (running, finished) = all.filter { it.chatId == detail.sourceChatId }
             .sortedByDescending { it.id == detail.focusedId }.partition { it.active }
-        DetailBar("Tasks", gutter, "${running.size + previews.size} active", back)
         val list = rememberLazyListState()
+        DetailBar("Tasks", gutter, "${running.size + previews.size} active", back, scrolled = { list.canScrollBackward })
         LazyColumn(state = list, contentPadding = PaddingValues(gutter), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (detail.focusedId != null && previews.none { it.id == detail.focusedId } && all.none { it.id == detail.focusedId }) {
                 item { Text("No longer available") }

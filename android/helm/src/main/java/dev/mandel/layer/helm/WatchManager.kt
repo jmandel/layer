@@ -43,17 +43,15 @@ internal class WatchManager(
         override fun onReceive(context: Context, intent: Intent) { scope.launch { powerChanged() } }
     }
 
-    private val heldNotice = "Update ready · Send a message to resume task updates."
-
     private fun showHeldTask(chat: String) {
         val row = db.get("tasks-$chat") ?: return
-        if (row.checks >= 12 && row.pending > 0) screen.notice(chat, heldNotice)
+        if (row.checks >= 12 && row.pending > 0) screen.notice(chat, "Update ready · Send a message to resume task updates.", WatchNotice.Kind.Held)
     }
 
     init {
         worker.ownerTurn = { chat ->
             db.taskOwnerTurn(chat)
-            if (notices.value[chat] == heldNotice) screen.dismissNotice(chat)
+            if (notices.value[chat]?.kind == WatchNotice.Kind.Held) screen.dismissNotice(chat)
         }
         worker.idleWatch = { chat ->
             scope.launch {
@@ -75,7 +73,7 @@ internal class WatchManager(
 
     fun recover() {
         screen.recover()
-        db.recover().forEach { screen.notice(it, "A watch answer was interrupted. Check for effects before retrying.") }
+        db.recover().forEach { screen.notice(it, "A watch answer was interrupted. Check for effects before retrying.", WatchNotice.Kind.Interrupted) }
         db.pendingChats().forEach(::showHeldTask)
         refresh()
     }
@@ -212,7 +210,7 @@ internal class WatchManager(
                             admitted
                         }) break
                 } catch (e: CancellationException) {
-                    if (admitted) screen.notice(chat, "A watch answer was interrupted. Check for effects before retrying.")
+                    if (admitted) screen.notice(chat, "A watch answer was interrupted. Check for effects before retrying.", WatchNotice.Kind.Interrupted)
                     throw e
                 } finally {
                     if (admitted) db.finishDelivery(w) else db.defer(w)
@@ -376,7 +374,7 @@ internal class WatchManager(
     }
 
     fun deleteChat(chat: String) {
-        if (notices.value[chat] == heldNotice) screen.dismissNotice(chat)
+        if (notices.value[chat]?.kind == WatchNotice.Kind.Held) screen.dismissNotice(chat)
         screen.stop(chat)
         staged.remove(chat)
         db.deleteChat(chat)
@@ -384,7 +382,7 @@ internal class WatchManager(
     }
 
     fun disabled(chat: String, group: Tools.Group) {
-        if (group == Tools.Group.LINUX && notices.value[chat] == heldNotice) screen.dismissNotice(chat)
+        if (group == Tools.Group.LINUX && notices.value[chat]?.kind == WatchNotice.Kind.Held) screen.dismissNotice(chat)
         screen.disabled(chat, group)
         db.list().filter { it.chatId == chat && group in it.used }.forEach { db.stop(it.id) }
         scope.launch { refresh() }

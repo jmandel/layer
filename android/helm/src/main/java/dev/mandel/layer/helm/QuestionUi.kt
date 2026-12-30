@@ -59,7 +59,7 @@ internal fun QuestionCard(form: QuestionForm, dismiss: () -> Unit) {
     val q = form.items.getOrNull(page)
     val scheme = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
-    HelmCard {
+    HelmCard(asks = true) {
         val heading = remember { FocusRequester() }
             val position = "${page + 1} of ${form.items.size}"
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -115,7 +115,7 @@ private fun OptionRow(option: Option, multi: Boolean, selected: Boolean, toggle:
     val input = if (multi) Modifier.toggleable(selected, role = Role.Checkbox) { toggle() }
         else Modifier.selectable(selected, role = Role.RadioButton, onClick = toggle)
     Surface(shape = TileShape,
-        color = if (selected) scheme.secondaryContainer else scheme.surface,
+        color = if (selected) scheme.surfaceContainerHigh else scheme.surface,
         contentColor = if (selected) scheme.onSecondaryContainer else scheme.onSurface) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(input).padding(12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -195,18 +195,18 @@ internal fun QuestionActions(form: QuestionForm, visible: Boolean, gutter: Dp, r
                 Box(target, contentAlignment = Alignment.Center) { if (slow) Text("Sending…") }
             }
             else -> {
-                if (page > 0) TextButton({ form.go(page - 1) }, target) { Text("Back") }
+                if (page > 0) TextButton({ form.go(page - 1) }, target) { Text("Back", color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 if (count > 1 && page < count) {
                     TextButton({
                         form.draft = draft.change(Selection(other = draft.answers[page].other, skipped = true))
                         form.go(page + 1)
-                    }, target) { Text("Skip") }
-                    androidx.compose.material3.FilledTonalButton({ form.go(page + 1) }, target, enabled = form.items[page].answer(draft.answers[page]) != null) {
+                    }, target) { Text("Skip", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    Button({ form.go(page + 1) }, target, enabled = form.items[page].answer(draft.answers[page]) != null) {
                         Text(if (page + 1 == count) "Review" else "Next")
                     }
                 } else {
                     if (count == 1) Spacer(Modifier.weight(1f))
-                    androidx.compose.material3.FilledTonalButton(send, target, enabled = form.questions.reply(draft.answers) != null) {
+                    Button(send, target, enabled = form.questions.reply(draft.answers) != null) {
                         Text(if (count == 1) "Send answer" else "Send answers")
                     }
                 }

@@ -1,95 +1,56 @@
 package dev.mandel.layer.helm
 
-import androidx.compose.material3.AlertDialog
-import dev.mandel.layer.helm.call.CallState
-import dev.mandel.layer.helm.web.BrowserPane
-
+import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.luminance
-import java.util.Locale
-import kotlin.math.roundToInt
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
-import java.time.LocalDate
-import java.time.ZoneId
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.material3.TextButton
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -98,6 +59,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -105,56 +67,41 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.customActions
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.foundation.selection.toggleable
-import android.text.format.DateFormat
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.toSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.layout.PaddingValues
-import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
-import dev.mandel.layer.design.ScrollAwayScaffold
-import dev.mandel.layer.design.SearchShape
 import dev.mandel.layer.design.PillShape
+import dev.mandel.layer.design.ScrollAwayScaffold
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.design.screenGutter
+import dev.mandel.layer.helm.web.BrowserPane
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -219,7 +166,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     val heldUnread = remember(openChatId) { openChatId?.takeIf { id -> list?.any { it.id == id && it.unread } == true } }
     var viewing by remember(nav.open) { mutableStateOf<Viewing?>(null) }
     var homeQuery by rememberSaveable { mutableStateOf("") }
-    var homeFraction by rememberSaveable { mutableStateOf<Float?>(null) }
+    var rail by rememberSaveable { mutableStateOf(HomeRail()) }
     var fraction by rememberSaveable { mutableStateOf<Float?>(null) }
     val slots = rememberSaveableStateHolder()
     val retained = remember { mutableSetOf<String>() }
@@ -257,7 +204,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         }
         var expanded by remember(screen, live?.displaySession) { mutableStateOf(false) }
         val stage = workspaceLayout(posture, false, fraction)
-        val layout = if (detail != null) stage else workspaceLayout(posture, active != null, if (active != null) homeFraction else null)
+        val layout = if (detail != null) stage else workspaceLayout(posture, active != null, rail.beside(active != null))
         val density = LocalDensity.current
         val bars = if (stage.tabletop) 0f else WindowInsets.navigationBars.getBottom(density) / density.density
         val bounds = stage.secondary ?: stage.primary
@@ -269,9 +216,18 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         val width = maxWidth.value
         val gutter = if (layout.split) 16.dp else screenGutter(layout.primary.width.dp)
         val reveals = remember(active?.entityKey) { mutableStateMapOf<String, String>() }
+        // Where a hinge fixes the panes, there's nothing to hide.
+        val home = if (active == null || detail != null || layout.fixed || layout.divider == null) null else {
+            val attention = !layout.split && hiddenAttention(agent, list.orEmpty(), runs, openChatId)
+            HomeToggle(layout.split, attention) { focus.clearFocus(); rail = rail.toggled() }
+        }
         var focusNewChat by remember { mutableIntStateOf(0) }
+        // The status bar over Home is part of it.
+        if (layout.split && !layout.tabletop && detail == null) Box(
+            Modifier.fillMaxHeight().width((if (active == null) layout.primary else requireNotNull(layout.secondary)).width.dp)
+                .background(MaterialTheme.colorScheme.surfaceContainerLow))
         Box(Modifier.fillMaxSize().statusBarsPadding().then(if (viewing == null && !expanded) Modifier else Modifier.clearAndSetSemantics {})) {
-            CompositionLocalProvider(LocalNavigation provides navigation) {
+            CompositionLocalProvider(LocalNavigation provides navigation, LocalHomeToggle provides home) {
                 WorkspacePanes(nav, layout, slots, raised, { focused = it }, ::close) { pane, rect ->
                     val fill = Modifier.fillMaxSize()
                     when (pane) {
@@ -317,9 +273,9 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                     }
                 }
             }
-            if (!raised) WorkspaceDivider(layout, resizable = detail != null || active != null) {
-                if (detail != null) fraction = it else if (active != null) homeFraction = it
-            }
+            if (!raised) WorkspaceDivider(layout, resizable = active != null,
+                resize = { if (detail != null) fraction = it else rail = rail.dragged(it) },
+                settle = { if (detail != null) fraction = it else rail = rail.settled(it) })
         }
         if (expanded && live != null) Expanded(live, Rect.Zero) { expanded = false }
         viewing?.let { v -> Viewer(v) { viewing = null } }
@@ -440,6 +396,14 @@ private fun ChatColumn(
     }
 }
 
+/** Whether something in Home waits for the owner. Asked only while Home is hidden. */
+@Composable
+private fun hiddenAttention(agent: Agent, heads: List<Head>, runs: Map<String, Run>, open: String?): Boolean {
+    val jobs by LocalContext.current.jobs.list.collectAsState()
+    val states = rememberChatLiveStates(agent, jobs, heads, runs)
+    return remember(heads, states, open) { othersNeedOwner(heads, states, open) }
+}
+
 /** While the owner can see the chat, so is every answer that comes. */
 @Composable
 private fun MarkSeen(agent: Agent, chat: Chat) {
@@ -536,7 +500,7 @@ internal fun OpenOnPhone(chatId: String, suggest: Boolean) {
 }
 
 @Composable
-private fun OwnershipRow(run: Run, modifier: Modifier = Modifier) =
+internal fun OwnershipRow(run: Run, modifier: Modifier = Modifier) =
     OwnershipRow(run.chatId, run.ownerStatus, run.ownership, modifier)
 
 @Composable
@@ -576,14 +540,6 @@ private fun Ideas(modifier: Modifier = Modifier, onPick: (String) -> Unit) = Col
     for (i in IDEAS) Box(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable { onPick(i) }, contentAlignment = Alignment.CenterStart) {
         Text(i, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
     }
-}
-
-@Composable
-private fun rememberPicture(chat: Chat): ImageBitmap? {
-    val agent = LocalContext.current.agent
-    return produceState<ImageBitmap?>(null, chat.pictureAt) {
-        value = withContext(Dispatchers.IO) { agent.chats.picture("left-${chat.pictureAt}", 960) }
-    }.value
 }
 
 // ---- home ----
@@ -868,7 +824,9 @@ private fun Home(
                         Spacer(Modifier.weight(1f))
                     }
                 }
-                DockButton(LayerIcons.Search, tab.searchHint) {
+                // Level with the composer's own buttons, whose box is taller by its rim.
+                val level = if (tab == HomeTab.CHATS && onNewChat == null) 4.dp else 0.dp
+                DockButton(LayerIcons.Search, tab.searchHint, Modifier.padding(bottom = level)) {
                     searching = true
                     beginSearch = true
                 }
@@ -993,7 +951,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
     val state = rememberLazyListState()
     val fullScreen by agent.fullScreen.collectAsState()
     Column(modifier.navigationBarsPadding()) {
-        DetailBar("Settings", gutter, "Helm", onBack)
+        DetailBar("Settings", gutter, "Helm", onBack, scrolled = { state.canScrollBackward })
         LazyColumn(
             Modifier.fillMaxSize(), state,
             contentPadding = PaddingValues(bottom = 24.dp),
@@ -1033,7 +991,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
             }
             for (g in Tools.Group.entries) if (g != Tools.Group.LINUX || linux != Linux.State.NONE) {
                 item("tool-${g.name}") {
-                    ToolRow(
+                    ToolGroupRow(
                         g = g,
                         enabled = g !in off,
                         linux = linux,
@@ -1181,1313 +1139,4 @@ private fun Unread(lost: Boolean, gutter: Dp, modifier: Modifier, onBack: () -> 
     DetailBar("Chat", gutter, if (lost) "No longer available" else "Loading…", onBack)
     if (!lost) return@Column
     Text("This chat can't be read. Its part of Helm's file may be damaged. Your other chats still work.", Modifier.padding(horizontal = gutter), style = MaterialTheme.typography.bodyLarge)
-}
-
-@Composable
-private fun ChatPane(
-    host: Host, drafts: BoardDrafts, reveal: String?, revealed: () -> Unit, chat: Chat, run: Run?, summary: GroupSummary, selected: DetailDest?,
-    screens: List<Run>,
-    gutter: Dp, modifier: Modifier, showLive: Boolean, spineLeft: Boolean, spineRight: Boolean, triggerId: String?,
-    onBack: () -> Unit, onLeaveChat: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit,
-    onDetail: (ChatDetail?) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
-) {
-    val agent = LocalContext.current.agent
-    val link = chat.agent
-    val memberState = summary.members.find { it.chatId == chat.id }?.state
-    val state = key(chat.id) { rememberLazyListState() }
-    var picking by remember { mutableStateOf<Picking?>(null) }
-    /** Counts up each time a waiting message is taken into the box. */
-    var changing by remember { mutableIntStateOf(0) }
-    var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
-    val path = chat.path
-    val deliveries = remember(path) { deliveryRows(path) }
-    val compactions = remember(path) { CompactionSummary.Branch(path) }
-    val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
-    val trialPreviews by agent.trialPreviews.collectAsState()
-    val watches by agent.watchViews.collectAsState()
-    val notices by agent.watches.notices.collectAsState()
-    val trialPreview = trialPreviews[chat.id]
-    var expandedCompactions by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
-    val idle = run == null
-    // Of steps asked for together, the one being done now. Only it moves.
-    val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
-    val context = LocalContext.current
-    val openArtifact = LocalOpenArtifact.current
-    fun openFile(file: Attached, gallery: Viewing? = null) {
-        openChatFile(chat.id, file, onView, openArtifact, gallery)
-    }
-    val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
-    val focus = LocalFocusManager.current
-    val pendingEntry = if (idle && link == null) chat.pendingQuestions() else null
-    val form = remember(chat.id, pendingEntry) { pendingEntry?.let { QuestionForm(chat.id, it, agent.questionDrafts) } }
-    val active = form?.takeUnless { it.draft.dismissed }
-    val lastQuestion = path.indexOfLast { it.kind == Entry.Kind.OWNER }
-
-    val zone = ZoneId.systemDefault()
-    val spineIndex = remember(path, link != null, zone) { ChatSpine(path, link != null, zone) }
-    val spine = rememberSpineState(state)
-    val accent = MaterialTheme.colorScheme.primary
-
-    // Stay with the newest line while it grows, unless the owner has scrolled up to read.
-    var follow by rememberSaveable(chat.id) { mutableStateOf(true) }
-    LaunchedEffect(state) {
-        snapshotFlow { state.isScrollInProgress to state.canScrollForward }.collect { (moving, more) ->
-            if (spine.visible) return@collect
-            if (!more && state.layoutInfo.totalItemsCount > 0) follow = true else if (moving) follow = false
-        }
-    }
-    LaunchedEffect(reveal) {
-        if (reveal != null) {
-            val index = path.indexOfFirst { it.id == reveal }
-            if (index >= 0) {
-                follow = false
-                state.scrollToItem(index)
-            }
-            revealed()
-        }
-    }
-    val jobs by LocalContext.current.jobs.list.collectAsState()
-    val linked = remember(jobs,chat.id) {
-        jobs.triggers.filter { t ->
-            t.chat == chat.id && jobs.plans.any { it.canContinue(t) }
-        }.associateBy { it.id }
-    }
-    var attached by key(triggerId) { rememberSaveable(chat.id) { mutableStateOf(triggerId) } }
-    val target = linked[attached]
-    LaunchedEffect(attached, linked.keys) {
-        val anchor = target?.let { chat.triggerAnchor(it.id) } ?: return@LaunchedEffect
-        val index = path.indexOfFirst { it.id == anchor.id }
-        if (index >= 0 && path.count { it.routineRunId != null } > 1 && idle) {
-            follow = false
-            state.scrollToItem(index)
-        }
-    }
-    val approvals = jobs.pending.filter { it.plan.source == chat.id }
-    val issues = jobs.issues.filter { it.source == chat.id }
-    val end = path.size + approvals.size + issues.size // index of "now"
-    val grown = path.lastOrNull()?.let { entry ->
-        if (entry.kind == Entry.Kind.THINKING) 0
-        else entry.text.length + (entry.tool?.let { t -> t.args.length + t.output.length } ?: 0)
-    } ?: 0
-    val interrupting = run?.status == "Interrupting"
-    LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
-        if (active != null) {
-            if (follow || (active.focusHeading && !spine.visible)) state.scrollToItem(end)
-        } else if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2)
-    }
-    // The keyboard and the messages waiting take room from below, where the newest line is.
-    val last by rememberUpdatedState(end)
-    LaunchedEffect(state, active) {
-        if (active == null) snapshotFlow { state.layoutInfo.viewportSize.height }.collect {
-            if (follow) state.scrollToItem(last, Int.MAX_VALUE / 2)
-        }
-    }
-
-    Column(modifier.navigationBarsPadding().imePadding()) {
-        BoxWithConstraints(Modifier.weight(1f)) {
-            val room = waitingRoom(maxHeight)
-            Column(Modifier.fillMaxSize()) {
-                SpineHeader(spine, spineIndex, is24Hour, gutter) {
-                    if (link == null) ChatHeader(chat, gutter, onBack, onLeaveChat, summary, onOpenBoard, onDetail)
-                    else CutoutTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
-                        leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
-                        trailing = { WorkerSideMenu(chat.id) })
-                }
-                Box(Modifier.weight(1f)) {
-                    LazyColumn(
-                        Modifier.fillMaxSize(), state,
-                        contentPadding = PaddingValues(gutter, 8.dp, gutter, 8.dp),
-                    ) {
-                            itemsIndexed(path, key = { _, e -> e.id }) { i, e ->
-                                val next = path.getOrNull(i + 1)
-                                val versions = chat.versions(e)
-                                Column(Modifier.fillMaxWidth().spineAccent(spine, spineIndex, i, accent)) {
-                                    linked[e.routineRunId]?.takeIf { idle && it.id != target?.id }?.let { occurrence ->
-                                        InlineAction("Reply to trigger · " + formatHumanTime(occurrence.created, is24Hour = is24Hour)) {
-                                            attached = occurrence.id
-                                            changing++
-                                        }
-                                    }
-                                    val openLink: (String) -> Unit = { id -> path.visibleFile(i, id)?.let { openFile(it) } }
-                                    CompositionLocalProvider(LocalChatFileOpener provides openLink) {
-                                        when (e.kind) {
-                                            Entry.Kind.MESSAGE -> AgentMessageCard(chat.agent, e, host)
-                                            Entry.Kind.OWNER -> if (rewriting == e.id) {
-                                                Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
-                                            } else Asked(e, idle && link == null, ::openFile, onCopy = host.copy) { rewriting = e.id }
-                                            Entry.Kind.THINKING -> Thought(
-                                                e = e,
-                                                live = run != null && next == null,
-                                                phaseAt = run?.takeIf { next == null && e.turn == run.turnId }?.statusAt,
-                                            )
-                                            Entry.Kind.SAY -> CompositionLocalProvider(LocalChartHost provides
-                                                ChartHost(agent, chat, e, run != null && e.turn == run.turnId && next == null, openArtifact)) {
-                                                SelectableChatContent(e) {
-                                                    Markdown(e.text, host.copy, Modifier.padding(vertical = 8.dp).widthIn(max = 600.dp))
-                                                }
-                                            }
-                                            Entry.Kind.COMPACTION -> CompactionRow(
-                                                e, compactions, i,
-                                                open = e.id in expandedCompactions,
-                                                fallbackWindowTokens = contextUsage?.tokenLimit,
-                                            ) {
-                                                expandedCompactions = if (e.id in expandedCompactions) expandedCompactions - e.id else expandedCompactions + e.id
-                                            }
-                                            Entry.Kind.TOOL -> when (e.tool?.name) {
-                                                Questions.NAME -> if (e.id != active?.id) SelectableChatContent(e) { QuestionRow(e) }
-                                                Compactor.NAME -> Unit
-                                                else -> ToolRow(agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView)
-                                            }
-                                            Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
-                                                // The step that was cut off already says so.
-                                                if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
-                                            }
-                                            else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-                                        }
-                                    }
-                                    deliveries[e.id]?.let { DeliverableCards(it) { file, gallery -> openFile(file, gallery) } }
-                                    // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
-                                    if (link == null && versions.size > 1 && e.kind == Entry.Kind.OWNER) Versions(versions, e, idle, Modifier.align(Alignment.End)) { agent.show(chat.id, it) }
-                                    val ends = next == null || next.kind == Entry.Kind.OWNER
-                                    if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
-                                        val question = chat.question(e.id)
-                                        val qIndex = if (question == null) -1 else path.indexOf(question)
-                                        val first = chat.path.getOrNull(qIndex + 1) ?: e
-                                        val slice = TurnSlice.from(path, qIndex, i)
-                                        AnswerActions(
-                                            e, chat.versions(first), first, idle, slice, readOnly = link != null,
-                                            onCopy = host.copy,
-                                            onRerun = { follow = true; agent.rerun(chat.id, e.id) },
-                                            onRerunWith = { picking = Picking(e.id) },
-                                            onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
-                                            onShow = { agent.show(chat.id, it) },
-                                        )
-                                        if (next == null && active != null && showLive) LeftBehind(host, chat)
-                                    }
-                                }
-                            }
-                            items(approvals, key = { it.token }) { JobCard(it) }
-                            items(issues,key = { "issue-" + it.id }) { issue ->
-                                val alarms = LocalContext.current.jobs
-                                InlineAction(issue.reason + " · Dismiss") { alarms.scope.launch { alarms.acknowledge(issue.id) } }
-                            }
-                            // Keep the whole turn's prose and last screen above the form, without reordering history.
-                            if (active != null) item("question-" + active.id) {
-                                QuestionCard(active) {
-                                    focus.clearFocus()
-                                    active.draft = active.draft.copy(dismissed = true)
-                                    active.undo = true
-                                    RunService.clear(context, chat.id)
-                                }
-                            }
-                            item("now") {
-                                if (run != null) Column(Modifier.padding(vertical = 4.dp)) {
-                                    val last = path.lastOrNull()
-                                    // Say what's going on only when nothing above in the current turn is visibly moving.
-                                    val moving = last?.tool?.let { it.name != Compactor.NAME && (it.state == ToolRun.State.FORMING || it.state == ToolRun.State.RUNNING) } == true ||
-                                        (last?.kind == Entry.Kind.SAY && run.status == "Answering") ||
-                                        (last?.kind == Entry.Kind.THINKING && last.turn == run.turnId && run.status == "Thinking")
-                                    if (!moving && !interrupting && run.transfer == null) LivePhaseLine(run.chatId, run.status, run.statusAt)
-                                    if (showLive && run.transfer != null) OwnershipRow(run)
-                                    else if (showLive && run.screen != null) {
-                                        Column(Modifier.padding(top = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Miniature(run.screen, run.shape, Modifier.width(168.dp), run.preview, onGrow)
-                                            OpenOnPhone(run)
-                                        }
-                                    }
-                                    if (showLive && trialPreview != null) {
-                                        HelmCard(Modifier.padding(top = 12.dp)) {
-                                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                                Text(
-                                                    "Testing · ${trialPreview.name}",
-                                                    Modifier.weight(1f),
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                TextButton({ agent.stopTrial(chat.id) }) { Text("Stop") }
-                                            }
-                                            Miniature(trialPreview.screen, trialPreview.shape, Modifier.width(168.dp), trialPreview.preview) {}
-                                        }
-                                    }
-                                    // A gesture under way finishes first, so an interruption can take some seconds. Last, where it's sure to show.
-                                    if (interrupting) LivePhaseLine(run.chatId, run.status, run.statusAt)
-                                } else if (showLive && active == null) LeftBehind(host, chat)
-                            }
-                        }
-                    SpineOverlay(spineIndex, state, spine, 0.dp, allowLeft = spineLeft, allowRight = spineRight) { follow = false }
-                    if (active == null && !spine.visible && !follow && state.canScrollForward) {
-                        val scope = androidx.compose.runtime.rememberCoroutineScope()
-                        Surface(
-                            onClick = { follow = true; scope.launch { state.animateScrollToItem(end, Int.MAX_VALUE / 2) } },
-                            Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).size(48.dp), shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer,
-                        ) { Box(contentAlignment = Alignment.Center) { Icon(painterResource(R.drawable.ic_helm_down), "Newest", Modifier.size(24.dp)) } }
-                    }
-                }
-                // By the box they came from, and out of the way of what's being read.
-                key(chat.id) {
-                    notices[chat.id]?.let { message ->
-                        Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                            TextButton({ agent.watches.dismissNotice(chat.id) }) { Text("Dismiss") }
-                        }
-                    }
-                    if (link == null) Waiting(chat.id, run?.queued.orEmpty(), room, gutter, run?.transfer != null) { a ->
-                        // One already being changed goes back first, as far as it's got.
-                        agent.putBack(chat.id, undone = false)
-                        val taken = agent.takeAsk(chat.id, a.id) != null
-                        if (taken) changing++
-                        taken
-                    }
-                }
-            }
-        }
-        val scrollScope = androidx.compose.runtime.rememberCoroutineScope()
-        if (form != null) {
-            val visible by remember(state, form) {
-                androidx.compose.runtime.derivedStateOf {
-                    val layout = state.layoutInfo
-                    layout.visibleItemsInfo.any {
-                        it.key == "question-" + form.id && it.offset + it.size > 0 && it.offset < layout.viewportEndOffset
-                    }
-                }
-            }
-            QuestionActions(form, visible, gutter, returnToCard = {
-                follow = true
-                scrollScope.launch { state.scrollToItem(end) }
-            }) {
-                if (!form.sending && visible) {
-                    val answers = form.draft.answers
-                    focus.clearFocus()
-                    form.sending = true
-                    follow = true
-                    scrollScope.launch {
-                        try {
-                            withContext(Dispatchers.IO) { agent.answerQuestions(chat.id, checkNotNull(chat.leaf), form.id, answers) }
-                        } finally { form.sending = false }
-                    }
-                }
-            }
-        }
-        if (target != null && idle) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = gutter),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    "Replying to ${formatHumanTime(target.created, is24Hour = is24Hour)}",
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelLarge.tabular,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                TextButton({ attached = "" }, Modifier.heightIn(min = 48.dp)) { Text("Detach") }
-            }
-        }
-        val ring: @Composable () -> Unit = {
-            ContextRing(contextUsage, chat, path) { index ->
-                val id = path.getOrNull(index)?.id
-                if (id != null && id !in expandedCompactions) expandedCompactions = expandedCompactions + id
-                follow = false
-                scrollScope.launch { state.scrollToItem(index) }
-            }
-        }
-        if (link == null) key(chat.id) {
-            var detail by remember(chat.id) { mutableStateOf<ActivityDetail?>(null) }
-            val watch = watches[chat.id].orEmpty()
-            val checklist by remember(agent, chat.id, chat.leaf) { agent.observeChecklist(chat) }.collectAsState(null)
-            val previews by agent.linuxPreviews.active.collectAsState()
-            val live = previews.filter { it.chatId == chat.id }
-            val board = selected == ChatDetail.Board
-            val screen = selected is ChatDetail.Screen
-            val tasksSelected = selected is ChatDetail.Tasks
-            val tasks by agent.linuxTasks.all.collectAsState()
-            val mine = tasks.filter { it.chatId == chat.id }
-            val ids = live.map { it.id } + mine.filter { it.active }.map { it.id }
-            val calls by agent.calls.allCalls.collectAsState()
-            val history = calls.filter { it.chatId == chat.id }
-            val latest = history.firstOrNull { it.state != CallState.ENDED } ?: history.firstOrNull()
-            val target = latest?.let { ChatDetail.Call(chat.id, it.id) }
-            val pending = history.filter { it.state == CallState.AWAITING_OWNER }
-            if (pending.isNotEmpty()) {
-                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                    for (row in pending) key(row.id) { CallConsentCard(agent, row, gutter) }
-                }
-            }
-            val browserTabs by agent.browser.tabs.collectAsState()
-            val chatBrowserTabs = browserTabs.filter { it.chatId == chat.id }
-            ChatActivityStripe(watch, summary, gutter, { detail = it },
-                call = latest?.let { callSegment(it, selected == target) },
-                onCall = { onDetail(if (selected == target) null else target) },
-                onOpenBoard = { onDetail(if (board) null else ChatDetail.Board) },
-                boardSelected = board, checklist = checklist, idle = idle,
-                previewPorts = live.map { it.guestPort },
-                tasks = mine, onTasks = { onDetail(if (tasksSelected) null else ChatDetail.Tasks(chat.id, ids.singleOrNull())) },
-                browserTabs = chatBrowserTabs, browserSelected = selected is ChatDetail.Browser,
-                onBrowser = {
-                    val tab = chatBrowserTabs.firstOrNull { it.handoffReason != null } ?: chatBrowserTabs.firstOrNull()
-                    onDetail(if (selected is ChatDetail.Browser) null else ChatDetail.Browser(chat.id, tab?.id))
-                },
-                onScreen = {
-                    val only = screens.singleOrNull()
-                    onDetail(when {
-                        screen -> null
-                        only == null -> ChatDetail.Board
-                        else -> ChatDetail.Screen(only.chatId, only.displaySession)
-                    })
-                },
-                screenLive = screens.isNotEmpty(), screenSelected = screen, tasksSelected = tasksSelected)
-            ActivitySheets(detail, agent, watch, checklist, idle, { agent.clearPlan(chat.id) }) { detail = null }
-        }
-        if (link != null) {
-            ChildControls(agent, drafts, chat, memberState, gutter, ring)
-        } else if (active?.editing == true && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 900) {
-            TextButton({ focus.clearFocus(); changing++ }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Reply another way") }
-        } else Composer(
-            host, chat.id, if (run != null) "Add something" else if (form != null) "Reply another way" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
-            contextRing = ring,
-            ownership = run?.ownership,
-            onStop = if (run != null) ({ agent.stop(chat.id) }) else null,
-            model = chat.model.label, onModel = { picking = Picking(null) },
-            off = chat.off, onAllow = { g, on -> agent.allow(g, on, chat.id) }, focus = changing,
-        ) { d, how ->
-            follow = true
-            if (target != null && idle && d.editing == null) {
-                attached = target.id
-                val reply = Ask(newId(), d.text.trim(), d.files, how)
-                context.jobs.scope.launch {
-                    runCatching { context.jobs.continueTrigger(target,reply) }.onFailure {
-                        agent.drafts.add(chat.id,reply.text,reply.files,reply.id)
-                        context.jobs.failed(it)
-                    }
-                }
-            } else agent.send(chat.id, d.text.trim(), files = d.files, how = how, at = d.editing?.at)
-        }
-    }
-    picking?.let { p ->
-        ModelSheet(chat.model, if (p.rerun == null) "Model" else "Answer again with", { picking = null }) { m ->
-            picking = null
-            if (p.rerun == null) agent.choose(m, chat.id) else { follow = true; agent.rerun(chat.id, p.rerun, m) }
-        }
-    }
-}
-
-@Composable
-private fun ChatHeader(
-    chat: Chat, gutter: Dp, onBack: () -> Unit, onLeaveChat: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit,
-    onDetail: (ChatDetail?) -> Unit,
-) {
-    CutoutTopBar(
-        chat.title, gutter, height = 56.dp, leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
-        trailing = {
-            ChatActions(chat, onDetail, onLeaveChat, onOpenBoard.takeIf { summary.members.isNotEmpty() })
-        },
-    )
-}
-
-/** Choosing a model: for the chat, or to answer [rerun] again with. */
-private data class Picking(val rerun: String?)
-
-@Composable
-private fun Asked(e: Entry, canEdit: Boolean, openFile: (Attached, Viewing?) -> Unit, onCopy: (String) -> Unit, onEdit: () -> Unit) {
-    var menu by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp, bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
-        if (e.files.isNotEmpty()) FileRow(e.files, null, openFile, Alignment.End)
-        if (e.text.isNotBlank()) Surface(
-            onClick = { menu = true }, Modifier.widthIn(max = 520.dp), shape = BubbleShape, color = MaterialTheme.colorScheme.surfaceContainer,
-        ) {
-            SelectableChatContent(e) {
-                Markdown(e.text, onCopy, Modifier.padding(horizontal = 16.dp, vertical = 12.dp), bubble = true)
-            }
-        }
-        DropdownMenu(menu, { menu = false }) {
-            if (canEdit) DropdownMenuItem(text = { Text("Edit and ask again") }, onClick = { menu = false; onEdit() })
-            DropdownMenuItem(text = { Text("Copy") }, onClick = { menu = false; onCopy(e.text) })
-        }
-    }
-}
-
-@Composable
-private fun Rewrite(text: String, onCancel: () -> Unit, onSend: (String) -> Unit) {
-    var t by rememberSaveable { mutableStateOf(text) }
-    val scheme = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.End) {
-        TextField(
-            t, { t = it }, Modifier.widthIn(max = 520.dp).fillMaxWidth(), shape = BubbleShape,
-            colors = TextFieldDefaults.colors(
-                focusedContainerColor = scheme.surfaceContainer, unfocusedContainerColor = scheme.surfaceContainer,
-                focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-            ),
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
-            TextButton(onCancel, Modifier.heightIn(min = 48.dp)) { Text("Cancel") }
-            FilledTonalButton({ if (t.isNotBlank()) onSend(t.trim()) }, Modifier.heightIn(min = 48.dp)) { Text("Ask") }
-        }
-    }
-}
-
-/** ‹ 2 of 3 › */
-@Composable
-private fun Versions(all: List<Entry>, shown: Entry, enabled: Boolean, modifier: Modifier = Modifier, onShow: (String) -> Unit) {
-    val i = all.indexOfFirst { it.id == shown.id }
-    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        SmallAction(R.drawable.ic_helm_prev, "Earlier version", enabled && i > 0) { onShow(all[i - 1].id) }
-        Text("${i + 1} of ${all.size}", style = MaterialTheme.typography.labelMedium.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        SmallAction(R.drawable.ic_helm_next, "Later version", enabled && i < all.lastIndex) { onShow(all[i + 1].id) }
-    }
-}
-
-@Composable
-private fun SmallAction(icon: Int, description: String, enabled: Boolean = true, onClick: () -> Unit) = IconButton(onClick, Modifier.size(TouchMin), enabled) {
-    Icon(painterResource(icon), description, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.3f))
-}
-
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-@Composable
-private fun AnswerActions(
-    e: Entry, versions: List<Entry>, first: Entry, idle: Boolean, slice: TurnSlice, readOnly: Boolean,
-    onCopy: (String) -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
-) = androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().offset(x = (-12).dp)) {
-    if (!readOnly && versions.size > 1) Versions(versions, first, idle, onShow = onShow)
-    var copyMenu by remember(e.id) { mutableStateOf(false) }
-    val hasBoth = slice.answer.isNotBlank() && slice.available.size > 1
-    Box {
-        SmallAction(LayerIcons.Copy, "Copy", enabled = !slice.isEmpty) {
-            if (hasBoth) copyMenu = true else onCopy(slice.wholeTurn())
-        }
-        if (hasBoth) DropdownMenu(copyMenu, { copyMenu = false }) {
-            DropdownMenuItem(text = { Text("Copy answer") }, onClick = { copyMenu = false; onCopy(slice.answer) })
-            DropdownMenuItem(text = { Text("Copy whole turn") }, onClick = { copyMenu = false; onCopy(slice.wholeTurn()) })
-        }
-    }
-    if (readOnly) return@FlowRow
-    SmallAction(LayerIcons.Refresh, "Answer again", idle, onRerun)
-    SmallAction(R.drawable.ic_helm_branch, "Branch into a new chat", onClick = onBranch)
-    val name = e.model.ifEmpty { first.model }
-    TextButton(onRerunWith, Modifier.heightIn(min = TouchMin), enabled = idle) {
-        Text(name.ifEmpty { "Another model" }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
-        Icon(painterResource(R.drawable.ic_helm_down), "Answer again with another model", Modifier.padding(start = 2.dp).size(16.dp))
-    }
-}
-
-private val THOUGHT_WHITESPACE = Regex("\\s+")
-
-/** Normalizes a bounded suffix of streaming thought text into a calm single-paragraph preview. */
-internal fun liveThoughtPreview(text: String, maxChars: Int = 120): String {
-    val clean = text.takeLast(512).replace("**", "").replace(THOUGHT_WHITESPACE, " ").trim()
-    if (clean.length <= maxChars) return clean
-    val tail = clean.takeLast(maxChars)
-    val cut = tail.indexOf(' ')
-    val body = if (cut in 1 until tail.length - 8) tail.substring(cut + 1) else tail
-    return "…$body"
-}
-
-/** The model's thinking: a fixed-height calm 2-line preview while streaming, folded cleanly when done. */
-@Composable
-private fun AgentMessageCard(agent: AgentLink?, entry: Entry, host: Host) {
-    val header = messageHeader(agent, entry.sender, entry.channel)
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        shape = TileShape,
-        color = if (header.private) colors.secondaryContainer.copy(alpha = 0.35f) else colors.surfaceContainerLow,
-    ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (header.private) Icon(painterResource(LayerIcons.Lock), null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
-                Text(header.label, style = MaterialTheme.typography.labelMedium, color = colors.primary)
-                if (header.private) Text("Private", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-            }
-            SelectableChatContent(entry) { Markdown(entry.text, host.copy) }
-        }
-    }
-}
-
-@Composable
-private fun Thought(e: Entry, live: Boolean, phaseAt: Long? = null) {
-    val id = e.id
-    val text = e.text
-    if (text.isBlank()) return
-    var open by rememberSaveable(id) { mutableStateOf(false) }
-    val latest by rememberUpdatedState(text)
-    val preview by produceState(initialValue = liveThoughtPreview(text), id, live, open) {
-        if (!live || open) {
-            value = liveThoughtPreview(latest)
-            return@produceState
-        }
-        while (true) {
-            value = liveThoughtPreview(latest)
-            kotlinx.coroutines.delay(220)
-        }
-    }
-    val elapsed = if (live && phaseAt != null) rememberElapsedLabel(id, phaseAt) else null
-    val scheme = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().clickable { open = !open }) {
-        StepLine(
-            R.drawable.ic_helm_now,
-            if (live) "Thinking" else "Thought about it",
-            if (live) Tone.NOW else Tone.PAST,
-            trailing = elapsed,
-        )
-        AnimatedVisibility(
-            visible = live && !open,
-            enter = EnterTransition.None,
-            exit = if (open) ExitTransition.None else fadeOut(tween(140)) + shrinkVertically(tween(200)),
-        ) {
-            Text(
-                text = preview,
-                modifier = Modifier.padding(start = 30.dp, bottom = 8.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = scheme.onSurfaceVariant,
-                minLines = 2,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (open) {
-            SelectableChatContent(e) {
-                Text(
-                    text = text.replace("**", ""),
-                    modifier = Modifier.padding(start = 30.dp, bottom = 8.dp),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = scheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-/** What went wrong or cut a step short. Success says nothing: its raw output is one tap away. */
-internal fun toolNote(t: ToolRun): String? = when (t.state) {
-    ToolRun.State.FAILED -> t.output.removePrefix("error: ").lineSequence().firstOrNull { it.isNotBlank() }
-        ?.trim()?.takeIf { it != PRINTED_NOTHING }?.take(120) ?: "Didn't finish"
-    ToolRun.State.STOPPED -> cutShort(t.output)
-    else -> null
-}
-
-/** One tool call: what it's for, the code as it's written, its output as it comes, and all of it on a tap. */
-@Composable
-private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, onView: (Viewing) -> Unit) {
-    val t = e.tool ?: return
-    var open by rememberSaveable(e.id) { mutableStateOf(false) }
-    val body = remember(t.args) { Tools.body(t) }
-    val busy = t.state == ToolRun.State.FORMING || t.state == ToolRun.State.RUNNING
-    val elapsed = if (current && busy && phaseAt != null) rememberElapsedLabel(e.id, phaseAt) else null
-    val scheme = MaterialTheme.colorScheme
-    val icon = if ("ui." in body) R.drawable.ic_helm_app else if ("guide(" in body || "learn(" in body || "note(" in body) R.drawable.ic_helm_guide else R.drawable.ic_helm_shell
-    Column(Modifier.fillMaxWidth().clickable { open = !open }) {
-        StepLine(
-            if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else icon,
-            remember(t.args) { Tools.title(t) },
-            when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
-            note = toolNote(t),
-            trailing = elapsed,
-        )
-        val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
-        if (open) {
-            SelectableChatContent(e) {
-                Column(pad, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CodeBox(body)
-                    CodeBox(t.output.take(6_000))
-                }
-            }
-        } else if (busy) {
-            val tail = (if (t.output.isNotEmpty()) t.output else body).trimEnd().lines().takeLast(5).joinToString("\n")
-            CodeBox(tail, pad, maxLines = 5)
-        }
-        if (t.pictures.isNotEmpty()) Row(pad.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-            val shown = remember { mutableStateMapOf<String, ImageBitmap>() }
-            val spots = remember { mutableMapOf<String, Rect>() }
-            fun about(i: Int) = "What Helm saw" + if (t.pictures.size > 1) ", ${i + 1} of ${t.pictures.size}" else ""
-            t.pictures.forEachIndexed { i, id ->
-                LaunchedEffect(id, open) {
-                    withContext(Dispatchers.IO) { agent.chats.picture(id, if (open) 960 else 320) }?.let { shown[id] = it }
-                }
-                shown[id]?.let { b ->
-                    Image(
-                        b, about(i),
-                        Modifier.width(if (open) 260.dp else 96.dp).onGloballyPositioned { spots[id] = it.spot() }.clip(TileShape).clickable(onClickLabel = "Open preview") {
-                            onView(Viewing(t.pictures.mapIndexed { n, p -> Shot(about(n), agent.chats.sharpest(p), preview = shown[p]) { spots[p] ?: Rect.Zero } }, i))
-                        },
-                    )
-                }
-            }
-        }
-        if (current) Hairline(pad)
-    }
-}
-
-/** Where it is in the window, even where that's scrolled out of sight. */
-private fun LayoutCoordinates.spot() = Rect(positionInRoot(), size.toSize())
-
-@Composable
-private fun Hairline(modifier: Modifier) = androidx.compose.material3.LinearProgressIndicator(
-    modifier.fillMaxWidth().height(2.dp), color = MaterialTheme.colorScheme.primary, trackColor = Color.Transparent,
-)
-
-private enum class Tone { NOW, PAST, FAILED }
-
-@Composable
-internal fun rememberElapsedLabel(key: Any, sinceMs: Long): String? {
-    var secs by remember(key, sinceMs) { mutableStateOf(((android.os.SystemClock.elapsedRealtime() - sinceMs) / 1000L).coerceAtLeast(0L)) }
-    LaunchedEffect(key, sinceMs) {
-        while (true) {
-            secs = ((android.os.SystemClock.elapsedRealtime() - sinceMs) / 1000L).coerceAtLeast(0L)
-            kotlinx.coroutines.delay(1_000L)
-        }
-    }
-    if (secs < 5L) return null
-    val m = secs / 60L
-    val s = secs % 60L
-    return if (m > 0L) "${m}m ${s.toString().padStart(2, '0')}s" else "${s}s"
-}
-
-@Composable
-private fun LivePhaseLine(chatId: String, status: String, statusAt: Long) {
-    val elapsed = rememberElapsedLabel(chatId, statusAt)
-    Row(Modifier.fillMaxWidth().heightIn(min = TouchMin).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        val scheme = MaterialTheme.colorScheme
-        Icon(painterResource(R.drawable.ic_helm_now), null, Modifier.padding(top = 1.dp).size(18.dp), tint = scheme.primary)
-        Text(
-            status,
-            Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            color = scheme.onSurface,
-        )
-        if (elapsed != null) Text(
-            elapsed,
-            style = MaterialTheme.typography.bodySmall.tabular,
-            color = scheme.onSurfaceVariant,
-        )
-    }
-}
-
-@Composable
-private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, trailing: String? = null) = Row(
-    Modifier.fillMaxWidth().heightIn(min = TouchMin).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-) {
-    val scheme = MaterialTheme.colorScheme
-    Icon(
-        painterResource(icon), null, Modifier.padding(top = 1.dp).size(18.dp),
-        tint = when (tone) { Tone.NOW -> scheme.primary; Tone.PAST -> scheme.onSurfaceVariant; Tone.FAILED -> scheme.error },
-    )
-    Column(Modifier.weight(1f)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = if (tone == Tone.NOW) FontWeight.Medium else null,
-                color = if (tone == Tone.NOW) scheme.onSurface else scheme.onSurfaceVariant,
-            )
-            if (trailing != null) Text(
-                trailing, style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant,
-            )
-        }
-        if (note != null) Text(
-            note, style = MaterialTheme.typography.bodySmall,
-            color = if (tone == Tone.FAILED) scheme.error else scheme.onSurfaceVariant, maxLines = if (tone == Tone.FAILED) 3 else 1, overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-// ---- models ----
-
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
-@Composable
-internal fun ModelSheet(
-    current: ModelChoice,
-    title: String,
-    onDismiss: () -> Unit,
-    followDefaultLabel: String? = null,
-    followingDefault: Boolean = false,
-    onFollowDefault: (() -> Unit)? = null,
-    onPick: (ModelChoice) -> Unit,
-) {
-    val agent = LocalContext.current.agent
-    val models by agent.models.collectAsState()
-    LaunchedEffect(Unit) { agent.refreshModels() }
-    ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Text(title, Modifier.padding(horizontal = 24.dp, vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
-        LazyColumn(Modifier.navigationBarsPadding()) {
-            if (followDefaultLabel != null && onFollowDefault != null) {
-                item("follow-default") {
-                    Row(
-                        Modifier.fillMaxWidth().selectable(followingDefault) { onFollowDefault() }.heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Same as default", style = MaterialTheme.typography.bodyLarge)
-                            Text(followDefaultLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (followingDefault) Icon(painterResource(LayerIcons.Check), "In use", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
-                    }
-                }
-            }
-            items(models.ifEmpty { if (followingDefault) emptyList() else listOf(current) }) { m ->
-                val (name, from) = m.label.substringBefore(" · ").substringAfter(": ") to m.label.substringAfter(" · ", "")
-                val selected = !followingDefault && m.modelId == current.modelId && m.accountId == current.accountId
-                Row(
-                    Modifier.fillMaxWidth().selectable(selected) { onPick(m) }.heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(name, style = MaterialTheme.typography.bodyLarge)
-                        val source = from.ifEmpty { if (m.onPhone) "On this phone" else if (m.modelId == null) "The default set in Layer" else "" }
-                        if (source.isNotBlank()) Text(source, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (selected) Icon(painterResource(LayerIcons.Check), "In use", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
-                }
-            }
-        }
-    }
-}
-
-/** How the app looked when Helm was done with it. It's among the owner's recent apps now; a tap goes there. */
-@Composable
-private fun ColumnScope.LeftBehindPicture(b: ImageBitmap, onClick: (() -> Unit)?) = Image(
-    b, "The app as Helm left it",
-    Modifier.width(168.dp).aspectRatio(b.width.toFloat() / b.height).clip(TileShape).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
-)
-
-@Composable
-private fun LeftBehind(host: Host, chat: Chat) {
-    if (chat.pictureAt == null || chat.pictureAt != chat.leaf) return
-    val picture = rememberPicture(chat)
-    Column(Modifier.padding(vertical = 8.dp)) {
-        picture?.let { LeftBehindPicture(it, chat.lastApp?.let { app -> { host.openApp(app) } }) } ?: Spacer(Modifier.height(364.dp))
-    }
-}
-
-// ---- the box ----
-
-private val ContextUsage.title get() = if (routineContext) "Routine context" else "Context"
-private val ContextUsage.percent get() = "${(maxOf(tokenRatio ?: 0f, wireRatio) * 100).roundToInt()}%"
-
-@Composable
-private fun ContextRing(usage: ContextUsage?, chat: Chat, path: List<Entry>, onView: (Int) -> Unit) = key(chat.id) {
-    var details by remember { mutableStateOf(false) }
-    val scheme = MaterialTheme.colorScheme
-    val arc = when (usage?.level) {
-        ContextLevel.GETTING_FULL -> scheme.primary
-        ContextLevel.TIGHT -> if (scheme.surface.luminance() < 0.5f) Color(0xFFFFBF47) else Color(0xFF925500)
-        ContextLevel.FULL -> scheme.error
-        else -> scheme.onSurfaceVariant.copy(alpha = 0.55f)
-    }
-    val label = when {
-        usage == null -> "Measuring context"
-        usage.fill == null -> "${usage.title}, limit unknown. Tap for details"
-        else -> {
-            val resource = if (usage.limiting == ContextConstraint.WIRE) "request size" else "tokens"
-            "${usage.title} ${usage.percent} full, $resource. Tap for details"
-        }
-    }
-    IconButton({ details = true }, Modifier.size(48.dp).semantics { contentDescription = label }, enabled = usage != null) {
-        Canvas(Modifier.size(16.dp)) {
-            val width = if (usage?.level == ContextLevel.TIGHT) 2.5.dp.toPx() else 2.dp.toPx()
-            val radius = (size.minDimension - width) / 2
-            drawCircle(scheme.onSurfaceVariant.copy(alpha = 0.18f), radius, style = Stroke(width))
-            usage?.fill?.let {
-                drawArc(arc, -90f, 360f * it, false, Offset(width / 2, width / 2),
-                    Size(radius * 2, radius * 2), style = Stroke(width))
-            }
-        }
-    }
-    if (details && usage != null) {
-        val index = usage.lastCompactionId?.let { id -> path.indexOfFirst { it.id == id } } ?: -1
-        val lastSummary by produceState<CompactionSummary?>(null, path, index) {
-            value = if (index < 0) null else withContext(Dispatchers.Default) { CompactionSummary.from(path[index], path, index) }
-        }
-        ContextSheet(usage, chat, lastSummary, { details = false }, if (index < 0) null else ({ details = false; onView(index) }))
-    }
-}
-
-internal fun requestSize(bytes: Int) = when {
-    bytes < 1024 -> "$bytes B"
-    bytes < 1024 * 1024 -> "${(bytes / 1024f).roundToInt()} KiB"
-    bytes % (1024 * 1024) == 0 -> "${bytes / (1024 * 1024)} MiB"
-    else -> String.format(Locale.US, "%.2f MiB", bytes / 1048576f)
-}
-
-@Composable
-private fun ContextLine(name: String, value: String) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = MaterialTheme.typography.bodyMedium.tabular)
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ContextSheet(
-    usage: ContextUsage,
-    chat: Chat,
-    lastCompaction: CompactionSummary?,
-    onDismiss: () -> Unit,
-    onView: (() -> Unit)?,
-) {
-    fun count(n: Number) = String.format(Locale.US, "%,d", n)
-    val scheme = MaterialTheme.colorScheme
-    ModalBottomSheet(onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = scheme.surfaceContainerLow) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()
-            .padding(horizontal = 24.dp).padding(bottom = 24.dp), Arrangement.spacedBy(12.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(usage.title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                if (usage.fill != null) Text(usage.percent, style = MaterialTheme.typography.titleLarge.tabular)
-            }
-            val active = "~${count(usage.activeTokens)}"
-            Text(usage.tokenLimit?.let { "$active of ${count(it)} tokens" } ?: "$active tokens · limit unknown", style = MaterialTheme.typography.bodyLarge.tabular)
-            val barRatio = usage.fill ?: usage.tokenRatio
-            barRatio?.let { ratio ->
-                val fill = ratio.coerceIn(0f, 1f)
-                val barColor = scheme.primary
-                val trackColor = scheme.surfaceContainerHighest
-                Canvas(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(trackColor)) {
-                    val w = if (fill > 0f) maxOf(size.width * fill, 3.dp.toPx()).coerceAtMost(size.width) else 0f
-                    if (w > 0f) {
-                        drawRoundRect(barColor, topLeft = Offset.Zero, size = Size(w, size.height), cornerRadius = CornerRadius(size.height / 2f, size.height / 2f))
-                    }
-                }
-            }
-            if (usage.routineContext || usage.wireRatio >= 0.5f || usage.limiting == ContextConstraint.WIRE) {
-                val label = if (usage.limiting == ContextConstraint.WIRE) "Request size (limiting)" else "Request size"
-                ContextLine(label, "${requestSize(usage.wireBytes)} / ${requestSize(usage.wireLimit)}")
-            }
-            Text(when {
-                usage.routineContext -> "Helm can omit older runs to fit the routine budget."
-                usage.smallContext -> "Long tool results are shortened to fit this model."
-                else -> "Helm can shorten older context while keeping your chat intact."
-            }, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
-            val changes = buildList {
-                val t = usage.trimmedCount
-                val c = usage.collapsedCount
-                if (t > 0) add(if (t == 1) "1 tool result trimmed" else "$t tool results trimmed")
-                if (c > 0) add(if (c == 1) "1 section summarized" else "$c sections summarized")
-            }.joinToString(", ")
-            val delta = lastCompaction?.deltaLabel()
-            if (usage.lastCompactionId != null && (delta != null || changes.isNotEmpty() || onView != null)) {
-                Row(
-                    Modifier.fillMaxWidth()
-                        .then(if (onView != null) Modifier.clickable(onClickLabel = "Jump to last compaction", onClick = onView) else Modifier)
-                        .heightIn(min = 48.dp)
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("Last compaction", style = MaterialTheme.typography.titleSmall)
-                        if (delta != null) Text(delta, style = MaterialTheme.typography.bodyMedium.tabular)
-                        if (changes.isNotEmpty()) Text(changes, style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
-                    }
-                    if (onView != null) {
-                        Text("View", style = MaterialTheme.typography.labelLarge, color = scheme.primary)
-                    }
-                }
-            }
-            HorizontalDivider()
-            Text("Whole chat", style = MaterialTheme.typography.titleMedium)
-            ContextLine("Input", "${count(chat.tokensIn)} tokens")
-            ContextLine("Output", "${count(chat.tokensOut)} tokens")
-            if (chat.spent > 0) ContextLine("Reported cost", String.format(Locale.US, "$%.2f", chat.spent / 1_000_000.0))
-        }
-    }
-}
-
-/**
- * What to do next, all within reach of a thumb: the message on top, and under
- * it what goes with it (files, tools, the model) and ways to send it. What's in
- * it is the draft of [chat], or Home's. While the chat is busy ([onStop]) and
- * there's something to send, when it'll be read takes the place of tools and model.
- * Each new [focus] puts the cursor in it.
- */
-@Composable
-fun Composer(
-    host: Host, chat: String?, hint: String, modifier: Modifier = Modifier,
-    ownership: ScreenOwnership? = null, listenAtOnce: Boolean = false, onStop: (() -> Unit)? = null, model: String? = null, onModel: () -> Unit = {},
-    off: Set<Tools.Group> = emptySet(), onAllow: ((Tools.Group, Boolean) -> Unit)? = null, focus: Int = 0,
-    contextRing: (@Composable () -> Unit)? = null, onSend: (Draft, How) -> Unit,
-) {
-    val agent = LocalContext.current.agent
-    val drafts = agent.drafts
-    val draft = drafts[chat]
-    var adding by remember { mutableStateOf(false) }
-    var allowing by remember { mutableStateOf(false) }
-    val scheme = MaterialTheme.colorScheme
-    val ready = draft.text.isNotBlank() || draft.files.isNotEmpty()
-    /** Sent with nothing more said. */
-    val usual = draft.editing?.ask?.how ?: DEFAULT_ENQUEUED_HOW
-    fun send(how: How? = null) {
-        host.voice.stop()
-        if (drafts[chat].let { it.text.isBlank() && it.files.isEmpty() }) return
-        val d = drafts.take(chat)
-        onSend(d, how ?: d.editing?.ask?.how ?: DEFAULT_ENQUEUED_HOW)
-    }
-    fun listen() {
-        val before = drafts[chat].text.trimEnd()
-        host.dictate { t, last -> drafts.write(chat, if (before.isEmpty()) t else "$before $t"); if (last && listenAtOnce) send() }
-    }
-    LaunchedEffect(Unit) { if (listenAtOnce) listen() }
-    val cursor = remember { FocusRequester() }
-    LaunchedEffect(focus) { if (focus > 0) cursor.requestFocus() }
-    // What's put in from elsewhere leaves the cursor after it.
-    var typed by rememberSaveable(chat, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(draft.text, TextRange(draft.text.length))) }
-    val value = if (typed.text == draft.text) typed else TextFieldValue(draft.text, TextRange(draft.text.length)).also { typed = it }
-    Surface(modifier.fillMaxWidth(), shape = SearchShape, color = scheme.surfaceContainerHigh) {
-        Column {
-            draft.editing?.let {
-                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Editing", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = scheme.primary)
-                    TextButton({
-                        host.voice.stop()
-                        // With nothing to wait for any more, it's the owner's to send or not.
-                        if (chat != null) if (onStop != null) agent.putBack(chat, undone = true) else drafts.cancel(chat)?.let { e -> drafts.add(chat, e.ask.text, e.ask.files) }
-                    }, Modifier.heightIn(min = 48.dp)) { Text("Cancel") }
-                }
-            }
-            if (draft.files.isNotEmpty()) FileRow(draft.files, { drafts.remove(chat, it) }, null, Alignment.Start, Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
-            Box(Modifier.fillMaxWidth()) {
-                TextField(
-                    value = value,
-                    onValueChange = { v -> typed = v; if (v.text != draft.text) { host.voice.stop(); drafts.write(chat, v.text) } },
-                    modifier = Modifier.fillMaxWidth().padding(end = if (contextRing == null) 0.dp else 48.dp).focusRequester(cursor),
-                    placeholder = { Text(if (host.voice.listening) "Listening" else hint) },
-                    maxLines = 6,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
-                        focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                    ),
-                )
-                if (contextRing != null) Box(Modifier.align(Alignment.BottomEnd).padding(bottom = 4.dp)) { contextRing() }
-            }
-            BoxWithConstraints {
-                val narrow = maxWidth < 320.dp
-                Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    LayerIconButton(LayerIcons.Add, "Add photos or files", onClick = { adding = true })
-                    if (onStop != null && ready) Box(Modifier.weight(1f)) {
-                        var choosing by remember { mutableStateOf(false) }
-                        Named(usual.queueLabel(ownership is ScreenOwnership.Transfer), "Choose delivery time", lines = 2) { choosing = true }
-                        SendMenu(choosing, usual, { choosing = false }) { send(it) }
-                    } else {
-                        // Coloured while something is off, or error-tinted when Phone is enabled but Layer can't connect.
-                        if (onAllow != null) {
-                            val connected by Phone.server.collectAsState()
-                            val shell by LayerShell.state.collectAsState()
-                            val phoneBlocked = Tools.Group.PHONE !in off && connected == null &&
-                                shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY
-                            LayerIconButton(
-                                R.drawable.ic_helm_tools,
-                                when {
-                                    phoneBlocked -> "Tools, phone access unavailable"
-                                    off.isEmpty() -> "Tools"
-                                    else -> "Tools, ${off.size} off"
-                                },
-                                onClick = { allowing = true },
-                                tint = when {
-                                    phoneBlocked -> scheme.error
-                                    off.isNotEmpty() -> scheme.primary
-                                    else -> scheme.onSurfaceVariant
-                                },
-                            )
-                        }
-                        Box(Modifier.weight(1f)) { if (model != null) Named(model.substringBefore(" · ").substringAfter(": "), "Change model", onClick = onModel) }
-                    }
-                    // Beside a narrow box's Stop and Send, the words matter more: the keyboard has a microphone too.
-                    if (!narrow || onStop == null || !ready || host.voice.listening) LayerIconButton(
-                        R.drawable.ic_helm_mic, "Speak", onClick = { if (host.voice.listening) host.voice.stop() else listen() },
-                        tint = if (host.voice.listening) scheme.primary else scheme.onSurfaceVariant,
-                    )
-                    if (onStop != null && ownership !is ScreenOwnership.RecoveryRequired) {
-                        if (ready) LayerIconButton(R.drawable.ic_helm_stop, "Stop this answer", onClick = onStop)
-                        else IconButton(onStop, Modifier.size(TouchMin), colors = IconButtonDefaults.iconButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)) {
-                            Icon(painterResource(R.drawable.ic_helm_stop), "Stop this answer", Modifier.size(24.dp))
-                        }
-                    }
-                    if (ready) SendButton(if (onStop != null) usual else null) { send(it) }
-                }
-            }
-        }
-    }
-    if (allowing && onAllow != null) ToolSheet(off, { allowing = false }, { allowing = false; host.startControl() }, { allowing = false; host.allowLinux() }, onAllow)
-    if (adding) AddSheet({ adding = false }) { adding = false; host.pick(chat, it) }
-}
-
-/** What's chosen now, in words, and a mark that says there's a choice. */
-@Composable
-private fun Named(text: String, description: String, lines: Int = 1, onClick: () -> Unit) = TextButton(onClick, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
-    Text(text, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, maxLines = lines, overflow = TextOverflow.Ellipsis)
-    Icon(painterResource(R.drawable.ic_helm_down), description, Modifier.padding(start = 4.dp).size(18.dp))
-}
-
-/** Sends as [usual], or when held asks when. With no [usual] the chat is idle, so there's nothing to ask. */
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-@Composable
-private fun SendButton(usual: How?, onSend: (How?) -> Unit) {
-    var choosing by remember { mutableStateOf(false) }
-    val feel = LocalHapticFeedback.current
-    val scheme = MaterialTheme.colorScheme
-    Box(
-        Modifier.size(TouchMin).clip(CircleShape).background(scheme.primary).combinedClickable(
-            role = Role.Button, onLongClickLabel = if (usual != null) "Choose delivery time" else null,
-            onLongClick = if (usual != null) ({ feel.performHapticFeedback(HapticFeedbackType.LongPress); choosing = true }) else null,
-        ) { onSend(null) }.semantics {
-            if (usual != null) customActions = HOWS.filter { it != usual }.map { h -> CustomAccessibilityAction(h.sending) { onSend(h); true } }
-        },
-        Alignment.Center,
-    ) {
-        Icon(painterResource(R.drawable.ic_helm_send), usual?.sending ?: "Send", Modifier.size(24.dp), tint = scheme.onPrimary)
-        if (usual != null) SendMenu(choosing, usual, { choosing = false }, onSend)
-    }
-}
-
-@Composable
-private fun SendMenu(open: Boolean, usual: How, onDismiss: () -> Unit, onSend: (How) -> Unit) = DropdownMenu(open, onDismiss, properties = OVER_KEYBOARD) {
-    for (h in HOWS) HowItem(h, h.sending, h == usual) { onDismiss(); onSend(h) }
-}
-
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
-@Composable
-private fun AddSheet(onDismiss: () -> Unit, onPick: (Pick) -> Unit) = ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        for ((what, icon, name) in listOf(
-            Triple(Pick.CAMERA, R.drawable.ic_helm_camera, "Camera"), Triple(Pick.PHOTOS, LayerIcons.Image, "Photos"), Triple(Pick.FILES, R.drawable.ic_helm_file, "Files"),
-        )) Surface({ onPick(what) }, Modifier.weight(1f), shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
-            Column(Modifier.padding(vertical = 16.dp), Arrangement.spacedBy(8.dp), Alignment.CenterHorizontally) {
-                Icon(painterResource(icon), null, Modifier.size(24.dp))
-                Text(name, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-            }
-        }
-    }
-}
-
-/** What Helm may use in this chat. */
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
-@Composable
-private fun ToolSheet(
-    off: Set<Tools.Group>, onDismiss: () -> Unit, onPhoneFix: () -> Unit, onLinux: () -> Unit,
-    onAllow: (Tools.Group, Boolean) -> Unit,
-) = androidx.compose.material3.ModalBottomSheet(onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-    Column(Modifier.navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 8.dp)) {
-        Text("Tools", Modifier.padding(horizontal = 24.dp, vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
-        val ctx = LocalContext.current
-        val agent = ctx.agent
-        val linux by agent.linux.state.collectAsState()
-        val connected by Phone.server.collectAsState()
-        val shell by LayerShell.state.collectAsState()
-        LaunchedEffect(Unit) {
-            agent.linux.refresh()
-            if (connected == null) Phone.connect(ctx)
-        }
-        val phoneUnavailable = connected == null && shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY
-        for (g in Tools.Group.entries) if (g != Tools.Group.LINUX || linux != Linux.State.NONE) {
-            ToolRow(
-                g = g,
-                enabled = g !in off,
-                linux = linux,
-                phoneUnavailable = phoneUnavailable,
-                shell = shell,
-                horizontalPadding = 24.dp,
-                onPhoneFix = onPhoneFix,
-                onLinux = onLinux,
-                onAllow = { on -> onAllow(g, on) },
-            )
-        }
-    }
-}
-
-/** Shared tool toggle row for both composer ToolSheet and SettingsScreen. */
-@Composable
-private fun ToolRow(
-    g: Tools.Group, enabled: Boolean, linux: Linux.State, phoneUnavailable: Boolean, shell: LayerShell.State,
-    horizontalPadding: Dp, showAccessAction: Boolean = true, onPhoneFix: () -> Unit, onLinux: () -> Unit, onAllow: (Boolean) -> Unit,
-) {
-    val linuxBlocked = g == Tools.Group.LINUX && linux != Linux.State.READY
-    val phoneBlocked = g == Tools.Group.PHONE && phoneUnavailable
-    Row(
-        Modifier.fillMaxWidth()
-            .then(
-                if (linuxBlocked) Modifier
-                else Modifier.toggleable(enabled, role = Role.Switch, onValueChange = onAllow),
-            ).heightIn(min = 64.dp).padding(horizontal = horizontalPadding, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(g.label, style = MaterialTheme.typography.bodyLarge)
-                if (g.needsLayer) {
-                    Icon(
-                        painterResource(LayerIcons.LayerMark),
-                        contentDescription = "Powered by Layer",
-                        modifier = Modifier.size(14.dp),
-                        tint = if (phoneBlocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            Text(
-                when {
-                    g == Tools.Group.LINUX && linux == Linux.State.SETTING_UP -> "Setting up Linux…"
-                    else -> g.about
-                },
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (phoneBlocked) {
-                Text(
-                    when (shell) {
-                        LayerShell.State.HELPER_STOPPED -> "Layer's phone bridge stopped after restart."
-                        LayerShell.State.OLD_LAYER -> "Update Layer to connect."
-                        else -> "Allow phone access in Layer to connect."
-                    },
-                    modifier = Modifier.padding(top = 4.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                if (showAccessAction && shell != LayerShell.State.OLD_LAYER) InlineAction("Open Layer", onClick = onPhoneFix)
-            }
-        }
-        if (g == Tools.Group.LINUX && linux == Linux.State.NOT_ALLOWED) {
-            if (showAccessAction) FilledTonalButton(onLinux, Modifier.heightIn(min = 48.dp)) { Text("Open Layer") }
-        } else if (!linuxBlocked) {
-            androidx.compose.material3.Switch(enabled, null)
-        }
-    }
-}
-
-/** Files with a message: pictures as themselves, the rest by name. Once sent, there's nothing to remove and the pictures open. */
-@Composable
-private fun FileRow(files: List<Attached>, onRemove: ((Attached) -> Unit)?, openFile: ((Attached, Viewing?) -> Unit)?, align: Alignment.Horizontal, modifier: Modifier = Modifier) {
-    val agent = LocalContext.current.agent
-    val shown = remember { mutableStateMapOf<String, ImageBitmap>() }
-    val spots = remember { mutableMapOf<String, Rect>() }
-    fun gallery(selected: Attached): Viewing? {
-        if (selected.pictures == 0) return null
-        val shots = files.filter { it.pictures > 0 }.flatMap { file ->
-            val at = { spots[file.id] ?: Rect.Zero }
-            val original = agent.chats.attachment(file.id)
-            if (file.pages == 0) listOf(file to Shot(file.displayTitle, original, preview = shown[file.id], at = at))
-            else List(file.pages) { p -> file to Shot("${file.displayTitle}, page ${p + 1}", original, p, shown[file.id].takeIf { p == 0 }, at) }
-        }
-        val first = shots.indexOfFirst { it.first == selected }
-        return if (first >= 0) Viewing(shots.map { it.second }, first) else null
-    }
-    LazyRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, align)) {
-        items(files, key = { it.id }) { a ->
-            LaunchedEffect(a.id) {
-                if (a.pictures > 0) withContext(Dispatchers.IO) { agent.chats.picture(a.picture(0), 256) }?.let { shown[a.id] = it }
-            }
-            val picture = shown[a.id]
-            Box {
-                Surface(Modifier.height(72.dp).then(if (openFile == null) Modifier else Modifier.clickable { openFile(a, gallery(a)) }), shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
-                    if (picture != null) Image(
-                        picture, a.name,
-                        Modifier.size(72.dp).onGloballyPositioned { spots[a.id] = it.spot() },
-                        contentScale = ContentScale.Crop,
-                    )
-                    else Row(Modifier.widthIn(max = 200.dp).padding(start = 12.dp, end = if (onRemove != null) 36.dp else 12.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                        Icon(painterResource(R.drawable.ic_helm_file), null, Modifier.size(24.dp))
-                        Text(a.name, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-                // The mark is small but its corner of the tile is a full touch target.
-                if (onRemove != null) Box(Modifier.align(Alignment.TopEnd).size(48.dp).clickable { onRemove(a) }.padding(4.dp), Alignment.TopEnd) {
-                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.inverseSurface) {
-                        Icon(painterResource(LayerIcons.Close), "Remove ${a.name}", Modifier.padding(4.dp).size(14.dp), tint = MaterialTheme.colorScheme.inverseOnSurface)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DeliverableCards(files: List<Attached>, open: (Attached, Viewing?) -> Unit) {
-    val context = LocalContext.current
-    val chats = context.agent.chats
-    val mimes = remember(files) { mutableStateMapOf<String, String>() }
-    val previews = remember(files) { mutableStateMapOf<String, ImageBitmap>() }
-    val spots = remember(files) { mutableMapOf<String, Rect>() }
-
-    fun mimeOf(file: Attached): String = mimes[file.id] ?: file.mime
-
-    fun imageGallery(selected: Attached): Viewing? {
-        val images = files.filter { isRasterImageMime(mimeOf(it)) }
-        val index = images.indexOfFirst { it.id == selected.id }
-        if (index < 0) return null
-        val shots = images.map { f ->
-            Shot(f.displayTitle, chats.attachment(f.id), preview = previews[f.id], at = { spots[f.id] ?: Rect.Zero })
-        }
-        return Viewing(shots, index)
-    }
-
-    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        for (file in files) key(file.id) {
-            LaunchedEffect(file.id, file.mime) {
-                val disk = chats.attachment(file.id)
-                val resolved = withContext(Dispatchers.IO) { resolvedMime(file, disk) }
-                mimes[file.id] = resolved
-                if (isRasterImageMime(resolved) && file.id !in previews) {
-                    withContext(Dispatchers.IO) { DisplayPictures.read(disk, 960) }?.let { previews[file.id] = it }
-                }
-            }
-            val mime = mimeOf(file)
-            val isImage = isRasterImageMime(mime)
-            val badge = fileBadge(file, mime)
-            val preview = previews[file.id]
-            val resolvedName = ensureExtension(file.name, mime)
-            val meta = buildString {
-                append(badge)
-                append(" · ")
-                append(Attached.sizeText(file.size))
-                if (!isImage && file.title.isNotBlank() && !resolvedName.equals(file.displayTitle, ignoreCase = true)) {
-                    append(" · ")
-                    append(resolvedName)
-                }
-            }
-            var menu by remember { mutableStateOf(false) }
-            Surface(
-                onClick = { open(file, if (isImage) imageGallery(file) else null) },
-                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
-                shape = TileShape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
-            ) {
-                Column(Modifier.fillMaxWidth()) {
-                    if (isImage && preview != null) {
-                        Image(
-                            bitmap = preview,
-                            contentDescription = file.displayTitle,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 260.dp)
-                                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                                .onGloballyPositioned { spots[file.id] = it.spot() },
-                            contentScale = ContentScale.Fit,
-                        )
-                    }
-                    Row(
-                        Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (!isImage || preview == null) {
-                            Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.primaryContainer) {
-                                Text(badge, Modifier.padding(horizontal = 10.dp, vertical = 12.dp), style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                        Column(Modifier.weight(1f)) {
-                            Text(file.displayTitle, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        Box {
-                            LayerIconButton(LayerIcons.More, "Actions for ${file.displayTitle}", onClick = { menu = true })
-                            DropdownMenu(menu, { menu = false }) {
-                                DropdownMenuItem({ Text("Open with…") }, { menu = false; openExternalFile(context, chats, file) })
-                                DropdownMenuItem({ Text("Share") }, { menu = false; shareFile(context, chats, file) })
-                                DropdownMenuItem({ Text("Save to Downloads") }, { menu = false; saveToDownloads(context, chats, file, mime) })
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }

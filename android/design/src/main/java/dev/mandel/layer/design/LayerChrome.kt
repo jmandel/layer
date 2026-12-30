@@ -2,12 +2,15 @@ package dev.mandel.layer.design
 
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -62,6 +65,8 @@ fun LayerTopBar(
     leadingTint: Color = MaterialTheme.colorScheme.onSurface,
     titleMaxLines: Int = 1,
     height: Dp = 64.dp,
+    /** An 8 dp dot on the leading icon. Say what it means in [leadingDescription]. */
+    leadingBadge: Color? = null,
     afterLeading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
@@ -77,12 +82,17 @@ fun LayerTopBar(
         if (leadingIcon != null) {
             if (onLeadingClick != null) {
                 IconButton(onClick = onLeadingClick, modifier = Modifier.size(48.dp)) {
-                    Icon(
-                        painterResource(leadingIcon),
-                        contentDescription = leadingDescription,
-                        tint = leadingTint,
-                        modifier = Modifier.size(24.dp),
-                    )
+                    Box {
+                        Icon(
+                            painterResource(leadingIcon),
+                            contentDescription = leadingDescription,
+                            tint = leadingTint,
+                            modifier = Modifier.size(24.dp),
+                        )
+                        if (leadingBadge != null) Box(
+                            Modifier.align(Alignment.TopEnd).offset(3.dp, (-3).dp).size(8.dp).background(leadingBadge, CircleShape),
+                        )
+                    }
                 }
             } else {
                 Icon(

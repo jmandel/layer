@@ -1,0 +1,905 @@
+package dev.mandel.layer.helm
+
+import android.text.format.DateFormat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.toSize
+import dev.mandel.layer.design.LayerIcons
+import dev.mandel.layer.design.TileShape
+import dev.mandel.layer.design.TouchMin
+import dev.mandel.layer.helm.call.CallState
+import java.time.ZoneId
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Composable
+internal fun ChatPane(
+    host: Host, drafts: BoardDrafts, reveal: String?, revealed: () -> Unit, chat: Chat, run: Run?, summary: GroupSummary, selected: DetailDest?,
+    screens: List<Run>,
+    gutter: Dp, modifier: Modifier, showLive: Boolean, spineLeft: Boolean, spineRight: Boolean, triggerId: String?,
+    onBack: () -> Unit, onLeaveChat: () -> Unit, onOpenBoard: () -> Unit, onOpenChat: (String) -> Unit,
+    onDetail: (ChatDetail?) -> Unit, onView: (Viewing) -> Unit, onGrow: (Rect) -> Unit,
+) {
+    val agent = LocalContext.current.agent
+    val link = chat.agent
+    val memberState = summary.members.find { it.chatId == chat.id }?.state
+    val state = key(chat.id) { rememberLazyListState() }
+    var picking by remember { mutableStateOf<Picking?>(null) }
+    /** Counts up each time a waiting message is taken into the box. */
+    var changing by remember { mutableIntStateOf(0) }
+    var rewriting by rememberSaveable(chat.id) { mutableStateOf<String?>(null) }
+    val path = chat.path
+    val deliveries = remember(path) { deliveryRows(path) }
+    val compactions = remember(path) { CompactionSummary.Branch(path) }
+    val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
+    val trialPreviews by agent.trialPreviews.collectAsState()
+    val watches by agent.watchViews.collectAsState()
+    val notices by agent.watches.notices.collectAsState()
+    val trialPreview = trialPreviews[chat.id]
+    var expandedCompactions by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
+    val idle = run == null
+    val runs = remember(path, idle) { workRuns(path, live = !idle) }
+    var openRuns by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
+    // Of steps asked for together, the one being done now. Only it moves.
+    val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
+    val context = LocalContext.current
+    val openArtifact = LocalOpenArtifact.current
+    fun openFile(file: Attached, gallery: Viewing? = null) {
+        openChatFile(chat.id, file, onView, openArtifact, gallery)
+    }
+    val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
+    val focus = LocalFocusManager.current
+    val pendingEntry = if (idle && link == null) chat.pendingQuestions() else null
+    val form = remember(chat.id, pendingEntry) { pendingEntry?.let { QuestionForm(chat.id, it, agent.questionDrafts) } }
+    val active = form?.takeUnless { it.draft.dismissed }
+    val lastQuestion = path.indexOfLast { it.kind == Entry.Kind.OWNER }
+
+    val zone = ZoneId.systemDefault()
+    val spineIndex = remember(path, link != null, zone) { ChatSpine(path, link != null, zone) }
+    val spine = rememberSpineState(state)
+    val accent = MaterialTheme.colorScheme.primary
+
+    // Stay with the newest line while it grows, unless the owner has scrolled up to read.
+    var follow by rememberSaveable(chat.id) { mutableStateOf(true) }
+    LaunchedEffect(state) {
+        snapshotFlow { state.isScrollInProgress to state.canScrollForward }.collect { (moving, more) ->
+            if (spine.visible) return@collect
+            if (!more && state.layoutInfo.totalItemsCount > 0) follow = true else if (moving) follow = false
+        }
+    }
+    /** Has the entry there at the top, taken out of a folded run if it's in one. */
+    suspend fun bring(index: Int) {
+        follow = false
+        runs.getOrNull(index)?.key?.takeIf { it !in openRuns }?.let {
+            openRuns = openRuns + it
+            // While folded it has no height, and the list would pass over it. By the second frame it's been laid out.
+            repeat(2) { withFrameNanos {} }
+        }
+        state.scrollToItem(index)
+    }
+    LaunchedEffect(reveal) {
+        if (reveal != null) {
+            val index = path.indexOfFirst { it.id == reveal }
+            if (index >= 0) bring(index)
+            revealed()
+        }
+    }
+    val jobs by LocalContext.current.jobs.list.collectAsState()
+    val linked = remember(jobs,chat.id) {
+        jobs.triggers.filter { t ->
+            t.chat == chat.id && jobs.plans.any { it.canContinue(t) }
+        }.associateBy { it.id }
+    }
+    var attached by key(triggerId) { rememberSaveable(chat.id) { mutableStateOf(triggerId) } }
+    val target = linked[attached]
+    LaunchedEffect(attached, linked.keys) {
+        val anchor = target?.let { chat.triggerAnchor(it.id) } ?: return@LaunchedEffect
+        val index = path.indexOfFirst { it.id == anchor.id }
+        if (index >= 0 && path.count { it.routineRunId != null } > 1 && idle) bring(index)
+    }
+    val approvals = jobs.pending.filter { it.plan.source == chat.id }
+    val issues = jobs.issues.filter { it.source == chat.id }
+    val end = path.size + approvals.size + issues.size // index of "now"
+    val grown = path.lastOrNull()?.let { entry ->
+        if (entry.kind == Entry.Kind.THINKING) 0
+        else entry.text.length + (entry.tool?.let { t -> t.args.length + t.output.length } ?: 0)
+    } ?: 0
+    val interrupting = run?.status == "Interrupting"
+    LaunchedEffect(chat.id, chat.leaf, end, grown, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
+        if (active != null) {
+            if (follow || (active.focusHeading && !spine.visible)) state.scrollToItem(end)
+        } else if (follow) state.scrollToItem(end, Int.MAX_VALUE / 2)
+    }
+    // The keyboard and the messages waiting take room from below, where the newest line is.
+    val last by rememberUpdatedState(end)
+    LaunchedEffect(state, active) {
+        if (active == null) snapshotFlow { state.layoutInfo.viewportSize.height }.collect {
+            if (follow) state.scrollToItem(last, Int.MAX_VALUE / 2)
+        }
+    }
+
+    Column(modifier.navigationBarsPadding().imePadding()) {
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val room = waitingRoom(maxHeight)
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.scrolledLine { state.canScrollBackward }) { SpineHeader(spine, spineIndex, is24Hour, gutter) {
+                    if (link == null) ChatHeader(chat, run, gutter, onBack, onLeaveChat, summary, onOpenBoard, onDetail)
+                    else CutoutTopBar("@${link.name}", gutter, subtitle = "${memberState?.name ?: "Loading…"} · ${chat.model.label}",
+                        leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = onBack,
+                        trailing = { WorkerSideMenu(chat.id) })
+                } }
+                Box(Modifier.weight(1f)) {
+                    LazyColumn(
+                        Modifier.fillMaxSize(), state,
+                        contentPadding = PaddingValues(gutter, 8.dp, gutter, 8.dp),
+                    ) {
+                            itemsIndexed(path, key = { _, e -> e.id }) { i, e ->
+                                val next = path.getOrNull(i + 1)
+                                val versions = chat.versions(e)
+                                Column(Modifier.fillMaxWidth().spineAccent(spine, spineIndex, i, accent)) {
+                                    linked[e.routineRunId]?.takeIf { idle && it.id != target?.id }?.let { occurrence ->
+                                        InlineAction("Reply to trigger · " + formatHumanTime(occurrence.created, is24Hour = is24Hour), Modifier.reading()) {
+                                            attached = occurrence.id
+                                            changing++
+                                        }
+                                    }
+                                    // A run's first step carries its line. The others keep their place in the list, with nothing in it.
+                                    val work = runs[i]
+                                    val opened = work != null && work.key in openRuns
+                                    if (work != null && i == work.first) WorkSummary(work, opened, Modifier.reading()) {
+                                        openRuns = if (opened) openRuns - work.key else openRuns + work.key
+                                    }
+                                    val openLink: (String) -> Unit = { id -> path.visibleFile(i, id)?.let { openFile(it) } }
+                                    if (work == null || opened) CompositionLocalProvider(LocalChatFileOpener provides openLink) {
+                                        if (e.kind == Entry.Kind.SAY) CompositionLocalProvider(LocalChartHost provides
+                                            ChartHost(agent, chat, e, run != null && e.turn == run.turnId && next == null, openArtifact)) {
+                                            SelectableChatContent(e) {
+                                                Markdown(e.text, host.copy, Modifier.fillMaxWidth().padding(vertical = 8.dp), measure = ReadingMeasure)
+                                            }
+                                        } else Box(Modifier.reading()) {
+                                            when (e.kind) {
+                                                Entry.Kind.SAY -> Unit
+                                                Entry.Kind.MESSAGE -> AgentMessageCard(chat.agent, e, host)
+                                                Entry.Kind.OWNER -> if (rewriting == e.id) {
+                                                    Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
+                                                } else Asked(e, idle && link == null, ::openFile, onCopy = host.copy,
+                                                    // The list's own padding does for the first.
+                                                    Modifier.padding(top = if (i == 0) 0.dp else if (path[i - 1].kind == Entry.Kind.OWNER) 8.dp else 24.dp)) { rewriting = e.id }
+                                                Entry.Kind.THINKING -> Thought(
+                                                    e = e,
+                                                    live = run != null && next == null,
+                                                    phaseAt = run?.takeIf { next == null && e.turn == run.turnId }?.statusAt,
+                                                )
+                                                Entry.Kind.COMPACTION -> CompactionRow(
+                                                    e, compactions, i,
+                                                    open = e.id in expandedCompactions,
+                                                    fallbackWindowTokens = contextUsage?.tokenLimit,
+                                                ) {
+                                                    expandedCompactions = if (e.id in expandedCompactions) expandedCompactions - e.id else expandedCompactions + e.id
+                                                }
+                                                Entry.Kind.TOOL -> when (e.tool?.name) {
+                                                    Questions.NAME -> if (e.id != active?.id) SelectableChatContent(e) { QuestionRow(e) }
+                                                    Compactor.NAME -> Unit
+                                                    else -> ToolRow(agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView)
+                                                }
+                                                Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
+                                                    // The step that was cut off already says so.
+                                                    if (path.getOrNull(i - 1)?.tool?.state != ToolRun.State.STOPPED) StepLine(R.drawable.ic_helm_stop, "You stopped it", Tone.PAST)
+                                                }
+                                                else Text(e.text, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                                            }
+                                        }
+                                    }
+                                    deliveries[e.id]?.let { DeliverableCards(it) { file, gallery -> openFile(file, gallery) } }
+                                    // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
+                                    if (link == null && versions.size > 1 && e.kind == Entry.Kind.OWNER) Box(Modifier.reading(), Alignment.CenterEnd) {
+                                        Versions(versions, e, idle) { agent.show(chat.id, it) }
+                                    }
+                                    val ends = next == null || next.kind == Entry.Kind.OWNER
+                                    if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
+                                        val question = chat.question(e.id)
+                                        val qIndex = if (question == null) -1 else path.indexOf(question)
+                                        val first = chat.path.getOrNull(qIndex + 1) ?: e
+                                        val slice = TurnSlice.from(path, qIndex, i)
+                                        AnswerActions(
+                                            e, chat.versions(first), first, chat.model.label, idle, slice, readOnly = link != null, latest = next == null, is24Hour,
+                                            Modifier.reading(),
+                                            onCopy = host.copy,
+                                            onRerun = { follow = true; agent.rerun(chat.id, e.id) },
+                                            onRerunWith = { picking = Picking(e.id) },
+                                            onBranch = { agent.branch(chat.id, e.id)?.let(onOpenChat) },
+                                            onShow = { agent.show(chat.id, it) },
+                                        )
+                                        if (next == null && active != null && showLive) Box(Modifier.reading()) { LeftBehind(host, chat) }
+                                    }
+                                }
+                            }
+                            items(approvals, key = { it.token }) { Box(Modifier.reading()) { JobCard(it) } }
+                            items(issues,key = { "issue-" + it.id }) { issue ->
+                                val alarms = LocalContext.current.jobs
+                                InlineAction(issue.reason + " · Dismiss", Modifier.reading()) { alarms.scope.launch { alarms.acknowledge(issue.id) } }
+                            }
+                            // Keep the whole turn's prose and last screen above the form, without reordering history.
+                            if (active != null) item("question-" + active.id) {
+                                Box(Modifier.reading()) {
+                                    QuestionCard(active) {
+                                        focus.clearFocus()
+                                        active.draft = active.draft.copy(dismissed = true)
+                                        active.undo = true
+                                        RunService.clear(context, chat.id)
+                                    }
+                                }
+                            }
+                            item("now") {
+                                if (run != null) Column(Modifier.reading().padding(vertical = 4.dp)) {
+                                    val last = path.lastOrNull()
+                                    // Say what's going on only when nothing above in the current turn is visibly moving.
+                                    val moving = last?.tool?.let { it.name != Compactor.NAME && (it.state == ToolRun.State.FORMING || it.state == ToolRun.State.RUNNING) } == true ||
+                                        (last?.kind == Entry.Kind.SAY && run.status == "Answering") ||
+                                        (last?.kind == Entry.Kind.THINKING && last.turn == run.turnId && run.status == "Thinking")
+                                    if (!moving && !interrupting && run.transfer == null) LivePhaseLine(run.chatId, run.status, run.statusAt)
+                                    if (showLive && run.transfer != null) OwnershipRow(run)
+                                    else if (showLive && run.screen != null) {
+                                        Column(Modifier.padding(top = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Miniature(run.screen, run.shape, Modifier.width(168.dp), run.preview, onGrow)
+                                            OpenOnPhone(run)
+                                        }
+                                    }
+                                    if (showLive && trialPreview != null) {
+                                        HelmCard(Modifier.padding(top = 12.dp)) {
+                                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    "Testing · ${trialPreview.name}",
+                                                    Modifier.weight(1f),
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                TextButton({ agent.stopTrial(chat.id) }) { Text("Stop") }
+                                            }
+                                            Miniature(trialPreview.screen, trialPreview.shape, Modifier.width(168.dp), trialPreview.preview) {}
+                                        }
+                                    }
+                                    // A gesture under way finishes first, so an interruption can take some seconds. Last, where it's sure to show.
+                                    if (interrupting) LivePhaseLine(run.chatId, run.status, run.statusAt)
+                                } else if (showLive && active == null) Box(Modifier.reading()) { LeftBehind(host, chat) }
+                            }
+                        }
+                    SpineOverlay(spineIndex, state, spine, 0.dp, allowLeft = spineLeft, allowRight = spineRight) { follow = false }
+                }
+                // By the box they came from, and out of the way of what's being read.
+                key(chat.id) {
+                    if (link == null) Waiting(chat.id, run?.queued.orEmpty(), room, gutter, run?.transfer != null) { a ->
+                        // One already being changed goes back first, as far as it's got.
+                        agent.putBack(chat.id, undone = false)
+                        val taken = agent.takeAsk(chat.id, a.id) != null
+                        if (taken) changing++
+                        taken
+                    }
+                }
+            }
+        }
+        val scrollScope = androidx.compose.runtime.rememberCoroutineScope()
+        if (form != null) {
+            val visible by remember(state, form) {
+                androidx.compose.runtime.derivedStateOf {
+                    val layout = state.layoutInfo
+                    layout.visibleItemsInfo.any {
+                        it.key == "question-" + form.id && it.offset + it.size > 0 && it.offset < layout.viewportEndOffset
+                    }
+                }
+            }
+            QuestionActions(form, visible, gutter, returnToCard = {
+                follow = true
+                scrollScope.launch { state.scrollToItem(end) }
+            }) {
+                if (!form.sending && visible) {
+                    val answers = form.draft.answers
+                    focus.clearFocus()
+                    form.sending = true
+                    follow = true
+                    scrollScope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { agent.answerQuestions(chat.id, checkNotNull(chat.leaf), form.id, answers) }
+                        } finally { form.sending = false }
+                    }
+                }
+            }
+        }
+        if (target != null && idle) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = gutter),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "Replying to ${formatHumanTime(target.created, is24Hour = is24Hour)}",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelLarge.tabular,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TextButton({ attached = "" }, Modifier.heightIn(min = 48.dp)) { Text("Detach") }
+            }
+        }
+        var usageOpen by remember(chat.id) { mutableStateOf(false) }
+        val ring: @Composable () -> Unit = { ContextRing(contextUsage) { usageOpen = true } }
+        contextUsage?.takeIf { usageOpen }?.let { usage ->
+            ContextDetails(usage, chat, path, { usageOpen = false }) { index ->
+                usageOpen = false
+                val id = path.getOrNull(index)?.id
+                if (id != null && id !in expandedCompactions) expandedCompactions = expandedCompactions + id
+                follow = false
+                scrollScope.launch { state.scrollToItem(index) }
+            }
+        }
+        key(chat.id) {
+            var detail by remember { mutableStateOf<ActivityDetail?>(null) }
+            val notice = notices[chat.id]
+            val watch = watches[chat.id].orEmpty()
+            val checklist by remember(agent, chat.id, chat.leaf) { agent.observeChecklist(chat) }.collectAsState(null)
+            val previews by agent.linuxPreviews.active.collectAsState()
+            val live = previews.filter { it.chatId == chat.id }
+            val tasks by agent.linuxTasks.all.collectAsState()
+            val mine = tasks.filter { it.chatId == chat.id }
+            val calls by agent.calls.allCalls.collectAsState()
+            val history = calls.filter { it.chatId == chat.id }
+            val latest = history.firstOrNull { it.state != CallState.ENDED } ?: history.firstOrNull()
+            val callTarget = latest?.let { ChatDetail.Call(chat.id, it.id) }
+            val pending = history.filter { it.state == CallState.AWAITING_OWNER }
+            if (link == null && pending.isNotEmpty()) {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    for (row in pending) key(row.id) { CallConsentCard(agent, row, gutter) }
+                }
+            }
+            val browserTabs by agent.browser.tabs.collectAsState()
+            val chatBrowserTabs = browserTabs.filter { it.chatId == chat.id }
+            val now by produceState(System.currentTimeMillis(), mine) {
+                while (mine.any { it.active }) {
+                    value = System.currentTimeMillis()
+                    kotlinx.coroutines.delay(30_000)
+                }
+            }
+            // A worker's own page has only what went wrong. The rest belongs to the chat it's in.
+            val segments = if (link != null) listOfNotNull(notice?.segment()) else activitySegments(
+                watch, summary, now, is24Hour, zone, boardSelected = selected == ChatDetail.Board, checklist = checklist, idle = idle,
+                previewPorts = live.map { it.guestPort }, tasks = mine, tasksSelected = selected is ChatDetail.Tasks,
+                screenLive = screens.isNotEmpty(), screenNeedsYou = screens.any { it.ownership.awaitsOwner }, screenSelected = selected is ChatDetail.Screen,
+                browserTabs = chatBrowserTabs, browserSelected = selected is ChatDetail.Browser,
+                call = latest?.let { callSegment(it, selected == callTarget) }, notice = notice,
+            )
+            /** Goes there, or back when it's already beside the chat. */
+            fun openActivity(item: ActivitySegment) {
+                detail = null
+                fun toggle(to: ChatDetail?) = onDetail(if (item.selected) null else to)
+                when (item.kind) {
+                    ActivityKind.Alert -> detail = ActivityDetail.All
+                    ActivityKind.Plan -> detail = ActivityDetail.Plan
+                    ActivityKind.Watch -> detail = ActivityDetail.Watches
+                    ActivityKind.Call -> toggle(callTarget)
+                    ActivityKind.Board -> toggle(ChatDetail.Board)
+                    ActivityKind.Tasks -> toggle(ChatDetail.Tasks(chat.id, (live.map { it.id } + mine.filter { it.active }.map { it.id }).singleOrNull()))
+                    ActivityKind.Browser -> toggle(ChatDetail.Browser(chat.id,
+                        (chatBrowserTabs.firstOrNull { it.handoffReason != null } ?: chatBrowserTabs.firstOrNull())?.id))
+                    ActivityKind.Screen -> toggle(screens.singleOrNull()?.let { ChatDetail.Screen(it.chatId, it.displaySession) } ?: ChatDetail.Board)
+                }
+            }
+            val behind = active == null && !spine.visible && !follow && state.canScrollForward
+            LiveDock(segments, ::openActivity, { detail = ActivityDetail.All },
+                newest = if (behind) ({ follow = true; scrollScope.launch { state.animateScrollToItem(end, Int.MAX_VALUE / 2) } }) else null,
+                modifier = Modifier.padding(horizontal = gutter).reading())
+            if (detail == ActivityDetail.All) ActivitySheet(segments, notice, ::openActivity,
+                onRestart = {
+                    detail = null
+                    agent.watches.dismissNotice(chat.id)
+                    follow = true
+                    agent.send(chat.id, "The watch stopped: ${notice?.message.orEmpty()} Start it again.")
+                }, onDismissNotice = { agent.watches.dismissNotice(chat.id) }) { detail = null }
+            else ActivitySheets(detail, agent, watch, checklist, idle, { agent.clearPlan(chat.id) }) { detail = null }
+        }
+        if (link != null) {
+            ChildControls(agent, drafts, chat, memberState, gutter, ring)
+        } else if (active?.editing == true && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 900) {
+            TextButton({ focus.clearFocus(); changing++ }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Reply another way") }
+        } else Composer(
+            host, chat.id, if (run != null) "Add something" else if (form != null) "Reply another way" else "Ask for more", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp).reading(),
+            contextLevel = contextUsage?.level, contextRing = ring,
+            ownership = run?.ownership,
+            onStop = if (run != null) ({ agent.stop(chat.id) }) else null,
+            model = chat.model.label, onModel = { picking = Picking(null) },
+            off = chat.off, onAllow = { g, on -> agent.allow(g, on, chat.id) }, focus = changing,
+        ) { d, how ->
+            follow = true
+            if (target != null && idle && d.editing == null) {
+                attached = target.id
+                val reply = Ask(newId(), d.text.trim(), d.files, how)
+                context.jobs.scope.launch {
+                    runCatching { context.jobs.continueTrigger(target,reply) }.onFailure {
+                        agent.drafts.add(chat.id,reply.text,reply.files,reply.id)
+                        context.jobs.failed(it)
+                    }
+                }
+            } else agent.send(chat.id, d.text.trim(), files = d.files, how = how, at = d.editing?.at)
+        }
+    }
+    picking?.let { p ->
+        ModelSheet(chat.model, if (p.rerun == null) "Model" else "Answer again with", { picking = null }) { m ->
+            picking = null
+            if (p.rerun == null) agent.choose(m, chat.id) else { follow = true; agent.rerun(chat.id, p.rerun, m) }
+        }
+    }
+}
+
+/** What it's doing before what it runs on. */
+internal fun chatSubtitle(model: String, startedAt: Long?, needsYou: Boolean, now: Long): String {
+    if (startedAt == null) return shortModel(model)
+    return listOfNotNull(if (needsYou) "Needs you" else "Running", compactElapsed(startedAt, now), shortModel(model).ifEmpty { null }).joinToString(" · ")
+}
+
+@Composable
+private fun ChatHeader(
+    chat: Chat, run: Run?, gutter: Dp, onBack: () -> Unit, onLeaveChat: () -> Unit, summary: GroupSummary, onOpenBoard: () -> Unit,
+    onDetail: (ChatDetail?) -> Unit,
+) {
+    val home = LocalHomeToggle.current
+    val now by produceState(System.currentTimeMillis(), run?.startedAt) {
+        while (run != null) {
+            value = System.currentTimeMillis()
+            kotlinx.coroutines.delay(10_000)
+        }
+    }
+    CutoutTopBar(
+        chat.title, gutter, chatSubtitle(chat.model.label, run?.startedAt, run?.ownership?.awaitsOwner == true, now).ifEmpty { null },
+        // Beside Home there's nowhere to go back to that isn't already there. The system's Back still leaves the chat.
+        leadingIcon = if (home != null) LayerIcons.Sidebar else LayerIcons.Back, leadingDescription = home?.description ?: "Back",
+        onLeadingClick = home?.toggle ?: onBack,
+        leadingBadge = if (home?.attention == true) HelmTheme.signals.attention else null,
+        trailing = {
+            ChatActions(chat, onDetail, onLeaveChat, onOpenBoard.takeIf { summary.members.isNotEmpty() })
+        },
+    )
+}
+
+/** Choosing a model: for the chat, or to answer [rerun] again with. */
+private data class Picking(val rerun: String?)
+
+@Composable
+private fun Asked(e: Entry, canEdit: Boolean, openFile: (Attached, Viewing?) -> Unit, onCopy: (String) -> Unit, modifier: Modifier = Modifier, onEdit: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth().wrapContentWidth(Alignment.End).fillMaxWidth(.85f).padding(bottom = 4.dp), Arrangement.spacedBy(8.dp), Alignment.End) {
+        if (e.files.isNotEmpty()) FileRow(e.files, null, openFile, Alignment.End)
+        if (e.text.isNotBlank()) Surface(
+            onClick = { menu = true }, Modifier.widthIn(max = 520.dp), shape = BubbleShape, color = MaterialTheme.colorScheme.surfaceContainer,
+        ) {
+            SelectableChatContent(e) {
+                Markdown(e.text, onCopy, Modifier.padding(horizontal = 16.dp, vertical = 12.dp), bubble = true)
+            }
+        }
+        DropdownMenu(menu, { menu = false }) {
+            if (canEdit) DropdownMenuItem(text = { Text("Edit and ask again") }, onClick = { menu = false; onEdit() })
+            DropdownMenuItem(text = { Text("Copy") }, onClick = { menu = false; onCopy(e.text) })
+        }
+    }
+}
+
+@Composable
+private fun Rewrite(text: String, onCancel: () -> Unit, onSend: (String) -> Unit) {
+    var t by rememberSaveable { mutableStateOf(text) }
+    val scheme = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.End) {
+        TextField(
+            t, { t = it }, Modifier.widthIn(max = 520.dp).fillMaxWidth(), shape = BubbleShape,
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = scheme.surfaceContainer, unfocusedContainerColor = scheme.surfaceContainer,
+                focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+            ),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+            TextButton(onCancel, Modifier.heightIn(min = 48.dp)) { Text("Cancel") }
+            FilledTonalButton({ if (t.isNotBlank()) onSend(t.trim()) }, Modifier.heightIn(min = 48.dp)) { Text("Ask") }
+        }
+    }
+}
+
+/** Which of the versions this is, between a step to each side. */
+@Composable
+private fun Versions(all: List<Entry>, shown: Entry, enabled: Boolean, modifier: Modifier = Modifier, onShow: (String) -> Unit) {
+    val i = all.indexOfFirst { it.id == shown.id }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        SmallAction(R.drawable.ic_helm_prev, "Earlier version", enabled && i > 0) { onShow(all[i - 1].id) }
+        Text("${i + 1} of ${all.size}", style = MaterialTheme.typography.labelMedium.tabular, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        SmallAction(R.drawable.ic_helm_next, "Later version", enabled && i < all.lastIndex) { onShow(all[i + 1].id) }
+    }
+}
+
+@Composable
+private fun SmallAction(icon: Int, description: String, enabled: Boolean = true, onClick: () -> Unit) = IconButton(onClick, Modifier.size(TouchMin), enabled) {
+    Icon(painterResource(icon), description, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.3f))
+}
+
+/** All that can be done with the [latest] answer. An earlier one has Copy, when it was, and the rest in a menu. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun AnswerActions(
+    e: Entry, versions: List<Entry>, first: Entry, chatModel: String, idle: Boolean, slice: TurnSlice, readOnly: Boolean, latest: Boolean, is24Hour: Boolean,
+    modifier: Modifier,
+    onCopy: (String) -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
+) = androidx.compose.foundation.layout.FlowRow(modifier.offset(x = (-14).dp)) {
+    if (!readOnly && versions.size > 1) Versions(versions, first, idle, onShow = onShow)
+    var copyMenu by remember(e.id) { mutableStateOf(false) }
+    val hasBoth = slice.answer.isNotBlank() && slice.available.size > 1
+    Box {
+        SmallAction(LayerIcons.Copy, "Copy", enabled = !slice.isEmpty) {
+            if (hasBoth) copyMenu = true else onCopy(slice.wholeTurn())
+        }
+        if (hasBoth) DropdownMenu(copyMenu, { copyMenu = false }) {
+            DropdownMenuItem(text = { Text("Copy answer") }, onClick = { copyMenu = false; onCopy(slice.answer) })
+            DropdownMenuItem(text = { Text("Copy whole turn") }, onClick = { copyMenu = false; onCopy(slice.wholeTurn()) })
+        }
+    }
+    val name = shortModel(e.model.ifEmpty { first.model })
+    if (latest && !readOnly) {
+        SmallAction(LayerIcons.Refresh, "Answer again", idle, onRerun)
+        SmallAction(R.drawable.ic_helm_branch, "Branch into a new chat", onClick = onBranch)
+        TextButton(onRerunWith, Modifier.heightIn(min = TouchMin), enabled = idle) {
+            Text(name.ifEmpty { "Another model" }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            Icon(painterResource(R.drawable.ic_helm_down), "Answer again with another model", Modifier.padding(start = 2.dp).size(16.dp))
+        }
+    } else {
+        if (!readOnly) Box {
+            var more by remember(e.id) { mutableStateOf(false) }
+            SmallAction(LayerIcons.More, "More for this answer") { more = true }
+            DropdownMenu(more, { more = false }) {
+                DropdownMenuItem({ Text("Answer again") }, { more = false; onRerun() }, enabled = idle)
+                DropdownMenuItem({ Text("Answer again with…") }, { more = false; onRerunWith() }, enabled = idle)
+                DropdownMenuItem({ Text("Branch into a new chat") }, { more = false; onBranch() })
+            }
+        }
+        val other = name.takeIf { it.isNotEmpty() && it != shortModel(chatModel) }
+        Text(listOfNotNull(formatHumanTime(e.at, is24Hour = is24Hour), other).joinToString(" · "), Modifier.align(Alignment.CenterVertically).padding(horizontal = 6.dp),
+            style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3, maxLines = 1)
+    }
+}
+
+/** What a run of finished steps came to, in one line. */
+@Composable
+private fun WorkSummary(run: WorkRun, open: Boolean, modifier: Modifier, toggle: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val (text, tail) = run.label
+    Row(
+        modifier.heightIn(min = TouchMin).semantics(mergeDescendants = true) { stateDescription = if (open) "Expanded" else "Collapsed" }
+            .clickable(role = Role.Button, onClickLabel = if (open) "Hide steps" else "Show steps", onClick = toggle),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(painterResource(LayerIcons.Check), null, Modifier.padding(end = 12.dp).size(18.dp), tint = HelmTheme.signals.ink3)
+        Text(text, Modifier.weight(1f, fill = false), style = HelmText.trace.tabular, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (tail.isNotEmpty()) Text(tail, style = HelmText.trace.tabular, color = scheme.onSurfaceVariant, maxLines = 1, softWrap = false)
+        Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.padding(start = 4.dp).size(18.dp).rotate(if (open) 90f else 0f), tint = scheme.onSurfaceVariant)
+    }
+}
+
+private val THOUGHT_WHITESPACE = Regex("\\s+")
+
+/** Normalizes a bounded suffix of streaming thought text into a calm single-paragraph preview. */
+internal fun liveThoughtPreview(text: String, maxChars: Int = 120): String {
+    val clean = text.takeLast(512).replace("**", "").replace(THOUGHT_WHITESPACE, " ").trim()
+    if (clean.length <= maxChars) return clean
+    val tail = clean.takeLast(maxChars)
+    val cut = tail.indexOf(' ')
+    val body = if (cut in 1 until tail.length - 8) tail.substring(cut + 1) else tail
+    return "…$body"
+}
+
+/** The model's thinking: a fixed-height calm 2-line preview while streaming, folded cleanly when done. */
+@Composable
+private fun AgentMessageCard(agent: AgentLink?, entry: Entry, host: Host) {
+    val header = messageHeader(agent, entry.sender, entry.channel)
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        shape = TileShape,
+        color = if (header.private) colors.secondaryContainer.copy(alpha = 0.35f) else colors.surfaceContainerLow,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (header.private) Icon(painterResource(LayerIcons.Lock), null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+                Text(header.label, style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                if (header.private) Text("Private", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+            }
+            SelectableChatContent(entry) { Markdown(entry.text, host.copy) }
+        }
+    }
+}
+
+@Composable
+private fun Thought(e: Entry, live: Boolean, phaseAt: Long? = null) {
+    val id = e.id
+    val text = e.text
+    if (text.isBlank()) return
+    var open by rememberSaveable(id) { mutableStateOf(false) }
+    val latest by rememberUpdatedState(text)
+    val preview by produceState(initialValue = liveThoughtPreview(text), id, live, open) {
+        if (!live || open) {
+            value = liveThoughtPreview(latest)
+            return@produceState
+        }
+        while (true) {
+            value = liveThoughtPreview(latest)
+            kotlinx.coroutines.delay(220)
+        }
+    }
+    val elapsed = if (live && phaseAt != null) rememberElapsedLabel(id, phaseAt) else null
+    val scheme = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().clickable { open = !open }) {
+        StepLine(
+            R.drawable.ic_helm_now,
+            if (live) "Thinking" else "Thought about it",
+            if (live) Tone.NOW else Tone.PAST,
+            trailing = elapsed,
+            moving = live,
+        )
+        AnimatedVisibility(
+            visible = live && !open,
+            enter = EnterTransition.None,
+            exit = if (open) ExitTransition.None else fadeOut(tween(140)) + shrinkVertically(tween(200)),
+        ) {
+            Text(
+                text = preview,
+                modifier = Modifier.padding(start = 30.dp, bottom = 8.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant,
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (open) {
+            SelectableChatContent(e) {
+                Text(
+                    text = text.replace("**", ""),
+                    modifier = Modifier.padding(start = 30.dp, bottom = 8.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** What went wrong or cut a step short. Success says nothing: its raw output is one tap away. */
+internal fun toolNote(t: ToolRun): String? = when (t.state) {
+    ToolRun.State.FAILED -> t.output.removePrefix("error: ").lineSequence().firstOrNull { it.isNotBlank() }
+        ?.trim()?.takeIf { it != PRINTED_NOTHING }?.take(120) ?: "Didn't finish"
+    ToolRun.State.STOPPED -> cutShort(t.output)
+    else -> null
+}
+
+/** One tool call: what it's for, and on a tap the code as it's written and its output as it comes. */
+@Composable
+private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, onView: (Viewing) -> Unit) {
+    val t = e.tool ?: return
+    var open by rememberSaveable(e.id) { mutableStateOf(false) }
+    val body = remember(t.args) { Tools.body(t) }
+    val busy = t.state == ToolRun.State.FORMING || t.state == ToolRun.State.RUNNING
+    val elapsed = if (current && busy && phaseAt != null) rememberElapsedLabel(e.id, phaseAt) else null
+    val scheme = MaterialTheme.colorScheme
+    val icon = if ("ui." in body) R.drawable.ic_helm_app else if ("guide(" in body || "learn(" in body || "note(" in body) R.drawable.ic_helm_guide else R.drawable.ic_helm_shell
+    Column(Modifier.fillMaxWidth().clickable { open = !open }) {
+        StepLine(
+            if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else icon,
+            remember(t.args) { Tools.title(t) },
+            when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
+            note = toolNote(t),
+            trailing = elapsed,
+            moving = current,
+        )
+        val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
+        if (open) {
+            SelectableChatContent(e) {
+                Column(pad, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CodeBox(body)
+                    CodeBox(t.output.take(6_000))
+                }
+            }
+        }
+        if (t.pictures.isNotEmpty()) Row(pad.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+            val shown = remember { mutableStateMapOf<String, ImageBitmap>() }
+            val spots = remember { mutableMapOf<String, Rect>() }
+            fun about(i: Int) = "What Helm saw" + if (t.pictures.size > 1) ", ${i + 1} of ${t.pictures.size}" else ""
+            t.pictures.forEachIndexed { i, id ->
+                LaunchedEffect(id, open) {
+                    withContext(Dispatchers.IO) { agent.chats.picture(id, if (open) 960 else 320) }?.let { shown[id] = it }
+                }
+                shown[id]?.let { b ->
+                    Image(
+                        b, about(i),
+                        Modifier.width(if (open) 260.dp else 96.dp).onGloballyPositioned { spots[id] = it.spot() }.clip(TileShape).clickable(onClickLabel = "Open preview") {
+                            onView(Viewing(t.pictures.mapIndexed { n, p -> Shot(about(n), agent.chats.sharpest(p), preview = shown[p]) { spots[p] ?: Rect.Zero } }, i))
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Where it is in the window, even where that's scrolled out of sight. */
+internal fun LayoutCoordinates.spot() = Rect(positionInRoot(), size.toSize())
+
+private enum class Tone { NOW, PAST, FAILED }
+
+@Composable
+internal fun rememberElapsedLabel(key: Any, sinceMs: Long): String? {
+    var secs by remember(key, sinceMs) { mutableStateOf(((android.os.SystemClock.elapsedRealtime() - sinceMs) / 1000L).coerceAtLeast(0L)) }
+    LaunchedEffect(key, sinceMs) {
+        while (true) {
+            secs = ((android.os.SystemClock.elapsedRealtime() - sinceMs) / 1000L).coerceAtLeast(0L)
+            kotlinx.coroutines.delay(1_000L)
+        }
+    }
+    if (secs < 5L) return null
+    val m = secs / 60L
+    val s = secs % 60L
+    return if (m > 0L) "${m}m ${s.toString().padStart(2, '0')}s" else "${s}s"
+}
+
+@Composable
+private fun LivePhaseLine(chatId: String, status: String, statusAt: Long) {
+    val elapsed = rememberElapsedLabel(chatId, statusAt)
+    Row(Modifier.fillMaxWidth().heightIn(min = TouchMin).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        val scheme = MaterialTheme.colorScheme
+        StepWheel()
+        Text(
+            status,
+            Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+            style = HelmText.trace,
+            color = scheme.onSurface,
+        )
+        if (elapsed != null) Text(
+            elapsed,
+            style = MaterialTheme.typography.bodySmall.tabular,
+            color = scheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** The 18 dp the icons have, though the mark's own slot is larger. */
+@Composable
+private fun StepWheel() = Box(Modifier.size(18.dp), Alignment.Center) { PresenceMark(Presence.Running, Modifier.requiredSize(20.dp)) }
+
+@Composable
+private fun StepLine(icon: Int, text: String, tone: Tone, note: String? = null, trailing: String? = null, moving: Boolean = false) = Row(
+    Modifier.fillMaxWidth().heightIn(min = TouchMin).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    val scheme = MaterialTheme.colorScheme
+    if (moving) StepWheel() else Icon(
+        painterResource(icon), null, Modifier.padding(top = 1.dp).size(18.dp),
+        tint = when (tone) { Tone.NOW -> HelmTheme.signals.running; Tone.PAST -> scheme.onSurfaceVariant; Tone.FAILED -> scheme.error },
+    )
+    Column(Modifier.weight(1f)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text, Modifier.weight(1f), style = HelmText.trace,
+                color = if (tone == Tone.NOW) scheme.onSurface else scheme.onSurfaceVariant,
+            )
+            if (trailing != null) Text(
+                trailing, style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant,
+            )
+        }
+        if (note != null) Text(
+            note, style = MaterialTheme.typography.bodySmall,
+            color = if (tone == Tone.FAILED) scheme.error else scheme.onSurfaceVariant, maxLines = if (tone == Tone.FAILED) 3 else 1, overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** How the app looked when Helm was done with it. It's among the owner's recent apps now; a tap goes there. */
+@Composable
+private fun ColumnScope.LeftBehindPicture(b: ImageBitmap, onClick: (() -> Unit)?) = Image(
+    b, "The app as Helm left it",
+    Modifier.width(168.dp).aspectRatio(b.width.toFloat() / b.height).clip(TileShape).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+)
+
+@Composable
+private fun LeftBehind(host: Host, chat: Chat) {
+    if (chat.pictureAt == null || chat.pictureAt != chat.leaf) return
+    val picture = rememberPicture(chat)
+    Column(Modifier.padding(vertical = 8.dp)) {
+        picture?.let { LeftBehindPicture(it, chat.lastApp?.let { app -> { host.openApp(app) } }) } ?: Spacer(Modifier.height(364.dp))
+    }
+}
+
+@Composable
+private fun rememberPicture(chat: Chat): ImageBitmap? {
+    val agent = LocalContext.current.agent
+    return produceState<ImageBitmap?>(null, chat.pictureAt) {
+        value = withContext(Dispatchers.IO) { agent.chats.picture("left-${chat.pictureAt}", 960) }
+    }.value
+}

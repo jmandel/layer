@@ -84,11 +84,11 @@ internal class ScreenWatchSession(
 
     // Keep notices outside the branch. Appending a problem would displace an
     // unanswered ask_user receipt or change history during an owner turn.
-    private val messages = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val messages = MutableStateFlow<Map<String, WatchNotice>>(emptyMap())
     val notices = messages.asStateFlow()
 
-    fun notice(id: String, message: String) {
-        if (store.chat(id) != null) messages.update { it + (id to message) }
+    fun notice(id: String, message: String, kind: WatchNotice.Kind = WatchNotice.Kind.Ended) {
+        if (store.chat(id) != null) messages.update { it + (id to WatchNotice(message, kind)) }
     }
 
     fun dismissNotice(id: String) = messages.update { it - id }

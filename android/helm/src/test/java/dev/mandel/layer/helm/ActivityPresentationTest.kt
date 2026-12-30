@@ -20,30 +20,27 @@ class ActivityPresentationTest {
         activitySegments(watches, board, now, true, zone)
 
     @Test fun browserLabelsAndHandoffPriority() {
-        val tab = BrowserTabSummary("a", "root", "https://example.org/path", "Title")
+        val tab = BrowserTabSummary("a", "root", "https://example.org/path", "Title", loading = false)
         val second = tab.copy(id = "b", url = "")
-        fun segment(vararg tabs: BrowserTabSummary, selected: Boolean = false) =
-            activitySegments(emptyList(), group(), browserTabs = tabs.toList(), browserSelected = selected).single()
+        fun segment(vararg tabs: BrowserTabSummary, selected: Boolean = false, idle: Boolean = false) =
+            activitySegments(emptyList(), group(), browserTabs = tabs.toList(), browserSelected = selected, idle = idle).single()
         val single = segment(tab)
         assertEquals(ActivityKind.Browser, single.kind)
         assertEquals("Browser · example.org", single.full)
-        assertEquals("Browser", single.compact)
-        assertFalse(single.ready)
+        assertEquals(Presence.Running, single.presence)
+        assertEquals("A page left open isn't work", Presence.Idle, segment(tab, idle = true).presence)
         assertEquals("Browser · Title", segment(second).full)
-        val multiple = segment(tab, second)
-        assertEquals("2 tabs · Browser", multiple.full)
-        assertEquals("2 tabs", multiple.compact)
+        assertEquals("Browser · 2 tabs", segment(tab, second).full)
         for (request in listOf(second.copy(handoffReason = "Sign in"), second.copy(ownerControl = true))) {
-            val ready = segment(tab, request)
-            assertTrue(ready.ready)
-            assertEquals("Browser · Needs you", ready.full)
-            assertEquals("Browser", ready.compact)
+            val waiting = segment(tab, request, idle = true)
+            assertEquals(Presence.NeedsYou, waiting.presence)
+            assertEquals("Browser · Needs you", waiting.full)
+            assertEquals(request.handoffReason, waiting.detail)
         }
         val ended = segment(selected = true)
         assertTrue(ended.selected)
-        assertFalse(ended.ready)
+        assertEquals(Presence.Idle, ended.presence)
         assertEquals("Browser ended", ended.full)
-        assertEquals("Browser", ended.compact)
         assertTrue(segments().isEmpty())
     }
 
@@ -52,63 +49,68 @@ class ActivityPresentationTest {
         fun show(c: Checklist, idle: Boolean) = activitySegments(emptyList(), group(), checklist = c, idle = idle)
         val segment = show(plan, false).single()
         assertEquals("1/2 · Find", segment.full)
-        assertEquals("1/2", segment.label { it.length <= 3 })
-        assertNull(segment.label { false })
-        assertFalse(segment.historical)
-        assertTrue(show(plan, true).single().historical)
+        assertEquals(Presence.Armed, segment.presence)
+        assertEquals(Presence.Idle, show(plan, true).single().presence)
         assertTrue(show(Checklist(plan.steps.map { it.copy(done = true) }), true).isEmpty())
     }
 
-    @Test fun allSevenCombinationsFallBackToTheWidestFittingLabelOrIcon() {
-        val plan = Checklist(listOf(Checklist.Step("Find a free slot")))
-        val tested = listOf(ActivityKind.Plan, ActivityKind.Watch, ActivityKind.Board)
-        for (mask in 1..7) {
-            val expected = tested.filterIndexed { index, _ -> mask and (1 shl index) != 0 }
-            val items = activitySegments(
-                if (ActivityKind.Watch in expected) listOf(watch) else emptyList(),
-                if (ActivityKind.Board in expected) group(MemberState.Working) else group(),
-                checklist = plan.takeIf { ActivityKind.Plan in expected })
-            assertEquals(expected, items.map { it.kind })
-            for (width in listOf(220, 360)) {
-                // 16dp gutters, 8dp button padding, 16dp icon, optional 16dp breathing room and 6dp gap.
-                val available = (width - 32) / items.size - 8 - 16 - 16 - 6
-                for (item in items) {
-                    val room = if (item.kind == ActivityKind.Board) available + 16 else available
-                    val label = item.label { it.length * 7 <= room }
-                    val expectedLabel = when {
-                        width == 360 && items.size == 1 -> item.full
-                        item.kind == ActivityKind.Board -> if (width == 220 && items.size == 3) "1" else "1 working"
-                        width == 220 && items.size == 3 -> null
-                        item.kind == ActivityKind.Plan -> "0/1"
-                        else -> "○ ~15m"
-                    }
-                    assertEquals("$width dp, $expected", expectedLabel, label)
-                    assertNull(item.label { false })
-                }
-            }
+    /** Everything at once; then the first is taken away again and again, and the next takes its place. */
+    @Test fun whatMattersMostComesFirst() {
+        fun call(presence: Presence) = ActivitySegment(ActivityKind.Call, "Call", "Call", presence)
+        val tab = BrowserTabSummary("a", "root", "https://example.org", "Title")
+        val all = activitySegments(
+            listOf(watch), group(MemberState.Working), now, true, zone,
+            checklist = Checklist(listOf(Checklist.Step("Find"))), tasks = listOf(LinuxTask("t-1", "chat", "Build", 0, 9999999)),
+            screenLive = true, browserTabs = listOf(tab), call = call(Presence.Running),
+            notice = WatchNotice("The page went away.", WatchNotice.Kind.Ended),
+        )
+        assertEquals(listOf(ActivityKind.Call, ActivityKind.Alert, ActivityKind.Browser, ActivityKind.Screen, ActivityKind.Board,
+            ActivityKind.Tasks, ActivityKind.Watch, ActivityKind.Plan), all.map { it.kind })
+        assertEquals(Presence.Failed, all[1].presence)
+
+        fun first(call: ActivitySegment? = null, notice: WatchNotice? = null, pending: Int = 0, tabs: List<BrowserTabSummary> = listOf(tab)) =
+            activitySegments(listOf(watch.copy(pending = pending)), group(MemberState.Working), now, browserTabs = tabs, call = call, notice = notice).first()
+        val failed = WatchNotice("It broke.", WatchNotice.Kind.Interrupted)
+        assertEquals("A call to approve comes before a failure", ActivityKind.Call, first(call(Presence.NeedsYou), failed).kind)
+        assertEquals("A call that's over doesn't", ActivityKind.Alert, first(call(Presence.Idle), failed).kind)
+        assertEquals("A failure comes before what waits", ActivityKind.Alert, first(notice = failed, pending = 1).kind)
+        assertEquals("What waits comes before what moves", ActivityKind.Watch, first(pending = 1).kind)
+        assertEquals(ActivityKind.Browser, first().kind)
+        assertEquals(ActivityKind.Board, first(tabs = emptyList()).kind)
+        assertEquals("History comes after a watch", ActivityKind.Watch, segments(listOf(watch), group(MemberState.Stopped)).first().kind)
+        val screen = activitySegments(emptyList(), group(MemberState.Working), browserTabs = listOf(tab), screenLive = true, screenNeedsYou = true)
+        assertEquals("Screen · Needs you", screen.first().full)
+    }
+
+    @Test fun noticesSayWhetherSomethingWentWrong() {
+        for (kind in WatchNotice.Kind.entries) {
+            val segment = WatchNotice("Why.", kind).segment()
+            assertEquals(if (kind == WatchNotice.Kind.Held) Presence.NeedsYou else Presence.Failed, segment.presence)
+            assertEquals("Why.", segment.detail)
+            assertEquals(kind.label, segment.full)
         }
     }
 
-    @Test fun destinationsStayInOrderAcrossAllCombinations() {
-        for (watches in listOf(emptyList(), listOf(watch), listOf(watch, watch.copy(id = "b")))) {
-            for (board in listOf(group(), group(MemberState.Working), group(MemberState.Stopped))) {
-                assertEquals(listOfNotNull(ActivityKind.Watch.takeIf { watches.isNotEmpty() },
-                    ActivityKind.Board.takeIf { board.members.isNotEmpty() }), segments(watches, board).map { it.kind })
-            }
-        }
+    @Test fun theWaitRunsOutAsTheNextCheckComes() {
+        assertEquals(1f, Wait(0, 100).left(0), 0f)
+        assertEquals(.25f, Wait(0, 100).left(75), .001f)
+        assertEquals(0f, Wait(0, 100).left(500), 0f)
+        assertEquals(1f, Wait(0, 100).left(-50), 0f)
+        assertEquals(0f, Wait(5, 5).left(5), 0f)
+        val live = watch.copy(liveUntil = now + 60_000, lastChecked = now)
+        assertEquals(Wait(now, now + 20_000), live.wait)
+        assertNull(watch.copy(on = WatchTrigger.Timer(now + 300000, null)).wait)
     }
 
     @Test fun boardCountsIncludeWaitingAndPreserveHistory() {
         val mixed = group(MemberState.Working, MemberState.Waiting, MemberState.Working, MemberState.Killed)
         val active = segments(board = mixed).single()
         assertEquals("2 working · 1 waiting", active.full)
-        assertEquals("3 active", active.compact)
-        assertFalse(active.historical)
-        assertEquals("1 waiting", segments(board = group(MemberState.Waiting, MemberState.Stopped)).single().compact)
+        assertEquals(Presence.Running, active.presence)
+        assertEquals("1 waiting", segments(board = group(MemberState.Waiting, MemberState.Stopped)).single().full)
         val history = segments(board = group(MemberState.Killed, MemberState.Stopped)).single()
-        assertTrue(history.historical)
+        assertEquals(Presence.Idle, history.presence)
         assertEquals("2 agents · Board", history.full)
-        assertEquals("2 agents", history.compact)
         assertTrue(history.description.contains("1 killed"))
     }
 
@@ -118,10 +120,8 @@ class ActivityPresentationTest {
             val group = GroupSummary(members = listOf(direct), lastSeq = 2)
             val segment = activitySegments(emptyList(), group, idle = true).single()
             assertEquals(ActivityKind.Board, segment.kind)
-            assertTrue(segment.historical)
+            assertEquals(Presence.Idle, segment.presence)
             assertEquals("1 agent", segment.full)
-            assertEquals("1 agent", segment.compact)
-            assertEquals("1", segment.label { it.length == 1 })
         }
     }
 
@@ -133,9 +133,9 @@ class ActivityPresentationTest {
             val selected = activitySegments(listOf(ready), board, now, true, zone, boardSelected = true)
             assertFalse(normal.any { it.selected })
             assertEquals(normal.first(), selected.first())
-            assertTrue(selected.first().ready)
+            assertEquals(Presence.NeedsYou, selected.first().presence)
             assertEquals(normal.last().copy(selected = true), selected.last())
-            assertEquals(!state.active, selected.last().historical)
+            assertEquals(if (state.active) Presence.Running else Presence.Idle, selected.last().presence)
         }
         val empty = activitySegments(listOf(watch), group(), now, true, zone, boardSelected = true)
         assertEquals(ActivityKind.Board, empty.last().kind)
@@ -169,15 +169,14 @@ class ActivityPresentationTest {
         assertTrue(watch.canCheck && watch.canAccelerate)
         assertFalse(watch.copy(checking = true).canCheck)
         val coast = watch.watchSegment()
-        assertEquals("○ Find arrivals · ~15m", coast.full)
-        assertEquals("○ ~15m", coast.label { it.length < 10 })
-        assertNull(coast.label { false })
+        assertEquals("Find arrivals · ~15m", coast.full)
+        assertEquals(Presence.Armed, coast.presence)
         val live = watch.copy(liveUntil = now + 60_000)
         assertFalse(live.canAccelerate)
-        assertEquals("● Find arrivals · every 20s", live.watchSegment().full)
+        assertEquals("Find arrivals · every 20s", live.watchSegment().full)
         assertTrue("Live" in live.watchSegment().description)
         assertEquals("2 watches", segments(listOf(watch, live)).single().full)
-        assertTrue(watch.copy(pending = 1).watchSegment().ready)
+        assertEquals(Presence.NeedsYou, watch.copy(pending = 1).watchSegment().presence)
         assertTrue(watch.copy(repeat = true, status = WatchStatus.Expired).renewable)
         val screen = watch.copy(on = WatchTrigger.Screen, display = 7)
         assertTrue(screen.canPreview)

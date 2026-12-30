@@ -595,7 +595,7 @@ class WorkerTest {
         val d = Device(h)
         File(h.root, "screen-watch").writeText("""{"chatId":"chat","startedAt":0,"watchId":"old"}""")
         assertEquals(C, d.manager.recover())
-        assertTrue(d.manager.notices.value.getValue(C).contains("watching ended"))
+        assertTrue(d.manager.notices.value.getValue(C).message.contains("watching ended"))
         d.manager.dismissNotice(C)
         assertNull(d.manager.recover())
         assertTrue(d.manager.notices.value.isEmpty())

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -24,12 +25,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -229,7 +230,7 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
         }
     val next =
         if (schedule) p.spec.time?.next(ClockReading(now, ZoneId.systemDefault(), SystemClock.elapsedRealtime(), 0), p.consumed) else null
-    HelmCard(Modifier.padding(vertical = 8.dp)) {
+    HelmCard(Modifier.padding(vertical = 8.dp), asks = true) {
         Text(p.spec.name, style = MaterialTheme.typography.titleMedium)
         if (p.spec.phased) Detail("Phase · ${p.activePhase ?: p.spec.initialPhase}")
         Definition(
@@ -247,12 +248,12 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
             else
                 AccessButton(p.takeUnless { request.action in setOf("remove", "end", "pause") }) {
                     val colors = if (request.action == "remove") {
-                        ButtonDefaults.filledTonalButtonColors(
+                        ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.errorContainer,
                             contentColor = MaterialTheme.colorScheme.onErrorContainer,
                         )
-                    } else ButtonDefaults.filledTonalButtonColors()
-                    FilledTonalButton({
+                    } else ButtonDefaults.buttonColors()
+                    Button({
                         busy = true
                         reviewScope.launch {
                             try {
@@ -267,7 +268,7 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
                         Text(if (error == null) label else "Retry")
                     }
                 }
-            TextButton({ jobs.change { jobs.cancel(request.token) } }, enabled = !busy) { Text("Cancel") }
+            TextButton({ jobs.change { jobs.cancel(request.token) } }, enabled = !busy) { Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
     }
 }
@@ -627,7 +628,7 @@ internal fun RoutinePane(
     var deleting by remember(selected) { mutableStateOf(false) }
     if (deleting && p != null) ConfirmDeleteRoutine(p, { deleting = false }, back)
     Column(modifier.navigationBarsPadding()) {
-        DetailBar(p?.spec?.name ?: "Routine", gutter, p?.let { formatCadence(it.spec) }, back,
+        DetailBar(p?.spec?.name ?: "Routine", gutter, p?.let { formatCadence(it.spec) }, back, scrolled = { state.canScrollBackward },
             destructive = buildList {
                 if (p != null) {
                     if (p.spec.recurring && scratchEntries.isNotEmpty()) add("Clear working data" to { clearingScratch = true })
@@ -947,7 +948,7 @@ private fun TriggerDetail(
     var composing by rememberSaveable { mutableStateOf(false) }
     BackHandler(composing && t?.chat == null) { composing = false }
     Column(modifier.navigationBarsPadding()) {
-        DetailBar(t?.name ?: "Result", gutter, t?.let { triggerStateLabel(it.state) }, back)
+        DetailBar(t?.name ?: "Result", gutter, t?.let { triggerStateLabel(it.state) }, back, scrolled = { state.canScrollBackward })
         LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, 8.dp, gutter, 24.dp)) {
             if (t == null) {
                 if (list.loaded) item { Detail("Result no longer available") }

@@ -186,8 +186,8 @@ private fun TabMenu(selected: HomeTab, onTab: (HomeTab) -> Unit, label: (HomeTab
 // ---- what's within reach of a thumb ----
 
 @Composable
-internal fun DockButton(@DrawableRes icon: Int, description: String, onClick: () -> Unit) = Surface(
-    onClick, Modifier.size(TouchMin), shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainer,
+internal fun DockButton(@DrawableRes icon: Int, description: String, modifier: Modifier = Modifier, onClick: () -> Unit) = Surface(
+    onClick, modifier.size(TouchMin), shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainer,
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
 ) {
     Box(contentAlignment = Alignment.Center) {

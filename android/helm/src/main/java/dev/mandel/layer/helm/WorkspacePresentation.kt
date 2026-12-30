@@ -40,6 +40,23 @@ internal fun snapHomeFraction(value: Float, room: Float): Float {
     }
 }
 
+/** Home beside something else leaves that the wider part. */
+internal const val HOME_RAIL = .38f
+
+/** Home's share beside an open destination, null for the default, and the one it had before it was hidden. */
+internal data class HomeRail(val fraction: Float? = null, val reopen: Float? = null) : java.io.Serializable {
+    /** For [resolvePaneLayout]. Beside the Deck, Home has its half. */
+    fun beside(active: Boolean): Float? = if (active) fraction ?: HOME_RAIL else null
+    fun toggled() = if (fraction == 0f) HomeRail(reopen, reopen) else HomeRail(0f, fraction)
+    /** Under the owner's finger, which may be on its way to hiding it. */
+    fun dragged(to: Float) = copy(fraction = to)
+    fun settled(at: Float?) = if (at == 0f) copy(fraction = 0f) else HomeRail(at, at)
+}
+
+/** Whether a chat other than [open] waits for the owner or has failed. */
+internal fun othersNeedOwner(heads: List<Head>, states: Map<String, ChatLiveState>, open: String?): Boolean =
+    heads.any { it.id != open && (it.asks || states[it.id]?.let { s -> s.needsYou || s.failed } == true) }
+
 internal data class PaneRect(val x: Float, val y: Float, val width: Float, val height: Float)
 internal fun PaneRect.screenEdges(screenWidth: Float): Pair<Boolean, Boolean> =
     if (screenWidth <= 0f) false to false else (x <= 1f) to (x + width >= screenWidth - 1f)

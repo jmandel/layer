@@ -4,28 +4,65 @@ import dev.mandel.layer.helm.web.BrowserTabSummary
 import java.time.ZoneId
 
 internal sealed interface ActivityDetail {
+    data object All : ActivityDetail
     data object Plan : ActivityDetail
     data object Watches : ActivityDetail
 }
 
-internal enum class ActivityKind { Call, Plan, Watch, Board, Screen, Browser, Tasks }
+/** In the order they're shown where nothing else sets them apart. */
+internal enum class ActivityKind { Call, Alert, Browser, Screen, Board, Tasks, Watch, Plan }
 
+/** One thing going on in a chat. [presence] is Idle when it's only there to look back at. */
 internal data class ActivitySegment(
     val kind: ActivityKind,
     val description: String,
     val full: String,
-    val compact: String,
-    val minimal: String? = null,
-    val ready: Boolean = false,
-    val historical: Boolean = false,
+    val presence: Presence,
     val selected: Boolean = false,
-) {
-    fun label(fits: (String) -> Boolean): String? =
-        listOfNotNull(full, compact, minimal).distinct().firstOrNull(fits)
+    /** What there's to say about it where there's room. */
+    val detail: String? = null,
+    val wait: Wait? = null,
+)
+
+/** The time between two checks. */
+internal data class Wait(val from: Long, val until: Long) {
+    fun left(now: Long): Float = if (until <= from) 0f else ((until - now).toFloat() / (until - from)).coerceIn(0f, 1f)
+}
+
+/**
+ * A call under way can't wait, and one to approve is next. Then what went wrong, what waits for the owner, what's
+ * moving, and what will move.
+ */
+private val ActivitySegment.rank get() = when {
+    kind == ActivityKind.Call && presence == Presence.Running -> 0
+    kind == ActivityKind.Call && presence == Presence.NeedsYou -> 1
+    presence == Presence.Failed -> 2
+    presence == Presence.NeedsYou -> 3
+    else -> presence.ordinal + 2
+}
+
+/** Why a watch stopped, or can't go on by itself. */
+internal data class WatchNotice(val message: String, val kind: Kind) {
+    enum class Kind(val label: String) {
+        /** The watch is gone. Only a new one can take its place. */
+        Ended("Watch stopped"),
+        Interrupted("Watch answer interrupted"),
+        Held("Update ready"),
+    }
+    fun segment() = ActivitySegment(ActivityKind.Alert, "${kind.label}. $message", kind.label,
+        if (kind == Kind.Held) Presence.NeedsYou else Presence.Failed, detail = message)
 }
 
 internal val WatchView.canPreview get() = on == WatchTrigger.Screen && display != null && !expired
 internal val WatchView.canAccelerate get() = mode == WatchMode.Coasting && status == WatchStatus.Watching
+
+/** Null unless it checks at intervals. */
+internal val WatchView.wait: Wait? get() {
+    if (on !is WatchTrigger.Poll || status != WatchStatus.Watching) return null
+    val period = if (mode == WatchMode.Live) on.seconds * 1000L else 900_000L
+    val until = (if (mode == WatchMode.Live && failures == 0) lastChecked?.plus(period) else null) ?: due ?: return null
+    return Wait(until - period, until)
+}
 
 internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24Hour: Boolean = false,
     zone: ZoneId = ZoneId.systemDefault()): ActivitySegment {
@@ -34,79 +71,70 @@ internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24
         renewable -> "Watch expired · Renew"
         status == WatchStatus.Installing -> "Starting…"
         checking -> "Checking…"
-        mode == WatchMode.Live -> "● $purpose · every ${on.everySeconds}s"
-        mode == WatchMode.Coasting -> "○ $purpose · ~15m"
+        mode == WatchMode.Live -> "$purpose · every ${on.everySeconds}s"
+        mode == WatchMode.Coasting -> "$purpose · ~15m"
         on is WatchTrigger.Timer -> "Check back at ${formatHumanTime(due ?: on.due, now, zone, is24Hour)}"
         on == WatchTrigger.Screen -> "Watching $app"
         else -> "Watching $purpose"
     }
-    val compact = when {
-        pending > 0 -> "Ready"
-        renewable -> "Expired"
-        mode == WatchMode.Live -> "● ${on.everySeconds}s"
-        mode == WatchMode.Coasting -> "○ ~15m"
-        else -> "Watching"
+    val presence = when {
+        status == WatchStatus.Failed -> Presence.Failed
+        pending > 0 || renewable -> Presence.NeedsYou
+        else -> Presence.Armed
     }
-    return ActivitySegment(ActivityKind.Watch, "Watch, ${mode.name}, $purpose, $label", label,
-        compact, ready = pending > 0)
+    return ActivitySegment(ActivityKind.Watch, "Watch, ${mode.name}, $purpose, $label", label, presence,
+        detail = purpose, wait = wait)
 }
 
 private fun GroupSummary.boardSegment(selected: Boolean): ActivitySegment {
-    val active = members.count { it.state.active }
-    val allWaiting = members.none { it.state == MemberState.Working }
-    val total = agentCount
-    val compact = when {
-        active == 0 -> total
-        allWaiting -> "$active waiting"
-        else -> "$active active"
-    }
+    val active = members.any { it.state.active }
     return ActivitySegment(
-        ActivityKind.Board, "Subagent board, $total, ${counts()}",
+        ActivityKind.Board, "Subagent board, $agentCount, ${counts()}",
         when {
-            active > 0 -> counts(activeOnly = true)
-            hasSwarm -> "$total · Board"
-            else -> total
+            active -> counts(activeOnly = true)
+            hasSwarm -> "$agentCount · Board"
+            else -> agentCount
         },
-        compact, (if (active == 0) members.size else active).toString(), historical = active == 0, selected = selected,
+        if (active) Presence.Running else Presence.Idle, selected,
     )
 }
 
+/** What's going on in a chat, with what matters most to the owner first. */
 internal fun activitySegments(
     watches: List<WatchView>, group: GroupSummary, now: Long = System.currentTimeMillis(),
     is24Hour: Boolean = false, zone: ZoneId = ZoneId.systemDefault(),
     boardSelected: Boolean = false, checklist: Checklist? = null, idle: Boolean = false,
     previewPorts: List<Int> = emptyList(), tasks: List<LinuxTask> = emptyList(),
-    screenLive: Boolean = false, screenSelected: Boolean = false, tasksSelected: Boolean = false,
+    screenLive: Boolean = false, screenNeedsYou: Boolean = false, screenSelected: Boolean = false, tasksSelected: Boolean = false,
     browserTabs: List<BrowserTabSummary> = emptyList(), browserSelected: Boolean = false,
+    call: ActivitySegment? = null, notice: WatchNotice? = null,
 ): List<ActivitySegment> = buildList {
-    checklist?.current?.let { step ->
-        val label = "${checklist.progress} · ${step.text}"
-        add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, checklist.progress, historical = idle))
-    }
-    if (watches.size == 1) add(watches.single().watchSegment(now, is24Hour, zone))
-    else if (watches.isNotEmpty()) {
-        val label = "${watches.size} watches"
-        add(ActivitySegment(ActivityKind.Watch, "$label, " + watches.joinToString { it.watchSegment(now, is24Hour, zone).description },
-            label, watches.size.toString(), ready = watches.any { it.pending > 0 }))
-    }
-    if (group.members.isNotEmpty()) add(group.boardSegment(boardSelected))
-    else if (boardSelected) add(ActivitySegment(ActivityKind.Board, "Board", "Board", "Board", selected = true))
-    if (screenLive || screenSelected) {
-        val label = if (screenLive) "Screen live" else "Screen ended"
-        add(ActivitySegment(ActivityKind.Screen, label, label, "Screen", selected = screenSelected))
-    }
+    if (call != null) add(call)
+    if (notice != null) add(notice.segment())
     if (browserTabs.isNotEmpty() || browserSelected) {
-        val ready = browserTabs.any { it.handoffReason != null || it.ownerControl }
-        val count = browserTabs.size
+        val waiting = browserTabs.firstOrNull { it.handoffReason != null }
+        val needsYou = browserTabs.any { it.handoffReason != null || it.ownerControl }
         val label = when {
-            ready -> "Browser · Needs you"
-            count == 1 -> "Browser · ${browserTabs.single().hostOrTitle}"
-            count > 1 -> "$count tabs · Browser"
+            needsYou -> "Browser · Needs you"
+            browserTabs.size == 1 -> "Browser · ${browserTabs.single().hostOrTitle}"
+            browserTabs.isNotEmpty() -> "Browser · ${browserTabs.size} tabs"
             else -> "Browser ended"
         }
-        val compact = if (!ready && count > 1) "$count tabs" else "Browser"
-        add(ActivitySegment(ActivityKind.Browser, label, label, compact, ready = ready, selected = browserSelected))
+        val presence = when {
+            needsYou -> Presence.NeedsYou
+            // A page that's only open isn't work.
+            browserTabs.isNotEmpty() && (!idle || browserTabs.any { it.loading }) -> Presence.Running
+            else -> Presence.Idle
+        }
+        add(ActivitySegment(ActivityKind.Browser, label, label, presence, browserSelected, waiting?.handoffReason))
     }
+    if (screenLive || screenSelected) {
+        val label = if (!screenLive) "Screen ended" else if (screenNeedsYou) "Screen · Needs you" else "Screen live"
+        add(ActivitySegment(ActivityKind.Screen, label, label,
+            if (!screenLive) Presence.Idle else if (screenNeedsYou) Presence.NeedsYou else Presence.Running, screenSelected))
+    }
+    if (group.members.isNotEmpty()) add(group.boardSegment(boardSelected))
+    else if (boardSelected) add(ActivitySegment(ActivityKind.Board, "Board", "Board", Presence.Idle, selected = true))
     if (previewPorts.isNotEmpty() || tasks.isNotEmpty() || tasksSelected) {
         val live = tasks.filter { it.active }
         val count = live.size + previewPorts.size
@@ -117,6 +145,18 @@ internal fun activitySegments(
             tasks.isNotEmpty() -> tasks.first().let { "${it.title} · ${it.state}" }
             else -> "Preview ended"
         }
-        add(ActivitySegment(ActivityKind.Tasks, "Open or stop tasks, $label", label, "Tasks", selected = tasksSelected))
+        add(ActivitySegment(ActivityKind.Tasks, "Open or stop tasks, $label", label,
+            if (live.isNotEmpty()) Presence.Running else Presence.Idle, tasksSelected))
     }
-}
+    if (watches.size == 1) add(watches.single().watchSegment(now, is24Hour, zone))
+    else if (watches.isNotEmpty()) {
+        val each = watches.map { it.watchSegment(now, is24Hour, zone) }
+        val label = "${watches.size} watches"
+        add(ActivitySegment(ActivityKind.Watch, "$label, " + each.joinToString { it.description }, label,
+            each.minOf { it.presence }, wait = watches.firstOrNull { it.mode == WatchMode.Live }?.wait))
+    }
+    checklist?.current?.let { step ->
+        val label = "${checklist.progress} · ${step.text}"
+        add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, if (idle) Presence.Idle else Presence.Armed))
+    }
+}.sortedWith(compareBy({ it.rank }, { it.kind }))

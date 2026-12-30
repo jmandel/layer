@@ -8,7 +8,9 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
@@ -47,37 +49,37 @@ class WatchFixture : Activity() {
 class WatchComposerTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun stripeKeepsAllDestinationsVisibleAtBothWidths() {
+    /** The pill as the chat has it, with its sheets left to the test. */
+    @Composable
+    private fun Pill(segments: List<ActivitySegment>, onMore: () -> Unit = {}, onOpen: (ActivitySegment) -> Unit) =
+        LiveDock(segments, onOpen, onMore, newest = null, Modifier.padding(horizontal = 16.dp))
+
+    private fun ActivitySegment.sheet() = if (kind == ActivityKind.Plan) ActivityDetail.Plan else ActivityDetail.Watches
+
+    @Test fun pillShowsTheFirstAndOpensTheRestAtBothWidths() {
         val watch = WatchView("root", "watch", "News", WatchTrigger.Poll(30), "return false", Long.MAX_VALUE)
         val member = AgentMember("root", "child", "root", "agent", AgentKind.SWARM, "read", MemberState.Working, 1, null, true)
-        val plan = Checklist(listOf(Checklist.Step("x".repeat(120))))
+        val all = activitySegments(listOf(watch), GroupSummary(members = listOf(member)),
+            checklist = Checklist(listOf(Checklist.Step("x".repeat(120)))), screenLive = true, previewPorts = listOf(8080))
         val width = mutableStateOf(360.dp)
-        val kinds = mutableStateOf(ActivityKind.entries.toList())
+        val shown = mutableStateOf(all)
+        val opened = mutableListOf<ActivityKind>()
+        val more = mutableStateOf(0)
         compose.setContent {
-            Column(Modifier.width(width.value)) {
-                ChatActivityStripe(
-                    listOfNotNull(watch.takeIf { ActivityKind.Watch in kinds.value }),
-                    GroupSummary(members = listOfNotNull(member.takeIf { ActivityKind.Board in kinds.value })),
-                    16.dp, {}, {}, checklist = plan.takeIf { ActivityKind.Plan in kinds.value },
-                    screenLive = ActivityKind.Screen in kinds.value,
-                    previewPorts = if (ActivityKind.Tasks in kinds.value) listOf(8080) else emptyList())
-            }
+            Column(Modifier.width(width.value)) { Pill(shown.value, { more.value++ }) { opened += it.kind } }
         }
-        for (size in listOf(220, 360)) for (mask in 1 until (1 shl ActivityKind.entries.size)) {
-            val visible = ActivityKind.entries.filterIndexed { i, _ -> mask and (1 shl i) != 0 }
-            compose.runOnIdle { width.value = size.dp; kinds.value = visible }
-            val bounds = visible.map { kind ->
-                val prefix = when (kind) {
-                    ActivityKind.Plan -> "Plan,"
-                    ActivityKind.Watch -> "Watch,"
-                    ActivityKind.Board -> "Subagent board,"
-                    ActivityKind.Screen -> "Screen live"
-                    ActivityKind.Tasks -> "Open or stop tasks,"
-                }
-                compose.onNodeWithContentDescription(prefix, substring = true).assertIsDisplayed()
-                    .fetchSemanticsNode().boundsInRoot
+        for (size in listOf(220, 360)) for (from in all.indices) {
+            val visible = all.drop(from)
+            compose.runOnIdle { width.value = size.dp; shown.value = visible; opened.clear(); more.value = 0 }
+            val main = compose.onNodeWithContentDescription(visible.first().description)
+            main.assertIsDisplayed().assertHeightIsEqualTo(48.dp).performClick()
+            compose.runOnIdle { assertEquals(listOf(visible.first().kind), opened) }
+            val rest = compose.onNodeWithContentDescription("${visible.size - 1} more")
+            if (visible.size == 1) rest.assertDoesNotExist() else {
+                rest.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).performClick()
+                compose.runOnIdle { assertEquals(1, more.value); assertEquals(1, opened.size) }
+                assertTrue(main.fetchSemanticsNode().boundsInRoot.right <= rest.fetchSemanticsNode().boundsInRoot.left)
             }
-            assertTrue(bounds.zipWithNext().all { (a, b) -> a.right <= b.left || a.bottom <= b.top })
         }
     }
 
@@ -87,8 +89,9 @@ class WatchComposerTest {
         val selected = mutableStateOf(false)
         compose.setContent {
             Column(Modifier.width(width.value)) {
-                ChatActivityStripe(emptyList(), GroupSummary(members = listOf(member)), 16.dp, {},
-                    { selected.value = !selected.value }, boardSelected = selected.value, idle = true)
+                Pill(activitySegments(emptyList(), GroupSummary(members = listOf(member)), boardSelected = selected.value, idle = true)) {
+                    selected.value = !selected.value
+                }
             }
         }
         for (size in listOf(360, 220)) {
@@ -107,8 +110,7 @@ class WatchComposerTest {
         val idle = mutableStateOf(false)
         val detail = mutableStateOf<ActivityDetail?>(null)
         compose.setContent {
-            ChatActivityStripe(emptyList(), GroupSummary(), 16.dp, { detail.value = it }, {},
-                checklist = plan.value, idle = idle.value)
+            Pill(activitySegments(emptyList(), GroupSummary(), checklist = plan.value, idle = idle.value)) { detail.value = it.sheet() }
             ActivitySheets(detail.value, app.agent, emptyList(), plan.value, idle.value, { plan.value = null }) {
                 detail.value = null
             }
@@ -132,7 +134,7 @@ class WatchComposerTest {
         val watches = mutableStateOf(listOf(poll, screen))
         val detail = mutableStateOf<ActivityDetail?>(null)
         compose.setContent {
-            ChatActivityStripe(watches.value, GroupSummary(), 16.dp, { detail.value = it }, {})
+            Pill(activitySegments(watches.value, GroupSummary())) { detail.value = it.sheet() }
             if (detail.value != null && watches.value.isNotEmpty()) {
                 WatchSheet(app.agent, watches.value, { detail.value = null }) { w ->
                     watches.value = watches.value.filterNot { it.id == w.id }
@@ -166,7 +168,7 @@ class WatchComposerTest {
         compose.setContent {
             Column {
                 val watch = view.takeIf { watching.value }
-                ChatActivityStripe(listOfNotNull(watch), GroupSummary(), 16.dp, { detail.value = it }, {})
+                Pill(activitySegments(listOfNotNull(watch), GroupSummary())) { detail.value = it.sheet() }
                 if (watch != null && detail.value == ActivityDetail.Watches) {
                     WatchSheet(app.agent, listOf(watch), { detail.value = null }) { watching.value = false }
                 }

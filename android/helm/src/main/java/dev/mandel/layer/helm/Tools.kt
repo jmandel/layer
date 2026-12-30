@@ -361,13 +361,16 @@ watch({purpose,on,...}), watch.list(), watch.stop(id). Separate private reads fr
         return runCatching { JSONObject("{\"v\":\"${m.groupValues[1]}\"}").getString("v") }.getOrDefault(m.groupValues[1])
     }
 
+    /** The title of a call that didn't say what it was for. */
+    internal const val UNTITLED = "Working"
+
     fun title(t: ToolRun): String = when (t.name) {
         Compactor.NAME -> "Making room in its memory of this chat"
         Questions.NAME -> t.questions?.title ?: when (t.state) {
             ToolRun.State.FORMING, ToolRun.State.RUNNING -> "Preparing a question"
             else -> "Question unavailable"
         }
-        else -> partial(t.args, "about").ifEmpty { "Working" }
+        else -> partial(t.args, "about").ifEmpty { UNTITLED }
     }
 
     /** The program, or in chats from before there was only one tool, what the call was given. */

@@ -118,4 +118,37 @@ class WorkspacePresentationTest {
         assertEquals(280f, layout(801f, homeOnLeft = false, fraction = 0f).secondary!!.width, .001f)
     }
 
+    @Test fun besideAnOpenDestinationHomeIsTheNarrowOne() {
+        fun home(rail: HomeRail, active: Boolean = true) = layout(801f, homeOnLeft = true, fraction = rail.beside(active))
+        val rail = home(HomeRail())
+        assertEquals(.38f * 800f, rail.secondary!!.width, .001f)
+        assertEquals(.62f * 800f, rail.primary.width, .001f)
+        val deck = home(HomeRail(.45f, .45f), active = false)
+        assertEquals("Beside the Deck it's half", 400f, deck.secondary!!.width, .001f)
+        val detail = layout(801f)
+        assertEquals("So is a detail beside a chat", detail.primary.width, detail.secondary!!.width, .001f)
+        val hinge = crease.copy(left = 320, right = 340, separating = true, occluding = true)
+        assertEquals("A hinge stays where it is", 320f, layout(homeOnLeft = true, fraction = HomeRail().beside(true), fold = hinge).secondary!!.width, 0f)
+    }
+
+    @Test fun homeComesBackAsWideAsItWas() {
+        val hidden = HomeRail(.45f, .45f).toggled()
+        assertEquals(0f, hidden.beside(true))
+        assertEquals(HomeRail(.45f, .45f), hidden.toggled())
+        assertEquals("The default comes back as the default", HOME_RAIL, HomeRail().toggled().toggled().beside(true)!!, 0f)
+        // Dragged shut, on the way passing every width there is.
+        val dragged = HomeRail(.45f, .45f).dragged(.2f).dragged(.05f).settled(0f)
+        assertEquals(0f, dragged.beside(true))
+        assertEquals(.45f, dragged.toggled().beside(true)!!, 0f)
+        assertEquals(.5f, HomeRail().dragged(.5f).settled(.5f).toggled().toggled().beside(true)!!, 0f)
+    }
+
+    @Test fun theToggleTellsOfOtherChatsOnly() {
+        val heads = listOf(Head("a", "A", "", 0), Head("b", "B", "", 0))
+        assertFalse(othersNeedOwner(heads, emptyMap(), "a"))
+        assertFalse(othersNeedOwner(heads, mapOf("a" to ChatLiveState(failed = true)), "a"))
+        assertTrue(othersNeedOwner(heads, mapOf("b" to ChatLiveState(failed = true)), "a"))
+        assertTrue(othersNeedOwner(heads, mapOf("b" to ChatLiveState(hasQuestion = true, needsAttention = true)), "a"))
+        assertFalse(othersNeedOwner(heads, mapOf("b" to ChatLiveState(running = true)), "a"))
+    }
 }

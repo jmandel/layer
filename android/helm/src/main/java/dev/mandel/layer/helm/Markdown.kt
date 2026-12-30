@@ -2,8 +2,6 @@ package dev.mandel.layer.helm
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -32,12 +30,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -57,8 +58,10 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.isSpecified
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.LocalLayerSignals
 import dev.mandel.layer.design.TileShape
@@ -296,12 +299,16 @@ private fun RichText(text: String, colors: MarkdownColors, style: TextStyle, mod
 }
 
 @Composable
-fun Markdown(text: String, onCopy: (String) -> Unit, modifier: Modifier = Modifier, bubble: Boolean = false) {
-    Markdown(remember(text) { parseMarkdown(text) }, onCopy, modifier, bubble)
+fun Markdown(text: String, onCopy: (String) -> Unit, modifier: Modifier = Modifier, bubble: Boolean = false, measure: Dp = Dp.Unspecified) {
+    Markdown(remember(text) { parseMarkdown(text) }, onCopy, modifier, bubble, measure)
 }
 
+/** With a [measure], prose is at most so wide, in the middle, while code, tables and charts may use all the room. */
 @Composable
-internal fun Markdown(blocks: List<Block>, onCopy: (String) -> Unit, modifier: Modifier = Modifier, bubble: Boolean = false) {
+internal fun Markdown(
+    blocks: List<Block>, onCopy: (String) -> Unit, modifier: Modifier = Modifier, bubble: Boolean = false, measure: Dp = Dp.Unspecified,
+) {
+    val prose = if (measure.isSpecified) Modifier.reading(measure) else Modifier
     val scheme = MaterialTheme.colorScheme
     val paper = if (bubble) scheme.surfaceContainer else scheme.surface
     val colors = remember(paper, bubble) { markdownColors(paper, bubble) }
@@ -311,10 +318,10 @@ internal fun Markdown(blocks: List<Block>, onCopy: (String) -> Unit, modifier: M
             is Block.Heading -> RichText(
                 b.text, colors,
                 when (b.level) { 1 -> type.headlineSmall; 2 -> type.titleLarge; 3 -> type.titleMedium; else -> type.titleSmall },
-                Modifier.padding(top = 10.dp),
+                prose.padding(top = 10.dp),
             )
-            is Block.Paragraph -> RichText(b.text, colors, type.bodyLarge)
-            is Block.Item -> Row(Modifier.padding(start = (b.depth * 16).dp)) {
+            is Block.Paragraph -> RichText(b.text, colors, type.bodyLarge, prose)
+            is Block.Item -> Row(prose.padding(start = (b.depth * 16).dp)) {
                 Text(b.marker, Modifier.widthIn(min = 20.dp), style = type.bodyLarge, color = scheme.onSurfaceVariant)
                 RichText(b.text, colors, type.bodyLarge)
             }
@@ -325,9 +332,18 @@ internal fun Markdown(blocks: List<Block>, onCopy: (String) -> Unit, modifier: M
             } else CodeBox(b.text, colors = colors) {
                 CodeHeader(b.language, colors) { onCopy(b.text) }
             }
-            is Block.Table -> MarkdownTable(b.rows, colors)
-            Block.Rule -> HorizontalDivider(color = scheme.outlineVariant)
+            is Block.Table -> MarkdownTable(b.rows, colors, if (measure.isSpecified) Modifier.besideProse(measure) else Modifier)
+            Block.Rule -> HorizontalDivider(prose, color = scheme.outlineVariant)
         }
+    }
+}
+
+/** Starts where prose of this [measure] does, or in the middle when it's wider than that. */
+private fun Modifier.besideProse(measure: Dp) = layout { measurable, constraints ->
+    val child = measurable.measure(constraints.copy(minWidth = 0))
+    val width = if (constraints.hasBoundedWidth) constraints.maxWidth else child.width
+    layout(width, child.height) {
+        child.placeRelative((width - maxOf(child.width, minOf(measure.roundToPx(), width))) / 2, 0)
     }
 }
 
@@ -343,13 +359,13 @@ internal fun numericColumns(rows: List<List<String>>): List<Boolean> = List(rows
 }
 
 @Composable
-private fun MarkdownTable(rows: List<List<String>>, colors: MarkdownColors) {
+private fun MarkdownTable(rows: List<List<String>>, colors: MarkdownColors, modifier: Modifier = Modifier) {
     val type = MaterialTheme.typography
     val numeric = remember(rows) { numericColumns(rows) }
     val width = remember(rows) {
         List(numeric.size) { c -> (rows.maxOf { it.getOrElse(c) { "" }.length } * 8 + 20).coerceIn(56, 220) }
     }
-    Column(Modifier.horizontalScroll(rememberScrollState())) {
+    Column(modifier.horizontalScroll(rememberScrollState())) {
         rows.forEachIndexed { i, r ->
             val text = if (i == 0) type.bodyMedium.copy(fontWeight = FontWeight.SemiBold) else type.bodyMedium
             Row {

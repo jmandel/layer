@@ -59,8 +59,11 @@ internal fun callSegment(call: CallSummary, selected: Boolean): ActivitySegment 
         CallState.ENDED -> "Ended"
         else -> callTime(elapsed)
     }
-    return ActivitySegment(ActivityKind.Call, "Call, ${call.displayLabel}, $status", "Call · $status", "Call",
-        ready = call.state == CallState.AWAITING_OWNER, historical = call.state == CallState.ENDED, selected = selected)
+    return ActivitySegment(ActivityKind.Call, "Call, ${call.displayLabel}, $status", "${call.displayLabel} · $status", when (call.state) {
+            CallState.AWAITING_OWNER -> Presence.NeedsYou
+            CallState.ENDED -> Presence.Idle
+            else -> Presence.Running
+        }, selected)
 }
 
 @Composable
@@ -107,47 +110,45 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp, expande
     val defaultFastLabel = remember(models, row.chatId) {
         selectCallModel(agent.chat(row.chatId)?.model, models)?.label
     }
-    Card(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 6.dp)) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Voice call approval", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                if (row.normalizedNumber.startsWith(TEST_PREFIX)) CallBadge("+999 Test")
-                CallBadge("Max ${callTime(row.maxDurationSec.toLong())}")
+    HelmCard(Modifier.padding(horizontal = gutter, vertical = 6.dp), asks = true) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Voice call approval", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            if (row.normalizedNumber.startsWith(TEST_PREFIX)) CallBadge("+999 Test")
+            CallBadge("Max ${callTime(row.maxDurationSec.toLong())}")
+        }
+        Text("${row.displayLabel} · ${row.normalizedNumber}", style = MaterialTheme.typography.titleSmall)
+        val detailsModifier = if (expanded) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(max = 110.dp).verticalScroll(rememberScrollState())
+        Column(detailsModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(row.goal, style = MaterialTheme.typography.bodyMedium)
+            if (row.sharedFacts.isNotEmpty()) {
+                Text("Shared facts: " + row.sharedFacts.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             }
-            Text("${row.displayLabel} · ${row.normalizedNumber}", style = MaterialTheme.typography.titleSmall)
-            val detailsModifier = if (expanded) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().heightIn(max = 110.dp).verticalScroll(rememberScrollState())
-            Column(detailsModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(row.goal, style = MaterialTheme.typography.bodyMedium)
-                if (row.sharedFacts.isNotEmpty()) {
-                    Text("Shared facts: " + row.sharedFacts.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-                }
-                if (selected.systemPrompt.isNotBlank()) {
-                    Text("Instructions: ${selected.systemPrompt}", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-                }
+            if (selected.systemPrompt.isNotBlank()) {
+                Text("Instructions: ${selected.systemPrompt}", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             }
-            HorizontalDivider()
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (config in drivers) {
-                    FilterChip(selected == config, { selected = config }, { Text(config.label) },
-                        enabled = available(config))
-                }
+        }
+        HorizontalDivider()
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (config in drivers) {
+                FilterChip(selected == config, { selected = config }, { Text(config.label) },
+                    enabled = available(config))
             }
-            val fastModel = (selected as? DriverConfig.Cascade)?.let {
-                it.modelSelector.takeUnless { name -> name in setOf("", "fast", "fast-local") } ?: defaultFastLabel
-            }
-            val roleText = fastModel?.let { "Using $it. " }.orEmpty() + driverRoleSummary(selected)
-            Text(roleText, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-            if ("gpt_live" !in providers) Text("Add an OpenAI API key or ChatGPT account in Layer → AI & Models",
-                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-            if ("gemini_live" !in providers) Text("Add a Gemini API key in Layer → AI & Models",
-                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Button({
-                    val driver = selected
-                    agent.callAction { approveCall(row.id, driver) }
-                }, enabled = available(selected)) { Text("Approve & Dial") }
-                TextButton({ agent.callAction { denyCall(row.id) } }) { Text("Deny") }
-            }
+        }
+        val fastModel = (selected as? DriverConfig.Cascade)?.let {
+            it.modelSelector.takeUnless { name -> name in setOf("", "fast", "fast-local") } ?: defaultFastLabel
+        }
+        val roleText = fastModel?.let { "Using $it. " }.orEmpty() + driverRoleSummary(selected)
+        Text(roleText, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        if ("gpt_live" !in providers) Text("Add an OpenAI API key or ChatGPT account in Layer → AI & Models",
+            style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        if ("gemini_live" !in providers) Text("Add a Gemini API key in Layer → AI & Models",
+            style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button({
+                val driver = selected
+                agent.callAction { approveCall(row.id, driver) }
+            }, enabled = available(selected)) { Text("Approve & Dial") }
+            TextButton({ agent.callAction { denyCall(row.id) } }) { Text("Deny", color = scheme.onSurfaceVariant) }
         }
     }
 }

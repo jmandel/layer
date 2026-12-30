@@ -176,7 +176,7 @@ Size by available window width (`maxWidth >= 600.dp` = Medium), never by device 
 | Two-pane list/detail split | Single pane | Activates at `>= 664 dp` (`24×2` gutters + `>= 280 dp` list + `16 dp` gap + `>= 320 dp` detail; fits `673 dp` unfolded Fold, collapses cleanly in split-screen) |
 | Minimum interactive target | `48 × 48 dp` | `48 × 48 dp` |
 
-Per-app unfolded behavior: **Codes** stays a centered single column (`maxWidth = 560 dp`) so TOTP digits keep predictable vertical scan alignment; **DingDong** centers controls (`maxWidth = 480 dp`); **Pass** and **Layer** use two-pane list/detail layouts when width and height allow; **Pods** splits 50/50 at `>= 664 dp` with a `1 dp` `outlineVariant` hinge line (shows | episodes, then episodes | episode), keeps cover-screen `12/16 dp` rails inside each `~336 dp` half, docks the player under the right half only, and marks the open row with `secondaryContainer`; **Helm** uses the 3-column workspace grammar ([UX_MANIFESTO.md §15](UX_MANIFESTO.md#15-spatial-navigation-discipline-3-column-left--right-progression)) across a 50/50 hinge split — `[Home | Dashboard]` at rest, `[Home | Active]` when a chat/routine/skill/settings is open, and `[Active | Detail]` (Home collapsed with one-tap expand) when Board, Files, SideChat, Artifact, Live Screen, or Trigger detail is open, with live agents/screens surfaced as bottom context chips rather than auto-opening panes; **Nightstand** recalculates clock size and drift bounds.
+Per-app unfolded behavior: **Codes** stays a centered single column (`maxWidth = 560 dp`) so TOTP digits keep predictable vertical scan alignment; **DingDong** centers controls (`maxWidth = 480 dp`); **Pass** and **Layer** use two-pane list/detail layouts when width and height allow; **Pods** splits 50/50 at `>= 664 dp` with a `1 dp` `outlineVariant` hinge line (shows | episodes, then episodes | episode), keeps cover-screen `12/16 dp` rails inside each `~336 dp` half, docks the player under the right half only, and marks the open row with `secondaryContainer`; **Helm** uses the 3-column workspace grammar ([UX_MANIFESTO.md §15](UX_MANIFESTO.md#15-spatial-navigation-discipline-3-column-left--right-progression)) — `[Home | Dashboard]` 50/50 at rest, `[Home | Active]` 38/62 when a chat/routine/skill/settings is open (the header's `Sidebar` button hides Home and brings it back as wide as it was), and `[Active | Detail]` 50/50 (always on the hinge when there is one) when Board, Files, SideChat, Artifact, Live Screen, or Trigger detail is open, with live agents/screens surfaced in the Live Pill rather than auto-opening panes; **Nightstand** recalculates clock size and drift bounds.
 
 ### Top Chrome & Header Grammar
 
@@ -422,7 +422,7 @@ Each foreground vector uses this exact wrapper (`108 × 108 dp`, `fillColor="#FF
 - **`F` (Fill):** `fillColor="#FF000000"`
 - **`FE` (Even-Odd Fill):** `fillColor="#FF000000"`, `fillType="evenOdd"`
 
-### Verified `24 × 24` custom icon catalog (26 semantic glyphs / 27 variants)
+### Verified `24 × 24` custom icon catalog (27 semantic glyphs / 28 variants)
 
 All paths below have been visually rendered and inspected at `72 dp` (grid), `24 dp`, and `18 dp` on both light and dark surfaces.
 
@@ -455,10 +455,18 @@ All paths below have been visually rendered and inspected at `72 dp` (grid), `24
 | 24 | `Bell` | `pl_bell.xml` | **S** · `onSurfaceVariant` / `primary` | `M12 3 V5 M12 5 C8.1 5 5.5 7.8 5.5 12 V14 Q5.5 16 3.5 17.5 Q3 18 4 18 H20 Q21 18 20.5 17.5 Q18.5 16 18.5 14 V12 C18.5 7.8 15.9 5 12 5 Z M10 20 Q12 22 14 20` |
 | 25 | `Board` | `pl_board.xml` | **S** · `primary` / `onSurfaceVariant` | `M5 4 H19 Q21 4 21 6 V18 Q21 20 19 20 H5 Q3 20 3 18 V6 Q3 4 5 4 Z M9 4 V20 M15 4 V20` |
 | 26 | `Clock` | `pl_clock.xml` | **S** · `primary` / `onSurfaceVariant` | `M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 Z M12 7 V12 L15.5 14` |
+| 27 | `Sidebar` | `pl_sidebar.xml` | **S** · `onSurface` | `M5 4 H19 Q21 4 21 6 V18 Q21 20 19 20 H5 Q3 20 3 18 V6 Q3 4 5 4 Z M9 4 V20` |
 
-### Chat activity stripe
+### Live Pill
 
-In Helm, place one transparent row on the composer rails immediately above the input, outside the scrolling transcript. Use a single `outlineVariant` top hairline. Show Watch (`Visibility`), Board (`Board`) and scheduled waits (`Clock`) in that order, omitting absent destinations. Each segment is a separate button at least 48 dp square, with a 20 dp icon, 8 dp gap and tabular `labelMedium` text. Use `primary` for active work and `onSurfaceVariant` for Board history. Compress to counts or icons as space shrinks, preserving full accessible names. Keep the ready dot until delivery or cancellation. Animate only the whole row entering or leaving (~180 ms).
+In Helm, one pill above the composer shows what matters most of all that's going on in a chat: a call under way, a call to approve, a failed or stopped watch, whatever else waits for the owner, then the browser, a live screen, agents, tasks, a watch and the plan. It's `40 dp` to look at in a `48 dp` target, `surfaceContainer` with a `1 dp` `outlineVariant` stroke. A tap opens what it names. `+N` is a target of its own, and opens a sheet with all of them; a watch that stopped can be restarted or dismissed there. A watch's next check draws near as a thin line at the pill's foot runs out, in the draw phase only. The button to the newest line sits beside the pill, never over the transcript.
+
+### Chat and composer
+
+- **Composer:** one `56 dp` row at rest; once focused or holding anything, the message with its actions under it. Send is a solid `primary` circle, Stop an `onSurface` circle.
+- **Work:** two or more finished steps in a row are one `48 dp` line until opened. The step under way and any that failed stay outside it. Each entry still has its own list item, because the spine and every jump scroll to places in the path.
+- **Width:** prose stops at `640 dp`, centered. Tables, code and deliverables use the whole pane.
+- **Bars:** no line under a header until something has scrolled beneath it.
 
 ### Compose & View consumption (single source of truth)
 
@@ -497,6 +505,7 @@ object LayerIcons {
     @DrawableRes val Bell = R.drawable.pl_bell
     @DrawableRes val Board = R.drawable.pl_board
     @DrawableRes val Clock = R.drawable.pl_clock
+    @DrawableRes val Sidebar = R.drawable.pl_sidebar
 }
 ```
 
