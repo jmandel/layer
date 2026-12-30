@@ -236,18 +236,19 @@ internal class LayerLiveVoiceDriver(
                     pendingEndId = id
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         fun changed() = sink.generation != targetGen || activeEpoch != targetEpoch
-                        val budgetMs = (sink.stats.bufferedSamples / 16L + 5_000L).coerceIn(5_000L, 125_000L)
-                        val deadlineMs = requestedAt + budgetMs
+                        val maxDeadlineMs = requestedAt + 125_000L
                         var truncated = false
                         var lastDrainedAt = requestedAt
                         try {
-                            // Drain every span (including chunks arriving after end_call) within one absolute
-                            // deadline, then wait for the cellular ring/AudioTrack playout tail.
+                            // Drain every span (including chunks arriving after end_call) under a bounded
+                            // absolute cap, then wait for the cellular ring/AudioTrack playout tail.
                             while (!finishingInput && !changed()) {
-                                val remaining = deadlineMs - nowMs()
-                                if (remaining <= 0L) break
-                                if (sink.stats.bufferedSamples > 0) {
-                                    val receipt = withTimeoutOrNull(remaining) { sink.awaitDrainedOrCancelled(targetGen) }
+                                val remainingCap = maxDeadlineMs - nowMs()
+                                if (remainingCap <= 0L) break
+                                val buffered = sink.stats.bufferedSamples
+                                if (buffered > 0) {
+                                    val spanBudget = minOf(remainingCap, (buffered / 16L + 5_000L).coerceAtLeast(5_000L))
+                                    val receipt = withTimeoutOrNull(spanBudget) { sink.awaitDrainedOrCancelled(targetGen) }
                                     if (receipt == null) break
                                     if (receipt.reason != InterruptReason.HANGUP && receipt.truncated) {
                                         truncated = true
@@ -258,7 +259,7 @@ internal class LayerLiveVoiceDriver(
                                 }
                                 val quietSince = maxOf(requestedAt, lastAudioOutMs, lastDrainedAt)
                                 if (nowMs() - quietSince >= 500L) break
-                                delay(minOf(25L, remaining))
+                                delay(minOf(25L, remainingCap))
                             }
                             if (finishingInput) return@launch
                             val active = synchronized(endLock) {
