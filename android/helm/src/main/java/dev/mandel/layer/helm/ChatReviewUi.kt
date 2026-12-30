@@ -75,6 +75,8 @@ internal class ChatOptionsState {
         )
     }
 
+    fun rename() { dialog = ChatDialog.Rename }
+
     fun clear() { dialog = ChatDialog.Clear }
 
     @Composable

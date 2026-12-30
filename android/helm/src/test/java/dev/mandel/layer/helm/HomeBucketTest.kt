@@ -74,4 +74,34 @@ class HomeBucketTest {
         assertEquals(HeaderTabs.Menu, headerTabs(299f, widths, 280f))
         assertEquals(HeaderTabs.Menu, headerTabs(336f, widths, 219f))
     }
+
+    @Test
+    fun chatSwipeRevealsTwoActionsOrArmsFullArchive() {
+        val reveal = 116f
+        val full = fullSwipeThresholdPx(rowWidthPx = 412f, revealPx = reveal)
+        val fling = 800f
+        // Threshold stays clearly past the two-button reveal width on both cover screens and split rails.
+        assertEquals(185.4f, full, 0.1f)
+        assertEquals(183f, fullSwipeThresholdPx(rowWidthPx = 300f, revealPx = reveal), 4f)
+
+        // Small drag snaps back closed; partial drag reveals both Edit and Archive.
+        assertEquals(SwipeOutcome.Closed, settleChatSwipe(30f, 0f, reveal, full, fling, wasRevealed = false, armed = false))
+        assertEquals(SwipeOutcome.Revealed, settleChatSwipe(72f, 0f, reveal, full, fling, wasRevealed = false, armed = false))
+        assertEquals(SwipeOutcome.Revealed, settleChatSwipe(130f, 0f, reveal, full, fling, wasRevealed = false, armed = false))
+
+        // Quick short flick opens the two-button tray instead of jumping straight to full archive.
+        assertEquals(SwipeOutcome.Revealed, settleChatSwipe(60f, 1000f, reveal, full, fling, wasRevealed = false, armed = false))
+
+        // Nudging an already-open row back toward the trailing edge closes it.
+        assertEquals(SwipeOutcome.Closed, settleChatSwipe(70f, 0f, reveal, full, fling, wasRevealed = true, armed = false))
+        assertEquals(SwipeOutcome.Closed, settleChatSwipe(110f, -500f, reveal, full, fling, wasRevealed = true, armed = false))
+
+        // Crossing full threshold arms Archive with hysteresis and settles to FullArchive.
+        assertEquals(false, isFullSwipeArmed(full - 1f, armed = false, fullThresholdPx = full))
+        assertEquals(true, isFullSwipeArmed(full, armed = false, fullThresholdPx = full))
+        assertEquals(true, isFullSwipeArmed(full * 0.94f, armed = true, fullThresholdPx = full))
+        assertEquals(false, isFullSwipeArmed(full * 0.90f, armed = true, fullThresholdPx = full))
+        assertEquals(SwipeOutcome.FullArchive, settleChatSwipe(full, 0f, reveal, full, fling, wasRevealed = false, armed = true))
+        assertEquals(SwipeOutcome.FullArchive, settleChatSwipe(160f, 1100f, reveal, full, fling, wasRevealed = false, armed = false))
+    }
 }

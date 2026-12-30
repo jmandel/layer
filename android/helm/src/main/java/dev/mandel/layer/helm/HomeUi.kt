@@ -1,7 +1,13 @@
 package dev.mandel.layer.helm
 
+import android.os.Build
+import android.view.HapticFeedbackConstants
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
@@ -24,12 +31,14 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -42,13 +51,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
@@ -60,12 +74,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.PillSearch
 import dev.mandel.layer.design.PillShape
 import dev.mandel.layer.design.TouchMin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -224,62 +238,270 @@ internal fun DockSearch(query: String, onQuery: (String) -> Unit, hint: String, 
 
 // ---- a chat in the list ----
 
-/** Holding it opens what can be done to the chat, and [onArchive] is also at the end of a swipe where there's one. */
+private val SWIPE_BUTTON = 52.dp
+private val SWIPE_GAP = 6.dp
+private val SWIPE_TRAY_GAP = 6.dp
+private val SWIPE_REVEAL = SWIPE_BUTTON * 2 + SWIPE_GAP + SWIPE_TRAY_GAP
+private val SWIPE_ACTION_SHAPE = RoundedCornerShape(14.dp)
+
+internal enum class SwipeOutcome { Closed, Revealed, FullArchive }
+
+/** Drag distance at which Archive takes over the full revealed tray as the default action. */
+internal fun fullSwipeThresholdPx(rowWidthPx: Float, revealPx: Float): Float {
+    if (rowWidthPx <= 0f) return revealPx * 1.55f
+    return maxOf(revealPx * 1.55f, rowWidthPx * 0.45f).coerceAtMost(rowWidthPx * 0.65f)
+}
+
+/** Hysteresis around [fullThresholdPx] so a hovering thumb doesn't flicker the armed state or double-tick haptics. */
+internal fun isFullSwipeArmed(dragPx: Float, armed: Boolean, fullThresholdPx: Float): Boolean =
+    if (armed) dragPx >= fullThresholdPx * 0.92f else dragPx >= fullThresholdPx
+
+/** Where a dragged chat row settles once the finger lifts. [dragPx] and [velocityPxPerSec] are positive toward start. */
+internal fun settleChatSwipe(
+    dragPx: Float,
+    velocityPxPerSec: Float,
+    revealPx: Float,
+    fullThresholdPx: Float,
+    flingPxPerSec: Float,
+    wasRevealed: Boolean,
+    armed: Boolean,
+): SwipeOutcome {
+    if (armed || dragPx >= fullThresholdPx || (velocityPxPerSec >= flingPxPerSec && dragPx >= revealPx * 1.25f)) {
+        return SwipeOutcome.FullArchive
+    }
+    if (velocityPxPerSec <= -flingPxPerSec * 0.5f) return SwipeOutcome.Closed
+    if (velocityPxPerSec >= flingPxPerSec * 0.5f && dragPx > 0f) return SwipeOutcome.Revealed
+    val openCut = if (wasRevealed) revealPx * 0.72f else revealPx * 0.42f
+    return if (dragPx >= openCut) SwipeOutcome.Revealed else SwipeOutcome.Closed
+}
+
+/** Holding it opens what can be done to the chat; dragging end-to-start reveals Edit and Archive, or arms Archive on full drag. */
 @Composable
 internal fun ChatRow(
     agent: Agent, head: Head, status: ChatPresence, time: String, selected: Boolean, gutter: Dp,
-    onClick: () -> Unit, onArchive: (() -> Unit)?,
+    revealed: Boolean, onRevealedChange: (Boolean) -> Unit,
+    onClick: () -> Unit, onArchive: (() -> Unit)?, archiveStopsWork: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val options = remember(head.id) { ChatOptionsState() }
+    var confirmArchive by remember(head.id) { mutableStateOf(false) }
     val actions = remember(options, head) {
         options.options(context, scope, head).map { CustomAccessibilityAction(it.label) { it.run(); true } }
     }
     Box {
-        SwipeAway(onArchive, head.archivedAt, gutter) {
-            HelmRow(head.title, status.summary, status.presence, time, selected, onClick,
-                onLongClick = { options.menu = true }, gutter = gutter, customActions = actions)
+        SwipeChatRow(
+            enabled = onArchive != null,
+            revealed = revealed,
+            settled = head.archivedAt,
+            gutter = gutter,
+            onRevealedChange = onRevealedChange,
+            onEdit = { options.rename() },
+            onRequestArchive = { confirmArchive = true },
+        ) {
+            HelmRow(
+                head.title, status.summary, status.presence, time, selected,
+                onClick = { if (revealed) onRevealedChange(false) else onClick() },
+                onLongClick = { if (revealed) onRevealedChange(false); options.menu = true },
+                gutter = gutter, customActions = actions,
+            )
         }
         ChatOptions(options, agent, head)
+        if (confirmArchive && onArchive != null) {
+            AlertDialog(
+                onDismissRequest = { confirmArchive = false },
+                title = { Text("Archive chat?") },
+                text = {
+                    Text(
+                        if (archiveStopsWork) "Archive “${head.title}”? Active work or open resources on this chat will stop."
+                        else "Archive “${head.title}”? You can restore it later from Archived.",
+                    )
+                },
+                confirmButton = {
+                    TextButton({ confirmArchive = false; onArchive() }) {
+                        Text("Archive", color = if (archiveStopsWork) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                    }
+                },
+                dismissButton = { TextButton({ confirmArchive = false }) { Text("Cancel") } },
+            )
+        }
     }
 }
 
-/** Does [away] once its content has been dragged far enough towards the start. A change of [settled] puts it back. */
+/**
+ * Two-stage swipe tray: a short end-to-start drag settles open showing both Edit and Archive, while pulling past the
+ * full-drag threshold expands Archive across the tray as the default action (firing [onRequestArchive] on release).
+ */
 @Composable
-private fun SwipeAway(away: (() -> Unit)?, settled: Any?, gutter: Dp, content: @Composable () -> Unit) {
+private fun SwipeChatRow(
+    enabled: Boolean,
+    revealed: Boolean,
+    settled: Any?,
+    gutter: Dp,
+    onRevealedChange: (Boolean) -> Unit,
+    onEdit: () -> Unit,
+    onRequestArchive: () -> Unit,
+    content: @Composable () -> Unit,
+) {
     val offset = remember { Animatable(0f) }
-    LaunchedEffect(settled) { offset.snapTo(0f) }
-    if (away == null) return content()
-    val scope = rememberCoroutineScope()
-    val latest by rememberUpdatedState(away)
-    var width by remember { mutableStateOf(0) }
-    val moved by remember { derivedStateOf { offset.value != 0f } }
-    val fling = with(LocalDensity.current) { 800.dp.toPx() }
-    val drag = rememberDraggableState { delta ->
-        scope.launch { offset.snapTo((offset.value + delta).coerceIn(-width.toFloat(), 0f)) }
+    var dragging by remember { mutableStateOf(false) }
+    var armed by remember { mutableStateOf(false) }
+    var startedRevealed by remember { mutableStateOf(false) }
+    LaunchedEffect(settled) {
+        armed = false
+        dragging = false
+        offset.snapTo(0f)
     }
+    if (!enabled) return content()
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val layoutDirection = LocalLayoutDirection.current
+    val latestEdit by rememberUpdatedState(onEdit)
+    val latestArchive by rememberUpdatedState(onRequestArchive)
+    val latestRevealChange by rememberUpdatedState(onRevealedChange)
+    var width by remember { mutableStateOf(0) }
+    val revealPx = with(density) { SWIPE_REVEAL.toPx() }
+    val fullThresholdPx = fullSwipeThresholdPx(width.toFloat(), revealPx)
+    val flingPx = with(density) { 800.dp.toPx() }
+    val inset = (gutter - 8.dp).coerceAtLeast(0.dp)
+    val insetPx = with(density) { inset.toPx() }
+    val springSpec = remember { spring<Float>(stiffness = Spring.StiffnessMediumLow) }
+
+    LaunchedEffect(revealed) {
+        if (!revealed && !dragging && offset.value != 0f) {
+            armed = false
+            offset.animateTo(0f, springSpec)
+        }
+    }
+
+    val dragPx by remember { derivedStateOf { (-offset.value).coerceAtLeast(0f) } }
+    val moved by remember { derivedStateOf { dragPx > 0.5f } }
+    val armedFraction by animateFloatAsState(if (armed) 1f else 0f, springSpec, label = "swipe-archive-armed")
     val scheme = MaterialTheme.colorScheme
-    Box(Modifier.onSizeChanged { width = it.width }) {
-        if (moved) Box(
-            Modifier.matchParentSize().padding(horizontal = gutter - 8.dp).clip(RoundedCornerShape(14.dp))
-                .background(scheme.surfaceContainer).padding(horizontal = 16.dp),
-            contentAlignment = Alignment.CenterEnd,
-        ) { Icon(painterResource(LayerIcons.Archive), null, Modifier.size(24.dp), tint = scheme.onSurfaceVariant) }
+    val archiveBg by animateColorAsState(if (armed) scheme.error else scheme.errorContainer, label = "swipe-archive-bg")
+    val archiveFg by animateColorAsState(if (armed) scheme.onError else scheme.onErrorContainer, label = "swipe-archive-fg")
+
+    fun closeAnd(action: () -> Unit) {
+        armed = false
+        latestRevealChange(false)
+        action()
+        scope.launch { offset.animateTo(0f, springSpec) }
+    }
+
+    val drag = rememberDraggableState { delta ->
+        val next = (offset.value + delta).coerceIn(-width.toFloat(), 0f)
+        val nextArmed = isFullSwipeArmed(-next, armed, fullThresholdPx)
+        if (nextArmed != armed) {
+            armed = nextArmed
+            if (nextArmed) {
+                val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE
+                else HapticFeedbackConstants.LONG_PRESS
+                view.performHapticFeedback(constant)
+            }
+        }
+        scope.launch { offset.snapTo(next) }
+    }
+
+    Box(Modifier.fillMaxWidth().onSizeChanged { width = it.width }) {
+        if (moved) {
+            val maxTrayPx = (width - insetPx * 2f).coerceAtLeast(0f)
+            val exposedDp = with(density) { (dragPx - SWIPE_TRAY_GAP.toPx()).coerceIn(0f, maxTrayPx).toDp() }
+            val archiveUnarmed = maxOf(SWIPE_BUTTON, exposedDp - SWIPE_BUTTON - SWIPE_GAP)
+            val archiveArmed = maxOf(SWIPE_BUTTON, exposedDp)
+            val archiveWidth = lerp(archiveUnarmed, archiveArmed, armedFraction)
+            val editAlpha = (1f - armedFraction).coerceIn(0f, 1f)
+            Box(
+                Modifier.matchParentSize().padding(horizontal = inset, vertical = 2.dp),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                if (editAlpha > 0.01f) {
+                    Box(
+                        Modifier
+                            .padding(end = archiveUnarmed + SWIPE_GAP)
+                            .width(SWIPE_BUTTON)
+                            .fillMaxHeight()
+                            .graphicsLayer { alpha = editAlpha }
+                            .clip(SWIPE_ACTION_SHAPE)
+                            .background(scheme.surfaceContainerHigh)
+                            .clickable(enabled = !armed && !dragging, role = Role.Button, onClickLabel = "Rename chat") {
+                                closeAnd { latestEdit() }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(painterResource(LayerIcons.Edit), "Rename chat", Modifier.size(20.dp), tint = scheme.onSurface)
+                    }
+                }
+                Box(
+                    Modifier
+                        .width(archiveWidth)
+                        .fillMaxHeight()
+                        .clip(SWIPE_ACTION_SHAPE)
+                        .background(archiveBg)
+                        .clickable(enabled = !dragging, role = Role.Button, onClickLabel = "Archive chat") {
+                            closeAnd { latestArchive() }
+                        }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(painterResource(LayerIcons.Archive), "Archive chat", Modifier.size(20.dp), tint = archiveFg)
+                        if (armed && archiveWidth >= 120.dp) {
+                            Text("Archive", style = MaterialTheme.typography.labelLarge, color = archiveFg, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+        val surface = scheme.surface
         Box(
-            Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }
-                .background(if (moved) scheme.surface else Color.Transparent)
+            Modifier
+                .offset { IntOffset(offset.value.roundToInt(), 0) }
+                .drawBehind {
+                    if (moved) {
+                        val left = if (layoutDirection == LayoutDirection.Rtl) insetPx else 0f
+                        drawRect(surface, topLeft = Offset(left, 0f), size = Size((size.width - insetPx).coerceAtLeast(0f), size.height))
+                    }
+                }
                 .draggable(
                     drag, Orientation.Horizontal,
                     // Offsets already count from the start, but drags don't.
-                    reverseDirection = LocalLayoutDirection.current == LayoutDirection.Rtl,
+                    reverseDirection = layoutDirection == LayoutDirection.Rtl,
+                    onDragStarted = {
+                        dragging = true
+                        startedRevealed = revealed
+                        latestRevealChange(true)
+                    },
                     onDragStopped = { velocity ->
-                        if (offset.value < -width * .4f || velocity < -fling && offset.value < 0f) {
-                            latest()
-                            offset.animateTo(-width.toFloat())
-                            delay(1_000) // It's gone from here by now, unless that failed.
+                        dragging = false
+                        val outcome = settleChatSwipe(
+                            dragPx = -offset.value,
+                            velocityPxPerSec = -velocity,
+                            revealPx = revealPx,
+                            fullThresholdPx = fullThresholdPx,
+                            flingPxPerSec = flingPx,
+                            wasRevealed = startedRevealed,
+                            armed = armed,
+                        )
+                        armed = false
+                        when (outcome) {
+                            SwipeOutcome.FullArchive -> {
+                                latestRevealChange(false)
+                                latestArchive()
+                                offset.animateTo(0f, springSpec)
+                            }
+                            SwipeOutcome.Revealed -> {
+                                latestRevealChange(true)
+                                offset.animateTo(-revealPx, springSpec)
+                            }
+                            SwipeOutcome.Closed -> {
+                                latestRevealChange(false)
+                                offset.animateTo(0f, springSpec)
+                            }
                         }
-                        offset.animateTo(0f)
                     },
                 ),
         ) { content() }

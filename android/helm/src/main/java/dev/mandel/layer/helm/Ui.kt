@@ -684,6 +684,10 @@ private fun Home(
     // The composer takes the cursor once for each New chat, not again when it comes back after a search.
     var focusGiven by rememberSaveable { mutableIntStateOf(0) }
     var archivedNow by remember { mutableStateOf<Head?>(null) }
+    var revealedChat by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.isScrollInProgress, tab, searchOpen) {
+        if (state.isScrollInProgress || tab != HomeTab.CHATS) revealedChat = null
+    }
     val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active } }
     val skillConflicts = library?.conflicts?.size ?: 0
     val undo by jobs.undo.collectAsState()
@@ -747,18 +751,23 @@ private fun Home(
                                 val head = byId[shown.id] ?: shown
                                 val status = statuses[shown.id] ?: ChatPresence(Presence.Idle, "")
                                 val live = liveStates[shown.id]
-                                // Archiving also ends what's going on, which Undo couldn't bring back.
-                                val swipes = !split && head.archivedAt == null && live?.running != true && live?.hasResources != true
+                                val stopsWork = live?.running == true || live?.hasResources == true
                                 ChatRow(
                                     agent, head,
                                     if (narrowed && head.archivedAt != null && status.presence >= Presence.Unread)
                                         status.copy(summary = "Archived · ${status.summary}".removeSuffix(" · ")) else status,
                                     compactTimestamp(head.updatedAt, group.title, now, zone, is24Hour),
-                                    selected = split && head.id == openChat, gutter = gutter, onClick = { onChat(head.id) },
-                                    onArchive = if (swipes) ({
-                                        archivedNow = head
+                                    selected = split && head.id == openChat, gutter = gutter,
+                                    revealed = revealedChat == head.id,
+                                    onRevealedChange = { open ->
+                                        revealedChat = if (open) head.id else if (revealedChat == head.id) null else revealedChat
+                                    },
+                                    onClick = { revealedChat = null; onChat(head.id) },
+                                    onArchive = if (head.archivedAt == null) ({
+                                        if (!stopsWork) archivedNow = head
                                         scope.launch(Dispatchers.IO) { agent.setArchived(head.id, true) }
                                     }) else null,
+                                    archiveStopsWork = stopsWork,
                                 )
                             }
                             for ((i, group) in groups.withIndex()) {
