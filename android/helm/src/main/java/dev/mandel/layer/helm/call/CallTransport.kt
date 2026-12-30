@@ -17,6 +17,8 @@ fun interface FramePort {
     fun tick(seq: Long, rx: ShortArray, tx: ShortArray)
     fun levels(rx: Float, tx: Float) {}
     fun playoutStats(): PlayoutStats? = null
+    /** The same frame once written to the phone line, with muted audio already silenced. */
+    fun sent(seq: Long, rx: ShortArray, tx: ShortArray, rxRms: Float, txRms: Float) {}
 }
 
 interface CallLine {
@@ -25,6 +27,8 @@ interface CallLine {
     suspend fun open(callId: String, number: String, port: FramePort)
     suspend fun setControl(control: AudioControl)
     suspend fun flush(epoch: Long) {}
+    /** Counters from the phone's audio path, if the line has one. Also valid just after the call. */
+    suspend fun bridgeState(): JSONObject? = null
     suspend fun hangup()
 }
 
@@ -86,11 +90,14 @@ class CellularCallTransport : CallLine {
                                 if (mode.agentListen) {
                                     for (i in rx.indices) rx[i] = bytes.sample(i).toShort()
                                 } else rx.fill(0)
-                                port.tick(seq++, rx, tx)
+                                port.tick(seq, rx, tx)
                                 if (!mode.agentOutput || mode.localMic) tx.fill(0)
-                                port.levels(rx.rms(), tx.rms())
+                                val rxRms = rx.rms()
+                                val txRms = tx.rms()
+                                port.levels(rxRms, txRms)
                                 tx.encode(bytes)
                                 output.write(bytes)
+                                port.sent(seq++, rx, tx, rxRms, txRms)
                             }
                         }
                     } catch (_: IOException) {
@@ -120,6 +127,11 @@ class CellularCallTransport : CallLine {
         uplink.withLock {
             if (status.value == CallState.ACTIVE) update(JSONObject(server.callFlush(id, epoch)).getString("state"))
         }
+    }
+
+    // Never waits for the uplink, so polling cannot delay a frame or a flush.
+    override suspend fun bridgeState(): JSONObject? = withContext(Dispatchers.IO) {
+        if (::server.isInitialized) JSONObject(server.callState(id)) else null
     }
 
     override suspend fun hangup() = withContext(Dispatchers.IO) {

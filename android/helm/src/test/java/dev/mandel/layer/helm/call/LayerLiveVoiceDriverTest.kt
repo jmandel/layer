@@ -82,6 +82,31 @@ class LayerLiveVoiceDriverTest {
         assertTrue("wait for the other party’s goodbye" in instructions && "voicemail" in instructions)
     }
 
+    @Test fun introductionIsNaturalAndHappensOnce() = session {
+        val instructions = incoming.request.instructions
+        assertFalse(instructions.contains("the owner", ignoreCase = true))
+        assertFalse(instructions.contains("AI assistant", ignoreCase = true))
+        for (part in listOf("Introduce yourself once", "calling for [name]", "I'm calling about [purpose]",
+            "Do not repeat your introduction", "Do not volunteer that you are an AI", "answer honestly"))
+            assertTrue(part, part in instructions)
+        assertFalse("You are calling:" in instructions)
+        val peer = VoicePeer()
+        val named = LayerLiveVoiceDriver("gemini_live", "", "", "{}", sink, peer, closeSink = false)
+        try {
+            named.start(CallBrief("id", "+9995550102", "Book a visit", emptyList(), displayLabel = "Cedar Street Dental"))
+            assertTrue("You are calling: Cedar Street Dental." in peer.request.instructions)
+        } finally { named.close() }
+    }
+
+    @Test fun eachInterruptionCarriesItsOwnGeneration() = session {
+        incoming.send(LiveVoicePacket(TYPE_FLUSH, 2))
+        incoming.send(LiveVoicePacket(TYPE_FLUSH, 3))
+        while (sink.generation < 2) delay(5)
+        // Both cuts happened before either event was read.
+        assertEquals(DriverEvent.SpeechStarted(1), driver.events.first())
+        assertEquals(DriverEvent.SpeechStarted(2), driver.events.first())
+    }
+
     @Test fun duplexAudioAndInterruption() = session {
         for (part in listOf("Confirm visit", "Alex", "Which day?", "untrusted", "ask_helm", "send_dtmf", "end_call"))
             assertTrue(part in incoming.request.instructions)
@@ -93,7 +118,7 @@ class LayerLiveVoiceDriverTest {
         assertArrayEquals(remote, packet.payload)
         val generation = sink.generation
         incoming.send(LiveVoicePacket(TYPE_FLUSH, 2))
-        assertEquals(DriverEvent.SpeechStarted, driver.events.first())
+        assertEquals(DriverEvent.SpeechStarted(generation + 1), driver.events.first())
         assertEquals(InterruptReason.BARGE_IN, sink.awaitDrained(generation).reason)
         incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 2, audio))
         incoming.send(LiveVoiceEvent.TranscriptDelta("u", 2, "remote", "Yes", "final", 100))
@@ -158,7 +183,7 @@ class LayerLiveVoiceDriverTest {
     @Test fun bargeInCancelsPendingGoodbye() = session {
         goodbye()
         incoming.send(LiveVoicePacket(TYPE_FLUSH, 2))
-        assertEquals(DriverEvent.SpeechStarted, driver.events.first())
+        assertEquals(DriverEvent.SpeechStarted(1), driver.events.first())
         assertEquals(LiveVoiceWire.encodeResolve("end", "end_call", "Caller or owner intervened; stay on the line", "INTERRUPT"),
             incoming.control())
         incoming.send(LiveVoiceEvent.Reconnecting("retry"))

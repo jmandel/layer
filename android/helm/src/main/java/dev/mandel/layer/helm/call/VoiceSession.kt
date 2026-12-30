@@ -20,6 +20,14 @@ data class CallSummary(
     val endedAt: Long?, val endReason: String?, val maxDurationSec: Int,
 )
 
+internal val CallSummary.cellular get() = !normalizedNumber.startsWith(TEST_PREFIX)
+
+internal const val UNKNOWN_RECIPIENT = "Phone call"
+
+/** A name worth showing or saying. A label that only repeats the number is not one. */
+internal fun recipientName(label: String): String =
+    label.replace(Regex("\\s+"), " ").trim().takeIf { name -> name != UNKNOWN_RECIPIENT && name.any(Char::isLetter) }.orEmpty()
+
 internal val CallSummary.ongoing get() = state != CallState.ENDED && state != CallState.AWAITING_OWNER
 
 data class DelegationRequest(val requestId: String, val kind: String, val summary: String, val argsJson: String)
@@ -94,7 +102,10 @@ internal class VoiceSession(
     val current get() = checkNotNull(detail.value)
     val summary get() = current.summary
     var line: CallLine? = null
-    val recorder get() = (line as? VirtualLine)?.recorder
+    // A virtual line records itself. This one covers a cellular call from before dialing until it ends.
+    @Volatile var cellularRecorder: CallDiagnosticsRecorder? = null
+    val recorder get() = cellularRecorder ?: (line as? VirtualLine)?.recorder
+    @Volatile var lastBridge: JSONObject? = null
     @Volatile var driver: ConversationDriver? = null
     val sink by lazy {
         InterruptibleAudioSink().apply {
@@ -118,6 +129,25 @@ internal class VoiceSession(
 
     override fun playoutStats() = sink.stats
 
+    override fun sent(seq: Long, rx: ShortArray, tx: ShortArray, rxRms: Float, txRms: Float) {
+        cellularRecorder?.frame(seq, rx, tx, rxRms, txRms, if (seq % 50 == 49L) sink.stats else null)
+    }
+
+    // The last half second. A torn read by an event only blurs a diagnostic.
+    private val recentRx = FloatArray(25)
+    private val recentTx = FloatArray(25)
+
+    /** What each side sounded like just before an interruption. */
+    fun bargeIn(generation: Long) {
+        val rx = recentRx.max()
+        val tx = recentTx.max()
+        val now = meters.value
+        recorder?.event("bargeIn") {
+            put("generation", generation).put("rxRms", now.rxLevel.toDouble()).put("txRms", now.txLevel.toDouble())
+            put("rxPeakRms500", rx.toDouble()).put("txPeakRms500", tx.toDouble())
+        }
+    }
+
     // Only the audio thread writes these. Publish start/end together for late transcripts.
     @Volatile private var activeBurst: RemoteBurst? = null
     // Keep the whole turn available for late text, even after agent activity seals it.
@@ -136,6 +166,8 @@ internal class VoiceSession(
     }
 
     override fun levels(rx: Float, tx: Float) {
+        recentRx[ticks % recentRx.size] = rx
+        recentTx[ticks % recentTx.size] = tx
         if (ticks++ % 5 != 0) return
         val active = summary.state == CallState.ACTIVE
         val now = System.currentTimeMillis()

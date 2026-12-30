@@ -17,6 +17,7 @@ Resolve tooling from the active Layer checkout (or worktree) rather than hardcod
 REPO="$(git rev-parse --show-toplevel)"
 # Key tools inside $REPO/tools/:
 #   tools/helm-chats         — inspect Helm chats, traces, pictures, jobs; ask/cleanup
+#   tools/helm-calls         — call audio diagnostics; list/show/pull/analyze
 #   tools/helm-try           — run an external agent against Helm's tools on the phone
 #   tools/battery-audit.py   — read-only batterystats audit
 #   tools/build-release-apks — release APK build helper

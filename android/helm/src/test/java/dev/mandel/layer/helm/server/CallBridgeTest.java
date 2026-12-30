@@ -19,6 +19,19 @@ public class CallBridgeTest {
         assertTrue(bridge.state("cancelled").contains("Unknown call"));
     }
 
+    @Test public void stateReportsEveryCounter() throws Exception {
+        org.json.JSONObject state = new org.json.JSONObject(new CallBridge(null, () -> null).state("none"));
+        for (String key : new String[]{
+                "requestedRxRate", "requestedTxRate", "rxRate", "txRate", "rxChannelCount", "txChannelCount",
+                "requestedTxBufferFrames", "setBufferResult", "txBufferFrames", "txBufferCapacityFrames",
+                "rxBufferFrames", "trackInstances", "trackUnderruns", "rxFrames", "txFrames", "txPushedFrames",
+                "txZeroFrames", "txRearms", "txPrebufferFrames", "txIdleFrames", "txUnderruns", "txOverflows",
+                "ringOccupancy", "rxEvictions", "rxEvictedBytes", "rxDroppedFrames", "flushes", "txEpoch",
+                "flushedRingFrames", "micMute", "audioMode", "commDevice"}) assertTrue(key, state.has(key));
+        assertEquals("Ended", state.getString("state"));
+        assertTrue(state.isNull("commDevice"));
+    }
+
     private static short[] tone(int rate, int hz) {
         short[] samples = new short[rate / 5];
         for (int i = 0; i < samples.length; i++)
@@ -102,6 +115,26 @@ public class CallBridgeTest {
         }
         assertEquals(0, ring.underruns);
         assertEquals(0, ring.overflows);
+    }
+
+    @Test public void rearmsRevealALateProducerThatUnderrunsMiss() {
+        push(1); expect(0);
+        push(2); expect(0);
+        push(3); expect(1);
+        push(0); expect(2);
+        // Two frames never arrive. The queued silence ends playback before the ring can starve.
+        expect(3);
+        expect(0);
+        push(4); expect(0);
+        push(5); expect(0);
+        push(6); expect(4);
+        assertEquals(0, ring.underruns);
+        assertEquals(1, ring.rearms);
+        assertEquals(7, ring.pushed);
+        assertEquals(1, ring.zeros);
+        assertEquals(4, ring.prebuffering);
+        assertEquals(0, ring.idle);
+        assertEquals(2, ring.size / 320);
     }
 
     private void expectFade() {

@@ -157,6 +157,10 @@ internal suspend fun CallManager.dispatchCall(
             return JSONObject().put("ok", r.ok).put("interrupted", r.interrupted)
                 .put("spokenText", r.spokenText).put("reason", r.reason).toString()
         }
+        "callTestTone" -> {
+            val r = testTone(id)
+            return JSONObject().put("ok", r.ok).put("interrupted", r.interrupted).put("reason", r.reason).toString()
+        }
         "callDtmf" -> scriptDtmf(id, a.text("digits").also { require(it.length <= 128) })
         else -> error("Unknown call operation")
     }

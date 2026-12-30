@@ -13,6 +13,12 @@ private const val ENDPOINT = "wss://generativelanguage.googleapis.com/ws/" +
 private fun normalizedModel(model: String) =
     "models/" + model.ifBlank { "gemini-4-live" }.removePrefix("models/")
 
+private val rateParameter = Regex(";\\s*rate\\s*=\\s*(\\d{1,6})\\s*(?:;|$)", RegexOption.IGNORE_CASE)
+
+/** Gemini documents 24 kHz output, so that is what a MIME type without a rate means. */
+internal fun pcmRate(mimeType: String): Int =
+    rateParameter.find(mimeType)?.groupValues?.get(1)?.toInt() ?: PROVIDER_RATE
+
 internal class GeminiLiveBridge(
     private val config: WireRequest,
     apiKey: String,
@@ -94,8 +100,9 @@ internal class GeminiLiveBridge(
             var playedAudio = false
             for (part in content.optJSONObject("modelTurn")?.optJSONArray("parts").objects()) {
                 val data = part.optJSONObject("inlineData") ?: continue
-                if (data.optString("mimeType").startsWith("audio/pcm")) {
-                    play(data.getString("data"))
+                val mime = data.optString("mimeType")
+                if (mime.startsWith("audio/pcm")) {
+                    play(data.getString("data"), pcmRate(mime))
                     playedAudio = true
                 }
             }

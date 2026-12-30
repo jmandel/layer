@@ -62,6 +62,7 @@ class CallDiagnosticsTest {
             assertEquals(.1, getDouble("rxRms"), .001)
             assertEquals(.2, getDouble("txRms"), .001)
             assertEquals(50, getInt("overlapFrames"))
+            assertTrue(getLong("maxTickMs") >= 0)
         }
     }
 
@@ -87,5 +88,19 @@ class CallDiagnosticsTest {
         assertEquals(128 * FRAME * 4, wav.getInt(40))
         assertEquals(872, wav.getShort(44).toInt())
         assertEquals(999, wav.getShort(44 + 127 * FRAME * 4).toInt())
+        val lost = JSONObject(dir.resolve("stall.jsonl").readLines().last())
+        assertEquals("recorder", lost.getString("type"))
+        assertEquals(872, lost.getInt("lostRecords"))
+    }
+
+    @Test fun audioLimitKeepsTheTimeline() {
+        CallDiagnosticsRecorder(dir, "long", maxAudioFrames = 2).use { recorder ->
+            repeat(5) { recorder.frame(it.toLong(), rx, tx, 0f, 0f, null) }
+            recorder.event("end")
+        }
+        assertEquals(44 + 2L * FRAME * 4, dir.resolve("long.wav").length())
+        val events = dir.resolve("long.jsonl").readLines().map { JSONObject(it) }
+        assertEquals(listOf("end", "recorder"), events.map { it.getString("type") })
+        assertTrue(events.last().getBoolean("audioTruncated"))
     }
 }

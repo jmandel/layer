@@ -285,16 +285,7 @@ class MainActivity : HelmActivity() {
                     IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, listOf(it)) }
                 } else IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, it) }
             }
-            else -> {
-                val id = i.getStringExtra(CHAT) ?: return
-                val root = i.getStringExtra(ROOT) ?: agent.rootFor(id)
-                val detail = when {
-                    i.getBooleanExtra(OPEN_BOARD, false) -> ChatDetail.Board
-                    root != id -> ChatDetail.Worker(id)
-                    else -> null
-                }
-                navigation.dispatch(Nav().open(ActiveDest.Chat(root, detail)))
-            }
+            else -> navigation.dispatch(Nav().open(chatDestination(i, agent::rootFor) ?: return))
         }
     }
 
@@ -335,9 +326,23 @@ class MainActivity : HelmActivity() {
     companion object {
         internal const val OPEN_BOARD = "open-board"
         internal const val ROOT = "chat-root"
+        /** Opens this call's live transcript and controls instead of its chat. */
+        internal const val EXTRA_CALL_ID = "call-id"
         private const val CHAT = "chat"
         /** The chat on screen now, which needs no notification. */
         @Volatile var showing: String? = null
+
+        internal fun chatDestination(i: Intent, rootFor: (String) -> String): ActiveDest.Chat? {
+            val id = i.getStringExtra(CHAT) ?: return null
+            val root = i.getStringExtra(ROOT) ?: rootFor(id)
+            val call = i.getStringExtra(EXTRA_CALL_ID)
+            return ActiveDest.Chat(root, when {
+                call != null -> ChatDetail.Call(id, call)
+                i.getBooleanExtra(OPEN_BOARD, false) -> ChatDetail.Board
+                root != id -> ChatDetail.Worker(id)
+                else -> null
+            })
+        }
 
         fun intent(ctx: Context, chat: String?): Intent = Intent(ctx, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(CHAT, chat)

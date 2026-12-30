@@ -8,9 +8,10 @@ import kotlin.math.sin
 /** Streaming mono s16le. Sample boundaries are integer ticks on a shared 48 kHz clock. */
 internal class PcmLiveResampler(inputHz: Int, outputHz: Int) {
     init {
-        val rates = setOf(8_000, 16_000, 24_000, 48_000)
-        require(inputHz in rates && outputHz in rates)
+        require(inputHz in RATES && outputHz in RATES)
     }
+
+    companion object { val RATES = setOf(8_000, 16_000, 24_000, 48_000) }
 
     private val inputTicks = 48_000 / inputHz
     private val outputTicks = 48_000 / outputHz

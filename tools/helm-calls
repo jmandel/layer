@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Reads the audio diagnostics of Helm's voice calls from the connected phone.
+
+  helm-calls                            lists calls, newest first
+  helm-calls show <n|id>                one call's rates, buffers, counters, timeline and levels
+  helm-calls pull <n|id> <outDir>       saves its WAV and JSONL
+  helm-calls analyze <file> [reference] measures any recording. A stereo WAV is read as
+                                        left = received, right = sent. With a reference (a pulled
+                                        call WAV, or a mono one) it also finds what went missing.
+
+Listing, show and pull need Remote Agent Access on. Audio measurements need numpy, and
+anything but a PCM16 WAV needs ffmpeg. Calls are the owner's: look at one when they ask,
+pull only if they want the audio, and keep no copies in this repository.
+"""
+import json, math, os, shutil, struct, subprocess, sys, time
+
+URI = "content://dev.mandel.layer.helm.server/"
+
+
+def read(path):
+    r = subprocess.run(["layer", "phone", "shell", f"content read --uri '{URI}{path}'"], capture_output=True, stdin=subprocess.DEVNULL)
+    if r.returncode or r.stdout.startswith(b"[ERROR]"):
+        sys.exit((r.stderr or r.stdout).decode(errors="replace").strip()[:500])
+    return r.stdout
+
+
+def find(which):
+    rows = json.loads(read("calls"))
+    if which.isdigit() and len(which) < 5:
+        if not 1 <= int(which) <= len(rows):
+            sys.exit(f"There are {len(rows)} calls")
+        return rows[int(which) - 1]
+    return next((r for r in rows if r["id"] == which), None) or sys.exit("No such call")
+
+
+def seconds(ms):
+    return "?" if ms is None else f"{ms / 1000:.1f}s"
+
+
+def heading(row):
+    at = time.strftime("%b %d %H:%M", time.localtime(row["at"] / 1000))
+    return f"{at}  {row['line']:8} {seconds(row.get('durationMs')):>7}  {row['driver']:12} {row.get('endReason') or row['state']}"
+
+
+# ---- audio ----
+
+def need_numpy():
+    try:
+        import numpy
+        return numpy
+    except ImportError:
+        return None
+
+
+def decode(data, path=None):
+    """(rate, samples as float in [-1, 1], shaped frames x channels). Reads unfinished files too."""
+    np = need_numpy() or sys.exit("Audio measurements need numpy")
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        pos, fmt = 12, None
+        while pos + 8 <= len(data):
+            name, size = data[pos:pos + 4], struct.unpack_from("<I", data, pos + 4)[0]
+            pos += 8
+            if name == b"fmt ":
+                fmt = struct.unpack_from("<HHIIHH", data, pos)
+            elif name == b"data" and fmt:
+                kind, channels, rate, _, _, bits = fmt
+                if bits != 16 or kind not in (1, 0xFFFE) or not channels or not rate:
+                    break
+                # The length is only filled in when a recording is closed.
+                end = pos + size if size and pos + size <= len(data) else len(data)
+                count = (end - pos) // (2 * channels)
+                pcm = np.frombuffer(data, "<i2", count * channels, pos)
+                return rate, pcm.reshape(-1, channels) / 32768.0
+            pos += size + (size & 1)
+    if not path or not shutil.which("ffmpeg"):
+        sys.exit("Not a PCM16 WAV. Install ffmpeg to read other formats.")
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "file:" + path, "-f", "wav", "-c:a", "pcm_s16le", "-"],
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    if r.returncode or not r.stdout:
+        sys.exit("ffmpeg: " + r.stderr.decode(errors="replace").strip()[:300])
+    return decode(r.stdout)
+
+
+def db(x):
+    return 20 * math.log10(max(float(x), 1e-6))
+
+
+def levels(np, x, rate, ms):
+    """RMS in dBFS of consecutive frames."""
+    n = max(1, rate * ms // 1000)
+    x = x[:len(x) // n * n].reshape(-1, n)
+    return 20 * np.log10(np.maximum(np.sqrt((x * x).mean(axis=1)), 1e-6))
+
+
+def speech_level(np, level):
+    """A typical loud frame, or None for silence. The rest is judged relative to it."""
+    heard = level[level > -50]
+    return float(np.percentile(heard, 75)) if len(heard) >= 4 else None
+
+
+def runs(np, mask):
+    edge = np.flatnonzero(np.diff(np.concatenate(([0], mask.astype(np.int8), [0]))))
+    return zip(edge[::2], edge[1::2])
+
+
+def chops(np, x, rate):
+    """Holes of 10-250 ms that begin and end abruptly at speech level. Natural pauses fade at one side."""
+    level = levels(np, x, rate, 5)
+    loud = speech_level(np, level)
+    if loud is None:
+        return []
+    found = []
+    for a, b in runs(np, level < loud - 35):
+        # One frame may straddle each edge.
+        if 2 <= b - a <= 50 and a >= 2 and b + 2 <= len(level) \
+                and level[a - 2:a].max() > loud - 12 and level[b:b + 2].max() > loud - 12:
+            found.append((a * 5, (b - a) * 5))
+    return found
+
+
+def rolloff(np, x, rate):
+    """The frequencies below which 95% and 99% of the speech energy lies."""
+    n = 512 * max(1, rate // 8000)
+    if len(x) < n:
+        return None
+    frames = x[:len(x) // n * n].reshape(-1, n)
+    power = (frames * frames).mean(axis=1)
+    frames = frames[power > power.max() / 1000][:4000]
+    if not len(frames) or not power.max():
+        return None
+    energy = np.cumsum((np.abs(np.fft.rfft(frames * np.hanning(n), axis=1)) ** 2).sum(axis=0))
+    return [int(np.searchsorted(energy, energy[-1] * part) * rate / n) for part in (.95, .99)]
+
+
+def resample(np, x, rate, to):
+    if rate == to or not len(x):
+        return x
+    n = int(len(x) * to / rate)
+    spectrum = np.fft.rfft(x)
+    out = np.zeros(n // 2 + 1, complex)
+    keep = min(len(out), len(spectrum))
+    out[:keep] = spectrum[:keep]
+    return np.fft.irfft(out, n) * n / len(x)
+
+
+def correlate(np, probe, x):
+    """Normalized correlation of probe at every offset where it fits inside x."""
+    probe = probe - probe.mean()
+    n = len(x) - len(probe) + 1
+    size = 1 << (len(x) + len(probe)).bit_length()
+    raw = np.fft.irfft(np.fft.rfft(x, size) * np.conj(np.fft.rfft(probe, size)), size)[:n]
+    total = np.concatenate(([0], np.cumsum(x * x)))
+    energy = total[len(probe):] - total[:n]
+    floor = max(float(energy.max()) * 1e-4, 1e-9)
+    return raw / np.sqrt(np.maximum(energy, floor) * max(float(probe @ probe), 1e-12))
+
+
+def follow(np, sent, got, rate, span):
+    """For each second of speech in sent: (its time, delay in got in ms, correlation). span bounds the delay in ms."""
+    level = levels(np, sent, rate, 20)
+    loud = speech_level(np, level)
+    if loud is None:
+        return []
+    low, high = (int(ms * rate / 1000) for ms in span)
+    out = []
+    for at in range(0, len(sent) - rate + 1, rate):
+        frames = level[at * 50 // rate:at * 50 // rate + 50]
+        start, stop = max(0, at + low), min(len(got), at + rate + high)
+        if (frames > loud - 20).mean() < .4 or stop - start < rate:
+            continue
+        r = correlate(np, sent[at:at + rate], got[start:stop])
+        best = int(np.abs(r).argmax())
+        out.append((at / rate, (start + best - at) * 1000 / rate, abs(float(r[best]))))
+    return out
+
+
+def agree(matches, floor=.3, within=15):
+    """The matches around the most common delay."""
+    good = [m for m in matches if m[2] >= floor]
+    return max(([m for m in good if abs(m[1] - c[1]) <= within] for c in good), key=len, default=[])
+
+
+def mean(values):
+    values = list(values)
+    return sum(values) / len(values)
+
+
+def report_channel(np, name, x, rate):
+    print(f"\n{name}")
+    if not len(x) or not np.abs(x).max():
+        print("  silent")
+        return
+    level = levels(np, x, rate, 20)
+    loud = speech_level(np, level)
+    print(f"  RMS {db(np.sqrt((x * x).mean())):.1f} dBFS, peak {db(np.abs(x).max()):.1f} dBFS, "
+          f"clipped {100 * (np.abs(x) >= 32760 / 32768).mean():.3f}%")
+    if loud is None:
+        print("  no speech-level audio")
+        return
+    active = float((level > loud - 20).sum()) * .02
+    holes = chops(np, x, rate)
+    print(f"  speech at {loud:.1f} dBFS for {active:.1f}s of {len(x) / rate:.1f}s")
+    where = ", ".join(f"{at / 1000:.2f}s ({ms}ms)" for at, ms in holes[:8])
+    print(f"  abrupt gaps in speech: {len(holes)}, {sum(ms for _, ms in holes)}ms in all" + (f"; {where}" if where else "")
+          + (", ..." if len(holes) > 8 else ""))
+    band = rolloff(np, x, rate)
+    if band:
+        print(f"  95% of energy below {band[0]} Hz, 99% below {band[1]} Hz")
+
+
+def report_echo(np, rx, tx, rate):
+    rx, tx = resample(np, rx, rate, 8000), resample(np, tx, rate, 8000)
+    matches = follow(np, tx, rx, 8000, (0, 2000))
+    print("\nReturn of sent audio in received audio")
+    if not matches:
+        print("  not enough sent speech to tell")
+        return
+    same = agree(matches)
+    if len(same) < 2 or len(same) < len(matches) / 4:
+        print(f"  none found ({len(same)} of {len(matches)} seconds agree on a delay)")
+        return
+    print(f"  {len(same)} of {len(matches)} seconds agree: {mean(m[1] for m in same):.0f}ms round trip, "
+          f"correlation {mean(m[2] for m in same):.2f}")
+
+
+def report_reference(np, x, rate, ref, ref_rate):
+    print("\nAgainst the reference")
+    x, ref = resample(np, x, rate, 8000), resample(np, ref, ref_rate, 8000)
+    # The recordings start at different times, so search all of it.
+    span = (-len(ref) / 8, len(x) / 8)
+    matches = follow(np, ref, x, 8000, span)
+    if not matches:
+        print("  not enough reference speech, or the recording is under a second")
+        return
+    # A clock difference moves the delay slowly. Allow for it before calling a second lost.
+    same = agree(matches, within=60)
+    if len(same) < 2:
+        print(f"  no alignment found in {len(matches)} seconds of speech")
+        return
+    offset = mean(m[1] for m in same)
+    print(f"  {len(same)} of {len(matches)} seconds of speech found, starting {offset / 1000:+.2f}s from the reference, "
+          f"correlation {mean(m[2] for m in same):.2f}")
+    if len(same) >= 5:
+        slope = np.polyfit([m[0] for m in same], [m[1] for m in same], 1)[0]
+        jumps = [(b[0], b[1] - a[1]) for a, b in zip(same, same[1:]) if abs(b[1] - a[1]) >= 5]
+        print(f"  clock drift {slope * 1000:+.0f} ppm; delay jumps of 5ms or more: {len(jumps)}"
+              + "".join(f", {at:.0f}s ({ms:+.0f}ms)" for at, ms in jumps[:6]))
+    lost = active = 0
+    for at, delay, _ in same:
+        a = int(at * 8000)
+        b = a + int(delay * 8)
+        want, got = levels(np, ref[a:a + 8000], 8000, 10), levels(np, x[b:b + 8000], 8000, 10)
+        n = min(len(want), len(got))
+        if not n:
+            continue
+        want, got = want[:n], got[:n]
+        loud = want > want.max() - 20
+        # Compare the change in level, not the level: a codec fills a hole with noise.
+        change = got - want
+        active += int(loud.sum())
+        lost += int((loud & (change < np.median(change[loud]) - 15)).sum())
+    print(f"  missing within those seconds: {lost * 10}ms of {active * 10}ms ({100 * lost / max(1, active):.1f}%)")
+
+
+def analyze(data, path=None, reference=None):
+    np = need_numpy()
+    if not np:
+        print("\nInstall numpy for levels, gaps and echo.")
+        return
+    rate, x = decode(data, path)
+    print(f"\nAudio: {len(x) / rate:.1f}s, {rate} Hz, {x.shape[1]} channel{'s' * (x.shape[1] > 1)}")
+    if x.shape[1] == 2:
+        report_channel(np, "Received (left)", x[:, 0], rate)
+        report_channel(np, "Sent (right)", x[:, 1], rate)
+        if not reference:
+            report_echo(np, x[:, 0], x[:, 1], rate)
+    else:
+        report_channel(np, "Recording", x.mean(axis=1), rate)
+    if reference:
+        with open(reference, "rb") as f:
+            ref_rate, ref = decode(f.read(), reference)
+        # The sent side is what the far end should have recorded. Its own copy comes back on the left.
+        report_reference(np, x[:, 0], rate, ref[:, 1] if ref.shape[1] == 2 else ref[:, 0], ref_rate)
+
+
+# ---- timeline ----
+
+RISING = ["trackUnderruns", "txUnderruns", "txOverflows", "txRearms", "rxEvictions", "rxDroppedFrames"]
+ROUTE = ["micMute", "commDevice", "audioMode", "agentOutput", "agentListen", "localMic", "trackInstances"]
+
+
+def timeline(events):
+    bridge = [e for e in events if e["type"] == "bridge"]
+    stats = [e for e in events if e["type"] == "stats"]
+    if bridge:
+        b = bridge[-1]
+        g = lambda k: b.get(k, "?")
+        print("\nPhone audio path")
+        for side, name in (("rx", "Rx"), ("tx", "Tx")):
+            print(f"  {side.upper()} {g(side + 'Rate')} Hz (asked for {g('requested' + name + 'Rate')}), {g(side + 'ChannelCount')} channel, "
+                  f"buffer {g(side + 'BufferFrames')} frames" + ("" if side == "rx" else
+                  f" (asked for {g('requestedTxBufferFrames')}, result {g('setBufferResult')}, capacity {g('txBufferCapacityFrames')})"))
+        print(f"  AudioTrack underruns {g('trackUnderruns')} over {g('trackInstances')} track(s)")
+        print(f"  ring: underruns {g('txUnderruns')}, silence rearms {g('txRearms')}, overflows {g('txOverflows')}, "
+              f"waiting {g('txPrebufferFrames')} and idle {g('txIdleFrames')} frames")
+        print(f"  TX frames: {g('txPushedFrames')} received ({g('txZeroFrames')} silent), {g('txFrames')} played")
+        print(f"  RX frames: {g('rxFrames')} captured, {g('rxDroppedFrames')} dropped, {g('rxEvictions')} evictions ({g('rxEvictedBytes')} bytes)")
+        print(f"  flushes {g('flushes')}, mic mute {g('micMute')}, route {g('commDevice')}, audio mode {g('audioMode')}")
+        if b.get("at") != "end":
+            print("  These are not final: the call is running, or its last counters were lost.")
+    else:
+        print("\nNo phone audio counters (virtual line, or the call never opened).")
+    if stats:
+        s = stats[-1]
+        print("\nHelm")
+        print(f"  playout underruns {s['underruns']}, overflow samples {s['overflows']}, both talking {s['overlapFrames'] * 20}ms")
+        if "maxTickMs" in s:
+            print(f"  longest gap between 20ms ticks {max(e.get('maxTickMs', 0) for e in stats)}ms, over 60ms {s['lateTicks']} times")
+
+    print("\nTimeline")
+    before = {}
+    for e in events:
+        kind, line = e["type"], None
+        if kind == "bridge":
+            changes = [f"{k} +{e[k] - before.get(k, 0)}" for k in RISING if e.get(k, 0) > before.get(k, 0)]
+            changes += [f"{k}={e[k]}" for k in ROUTE if k in e and e[k] != before.get(k)]
+            if e.get("at") == "flush":
+                changes.append(f"discarded {e.get('flushedRingFrames')} queued frames")
+            before = e
+            line = ", ".join(changes)
+        elif kind == "bargeIn":
+            line = (f"generation {e['generation']}, half-second peak RMS: received {db(e['rxPeakRms500']):.0f} dBFS, "
+                    f"sent {db(e['txPeakRms500']):.0f} dBFS")
+        elif kind == "flush":
+            line = f"generation {e['generation']}, {e['reason']}, took {e['durationMs']}ms"
+        elif kind == "cut":
+            line = f"{e.get('reason')} after {e.get('playedMs')}ms"
+        elif kind in ("state", "driver", "testTone"):
+            line = str(e.get("state") or e.get("error"))
+        elif kind == "end":
+            line = str(e.get("reason"))
+        elif kind == "recorder":
+            line = f"lost {e['lostRecords']} records" + (", audio stopped at its limit" if e["audioTruncated"] else "")
+        elif kind in ("dial", "open", "active", "driverReady", "watchdog"):
+            line = " "
+        elif kind == "supervision":
+            line = f"{e.get('kind')} {e.get('urgency')}"
+        if line:
+            print(f"  {e['tMs'] / 1000:8.2f}s  {kind:12} {line}".rstrip())
+
+
+def show(row):
+    print(f"# {row['id']}\n{heading(row)}")
+    if not row["diagnostics"]:
+        sys.exit("No diagnostics. Only the last 10 calls of each kind keep theirs.")
+    events = []
+    for line in read("calls/" + row["id"]).decode(errors="replace").splitlines():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            pass  # the last line of a running call
+    timeline(events)
+    analyze(read(f"calls/{row['id']}/audio"))
+
+
+def pull(row, out):
+    out = os.path.realpath(out)
+    repo = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+    if os.path.commonpath([out, repo]) == repo:
+        sys.exit("Choose a folder outside this repository")
+    if not row["diagnostics"]:
+        sys.exit("No diagnostics. Only the last 10 calls of each kind keep theirs.")
+    os.makedirs(out, exist_ok=True)
+    for path, name in ((row["id"], "jsonl"), (row["id"] + "/audio", "wav")):
+        target = os.path.join(out, f"{row['id']}.{name}")
+        data = read("calls/" + path)
+        with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            f.write(data)
+        print(target)
+
+
+def main(a):
+    if not a:
+        for i, row in enumerate(json.loads(read("calls")), 1):
+            print(f"{i:3} {heading(row):78} {'audio' if row['diagnostics'] else '-':5}  {row['id']}")
+    elif a[0] == "show" and len(a) == 2:
+        show(find(a[1]))
+    elif a[0] == "pull" and len(a) == 3:
+        pull(find(a[1]), a[2])
+    elif a[0] == "analyze" and len(a) in (2, 3):
+        with open(a[1], "rb") as f:
+            analyze(f.read(), a[1], *a[2:])
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

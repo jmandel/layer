@@ -207,7 +207,8 @@ class ServerProvider : ContentProvider() {
     /**
      * The owner's chats, read-only, for looking into how a job went (tools/helm-chats):
      * /chats lists them, /chats/<id> is one with everything its tools returned,
-     * /pictures/<id> is what it looked at.
+     * /pictures/<id> is what it looked at. For tools/helm-calls, /calls lists calls without who or why,
+     * /calls/<id> is one's audio timeline and /calls/<id>/audio its recording.
      */
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         guard()
@@ -217,6 +218,10 @@ class ServerProvider : ContentProvider() {
         val id = path.getOrNull(1)?.takeIf { it.matches(Regex("[A-Za-z0-9.-]+")) }
         val text = try { when {
             path == listOf("chats") -> agent.chats.db.listing()
+            path == listOf("calls") -> agent.calls.diagnosticListing()
+            path.firstOrNull() == "calls" && id != null && (path.size == 2 || path.size == 3 && path[2] == "audio") ->
+                return ParcelFileDescriptor.open(agent.calls.diagnosticFile(id, audio = path.size == 3)
+                    ?: throw FileNotFoundException(uri.toString()), ParcelFileDescriptor.MODE_READ_ONLY)
             path == listOf("jobs") -> context!!.jobs.inspectJson()
             path.size == 2 && path[0] == "chats" && id != null -> agent.chats.db.readWithTraces(id)?.let { (chat, traces) ->
                 Chats.encode(chat).apply { if (traces.isNotEmpty()) put("traces", TurnTrace.encodeAll(traces)) }.toString()

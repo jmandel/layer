@@ -50,7 +50,7 @@ class ScriptDriverTest {
             withTimeout(5000) {
                 driver.start(brief)
                 asr.send(LiveAsrEvent.SpeechStart(1, 100))
-                events.receiveAsFlow().first { it == DriverEvent.SpeechStarted }
+                events.receiveAsFlow().first { it is DriverEvent.SpeechStarted }
                 assertTrue(driver.say("stale").interrupted)
                 asr.send(LiveAsrEvent.Final(1, 1, "", 100, 200, 1))
                 val delta = events.receiveAsFlow().filterIsInstance<DriverEvent.TranscriptDelta>().first()
@@ -93,6 +93,38 @@ class ScriptDriverTest {
                 tones.await()
             }
         } finally { driver.close() }
+    }
+
+    @Test fun testToneSurvivesItsEchoButNotTheOwner() = runBlocking {
+        try {
+            withTimeout(5000) {
+                driver.start(brief)
+                for (takeover in listOf(false, true)) {
+                    val before = sink.generation
+                    val tone = async { driver.testTone() }
+                    while (sink.stats.bufferedSamples <= TestSignal.pcm.size / 2) yield()
+                    asr.send(LiveAsrEvent.SpeechStart(1, 100))
+                    asr.send(LiveAsrEvent.Final(1, 1, "The birch canoe", 0, 100, 1))
+                    val heard = driver.currentRemoteSeq()
+                    while (driver.currentRemoteSeq() == heard) yield()
+                    assertEquals(before, sink.generation)
+                    if (takeover) driver.takeOver()
+                    else sink.pull(ShortArray(sink.stats.bufferedSamples))
+                    assertEquals(takeover, tone.await().interrupted)
+                }
+            }
+        } finally { driver.close() }
+    }
+
+    @Test fun testSignalIsCleanAndUnclipped() {
+        val pcm = ShortArray(TestSignal.pcm.size / 2) { TestSignal.pcm.sample(it).toShort() }
+        assertEquals(57_600, pcm.size)
+        assertTrue(pcm.maxOf { kotlin.math.abs(it.toInt()) } in 7_900..8_000)
+        for ((start, hz) in listOf(0 to 440, 19_200 to 1_000)) {
+            val crossings = (start + 1 until start + 16_000).count { pcm[it - 1] < 0 && pcm[it] >= 0 }
+            assertEquals(hz.toDouble(), crossings.toDouble(), 2.0)
+            assertTrue((start + 16_000 until start + 19_200).all { pcm[it].toInt() == 0 })
+        }
     }
 
     @Test fun synthesisFailureReturnsAReceipt() = runBlocking {

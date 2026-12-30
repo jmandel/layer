@@ -29,6 +29,8 @@ internal fun JSONArray?.objects() = sequence {
 internal fun JSONObject.firstText(vararg keys: String): String =
     keys.firstNotNullOfOrNull { (opt(it) as? String)?.takeIf(String::isNotEmpty) }.orEmpty()
 
+internal const val PROVIDER_RATE = 24_000
+
 // Disable redirects so a credential-bearing handshake always stays on the configured endpoint.
 internal val voiceClient = OkHttpClient.Builder()
     .followRedirects(false)
@@ -59,7 +61,8 @@ internal abstract class LiveVoiceBridge(
 
     private val inputs = Channel<Input>(Channel.UNLIMITED)
     private val output = LiveVoiceOutbox()
-    private var downsample = PcmLiveResampler(24_000, 16_000)
+    private var providerRate = PROVIDER_RATE
+    private var downsample = PcmLiveResampler(providerRate, 16_000)
     protected var outputEpoch = 1L
         private set
     private var outputSeq = 0L
@@ -104,8 +107,15 @@ internal abstract class LiveVoiceBridge(
         }
     }
 
-    protected fun play(data: String) {
-        if (eofDeadline != null) return
+    protected fun play(data: String, rate: Int = PROVIDER_RATE) {
+        if (eofDeadline != null || terminal != null) return
+        if (rate != providerRate) {
+            logWarn("output audio changed from $providerRate to $rate Hz ($model)")
+            // At the wrong rate speech is garbled. End the session with a reason instead.
+            if (rate !in PcmLiveResampler.RATES) return fail(message = "Voice provider sent unsupported $rate Hz audio.")
+            providerRate = rate
+            downsample = PcmLiveResampler(rate, 16_000)
+        }
         val pcm = downsample.convert(Base64.getDecoder().decode(data))
         if (pcm.isNotEmpty()) {
             if (!loggedRx) {
@@ -122,7 +132,7 @@ internal abstract class LiveVoiceBridge(
     protected fun bargeIn() {
         outputEpoch++
         hasTurnAudio = false
-        downsample = PcmLiveResampler(24_000, 16_000)
+        downsample = PcmLiveResampler(providerRate, 16_000)
         active.remove("AGENT")?.let {
             emit(LiveVoiceEvent.TranscriptDelta(it.id, ++it.rev, "AGENT", it.text, "INTERRUPTED", System.currentTimeMillis()))
         }

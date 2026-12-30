@@ -130,7 +130,7 @@ class CallToolsTest {
 
     @Test fun callsRequireAnEnabledCoordinator() = runBlocking {
         assertEquals(Tools.Group.CALLS, Tools.Group.fromName("CALLS"))
-        assertEquals(14, Tools.Group.CALLS.calls.size)
+        assertEquals(15, Tools.Group.CALLS.calls.size)
         assertEquals("undefined", runJs("print(typeof call)", TurnAuthority.Guest))
         for (role in TurnAuthority.entries) for (off in listOf(emptySet(), setOf(Tools.Group.CALLS))) {
             val enabled = role.coordinator && Tools.Group.CALLS !in off

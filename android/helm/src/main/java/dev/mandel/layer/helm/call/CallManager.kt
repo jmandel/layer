@@ -12,6 +12,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal class LocalVoiceModelException : IllegalStateException(
@@ -21,6 +22,24 @@ internal class LocalVoiceModelException : IllegalStateException(
 internal fun fastVoiceModel(model: ModelChoice?): ModelChoice? {
     if (model?.onPhone == true) throw LocalVoiceModelException()
     return model
+}
+
+private val fixedEndReasons = setOf("Hung up", "Remote hangup", "Maximum duration reached", "Call setup failed",
+    "Denied by owner", "Superseded", "Session interrupted", "Chat closed", "Provider driver not yet configured")
+
+/** The agent writes some end reasons itself, and those can describe the conversation. */
+internal val CallSummary.endCategory: String? get() = when {
+    endReason == null || endReason in fixedEndReasons -> endReason
+    driverState == DriverState.FAILED -> "Agent failed"
+    else -> "Agent ended the call"
+}
+
+internal fun bridgeSummary(state: JSONObject?): String {
+    if (state == null) return "no bridge counters"
+    fun n(key: String) = state.opt(key) ?: "?"
+    return "rx=${n("rxRate")}Hz tx=${n("txRate")}Hz txBuffer=${n("txBufferFrames")} trackUnderruns=${n("trackUnderruns")} " +
+        "ringUnderruns=${n("txUnderruns")} rearms=${n("txRearms")} overflows=${n("txOverflows")} " +
+        "rxEvictions=${n("rxEvictions")} rxDropped=${n("rxDroppedFrames")} flushes=${n("flushes")} micMute=${n("micMute")} route=${n("commDevice")}"
 }
 
 /** One per process. Queue recovery ahead of any call reads or writes. */
@@ -47,10 +66,13 @@ class CallManager internal constructor(
 ) {
     private val directSpeech = speech ?: LayerLiveSpeechSource(inference, LiveAsrProfile.DIRECT)
     private val fastSpeech = speech ?: LayerLiveSpeechSource(inference, LiveAsrProfile.FAST_VOICE)
+    private val virtualRecordings = ctx.externalCacheDir?.let { File(it, "call-recordings") }
+    // Real conversations stay in private storage. Shell programs can read the external cache.
+    private val cellularRecordings = File(ctx.noBackupFilesDir, "call-diagnostics")
     val exchange = VirtualExchange({ peerSynthFactory(1f) },
         LayerPeerSpeechRecognizer(speech ?: LayerLiveSpeechSource(inference, LiveAsrProfile.PEER)),
         liveVoice, liveVoiceProviders,
-        ctx.externalCacheDir?.let { File(it, "call-recordings") })
+        virtualRecordings)
     private val requestLock = Mutex()
     private val sessions = ConcurrentHashMap<String, VoiceSession>()
     private val details = ConcurrentHashMap<String, MutableStateFlow<CallDetailState?>>()
@@ -103,6 +125,9 @@ class CallManager internal constructor(
         val removed = synchronized(details) {
             val rows = calls.value.filter { it.chatId == chatId }
             rows.forEach { details.remove(it.id) }
+            db.later {
+                for (row in rows) for (type in listOf("wav", "jsonl")) File(cellularRecordings, "${row.id}.$type").delete()
+            }
             calls.update { list -> list.filterNot { it.chatId == chatId } }
             rows.mapNotNull { sessions[it.id] }
         }
@@ -114,10 +139,12 @@ class CallManager internal constructor(
         require(spec.maxDurationSec > 0)
         val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
-        val label = spec.displayLabel.ifBlank { exchange.directory().find { it.number == number }?.label ?: number }
+        val label = recipientName(spec.displayLabel).ifEmpty {
+            exchange.directory().find { it.number == number }?.label ?: UNKNOWN_RECIPIENT
+        }
         val row = CallSummary(id, chatId, spec.number, number, label, spec.goal, spec.sharedFacts.toList(),
             spec.driver, CallState.AWAITING_OWNER, DriverState.IDLE, spec.phase, spec.control, now, null, null,
-            spec.maxDurationSec)
+            spec.maxDurationSec).run { copy(control = safe(control)) }
         sessions.values.filter { it.summary.chatId == chatId && it.summary.state == CallState.AWAITING_OWNER }
             .forEach { it.requestEnd("Superseded", pendingOnly = true, notify = false, automatic = true) }
         val flow = MutableStateFlow<CallDetailState?>(CallDetailState(row))
@@ -174,6 +201,7 @@ class CallManager internal constructor(
                     if (summary.state == CallState.ENDED) return@withContext
                     line = route
                     if (route is VirtualLine) route.setControl(summary.control)
+                    else cellularRecorder = CallDiagnosticsRecorder(cellularRecordings, callId, CELLULAR_AUDIO_FRAMES)
                 }
                 scope.launch {
                     route.state.collect { next ->
@@ -209,10 +237,10 @@ class CallManager internal constructor(
                         engine.events.collect { handle(it) }
                     }
                     engine.start(CallBrief(callId, summary.normalizedNumber, summary.goal, summary.sharedFacts,
-                        config.systemPrompt, summary.phase))
+                        config.systemPrompt, summary.phase, recipientName(summary.displayLabel)))
                 }
 
-                val cellular = !number.startsWith(TEST_PREFIX)
+                val cellular = summary.cellular
                 val preconnect = cellular || !summary.liveDriver
                 if (cellular) prepareCellular()
                 if (preconnect) lock.withLock {
@@ -220,12 +248,22 @@ class CallManager internal constructor(
                     // Register the driver before dialing so finish() owns cleanup on open failure.
                     startDriver()
                 }
+                recorder?.event("dial")
                 route.open(callId, number, session)
+                recorder?.event("open")
                 lock.withLock {
                     if (summary.state == CallState.ENDED) return@withContext
                     route.setControl(summary.control)
                     if (!preconnect) startDriver()
                     save(summary.copy(state = CallState.ACTIVE))
+                    recorder?.event("active")
+                }
+                if (cellular) scope.launch {
+                    recordBridge("open")
+                    while (true) {
+                        delay(1_000)
+                        recordBridge("poll")
+                    }
                 }
             } catch (e: Exception) {
                 val message = (e as? LocalVoiceModelException)?.message ?: "Call setup failed"
@@ -233,6 +271,45 @@ class CallManager internal constructor(
                 if (e is CancellationException) throw e
             }
         }
+    }
+
+    // Only +999 lines have a local monitor. On a real call it would feed the speaker back to the mic.
+    private fun CallSummary.safe(next: AudioControl) = if (cellular) next.copy(monitor = false) else next
+
+    private suspend fun VoiceSession.recordBridge(at: String) {
+        val log = cellularRecorder ?: return
+        val state = try { line?.bridgeState() } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null } ?: return
+        // Free text can quote the number. Everything else is a counter or a setting.
+        state.remove("callId")
+        state.remove("detail")
+        lastBridge = state
+        log.event("bridge") {
+            put("at", at)
+            for (key in state.keys()) put(key, state.get(key))
+        }
+    }
+
+    private suspend fun VoiceSession.flushLine(generation: Long, reason: InterruptReason) {
+        val began = System.nanoTime()
+        line?.flush(generation)
+        val ms = (System.nanoTime() - began) / 100_000 / 10.0
+        recorder?.event("flush") { put("generation", generation).put("reason", reason.name).put("durationMs", ms) }
+        // The bridge notes what it discarded. Reading that first would hold up the flush.
+        if (cellularRecorder != null) scope.launch { recordBridge("flush") }
+    }
+
+    private suspend fun VoiceSession.finishDiagnostics() {
+        val log = cellularRecorder ?: return
+        runCatching {
+            recordBridge("end")
+            val row = summary
+            log.event("end") {
+                put("reason", row.endCategory).put("durationMs", (row.endedAt ?: row.startedAt) - row.startedAt)
+            }
+            Log.i("HelmCall", "call[${row.id.take(8)}] audio ${bridgeSummary(lastBridge)}")
+        }
+        log.close()
     }
 
     private val CallSummary.ownerInControl get() = control.localMic || (!control.agentOutput && !control.agentListen)
@@ -321,13 +398,15 @@ class CallManager internal constructor(
             if (summary.state == CallState.ENDED || driver == null) return
             when (event) {
                 DriverEvent.AgentAudio -> agentActivity()
-                DriverEvent.SpeechStarted -> {
+                is DriverEvent.SpeechStarted -> {
                     silenceTimer?.cancel()
-                    line?.flush(sink.generation)
+                    bargeIn(event.generation)
+                    flushLine(event.generation, InterruptReason.BARGE_IN)
                 }
                 is DriverEvent.DriverStateChanged -> {
                     Log.i("HelmCall", "call[${summary.id.take(8)}] driverState=${event.state} ${event.detail}")
                     recorder?.event("driver") { put("state", event.state.name) }
+                    if (event.state == DriverState.READY) recorder?.event("driverReady")
                     val reconnected = summary.driverState == DriverState.RECONNECTING && event.state == DriverState.READY
                     save(summary.copy(driverState = event.state))
                     if (reconnected) armWatchdog()
@@ -479,7 +558,25 @@ class CallManager internal constructor(
         save(summary.copy(state = CallState.ENDED, endedAt = ended, endReason = reason,
             driverState = if (failed) DriverState.FAILED else DriverState.CLOSED))
         sessions.remove(summary.id)
+        finishDiagnostics()
     }
+
+    private fun recordings(id: String) = listOfNotNull(cellularRecordings, virtualRecordings)
+        .firstOrNull { File(it, "$id.jsonl").isFile }
+
+    /** Only [ServerProvider] reads these, for tools/helm-calls. */
+    internal fun diagnosticFile(id: String, audio: Boolean): File? {
+        require(id.matches(Regex("[A-Za-z0-9-]+")))
+        return recordings(id)?.let { File(it, if (audio) "$id.wav" else "$id.jsonl") }?.takeIf { it.isFile }
+    }
+
+    /** No numbers, names, goals or model-written reasons. */
+    internal fun diagnosticListing(): String = JSONArray(db.listCalls().map { row ->
+        JSONObject().put("id", row.id).put("at", row.startedAt).put("line", if (row.cellular) "cellular" else "virtual")
+            .put("state", row.state.name).put("durationMs", row.endedAt?.let { it - row.startedAt })
+            .put("endReason", row.endCategory).put("driver", row.driver.kind)
+            .put("diagnostics", recordings(row.id) != null)
+    }).toString()
 
     suspend fun denyCall(callId: String, reason: String? = null) =
         session(callId).requestEnd(reason ?: "Denied by owner", pendingOnly = true)
@@ -518,6 +615,12 @@ class CallManager internal constructor(
 
     suspend fun scriptSay(callId: String, text: String, expectedRemoteSeq: Long? = null) =
         script(callId).say(text, expectedRemoteSeq)
+    internal suspend fun testTone(callId: String): SayResult {
+        val driver = script(callId)
+        val log = sessions[callId]?.recorder
+        log?.event("testTone") { put("state", "start") }
+        return driver.testTone().also { log?.event("testTone") { put("state", if (it.interrupted) "cut" else "end") } }
+    }
     suspend fun scriptDtmf(callId: String, digits: String) = script(callId).sendDtmf(digits)
 
     private fun VoiceSession.recordSupervision(
@@ -580,12 +683,12 @@ class CallManager internal constructor(
     private suspend fun updateControl(id: String, change: VoiceSession.(AudioControl) -> AudioControl) = with(session(id)) {
         lock.withLock {
             check(summary.state != CallState.ENDED)
-            val next = change(summary.control)
+            val next = summary.safe(change(summary.control))
             if (summary.state == CallState.ACTIVE) line?.setControl(next)
             if (!next.agentOutput && summary.control.agentOutput) {
                 val active = driver
                 if (active is ScriptDriver) active.takeOver() else sink.cut(InterruptReason.OWNER_TAKEOVER)
-                line?.flush(sink.generation)
+                flushLine(sink.generation, InterruptReason.OWNER_TAKEOVER)
             }
             save(summary.copy(control = next))
         }

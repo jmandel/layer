@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm.server;
 
 import android.content.Context;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
@@ -52,6 +53,7 @@ final class CallBridge {
         boolean placed, mic;
         volatile boolean ended, listen = true, output = true;
         int rxRate, txRate;
+        final Telemetry stats = new Telemetry();
         AudioRecord record;
         final ReentrantLock trackLock = new ReentrantLock(true);
         volatile AudioTrack track;
@@ -66,6 +68,59 @@ final class CallBridge {
         FileDescriptor discard;
 
         Session(String id) { this.id = id; }
+    }
+
+    /** Numbers only. Audio threads own the volatile counters. The session monitor guards the rest. */
+    private static final class Telemetry {
+        int rxActualRate, rxChannels, rxBuffer;
+        int txActualRate, txChannels, txRequestedBuffer, txBufferResult, txBuffer, txCapacity;
+        int tracks, releasedUnderruns, flushedRingFrames;
+        // One 20 ms frame each, written by a single audio thread.
+        volatile long rxFrames, rxEvictedBytes, rxDropped, txFrames;
+        volatile boolean micMute;
+        volatile int audioMode = -1;
+        volatile String commDevice;
+
+        void record(AudioRecord record) {
+            rxActualRate = record.getSampleRate();
+            rxChannels = record.getChannelCount();
+            rxBuffer = record.getBufferSizeInFrames();
+        }
+
+        void track(AudioTrack track, int requested, int result) {
+            tracks++;
+            txActualRate = track.getSampleRate();
+            txChannels = track.getChannelCount();
+            txRequestedBuffer = requested;
+            txBufferResult = result;
+            txBuffer = track.getBufferSizeInFrames();
+            txCapacity = track.getBufferCapacityInFrames();
+        }
+
+        /** Never call this with the session monitor held: a flush or hangup may be waiting for it. */
+        void route(AudioManager manager) {
+            try {
+                micMute = manager.isMicrophoneMute();
+                audioMode = manager.getMode();
+                AudioDeviceInfo device = manager.getCommunicationDevice();
+                commDevice = device == null ? "none" : deviceType(device.getType());
+            } catch (RuntimeException ignored) { /* keep the last known route */ }
+        }
+
+        // A product name can identify the owner. The type is enough to diagnose a route.
+        private static String deviceType(int type) {
+            switch (type) {
+                case AudioDeviceInfo.TYPE_BUILTIN_EARPIECE: return "earpiece";
+                case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return "speaker";
+                case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                case AudioDeviceInfo.TYPE_WIRED_HEADPHONES: return "wired";
+                case AudioDeviceInfo.TYPE_USB_HEADSET:
+                case AudioDeviceInfo.TYPE_USB_DEVICE: return "usb";
+                case AudioDeviceInfo.TYPE_BLUETOOTH_SCO: return "bluetooth-sco";
+                case AudioDeviceInfo.TYPE_BLE_HEADSET: return "bluetooth-le";
+                default: return "type-" + type;
+            }
+        }
     }
 
     private boolean matches(String id) {
@@ -83,18 +138,49 @@ final class CallBridge {
         }
     }
 
-    synchronized String state(String id) {
+    /** The polled form. Reads the audio route first, without delaying a flush. */
+    String state(String id) {
+        Session s;
+        synchronized (this) { s = matches(id) && current.record != null && !current.ended ? current : null; }
+        if (s != null) s.stats.route(context.getSystemService(AudioManager.class));
+        return snapshot(id);
+    }
+
+    private synchronized String snapshot(String id) {
         Session s = matches(id) ? current : new Session(id);
         if (s != current) {
             s.state = "Ended";
             s.detail = "Unknown call or server busy";
         }
+        Telemetry t = s.stats;
+        UplinkRing ring = s.ring;
+        int underruns = t.releasedUnderruns;
+        // Closing swaps the track out under this monitor before releasing it.
+        AudioTrack track = s.track;
+        if (track != null) {
+            underruns += track.getUnderrunCount();
+            t.txBuffer = track.getBufferSizeInFrames();
+        }
         try {
             return new JSONObject().put("callId", id).put("state", s.state).put("detail", s.detail)
-                    .put("rxRate", s.rxRate).put("txRate", s.txRate).put("agentOutput", s.output)
-                    .put("agentListen", s.listen).put("localMic", s.mic)
-                    .put("txUnderruns", s.ring.underruns).put("txOverflows", s.ring.overflows)
-                    .put("rxEvictions", s.rxEvictions).put("flushes", s.flushes).toString();
+                    .put("agentOutput", s.output).put("agentListen", s.listen).put("localMic", s.mic)
+                    .put("requestedRxRate", s.rxRate).put("rxRate", t.rxActualRate)
+                    .put("rxChannelCount", t.rxChannels).put("rxBufferFrames", t.rxBuffer)
+                    .put("requestedTxRate", s.txRate).put("txRate", t.txActualRate)
+                    .put("txChannelCount", t.txChannels)
+                    .put("requestedTxBufferFrames", t.txRequestedBuffer).put("setBufferResult", t.txBufferResult)
+                    .put("txBufferFrames", t.txBuffer).put("txBufferCapacityFrames", t.txCapacity)
+                    .put("trackInstances", t.tracks).put("trackUnderruns", underruns)
+                    .put("rxFrames", t.rxFrames).put("rxEvictions", s.rxEvictions)
+                    .put("rxEvictedBytes", t.rxEvictedBytes).put("rxDroppedFrames", t.rxDropped)
+                    .put("txFrames", t.txFrames).put("txPushedFrames", ring.pushed)
+                    .put("txZeroFrames", ring.zeros).put("txRearms", ring.rearms)
+                    .put("txPrebufferFrames", ring.prebuffering).put("txIdleFrames", ring.idle)
+                    .put("txUnderruns", ring.underruns).put("txOverflows", ring.overflows)
+                    .put("ringOccupancy", ring.size / UplinkRing.FRAME)
+                    .put("flushes", s.flushes).put("txEpoch", s.txEpoch).put("flushedRingFrames", t.flushedRingFrames)
+                    .put("micMute", t.micMute).put("audioMode", t.audioMode)
+                    .put("commDevice", t.commDevice == null ? JSONObject.NULL : t.commDevice).toString();
         } catch (org.json.JSONException e) { throw new IllegalStateException(e); }
     }
 
@@ -221,14 +307,17 @@ final class CallBridge {
                     if (s.record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
                         throw new IOException("Cannot start downlink");
                     s.rxRate = rate;
+                    s.stats.record(s.record);
                     s.rxResampler = new StreamingResampler(rate, 16000);
                 } else {
                     AudioTrack track = (AudioTrack) AudioManager.class
                             .getMethod("getCallUplinkInjectionAudioTrack", AudioFormat.class)
                             .invoke(manager, format);
                     try {
-                        track.setBufferSizeInFrames(rate * 80 / 1000);
+                        int buffer = rate * 80 / 1000;
+                        int result = track.setBufferSizeInFrames(buffer);
                         track.play();
+                        s.stats.track(track, buffer, result);
                         s.txRate = rate;
                         s.txResampler = new StreamingResampler(16000, rate);
                         s.track = track;
@@ -263,13 +352,14 @@ final class CallBridge {
         // A detached track cannot play its fade. Never carry it into a later takeover reversal.
         s.ring.silence();
         if (track != null) {
+            s.stats.releasedUnderruns += track.getUnderrunCount();
             try { track.pause(); track.flush(); }
             finally { track.release(); }
         }
     }
 
     synchronized String control(String id, boolean output, boolean listen, boolean mic) {
-        if (!matches(id) || current.ended) return state(id);
+        if (!matches(id) || current.ended) return snapshot(id);
         Session s = current;
         s.listen = listen;
         if (!listen && s.discard != null) {
@@ -281,7 +371,7 @@ final class CallBridge {
         boolean wasOutput = s.output;
         s.mic = mic;
         boolean nextOutput = output && !mic;
-        if (wasOutput == nextOutput && (!nextOutput || s.track != null)) return state(id);
+        if (wasOutput == nextOutput && (!nextOutput || s.track != null)) return snapshot(id);
         if (wasOutput && !nextOutput) pauseWriter(s);
         s.trackLock.lock();
         s.output = nextOutput;
@@ -295,18 +385,19 @@ final class CallBridge {
             }
         } catch (Exception e) { finish(s, !mic, message(e)); }
         finally { s.pausing = false; s.trackLock.unlock(); }
-        return state(id);
+        return snapshot(id);
     }
 
     private static void clearUplink(Session s) throws Exception {
         s.flushes++;
+        s.stats.flushedRingFrames = s.ring.size / UplinkRing.FRAME;
         drain(s, false);
         s.ring.flush();
         if (s.txResampler != null) s.txResampler.reset();
     }
 
     synchronized String flush(String id, long epoch) {
-        if (!matches(id) || current.ended || epoch <= current.txEpoch) return state(id);
+        if (!matches(id) || current.ended || epoch <= current.txEpoch) return snapshot(id);
         Session s = current;
         s.txEpoch = epoch;
         pauseWriter(s);
@@ -319,7 +410,7 @@ final class CallBridge {
             }
         } catch (Exception e) { finish(s, !s.mic, message(e)); }
         finally { s.pausing = false; s.trackLock.unlock(); }
-        return state(id);
+        return snapshot(id);
     }
 
     private interface Work { void run() throws Exception; }
@@ -344,6 +435,7 @@ final class CallBridge {
         while (!s.ended) {
             int n = s.record.read(input, 0, input.length);
             if (n <= 0) throw new IOException("Downlink read: " + n);
+            s.stats.rxFrames++;
             short[] samples = s.rxResampler.convert(input, n);
             byte[] frame = new byte[samples.length * 2];
             for (int i = 0; i < samples.length; i++) {
@@ -360,10 +452,17 @@ final class CallBridge {
                 } catch (ErrnoException e) {
                     if (e.errno != OsConstants.EAGAIN) throw e;
                     try {
-                        if (Os.read(s.discard, inputBytes, 0, inputBytes.length) == 0) break;
+                        int evicted = Os.read(s.discard, inputBytes, 0, inputBytes.length);
+                        if (evicted == 0) {
+                            s.stats.rxDropped++;
+                            break;
+                        }
                         s.rxEvictions++;
+                        s.stats.rxEvictedBytes += evicted;
                     } catch (ErrnoException empty) {
                         if (empty.errno != OsConstants.EAGAIN) throw empty;
+                        // The arriving frame is abandoned, not evicted from the pipe.
+                        s.stats.rxDropped++;
                         break;
                     }
                 }
@@ -413,6 +512,7 @@ final class CallBridge {
                         if (n <= 0) throw new IOException("Uplink write: " + n);
                         pos += n;
                     }
+                    s.stats.txFrames++;
                     continue;
                 }
             } finally { s.trackLock.unlock(); }
@@ -424,9 +524,13 @@ final class CallBridge {
     static final class UplinkRing {
         private static final int FRAME = 320, FADE = 160;
         private final short[] pcm = new short[10 * FRAME];
-        private int head, size, last, trailingSilence;
+        private int head, last, trailingSilence;
+        // The state snapshot reads this without trackLock.
+        volatile int size;
         private boolean playing, fading;
         volatile long underruns, overflows;
+        // Rearms are silent stops that underruns cannot see. Prebuffering has audio queued; idle has none.
+        volatile long pushed, zeros, rearms, prebuffering, idle;
 
         void push(byte[] bytes) {
             int tail = (head + size) % pcm.length;
@@ -436,6 +540,8 @@ final class CallBridge {
                 pcm[tail + i] = sample;
                 if (sample != 0) silent = false;
             }
+            pushed++;
+            if (silent) zeros++;
             if (size == 0 && silent && !playing) return;
             if (size == pcm.length) {
                 head = (head + FRAME) % pcm.length;
@@ -461,10 +567,13 @@ final class CallBridge {
                     // One silent frame played and only silence remains. Rearm for speech.
                     size = trailingSilence = 0;
                     playing = false;
+                    rearms++;
                 }
                 return;
             }
             if (playing) underruns++;
+            else if (size > 0) prebuffering++;
+            else idle++;
             Arrays.fill(frame, (short) 0);
             for (int i = 0; i < FADE; i++) frame[i] = (short) (last * (FADE - 1 - i) / FADE);
             silence();
@@ -539,7 +648,7 @@ final class CallBridge {
             cancelledIds.add(id);
             if (cancelledIds.size() > 32) cancelledIds.remove(cancelledIds.iterator().next());
         }
-        return state(id);
+        return snapshot(id);
     }
 
     synchronized void onHelmDied() {

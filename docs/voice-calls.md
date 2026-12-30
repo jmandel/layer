@@ -76,7 +76,7 @@ flowchart LR
     subgraph LINE["Phone line"]
         CELL["Cellular: CallBridge"]
         VIRT["Test line: +999 VirtualLine"]
-        DIAG["Monitor + WAV/JSONL recorder"]
+        DIAG["WAV/JSONL recorder (+999: monitor)"]
     end
     subgraph HELM["Helm"]
         PORT["FramePort: 20 ms tick"]
@@ -97,6 +97,7 @@ flowchart LR
     CELL <--> PORT
     VIRT <--> PORT
     VIRT -.-> DIAG
+    CELL -.-> DIAG
     SINK -->|"pulled each tick"| PORT
     PORT -->|"remote audio"| LIVE
     PORT -->|"remote audio"| LOCAL
@@ -114,7 +115,8 @@ flowchart LR
 
 **Line and playout**
 - On cellular, incoming audio sets the 20 ms pace. On `+999` lines, a local clock does.
-- The local monitor and the stereo WAV/JSONL recorder exist only on `+999` lines. Both are fed through drop-oldest queues, so neither can stall the call.
+- The local monitor exists only on `+999` lines, and `monitor` is always off on cellular.
+- Both kinds of line have a stereo WAV/JSONL recorder. It and the monitor are fed through drop-oldest queues, so neither can stall the call.
 - The sink holds up to 120 s and drops any excess.
 
 **`LiveVoiceChannel`** is one ordered socket pair between Helm and Layer:
@@ -185,7 +187,7 @@ sequenceDiagram
     H->>L: AUDIO_IN
     L-->>H: FLUSH with new epoch
     H->>H: sink.cut, ignore older epochs
-    H->>M: SpeechStarted
+    H->>M: SpeechStarted(generation)
     M->>R: callFlush clears cellular audio
 
     Note over R,M: Clean goodbye
@@ -233,3 +235,28 @@ A gap counts as a lookup if an `ask_helm` is still unanswered when the gap ends.
 | `playedMs`, `spokenFraction` | How much was heard before an interruption (Fast Voice and `direct`) |
 
 Older entries without timing fields get estimated durations, marked with `~`.
+
+## 4. Call diagnostics
+
+`tools/helm-calls` reads them through the shell-only `ServerProvider`. It lists calls without numbers, names or goals, and never prints transcript text.
+
+| File | Contents |
+|---|---|
+| `<id>.wav` | 16 kHz stereo. Left is what Helm heard. Right is what Helm sent to the line. Muted or taken-over audio is silent. |
+| `<id>.jsonl` | Timeline: `dial`, `open`, `active`, `driverReady`, `bargeIn`, `cut`, `flush`, `stats`, `bridge`, `end`, and `recorder` if the recorder lost or truncated anything. |
+
+- Cellular files are in private storage, `noBackupFilesDir/call-diagnostics`. `+999` files are in `externalCacheDir/call-recordings`. Each keeps the last 10 calls.
+- A cellular WAV stops after 5 minutes of audio; its timeline continues. Deleting a chat deletes its cellular files.
+- `bridge` events are `CallBridge.state()` counters, read when the line opens, every second, after each flush and after the call ends. Nothing reads them before a flush, because that would delay it; `flushedRingFrames` says how much was discarded.
+
+| Counter | Meaning |
+|---|---|
+| `rxRate`, `txRate`, `requested…` | Rates Android gave us, and the ones we asked for |
+| `trackUnderruns` | `AudioTrack` ran dry, over every track in the call |
+| `txUnderruns`, `txOverflows` | Helm's audio reached the ring too late, or too fast |
+| `txRearms` | Playback stopped at silence and must prebuffer again. A late producer can hide here without an underrun. |
+| `txPrebufferFrames`, `txIdleFrames` | Silence played while audio was queued, or with nothing to play |
+| `rxEvictions`, `rxDroppedFrames` | Incoming audio discarded because Helm read too slowly |
+| `maxTickMs`, `lateTicks` (in `stats`) | Longest gap between line ticks, and how many passed 60 ms. The WAV can't show these. |
+
+**End-to-end test:** `call.testTone(id)` on a `direct` call plays a known signal with no cloud voice. Compare a voicemail recording of it with the right channel using `tools/helm-calls analyze <voicemail.wav> <call.wav>`.

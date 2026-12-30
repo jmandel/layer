@@ -206,21 +206,6 @@ class RunService : Service() {
 
     private fun title(r: Run) = agent.list.value?.firstOrNull { it.id == r.chatId }?.title ?: "Helm"
 
-    private fun callNotification(call: CallSummary): Notification {
-        fun action(name: String, label: String): Notification.Action {
-            val intent = Intent(this, RunService::class.java).setAction(name).setIdentifier(call.id)
-            val pending = PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-            return Notification.Action.Builder(null, label, pending).build()
-        }
-        return Notification.Builder(this, WORKING)
-            .setSmallIcon(R.drawable.ic_helm_status).setOnlyAlertOnce(true).setOngoing(true)
-            .setVisibility(Notification.VISIBILITY_PRIVATE).setCategory(Notification.CATEGORY_CALL)
-            .setContentTitle(call.displayLabel).setContentText("Voice call · ${call.state.name.lowercase()}")
-            .setUsesChronometer(true).setWhen(call.startedAt).setContentIntent(open(this, call.chatId))
-            .addAction(action(HANGUP_CALL, "Hang up"))
-            .addAction(action(TAKEOVER_CALL, "Take over")).build()
-    }
-
     private fun taskNotification(task: LinuxTask): Notification {
         val stop = PendingIntent.getService(this, 0, Intent(this, RunService::class.java)
             .setAction(STOP_TASK).setIdentifier(task.id).putExtra(CHAT, task.chatId), PendingIntent.FLAG_IMMUTABLE)
@@ -254,9 +239,9 @@ class RunService : Service() {
         extra.forEach { (id, run) -> manager(this).notify(id, WAITING, waiting(run)) }
         boards.forEach { (tag, group) -> manager(this).notify(tag, WAITING, board(tag.removePrefix("board/"), group)) }
         otherTasks.forEach { (tag, task) -> manager(this).notify(tag, WAITING, taskNotification(task)) }
-        otherCalls.forEach { (tag, call) -> manager(this).notify(tag, WAITING, callNotification(call)) }
+        otherCalls.forEach { (tag, call) -> manager(this).notify(tag, WAITING, callNotification(this, call, agent.rootFor(call.chatId))) }
         additional = tags
-        if (primaryCall != null) return callNotification(primaryCall)
+        if (primaryCall != null) return callNotification(this, primaryCall, agent.rootFor(primaryCall.chatId))
         if (primaryTask != null) return taskNotification(primaryTask)
         if (primaryBoard != null) return board(primaryBoard, groups.getValue(primaryBoard))
         if (primary != null) return waiting(primary)
@@ -415,6 +400,26 @@ class RunService : Service() {
             ctx, chat.hashCode(), MainActivity.intent(ctx, chat)
                 .putExtra(MainActivity.ROOT, chat?.let { (ctx.applicationContext as? HelmApp)?.agent?.rootFor(it) }), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+
+        internal fun callNotification(ctx: Context, call: CallSummary, root: String): Notification {
+            fun action(name: String, label: String): Notification.Action {
+                val intent = Intent(ctx, RunService::class.java).setAction(name).setIdentifier(call.id)
+                val pending = PendingIntent.getService(ctx, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+                return Notification.Action.Builder(null, label, pending).build()
+            }
+            // The identifier keeps this apart from the chat's own intent, since extras don't count.
+            val live = PendingIntent.getActivity(ctx, 0, MainActivity.intent(ctx, call.chatId)
+                .setIdentifier("call/${call.id}").putExtra(MainActivity.ROOT, root)
+                .putExtra(MainActivity.EXTRA_CALL_ID, call.id), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            return Notification.Builder(ctx, WORKING)
+                .setSmallIcon(R.drawable.ic_helm_status).setOnlyAlertOnce(true).setOngoing(true)
+                .setVisibility(Notification.VISIBILITY_PRIVATE).setCategory(Notification.CATEGORY_CALL)
+                .setContentTitle(call.displayLabel).setContentText("Voice call · ${call.state.name.lowercase()}")
+                .setUsesChronometer(true).setWhen(call.startedAt).setContentIntent(live)
+                .addAction(Notification.Action.Builder(null, "Live transcript", live).build())
+                .addAction(action(HANGUP_CALL, "Hang up"))
+                .addAction(action(TAKEOVER_CALL, "Take over")).build()
+        }
 
         private fun NotificationManager.acceptsNotices() = areNotificationsEnabled() &&
             getNotificationChannel(DONE)?.importance != NotificationManager.IMPORTANCE_NONE

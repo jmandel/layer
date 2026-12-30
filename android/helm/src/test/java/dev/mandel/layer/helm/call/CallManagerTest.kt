@@ -422,6 +422,88 @@ class CallManagerTest {
         }
         override suspend fun setControl(control: AudioControl) {}
         override suspend fun hangup() { state.value = CallState.ENDED }
+        var bridge: JSONObject? = null
+        override suspend fun bridgeState() = bridge?.let { JSONObject(it.toString()) }
+    }
+
+    @Test fun cellularCallRecordsPrivateDiagnostics() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val peer = VoicePeer()
+        val line = TestLine().apply {
+            bridge = JSONObject().put("callId", "x").put("detail", "tel:+12125550100").put("txRate", 16000).put("txRearms", 3)
+        }
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line }, liveVoice = peer)
+        val dir = File(ctx.noBackupFilesDir, "call-diagnostics")
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100", displayLabel = "Cedar Street Dental",
+            driver = DriverConfig.GeminiLive("", ""))).id
+        try {
+            manager.approveCall(id)
+            withTimeout(5_000) {
+                assertTrue("You are calling: Cedar Street Dental." in peer.request.instructions)
+                peer.send(LiveVoiceEvent.Ready("s", "m", "v"))
+                manager.detail(id).first { it?.summary?.driverState == DriverState.READY }
+                val frame = ShortArray(FRAME) { 1000 }
+                repeat(50) {
+                    line.port.levels(.1f, .2f)
+                    line.port.sent(it.toLong(), frame, frame, .1f, .2f)
+                }
+                peer.send(LiveVoicePacket(TYPE_FLUSH, 1))
+                assertEquals(1L, line.flushes.receive())
+                // The counters are read again after the flush, off its path.
+                while (File(dir, "$id.jsonl").readLines().none { JSONObject(it).optString("at") == "flush" }) delay(10)
+                peer.send(LiveVoiceEvent.DelegationRequested("end", "end_call", "Booked for a private reason", "{}"))
+                manager.detail(id).first { it?.summary?.state == CallState.ENDED }
+                while (File(dir, "$id.jsonl").readLines().none { JSONObject(it).getString("type") == "end" }) delay(10)
+            }
+        } finally { manager.hangup(id) }
+        val text = checkNotNull(manager.diagnosticFile(id, audio = false)).readText()
+        for (secret in listOf("2125550100", "private reason", "Cedar", "detail")) assertFalse(secret, secret in text)
+        val events = text.lines().filter { it.isNotBlank() }.map { JSONObject(it) }
+        val types = events.map { it.getString("type") }
+        assertTrue(types.containsAll(listOf("dial", "open", "active", "driverReady", "stats", "bargeIn", "cut", "flush", "bridge", "end")))
+        assertTrue(types.indexOf("open") < types.indexOf("active") && types.indexOf("bargeIn") < types.indexOf("flush"))
+        with(events.first { it.getString("type") == "bargeIn" }) {
+            assertEquals(1, getInt("generation"))
+            assertEquals(.2, getDouble("txPeakRms500"), .001)
+        }
+        assertEquals("BARGE_IN", events.first { it.getString("type") == "flush" }.getString("reason"))
+        assertEquals(3, events.last { it.getString("type") == "bridge" && it.getString("at") == "end" }.getInt("txRearms"))
+        assertEquals("Agent ended the call", events.single { it.getString("type") == "end" }.getString("reason"))
+        withTimeout(5_000) { while (File(dir, "$id.wav").length() < 44 + 50L * FRAME * 4) delay(10) }
+        val listed = org.json.JSONArray(manager.diagnosticListing()).getJSONObject(0)
+        assertEquals("cellular", listed.getString("line"))
+        assertTrue(listed.getBoolean("diagnostics"))
+        assertFalse(listed.toString().contains("Cedar") || listed.toString().contains("212555"))
+        assertThrows(IllegalArgumentException::class.java) { manager.diagnosticFile("../$id", audio = true) }
+        manager.forgetChat("chat")
+        withTimeout(5_000) { while (File(dir, "$id.wav").exists() || File(dir, "$id.jsonl").exists()) delay(10) }
+    }
+
+    @Test fun cellularNeverMonitorsAndVirtualDoesByDefault() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { TestLine() }, liveVoice = VoicePeer())
+        val defaults = CallSpec("+12125550100", "test", driver = DriverConfig.GeminiLive("", ""))
+        val virtual = manager.requestCall("virtual", defaults.copy(number = "+9995550100"))
+        val cellular = manager.requestCall("chat", defaults)
+        try {
+            assertTrue(virtual.control.monitor)
+            assertFalse(cellular.control.monitor)
+            manager.toggleMonitor(cellular.id)
+            manager.setControl(cellular.id, AudioControl(monitor = true))
+            assertFalse(manager.detail(cellular.id).value!!.summary.control.monitor)
+        } finally { manager.hangup(virtual.id); manager.hangup(cellular.id) }
+    }
+
+    @Test fun displayLabelIsANameOrANeutralFallback() = runBlocking {
+        val manager = newManager()
+        suspend fun label(number: String, label: String) =
+            manager.requestCall("chat", spec.copy(number = number, displayLabel = label)).displayLabel
+        try {
+            for (blank in listOf("", " ", "+1 (212) 555-0100")) assertEquals("Phone call", label("+12125550100", blank))
+            assertEquals("Cedar Street Dental", label("+12125550100", " Cedar  Street\nDental "))
+            assertEquals("Echo & DTMF Test Line", label("+9995550100", ""))
+            assertEquals("", recipientName("Phone call"))
+        } finally { manager.hangupAllForChat("chat") }
     }
 
     @Test fun interruptedRunRetainsPlaybackMetadataAlongsideTiming() = runBlocking {

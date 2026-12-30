@@ -193,6 +193,38 @@ class LiveVoiceBridgeTest {
     }
 
     @Test
+    fun geminiMimeTypeNamesTheSampleRate() {
+        for ((mime, rate) in listOf(
+            "audio/pcm;rate=24000" to 24_000, "audio/pcm; rate=16000" to 16_000, "audio/pcm;RATE=48000;channels=1" to 48_000,
+            "audio/pcm" to 24_000, "audio/pcm;rate=" to 24_000, "audio/pcm;bitrate=16000" to 24_000,
+        )) assertEquals(mime, rate, pcmRate(mime))
+    }
+
+    @Test
+    fun geminiResamplesFromTheRateItIsSent() = runBlocking {
+        withTimeout(5000) {
+            val peer = Peer()
+            val bridge = GeminiLiveBridge(LiveVoiceWire.WireRequest("gemini_live"), "test", factory = peer)
+            val job = launch { bridge.run(peer.channel) }
+            val ws = peer.sockets.receive()
+            ws.receive("""{"setupComplete":{}}""")
+            assertTrue(peer.event() is LiveVoiceEvent.Ready)
+            fun send(rate: Int) = ws.receive("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":
+                {"mimeType":"audio/pcm;rate=$rate","data":"$encodedCloud"}}]}}}""")
+            // 960 samples in: the 16 kHz output length shows which rate was used.
+            for ((rate, samples) in listOf(24_000 to 640, 16_000 to 960, 48_000 to 320, 24_000 to 640)) {
+                send(rate)
+                assertEquals(samples * 2, peer.read(TYPE_AUDIO_OUT).payload.size)
+            }
+            ws.receive("""{"serverContent":{"interrupted":true}}""")
+            peer.read(TYPE_FLUSH)
+            send(44_100)
+            assertTrue("44100" in (peer.event() as LiveVoiceEvent.Failed).error.message)
+            job.join()
+        }
+    }
+
+    @Test
     fun providerErrorDoesNotEchoDiagnosticDetails() = runBlocking {
         withTimeout(5000) {
             val peer = Peer()

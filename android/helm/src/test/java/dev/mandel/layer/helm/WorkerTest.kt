@@ -85,6 +85,26 @@ class WorkerTest {
         }
     }
 
+    @Test fun callNotificationOpensItsLiveTranscriptPrivately() {
+        val app = RuntimeEnvironment.getApplication()
+        fun posted(id: String) = RunService.callNotification(app, dev.mandel.layer.helm.call.CallSummary(id, C, "+12125550100",
+            "+12125550100", "Cedar Street Dental", "goal", emptyList(), dev.mandel.layer.helm.call.DriverConfig.Script,
+            dev.mandel.layer.helm.call.CallState.ACTIVE, dev.mandel.layer.helm.call.DriverState.READY,
+            dev.mandel.layer.helm.call.CallPhase.HUMAN, dev.mandel.layer.helm.call.AudioControl(), 1, null, null, 60), C)
+        val first = posted("one")
+        val second = posted("two")
+        assertEquals(Notification.VISIBILITY_PRIVATE, first.visibility)
+        assertEquals(listOf("Live transcript", "Hang up", "Take over"), first.actions.map { it.title.toString() })
+        // A second call must not redirect the first one's notification.
+        for ((id, notification) in listOf("one" to first, "two" to second))
+            for (tap in listOf(notification.contentIntent, notification.actions[0].actionIntent))
+                assertEquals(ActiveDest.Chat(C, ChatDetail.Call(C, id)),
+                    MainActivity.chatDestination(shadowOf(tap).savedIntent) { it })
+        val chat = MainActivity.intent(app, "child")
+        assertEquals(ActiveDest.Chat("child"), MainActivity.chatDestination(chat) { it })
+        assertEquals(ActiveDest.Chat("root", ChatDetail.Worker("child")), MainActivity.chatDestination(chat) { "root" })
+    }
+
     @Test fun explicitNoticeUsesOnePrivateChatSlotEvenWhenVisible() {
         val app = RuntimeEnvironment.getApplication()
         val manager = app.getSystemService(NotificationManager::class.java)

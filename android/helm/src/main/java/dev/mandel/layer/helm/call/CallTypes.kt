@@ -64,6 +64,8 @@ object DialPolicy {
 data class CallBrief(
     val callId: String, val number: String, val goal: String, val sharedFacts: List<String>,
     val instructions: String = "", val initialPhase: CallPhase = CallPhase.HUMAN,
+    /** Who is being called, or blank if only the number is known. */
+    val displayLabel: String = "",
 )
 enum class TranscriptSpeaker { REMOTE, AGENT, OWNER, TOOL, SYSTEM }
 enum class TranscriptStatus { PARTIAL, FINAL, INTERRUPTED }
@@ -106,7 +108,8 @@ sealed interface DriverEvent {
     data class DriverStateChanged(val state: DriverState, val detail: String = "") : DriverEvent
     data class PhaseChanged(val phase: CallPhase) : DriverEvent
     data object AgentAudio : DriverEvent
-    data object SpeechStarted : DriverEvent
+    /** [generation] is the sink's first generation after the interruption. */
+    data class SpeechStarted(val generation: Long) : DriverEvent
     data class PlaybackFinished(val receipt: PlaybackReceipt) : DriverEvent
     data class CallEndRequested(val reason: String) : DriverEvent
     data class Error(val message: String, val fatal: Boolean) : DriverEvent

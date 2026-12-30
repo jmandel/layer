@@ -104,7 +104,7 @@ open class ScriptDriver(
                         remoteSpeaking = true
                         if (!dtmfActive) {
                             interrupt(InterruptReason.BARGE_IN)
-                            publish(DriverEvent.SpeechStarted)
+                            publish(DriverEvent.SpeechStarted(sink.generation))
                         }
                     }
                     is LiveAsrEvent.Partial -> remote(event.utteranceId, event.rev, event.text, event.atMs, false)
@@ -279,6 +279,30 @@ open class ScriptDriver(
             val prompt = promptDuringDtmf
             promptDuringDtmf = null
             if (prompt != null && !finishingInput && generation == sink.generation) onAsr(prompt)
+        }
+    }
+
+    /** Plays [TestSignal]. Its echo or a voicemail greeting must not cut it short, but the owner still can. */
+    internal suspend fun testTone(): SayResult = withContext(serial) {
+        playback.withLock {
+            val generation = sink.generation
+            transcript(entry("Audio test: 440 Hz, 1 kHz, sweep, then \"${TestSignal.SENTENCE}\"", TranscriptSpeaker.TOOL))
+            promptDuringDtmf = null
+            dtmfActive = true
+            try {
+                sink.offer(AudioChunk(generation, UUID.randomUUID().toString(), pcm16k = TestSignal.pcm, endOfTurn = true))
+                val spoken = synth.speakToSink(TestSignal.SENTENCE, generation, UUID.randomUUID().toString(), sink)
+                val receipt = sink.awaitDrained(generation)
+                publish(DriverEvent.PlaybackFinished(receipt))
+                when {
+                    receipt.truncated -> SayResult(true, true, "")
+                    !spoken -> SayResult(false, false, "", "tts_failed")
+                    else -> SayResult(true, false, TestSignal.SENTENCE)
+                }
+            } finally {
+                dtmfActive = false
+                promptDuringDtmf = null
+            }
         }
     }
 

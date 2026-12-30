@@ -45,6 +45,7 @@ const call = !_coordinator ? undefined : Object.freeze({
   listen: (id, {timeoutMs} = {}) => JSON.parse(_op('callListen', {id, timeoutMs})),
   say: (id, text) => JSON.parse(_op('callSay', {id, text})),
   dtmf: (id, digits) => JSON.parse(_op('callDtmf', {id, digits})),
+  testTone: id => JSON.parse(_op('callTestTone', {id})),
   testDirectory: () => JSON.parse(_op('callTestDirectory')),
   allocateTestLine: spec => JSON.parse(_op('callAllocateTestLine', spec)),
   releaseTestLine: number => JSON.parse(_op('callReleaseTestLine', {number})),

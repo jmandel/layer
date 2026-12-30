@@ -24,7 +24,7 @@ object Tools {
 
     internal val CALL_CALLS = setOf(
         "callDial", "callStatus", "callList", "callTranscript", "callNote", "callAnswer", "callSetPhase",
-        "callHangup", "callListen", "callSay", "callDtmf", "callTestDirectory", "callAllocateTestLine", "callReleaseTestLine",
+        "callHangup", "callListen", "callSay", "callDtmf", "callTestTone", "callTestDirectory", "callAllocateTestLine", "callReleaseTestLine",
     )
     private val callTools = CALL_CALLS.map { "call." + it.removePrefix("call").replaceFirstChar(Char::lowercaseChar) } + "call.start"
     private const val CALL_GUIDE = """ call.dial(spec) requests owner approval. For call.* controls and test lines see guide("calls")."""

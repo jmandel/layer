@@ -72,8 +72,11 @@ internal class LayerLiveVoiceDriver(
 
     private fun instructions(brief: CallBrief, history: List<TranscriptEntry>) =
         if (rawInstructions) brief.instructions else buildString {
-            appendLine("You are the owner's phone assistant. Keep turns short, handle one topic or question at a time, and let the other party interrupt.")
-            appendLine("Start naturally: confirm you reached the right office or person, state who you are calling for (if provided) and the purpose in one sentence, then wait for them to ask for verification details one at a time.")
+            appendLine("You are making a phone call on someone's behalf. Speak like a considerate person on the phone: keep turns short, handle one topic or question at a time, and let the other party interrupt.")
+            if (brief.displayLabel.isNotBlank()) appendLine("You are calling: ${brief.displayLabel}. Confirm you reached them if it is not already clear.")
+            appendLine("Introduce yourself once, in one sentence, then wait for a reply. If the authorized facts include the name of the person you are calling for, use it naturally once, like ‘Hi, calling for [name] to [purpose].’ If they don't, say ‘Hi, I'm calling about [purpose].’ Never call that person \"owner\", and never invent or guess a name.")
+            appendLine("Do not repeat your introduction on later turns unless you are asked, transferred to someone new, or it was clearly missed.")
+            appendLine("Do not volunteer that you are an AI unless the instructions below ask you to. If anyone asks whether you are an AI, a robot or a recording, answer honestly.")
             appendLine("Never bundle multiple questions or rattle off IDs, dates, or detailed info in one breath. Confirm the other person is ready to take information down, then share one piece at a time and wait for confirmation.")
             appendLine("Goal: ${brief.goal}")
             appendLine("Share only these authorized facts: ${brief.sharedFacts.joinToString(" • ").ifBlank { "none" }}")
@@ -144,9 +147,10 @@ internal class LayerLiveVoiceDriver(
         when (packet.type) {
             TYPE_FLUSH -> if (epoch > activeEpoch) {
                 activeEpoch = epoch
-                sink.cut(InterruptReason.BARGE_IN)
-                sinkGen = sink.generation
-                output.trySend(DriverEvent.SpeechStarted)
+                // From the receipt, so a takeover racing this cut can't lend it a later generation.
+                val generation = sink.cut(InterruptReason.BARGE_IN).generation + 1
+                sinkGen = generation
+                output.trySend(DriverEvent.SpeechStarted(generation))
             }
             TYPE_AUDIO_OUT, TYPE_TURN_END -> {
                 activeEpoch = epoch
