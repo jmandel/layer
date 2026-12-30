@@ -22,6 +22,24 @@ internal fun detailFraction(value: Float, room: Float): Float {
     return value.coerceIn(min, 1f - min)
 }
 
+internal fun homeMinFraction(room: Float): Float =
+    maxOf(.35f, 240f / room).coerceAtMost(.5f)
+
+/** Home on the left can slide all the way to 0 (collapsed) so the active chat takes the full screen. */
+internal fun homeFraction(value: Float, room: Float): Float =
+    value.coerceIn(0f, 1f - homeMinFraction(room))
+
+/** On release, snap into collapsed (0) if dragged past halfway under the readable minimum, else back to minimum. */
+internal fun snapHomeFraction(value: Float, room: Float): Float {
+    val clamped = homeFraction(value, room)
+    val min = homeMinFraction(room)
+    return when {
+        clamped < min * .55f -> 0f
+        clamped < min -> min
+        else -> clamped
+    }
+}
+
 internal data class PaneRect(val x: Float, val y: Float, val width: Float, val height: Float)
 internal fun PaneRect.screenEdges(screenWidth: Float): Pair<Boolean, Boolean> =
     if (screenWidth <= 0f) false to false else (x <= 1f) to (x + width >= screenWidth - 1f)
@@ -86,9 +104,12 @@ internal fun resolvePaneLayout(
     }
     val gap = if (fixed) maxOf(1f, end - start) else 1f
     val room = extent - gap
+    if (homeOnLeft && !fixed && !tabletop && fraction != null && fraction <= 0f) {
+        return PaneLayout(full, secondary = null, divider = PaneRect(0f, 0f, 0f, h), tabletop = false, fixed = false)
+    }
     val crease = if (usable) ((start + end - gap) / 2).coerceIn(0f, room) else room / 2
     val boundary = if (fixed || fraction == null) crease
-        else if (homeOnLeft) room * detailFraction(fraction, room)
+        else if (homeOnLeft) room * homeFraction(fraction, room)
         else room * (1 - detailFraction(fraction, room))
     val before = rect(0f, boundary)
     val after = rect(boundary + gap, room - boundary)

@@ -91,7 +91,7 @@ class WorkspacePresentationTest {
         assertEquals(true to true, layout(360f).primary.screenEdges(360f))
         assertEquals(false to true, layout(673f, homeOnLeft = true, fraction = .35f).primary.screenEdges(673f))
         assertEquals(true to false, layout(673f, homeOnLeft = false, fraction = .5f).primary.screenEdges(673f))
-        assertEquals(false to true, layout(673f, homeOnLeft = true, fraction = 0f).primary.screenEdges(673f))
+        assertEquals(true to true, layout(673f, homeOnLeft = true, fraction = 0f).primary.screenEdges(673f))
         assertEquals(true to false, layout(673f, homeOnLeft = false, fraction = 0f).primary.screenEdges(673f))
         val tabletop = Posture(0, 600, 1200, 624, horizontal = true, halfOpen = true, separating = true, occluding = true)
         assertEquals(true to true, layout(600f, 660f, fold = tabletop, density = 2f, inset = 24f).primary.screenEdges(600f))
@@ -100,6 +100,22 @@ class WorkspacePresentationTest {
         val leftHinge = crease.copy(left = 403, right = 423, separating = true, occluding = true)
         assertEquals(true to false, layout(673f, fold = leftHinge).primary.screenEdges(673f))
         assertEquals(false to false, layout(0f).primary.screenEdges(0f))
+    }
+
+    @Test fun homeDividerCanSlideAllTheWayLeftToGiveActiveFullWidth() {
+        val collapsed = layout(801f, homeOnLeft = true, fraction = 0f)
+        assertFalse(collapsed.split)
+        assertNull(collapsed.secondary)
+        assertEquals(PaneRect(0f, 0f, 801f, 800f), collapsed.primary)
+        assertEquals(PaneRect(0f, 0f, 0f, 800f), collapsed.divider)
+        val sliding = layout(801f, homeOnLeft = true, fraction = .10f)
+        assertEquals(80f, sliding.secondary!!.width, .001f)
+        assertEquals(720f, sliding.primary.width, .001f)
+        assertEquals(0f, snapHomeFraction(.10f, 800f), .001f)
+        assertEquals(.35f, snapHomeFraction(.25f, 800f), .001f)
+        assertEquals(.50f, snapHomeFraction(.50f, 800f), .001f)
+        // Right-hand Detail pane still stays readable on both sides.
+        assertEquals(280f, layout(801f, homeOnLeft = false, fraction = 0f).secondary!!.width, .001f)
     }
 
 }

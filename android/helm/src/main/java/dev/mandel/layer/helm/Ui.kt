@@ -272,6 +272,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         val width = maxWidth.value
         val gutter = if (layout.split) 16.dp else screenGutter(layout.primary.width.dp)
         val reveals = remember(active?.entityKey) { mutableStateMapOf<String, String>() }
+        var focusNewChat by remember { mutableIntStateOf(0) }
         Box(Modifier.fillMaxSize().statusBarsPadding().then(if (viewing == null && !expanded) Modifier else Modifier.clearAndSetSemantics {})) {
             CompositionLocalProvider(LocalNavigation provides navigation) {
                 WorkspacePanes(nav, layout, slots, raised, { focused = it }, ::close) { pane, rect ->
@@ -280,7 +281,12 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                         Pane.Home -> Home(host, list, runs, nav.home, { go(nav.selectHome(it)) },
                             gutter, fill, live = !layout.split, query = homeQuery, onQuery = { homeQuery = it },
                             onChat = ::openChat, onGrow = { id, _ -> openScreen(id) },
-                            onOpenJob = ::open, onOpenSkill = ::open, onOpenSettings = { open(ActiveDest.Settings) })
+                            onOpenJob = ::open, onOpenSkill = ::open, onOpenSettings = { open(ActiveDest.Settings) },
+                            onNewChat = if (layout.split && active is ActiveDest.Chat) ({
+                                go(nav.copy(open = null))
+                                focusNewChat++
+                            }) else null,
+                            focusComposer = focusNewChat)
                         Pane.Dashboard -> HelmDeck(host, jobs, fill, ::openChat, ::openScreen,
                             onOpenBoard = { open(ActiveDest.Chat(it, ChatDetail.Board)) },
                             onRoutine = ::open, onOpenTab = { homeQuery = ""; go(nav.selectHome(it)) },
@@ -595,6 +601,7 @@ private fun Home(
     gutter: Dp, modifier: Modifier, live: Boolean, query: String, onQuery: (String) -> Unit,
     onChat: (String) -> Unit, onGrow: (String, Rect) -> Unit, onOpenJob: (ActiveDest.Routine) -> Unit,
     onOpenSkill: (ActiveDest) -> Unit, onOpenSettings: () -> Unit,
+    onNewChat: (() -> Unit)? = null, focusComposer: Int = 0,
 ) {
     val ctx = LocalContext.current
     val agent = ctx.agent
@@ -920,14 +927,26 @@ private fun Home(
             androidx.compose.material3.Snackbar(action={TextButton({jobs.scope.launch{jobs.restore(item)}}){Text("Undo")}}){Text(item.label)}
         }
         if (tab == HomeTab.CHATS) {
-            val model by agent.model.collectAsState()
-            val off by agent.off.collectAsState()
-            var picking by remember { mutableStateOf(false) }
-            if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
-            Composer(
-                host, null, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
-                model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
-            ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
+            if (onNewChat != null) {
+                FilledTonalButton(
+                    onClick = onNewChat,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 6.dp, bottom = 12.dp),
+                ) {
+                    Icon(painterResource(LayerIcons.Add), null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("New chat")
+                }
+            } else {
+                val model by agent.model.collectAsState()
+                val off by agent.off.collectAsState()
+                var picking by remember { mutableStateOf(false) }
+                if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
+                Composer(
+                    host, null, "What do you want done?", Modifier.padding(horizontal = gutter).padding(bottom = 12.dp),
+                    model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
+                    focus = focusComposer,
+                ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
+            }
         }
     }
 }

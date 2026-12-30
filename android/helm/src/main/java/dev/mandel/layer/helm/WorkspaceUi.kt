@@ -38,35 +38,60 @@ internal fun BoxWithConstraintsScope.workspaceLayout(
 internal fun WorkspaceDivider(layout: PaneLayout, resizable: Boolean, resize: (Float?) -> Unit) {
     val line = layout.divider ?: return
     val colors = MaterialTheme.colorScheme
-    Box(line.modifier().background(colors.outlineVariant))
+    if (line.width > 0f) Box(line.modifier().background(colors.outlineVariant))
     if (layout.fixed || !resizable) return
-    val side = requireNotNull(layout.secondary)
-    val room = layout.primary.width + side.width
-    val onLeft = layout.primary.x > side.x
+    val side = layout.secondary
+    val collapsed = side == null
+    val room = (layout.primary.width + (side?.width ?: 0f) - (if (collapsed) 1f else 0f)).coerceAtLeast(1f)
+    val onLeft = collapsed || layout.primary.x > side.x
     val pane = if (onLeft) "Home" else "detail"
-    val pixels = room * LocalDensity.current.density
-    var drag by remember(room, onLeft) { mutableStateOf<Float?>(null) }
+    val density = LocalDensity.current.density
+    val latestCollapsed by rememberUpdatedState(collapsed)
+    val latestRoom by rememberUpdatedState(room)
+    var drag by remember(onLeft) { mutableStateOf<Float?>(null) }
     val state = rememberDraggableState { delta ->
+        val r = latestRoom
         val change = if (onLeft) delta else -delta
-        val next = detailFraction((drag ?: (side.width / room)) + change / pixels, room)
+        val base = drag ?: ((side?.width ?: 0f) / r)
+        val raw = base + change / (r * density)
+        val next = if (onLeft) homeFraction(raw, r) else detailFraction(raw, r)
         drag = next
         resize(next)
     }
+    val handleX = if (collapsed) 0f else (line.x - 23.5f).coerceAtLeast(0f)
+    val handleWidth = if (collapsed) 28.dp else TouchMin
     Box(
-        Modifier.absoluteOffset((line.x - 23.5f).dp, (line.height / 2 - 36).dp).size(TouchMin, 72.dp)
-            .draggable(state, Orientation.Horizontal, onDragStopped = { drag = null })
-            .pointerInput(onLeft) { detectTapGestures(onDoubleTap = { resize(null) }) }
-            .semantics {
-                contentDescription = "Resize $pane"
-                customActions = listOf(
-                    CustomAccessibilityAction("Reset panes") { resize(null); true },
-                    CustomAccessibilityAction("Widen $pane") { resize(.65f); true },
-                    CustomAccessibilityAction("Narrow $pane") { resize(.35f); true },
+        Modifier.absoluteOffset(handleX.dp, (line.height / 2 - 36).dp).size(handleWidth, 72.dp)
+            .draggable(state, Orientation.Horizontal, onDragStopped = {
+                val current = drag
+                drag = null
+                if (onLeft && current != null) resize(snapHomeFraction(current, latestRoom))
+            })
+            .pointerInput(onLeft) {
+                detectTapGestures(
+                    onTap = { if (latestCollapsed) resize(null) },
+                    onDoubleTap = { resize(null) },
                 )
+            }
+            .semantics {
+                contentDescription = if (collapsed) "Show $pane" else "Resize $pane"
+                customActions = buildList {
+                    add(CustomAccessibilityAction("Reset panes") { resize(null); true })
+                    add(CustomAccessibilityAction("Widen $pane") { resize(.65f); true })
+                    add(CustomAccessibilityAction("Narrow $pane") { resize(.35f); true })
+                    if (onLeft) add(CustomAccessibilityAction(if (collapsed) "Show Home" else "Hide Home") {
+                        resize(if (collapsed) null else 0f); true
+                    })
+                }
             },
-        contentAlignment = Alignment.Center,
+        contentAlignment = if (collapsed) Alignment.CenterStart else Alignment.Center,
     ) {
-        Box(Modifier.size(5.dp, 36.dp).background(if (drag == null) colors.outline else colors.primary, CircleShape))
+        Box(
+            Modifier
+                .padding(start = if (collapsed) 3.dp else 0.dp)
+                .size(if (collapsed) 4.dp else 5.dp, if (collapsed) 44.dp else 36.dp)
+                .background(if (drag == null) colors.outline else colors.primary, CircleShape)
+        )
     }
 }
 
