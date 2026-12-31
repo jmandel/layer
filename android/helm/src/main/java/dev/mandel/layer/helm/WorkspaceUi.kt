@@ -68,14 +68,19 @@ internal fun BoxWithConstraintsScope.workspaceLayout(
 /**
  * A divider while it's held and until it settles. Only then does [commit] hear of a width, as a share of the [room],
  * so nothing kept or read by the rest of the app changes on the way. Travel is the lane's width in pixels.
+ *
+ * Home hidden is a width of 0. A detail pushed out has no width to keep, so it's closed instead: [close] is false if
+ * it's still there afterwards, and [asks] tells whether the owner would be asked first. Then it comes back.
  */
 @Stable
 internal class DividerDrag(
     val home: Boolean, private val room: Float, private val density: Float, private val crease: Float?,
+    private val close: () -> Boolean = { false }, private val asks: () -> Boolean = { false },
     private val commit: (Float?) -> Unit,
 ) {
     private val travel = DragTravel()
-    private val within = (if (home) 0f else homeMinFraction(room) * room * density)..(1 - homeMinFraction(room)) * room * density
+    private val narrowest = homeMinFraction(room) * room
+    private val within = 0f..(1 - homeMinFraction(room)) * room * density
     private var finger = 0f
     private var hiding = false
     private var decided: Float? = null
@@ -85,6 +90,12 @@ internal class DividerDrag(
     var active by mutableStateOf(false)
         private set
     val lane get() = travel.at / density
+    /** The lane is under its readable width, and partly out of sight. Read in composition, it only counts when that changes. */
+    val under by derivedStateOf { active && lane < narrowest }
+
+    /** Where the panes of [layout] are now. Home comes in along [strip], if there is one, as a detail goes out. */
+    fun arrange(layout: PaneLayout, panes: Projection, density: Float, strip: PaneStrip?): PaneArrangement =
+        if (strip != null && under) strip.at(lane / narrowest, density) else layout.dragged(lane).arrange(panes, density)
 
     /** Takes the divider from [rest], its settled width in dp, or from wherever it's still moving. */
     fun grab(rest: Float) {
@@ -96,7 +107,7 @@ internal class DividerDrag(
         active = true
     }
 
-    /** True when letting go now would do something else to Home than it would have before. */
+    /** True when letting go now would hide the lane and wouldn't have before, or the other way round. */
     fun move(dx: Float): Boolean {
         finger += if (home) dx else -dx
         travel.move(finger.coerceIn(within))
@@ -105,21 +116,40 @@ internal class DividerDrag(
         return hiding != was
     }
 
-    private fun hides() = home && snapHomeFraction(lane / room, room) == 0f
+    private fun hides() = snapHomeFraction(lane / room, room) == 0f
+
+    private fun closes(to: Float) = !home && to == 0f
 
     fun release(scope: CoroutineScope, velocityX: Float) {
         val velocity = if (home) velocityX else -velocityX
-        val to = settleDivider(lane, velocity / density, room, home, crease)
+        val to = settleDivider(lane, velocity / density, room, crease)
         held = false
-        decided = to
-        travel.settle(scope, to * room * density, velocity, within, then = ::finish)
+        // With an unsaved edit it's back in place behind the question, and staying needs no more moving.
+        if (closes(to) && asks() && !close()) settle(scope, homeMinFraction(room), velocity)
+        else settle(scope, to, velocity)
     }
 
-    /** Ends it here. A width that was already let go for still counts. */
+    private fun settle(scope: CoroutineScope, to: Float, velocity: Float) {
+        decided = to
+        travel.settle(scope, to * room * density, velocity, within) {
+            if (!closes(to)) finish()
+            else {
+                decided = null
+                // An edit made since it was let go has it ask after all.
+                if (close()) cancel() else settle(scope, homeMinFraction(room), 0f)
+            }
+        }
+    }
+
+    /** Ends it here. What was already let go for still counts, except that a change of window never asks anything. */
     fun finish() {
         val to = decided
         cancel()
-        if (to != null) commit(to)
+        when {
+            to == null -> Unit
+            !closes(to) -> commit(to)
+            !asks() -> close()
+        }
     }
 
     /** Puts it back where it was. */
@@ -157,11 +187,20 @@ internal fun PaneMotion.other(navigation: OwnerNavigation, strip: PaneStrip?, cl
     return leaving ?: if (peeking && strip != null && nav.backClosesDetail) nav.closeDetail() else null
 }
 
+/**
+ * [close] and [commit] stay those of the pane the drag was made for: one let go of may end only after the panes have
+ * changed. A drag of a detail is for that detail alone, and closes nothing once the owner is somewhere else.
+ */
 @Composable
-internal fun rememberDividerDrag(layout: PaneLayout, home: Boolean, commit: (Float?) -> Unit): DividerDrag {
+internal fun rememberDividerDrag(
+    layout: PaneLayout, home: Boolean, navigation: OwnerNavigation, close: () -> Unit, commit: (Float?) -> Unit,
+): DividerDrag {
     val density = LocalDensity.current.density
-    val drag = remember(home, layout.room, layout.crease, layout.fixed, density) {
-        DividerDrag(home, layout.room.coerceAtLeast(1f), density, layout.crease, commit)
+    val open = navigation.nav.open.takeUnless { home }
+    val drag = remember(home, open, layout.room, layout.crease, layout.fixed, density) {
+        fun there() = open != null && navigation.nav.open == open
+        DividerDrag(home, layout.room.coerceAtLeast(1f), density, layout.crease,
+            close = { there() && run { close(); !there() } }, asks = { navigation.dirty }, commit = commit)
     }
     DisposableEffect(drag) { onDispose { drag.finish() } }
     return drag
@@ -185,7 +224,7 @@ private fun Modifier.dividerGestures(drag: DividerDrag, layout: PaneLayout, arra
         var tappedAt: Long? = null
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-            val line = now().lines.singleOrNull() ?: return@awaitEachGesture
+            val line = now().handle(drag.home) ?: return@awaitEachGesture
             val across = abs(down.position.x - line.center.x)
             if (across > TouchMin.toPx() / 2 || abs(down.position.y - line.center.y) > HANDLE_HEIGHT.toPx() / 2) return@awaitEachGesture
             val gripped = across <= GRIP.toPx()
@@ -245,7 +284,7 @@ private fun Modifier.dividerGestures(drag: DividerDrag, layout: PaneLayout, arra
 
 /** What's seen of the divider, and all TalkBack needs of it. Touches go past it to [dividerGestures]. */
 @Composable
-private fun DividerHandle(drag: DividerDrag, settle: (Float?) -> Unit) {
+private fun DividerHandle(drag: DividerDrag, settle: (Float?) -> Unit, close: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val pane = if (drag.home) "Home" else "detail"
     Box(
@@ -256,6 +295,7 @@ private fun DividerHandle(drag: DividerDrag, settle: (Float?) -> Unit) {
                 add(CustomAccessibilityAction("Widen $pane") { settle(.65f); true })
                 add(CustomAccessibilityAction("Narrow $pane") { settle(.35f); true })
                 if (drag.home) add(CustomAccessibilityAction("Hide Home") { settle(0f); true })
+                else add(CustomAccessibilityAction("Close detail") { close(); true })
             }
         },
         contentAlignment = Alignment.Center,
@@ -468,13 +508,13 @@ internal fun WorkspacePanes(
                     }
                 }
             }
-            if (drag != null) DividerHandle(drag, settle)
+            if (drag != null) DividerHandle(drag, settle, close)
         },
     ) { measurables, constraints ->
         val now = arrange()
         val placed = measurables.mapNotNull { child ->
             val id = child.layoutId
-            val rect = if (id == HANDLE) now.lines.singleOrNull()?.let { line ->
+            val rect = if (id == HANDLE) now.handle(drag?.home != false)?.let { line ->
                 val size = IntSize(TouchMin.roundToPx(), HANDLE_HEIGHT.roundToPx())
                 IntRect(IntOffset((line.center.x - size.width / 2).coerceAtLeast(0), line.center.y - size.height / 2), size)
             } else now.panes[id]

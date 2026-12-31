@@ -35,11 +35,13 @@ Three controls have distinct, non-overlapping meanings:
 ### Divider & Geometry Rules
 - Defaults: `[ Home | Dashboard ]` and `[ Active | Detail ]` are **50/50** (on the crease when there is one), `[ Home | Active ]` is **38/62**. The divider is a `1 dp` `outlineVariant` line with a centered `4 × 36 dp` grip.
 - On a continuous display, the owner may freely resize within readable minimums (`max(35%, 240 dp)`), and double-tap the grip to go back to that divider's own default. Released within `12 dp` of a flat crease, it goes to the crease.
-- Home can also be pushed shut, or thrown shut or open once it's under its minimum. Until then it keeps its minimum width and slides out past the edge. The header's button brings it back as wide as it was. **Detail is never dismissed by its divider.**
-- Home's and Detail's widths are two separate preferences. Clamp both to the readable minimums without overwriting either (only `0` hides Home), and write one only when the divider has settled.
+- Either lane can also be pushed out past its own edge. Under its minimum it keeps its minimum width and slides out under the finger. Let go under 55% of the minimum, or thrown outward, it goes. Otherwise, or thrown back, it returns to its minimum. A haptic marks the threshold each way.
+- **Home** is then hidden, and the header's button brings it back as wide as it was.
+- **Detail** is then closed, as by `⇥`. While it goes out, Home comes in from the left on the same strip as when Detail closes otherwise. With Home hidden, Active takes the room. It's closed only once it's out of sight, so nothing slides again. With an unsaved edit, it returns to its minimum while **Discard changes?** asks. The drag counts only for the Detail it began on.
+- Home's and Detail's widths are two separate preferences. Clamp both to the readable minimums without overwriting either, and write one only when the divider has settled. Only `0` hides Home. Detail never keeps a `0`, and reopens at its last readable width.
 - The divider's target is `48 × 72 dp`, but only `8 dp` to either side of the line takes a touch outright. In the rest, taps, holds and scrolls stay the content's, and a sideways drag nobody else wants moves the divider. TalkBack gets the same as actions.
-- On a separating/obstructing hinge, the split is fixed at the hinge.
-- **Resizing never changes navigation** (no drag-to-close side effects that accidentally dismiss an artifact while widening it).
+- On a separating/obstructing hinge and in tabletop, the split is fixed at the hinge, and nothing can be pushed out.
+- **Resizing never changes navigation.** Anywhere within the readable widths, letting go or throwing the divider only resizes. Closing Detail takes a push past its minimum.
 
 ### Motion
 - When Detail opens or closes beside the same Active, `[ Home | Active | Detail ]` moves as one opaque strip for `240 ms` (`LayerMotion.Spatial`). Home and Detail only move. Active also changes width.
@@ -172,7 +174,7 @@ internal sealed interface RoutineDetail : DetailDest {
    - Key `SaveableStateHolder` entries purely by entity identity (`chat/{rootId}`, `worker/{rootId}/{workerId}`, `board/{rootId}`, `files/{sourceChatId}/{folder}`, `side/{sourceChatId}/{threadId}`, `artifact/{sourceChatId}/{targetId}`, `routine/{id}/file/{path}`), never by posture, column, or split fraction.
    - Clear non-chat entity state once absent from `active`, its `detail` chain, and `cameFrom`.
 3. **Single dirty-editor guard at the navigation boundary:**
-   - Route every owner navigation intent (Home tap, pill tap, `⇥`, Back, notification, share) through one dispatcher that checks whether an active dirty editor (`Skill`, `NewSkill`, `RoutineDetail.Playbook`, `RoutineDetail.File`, `NewFile`) is being exited, holds the pending intent across confirmation, and commits cleanly once confirmed. Folding and resizing never trigger discard prompts.
+   - Route every owner navigation intent (Home tap, pill tap, `⇥`, pushing Detail out, Back, notification, share) through one dispatcher that checks whether an active dirty editor (`Skill`, `NewSkill`, `RoutineDetail.Playbook`, `RoutineDetail.File`, `NewFile`) is being exited, holds the pending intent across confirmation, and commits cleanly once confirmed. Folding and resizing never trigger discard prompts.
 4. **Deep links & notifications:**
    - Every deep link sets exact parents with `cameFrom = null`:
      - Chat finished/notice → `Chat(rootId)`

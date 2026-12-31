@@ -194,6 +194,8 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     fun follow(dest: ActiveDest) = go(nav.follow(dest))
     fun show(dest: DetailDest) = go(nav.showDetail(dest))
     fun close() = go(nav.closeDetail())
+    /** It has been pushed out of sight already, so there's nothing left to slide. */
+    fun closeDraggedDetail() = navigation.dispatch(navigation.nav.closeDetail()) { motion.skipTo(navigation.nav); focus.clearFocus() }
     fun back() { navigation.nav.back()?.let(::go) }
     fun openChat(id: String) {
         val root = agent.rootFor(id)
@@ -231,7 +233,10 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         val width = maxWidth.value
         val gutter = if (layout.split) 16.dp else screenGutter(layout.primary.width.dp)
         val settleDivider: (Float?) -> Unit = if (detail != null) ({ fraction = it }) else ({ rail = rail.settled(it) })
-        val divider = rememberDividerDrag(layout, home = detail == null, settleDivider)
+        val divider = rememberDividerDrag(layout, home = detail == null, navigation, ::closeDraggedDetail, settleDivider)
+        // A detail pushed under its readable width goes out as wide as that, and Home comes in on its other side.
+        val pushed = if (strip == null || detail == null) null else stripBetween(rest, workspaceLayout(posture, false, 0f))
+        val coming = if (pushed != null && divider.under) nav.closeDetail() else null
         val reveals = remember(active?.entityKey) { mutableStateMapOf<String, String>() }
         // Where a hinge fixes the panes, there's nothing to hide.
         val home = if (active == null || detail != null || layout.fixed || layout.divider == null) null else {
@@ -241,7 +246,8 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         val projection = nav.project(layout.split)
         val arrange = {
             sliding?.at(motion.progress.value, density.density)
-                ?: (if (divider.active) layout.dragged(divider.lane) else layout).arrange(projection, density.density, raised)
+                ?: if (divider.active) divider.arrange(layout, projection, density.density, pushed)
+                else layout.arrange(projection, density.density, raised)
         }
         var focusNewChat by remember { mutableIntStateOf(0) }
         // The status bar over Home is part of it.
@@ -251,7 +257,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         })
         Box(Modifier.fillMaxSize().statusBarsPadding().then(if (viewing == null && !expanded) Modifier else Modifier.clearAndSetSemantics {})) {
             CompositionLocalProvider(LocalNavigation provides navigation, LocalHomeToggle provides home) {
-                WorkspacePanes(paneSlots(nav, layout, raised, other, if (detail != null) rest else stage), layout, slots, arrange,
+                WorkspacePanes(paneSlots(nav, layout, raised, other ?: coming, if (detail != null) rest else stage), layout, slots, arrange,
                     divider.takeIf { active != null && layout.split && !layout.fixed && sliding == null }, settleDivider,
                     { focused = it }, ::close) { slot ->
                     val fill = Modifier.fillMaxSize()

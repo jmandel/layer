@@ -121,7 +121,7 @@ class WorkspacePresentationTest {
         assertEquals(0f, snapHomeFraction(.10f, 800f), .001f)
         assertEquals(.35f, snapHomeFraction(.25f, 800f), .001f)
         assertEquals(.50f, snapHomeFraction(.50f, 800f), .001f)
-        // Right-hand Detail pane still stays readable on both sides.
+        // A detail is closed rather than kept at nothing, so no fraction hides it.
         assertEquals(280f, layout(801f, homeOnLeft = false, fraction = 0f).secondary!!.width, .001f)
     }
 
@@ -369,19 +369,55 @@ class WorkspacePresentationTest {
         assertEquals(300f, detail.secondary.width, .001f)
     }
 
+    @Test fun aDetailKeepsItsReadableWidthWhileItIsPushedOut() {
+        val wide = layout(801f)
+        val pushed = wide.dragged(80f)
+        assertEquals("80 dp of it still show", PaneRect(721f, 0f, 280f, 800f), pushed.secondary)
+        assertEquals(PaneRect(0f, 0f, 720f, 800f), pushed.primary)
+        val out = wide.dragged(0f)
+        assertEquals("Without Home, the active pane has it all", PaneRect(0f, 0f, 801f, 800f), out.primary)
+        assertEquals(PaneRect(801f, 0f, 280f, 800f), out.secondary)
+    }
+
+    @Test fun homeComesInAsTheDetailIsPushedOut() = moving {
+        val rest = layout(801f, homeOnLeft = true, fraction = HOME_RAIL)
+        val wide = layout(801f, fraction = .6f)
+        val strip = requireNotNull(stripBetween(rest, layout(801f, fraction = 0f)))
+        val drag = DividerDrag(home = false, room = 800f, density = 1f, crease = null) {}
+        fun now() = drag.arrange(wide, open.project(true), 1f, strip)
+        drag.grab(480f)
+        drag.move(190f)
+        assertFalse(drag.under)
+        assertEquals("Only resized so far", setOf(Pane.Active, Pane.Detail), now().panes.keys)
+        assertEquals(290, now().panes.getValue(Pane.Detail).width)
+        for (lane in 279 downTo 1) {
+            drag.move(drag.lane - lane)
+            assertTrue(drag.under)
+            val panes = now().panes
+            assertEquals(280, panes.getValue(Pane.Detail).width)
+            assertEquals("It stays under the finger", 801f - lane, panes.getValue(Pane.Detail).left.toFloat(), 1.5f)
+            assertEquals("Home is only moved", 304, panes.getValue(Pane.Home).width)
+            assertEquals("The detail's line is the one held", panes.getValue(Pane.Detail).left, now().handle(false)!!.right)
+        }
+        drag.move(1f)
+        val closed = rest.arrange(this@WorkspacePresentationTest.rest.project(true), 1f)
+        for (pane in listOf(Pane.Home, Pane.Active)) assertEquals("Closing it moves nothing more", closed.panes[pane], now().panes[pane])
+        drag.cancel()
+    }
+
     @Test fun aDividerSettlesByWhereItIsAndHowItIsThrown() {
-        fun home(lane: Float, velocity: Float = 0f, crease: Float? = null) = settleDivider(lane, velocity, 800f, true, crease)
-        fun detail(lane: Float, velocity: Float = 0f, crease: Float? = null) = settleDivider(lane, velocity, 800f, false, crease)
-        assertEquals(.35f, home(200f), .001f)
-        assertEquals(0f, home(120f), 0f)
-        assertEquals("Thrown shut", 0f, home(270f, -900f), 0f)
-        assertEquals("Thrown open", .35f, home(60f, 900f), .001f)
-        assertEquals("Too wide to throw shut", .5f, home(400f, -3000f), .001f)
-        assertEquals("A detail is never thrown away", .35f, detail(280f, -5000f), .001f)
-        assertEquals(.44f, home(343f, crease = 352f), .001f)
-        assertEquals(.4125f, home(330f, crease = 352f), .001f)
-        assertEquals(.44f, detail(362f, crease = 352f), .001f)
-        assertEquals("No crease where a pane couldn't be read", .3875f, detail(310f, crease = 270f), .001f)
+        fun settle(lane: Float, velocity: Float = 0f, crease: Float? = null) = settleDivider(lane, velocity, 800f, crease)
+        assertEquals(.35f, settle(200f), .001f)
+        assertEquals(0f, settle(120f), 0f)
+        assertEquals("55% of the minimum, 154 dp", 0f, settle(153f), 0f)
+        assertEquals(.35f, settle(155f), .001f)
+        assertEquals("Thrown shut", 0f, settle(270f, -900f), 0f)
+        assertEquals("Thrown open", .35f, settle(60f, 900f), .001f)
+        assertEquals("Too wide to throw shut", .5f, settle(400f, -3000f), .001f)
+        assertEquals(.44f, settle(343f, crease = 352f), .001f)
+        assertEquals(.4125f, settle(330f, crease = 352f), .001f)
+        assertEquals(.44f, settle(362f, crease = 352f), .001f)
+        assertEquals("No crease where a pane couldn't be read", .3875f, settle(310f, crease = 270f), .001f)
     }
 
     @Test fun theCreaseIsKnownForEitherLaneOnlyWhenFlat() {
@@ -428,5 +464,118 @@ class WorkspacePresentationTest {
         assertEquals(.5625f, kept.single()!!, .001f)
         repeat(6) { yield() }
         assertEquals(1, kept.size)
+    }
+
+    /** A detail beside a chat, with a drag of it as [rememberDividerDrag] makes one. */
+    private inner class Pushed {
+        val navigation = OwnerNavigation(open) {}
+        val kept = mutableListOf<Float?>()
+        var asked = 0
+        val drag = DividerDrag(
+            home = false, room = 800f, density = 1f, crease = null,
+            close = {
+                asked++
+                if (navigation.nav == open) navigation.dispatch(rest)
+                navigation.nav == rest
+            },
+            asks = { navigation.dirty },
+        ) { kept += it }
+        fun pushTo(lane: Float) { drag.grab(400f); drag.move(400f - lane) }
+        suspend fun settled() { while (drag.active) yield() }
+    }
+
+    @Test fun aDetailPushedOutIsClosedOnceItIsOutOfSight() = moving {
+        val it = Pushed()
+        it.drag.grab(400f)
+        assertFalse(it.drag.move(200f))
+        assertTrue("Letting go would close it now", it.drag.move(60f))
+        assertTrue("And now not", it.drag.move(-60f))
+        it.drag.move(100f)
+        it.drag.release(this, 0f)
+        repeat(4) { yield() }
+        assertEquals("Still on its way", open, it.navigation.nav)
+        it.settled()
+        assertEquals(rest, it.navigation.nav)
+        assertEquals(1, it.asked)
+        assertTrue("Nothing is no width to keep", it.kept.isEmpty())
+    }
+
+    @Test fun aDetailIsThrownShutToTheRightAndOpenToTheLeft() = moving {
+        val shut = Pushed()
+        shut.pushTo(260f)
+        shut.drag.release(this, 900f)
+        shut.settled()
+        assertEquals(rest, shut.navigation.nav)
+        val back = Pushed()
+        back.pushTo(60f)
+        back.drag.release(this, -900f)
+        back.settled()
+        assertEquals(open, back.navigation.nav)
+        assertEquals(listOf<Float?>(.35f), back.kept)
+    }
+
+    @Test fun aDetailLetGoEarlyComesBackToItsReadableWidth() = moving {
+        val it = Pushed()
+        it.pushTo(200f)
+        it.drag.release(this, 0f)
+        it.settled()
+        assertEquals(open, it.navigation.nav)
+        assertEquals(0, it.asked)
+        assertEquals(listOf<Float?>(.35f), it.kept)
+    }
+
+    @Test fun anUnsavedEditIsBackInPlaceBehindTheQuestion() = moving {
+        val it = Pushed()
+        it.navigation.dirty = true
+        it.pushTo(100f)
+        it.drag.release(this, 0f)
+        assertNotNull("Asked at once", it.navigation.pending)
+        var lowest = it.drag.lane
+        while (it.drag.active) { lowest = minOf(lowest, it.drag.lane); yield() }
+        assertEquals("It never goes further out", 100f, lowest, .001f)
+        assertEquals(280f, it.drag.lane, .001f)
+        assertEquals(listOf<Float?>(.35f), it.kept)
+        it.navigation.confirm(false)
+        assertEquals(open, it.navigation.nav)
+        it.pushTo(100f)
+        it.drag.release(this, 0f)
+        it.navigation.confirm(true)
+        assertEquals(rest, it.navigation.nav)
+        it.drag.cancel()
+    }
+
+    @Test fun anEditMadeAfterLettingGoIsAskedAboutToo() = moving {
+        val it = Pushed()
+        it.pushTo(100f)
+        it.drag.release(this, 0f)
+        repeat(3) { yield() }
+        assertNull(it.navigation.pending)
+        it.navigation.dirty = true
+        it.settled()
+        assertEquals(open, it.navigation.nav)
+        assertNotNull(it.navigation.pending)
+        assertEquals("And it's back", listOf<Float?>(.35f), it.kept)
+    }
+
+    @Test fun aChangeOfWindowEndsTheDragWithoutAsking() = moving {
+        val clean = Pushed()
+        clean.pushTo(100f)
+        clean.drag.release(this, 0f)
+        clean.drag.finish()
+        clean.drag.finish()
+        assertEquals("It was let go to be closed", rest, clean.navigation.nav)
+        assertEquals(1, clean.asked)
+        val dirty = Pushed()
+        dirty.pushTo(100f)
+        dirty.drag.release(this, 0f)
+        dirty.navigation.dirty = true
+        dirty.drag.finish()
+        assertEquals(open, dirty.navigation.nav)
+        assertNull(dirty.navigation.pending)
+        val held = Pushed()
+        held.pushTo(10f)
+        held.drag.finish()
+        assertEquals("Never let go", open, held.navigation.nav)
+        assertTrue(clean.kept.isEmpty() && dirty.kept.isEmpty() && held.kept.isEmpty())
     }
 }

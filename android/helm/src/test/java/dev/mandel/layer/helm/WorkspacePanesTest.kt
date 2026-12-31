@@ -8,6 +8,8 @@ import android.graphics.Canvas
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -33,7 +35,12 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.getOrNull
 import dev.mandel.layer.helm.server.IHelmServer
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
@@ -75,7 +82,9 @@ class WorkspacePanesTest {
     private val kept = mutableListOf<Float?>()
     private var transient by mutableStateOf<Pane?>(null)
     private var transientBacks = 0
-    private var crease: Posture? = null
+    private var crease by mutableStateOf<Posture?>(null)
+    private var rail = HOME_RAIL
+    private var fraction by mutableStateOf<Float?>(null)
     private var inDetail: (@Composable () -> Unit)? = null
     private var dispatched = 0
     private var serial = 0
@@ -96,21 +105,30 @@ class WorkspacePanesTest {
             val states = rememberSaveableStateHolder()
             BackHandler(nav.open != null) { navigation.nav.back()?.let(navigation::dispatch) }
             Box(Modifier.fillMaxSize()) {
-                val before = resolvePaneLayout(673f, 800f, 664f, true, HOME_RAIL, crease)
-                val after = resolvePaneLayout(673f, 800f, 664f, false, fold = crease)
+                val before = resolvePaneLayout(673f, 800f, 664f, true, rail, crease)
+                val after = resolvePaneLayout(673f, 800f, 664f, false, fraction, crease)
                 val open = nav.open?.active?.detail != null
                 val layout = if (open) after else before
                 val strip = stripBetween(before, after)
                 val other = motion.other(navigation, strip) { navigation.dispatch(nav.closeDetail()) }
                 val sliding = strip.takeIf { other != null }
-                val drag = rememberDividerDrag(layout, !open) { kept += it }
+                val drag = rememberDividerDrag(layout, !open, navigation,
+                    { navigation.dispatch(navigation.nav.closeDetail()) { motion.skipTo(navigation.nav) } }) {
+                    kept += it
+                    if (open) fraction = it
+                }
+                val pushed = if (strip == null || !open) null
+                    else stripBetween(before, resolvePaneLayout(673f, 800f, 664f, false, 0f, crease))
+                val coming = if (pushed != null && drag.under) nav.closeDetail() else null
                 val arrange = {
                     sliding?.at(motion.progress.value, 1f)
-                        ?: (if (drag.active) layout.dragged(drag.lane) else layout).arrange(nav.project(true), 1f)
+                        ?: if (drag.active) drag.arrange(layout, nav.project(layout.split), 1f, pushed)
+                        else layout.arrange(nav.project(layout.split), 1f)
                 }
                 CompositionLocalProvider(LocalNavigation provides navigation) {
-                    WorkspacePanes(paneSlots(nav, layout, other = other, otherLayout = if (open) before else after), layout, states,
-                        arrange, drag.takeIf { sliding == null }, { kept += it }, {}, {}) { slot ->
+                    WorkspacePanes(paneSlots(nav, layout, other = other ?: coming, otherLayout = if (open) before else after), layout, states,
+                        arrange, drag.takeIf { sliding == null && layout.split && !layout.fixed }, { kept += it }, {},
+                        { navigation.dispatch(nav.closeDetail()) }) { slot ->
                         val key = "${slot.pane}"
                         val mine = rememberSaveable { ++serial }
                         serials[slot.pane] = mine
@@ -391,7 +409,8 @@ class WorkspacePanesTest {
         pass(500)
         assertEquals(1, kept.size)
         assertEquals(336.5f / 672f, kept.single()!!, .001f)
-        assertEquals(listOf(0, settled), listOf(left[Pane.Active], left[Pane.Detail]))
+        assertEquals(0, left[Pane.Active])
+        assertEquals("Half a pixel may round either way", settled.toFloat(), left.getValue(Pane.Detail).toFloat(), 1f)
         assertEquals(detail, navigation.nav)
     }
 
@@ -416,5 +435,157 @@ class WorkspacePanesTest {
         assertEquals("Its words keep their width", 240, sizes[Pane.Home])
         pass(800)
         assertEquals(listOf<Float?>(0f), kept)
+    }
+
+    // ---- pushing the detail out: its line is at 336, it reads down to 240 dp, and goes under 132 ----
+
+    /** Drags the detail's divider to [x] and stays there until it's no throw. The slop is lost on the way. */
+    private fun pushTo(x: Float) {
+        send(MotionEvent.ACTION_DOWN, 336f to 400f)
+        for (step in 1..5) send(MotionEvent.ACTION_MOVE, 336f + (x - 336f) * step / 5 to 400f)
+        repeat(12) { send(MotionEvent.ACTION_MOVE, x to 400f) }
+    }
+    private fun letGo(x: Float) = send(MotionEvent.ACTION_UP, x to 400f)
+
+    private fun showDetail() {
+        show()
+        go(detail)
+        pass(500)
+    }
+
+    @Test fun theDetailIsPushedOutAsHomeComesInAndNothingSlidesTwice() {
+        showDetail()
+        val before = dispatched
+        pushTo(560f)
+        assertEquals("Its words keep their width", 240, sizes[Pane.Detail])
+        assertTrue("Under the finger", left.getValue(Pane.Detail) in 545..565)
+        assertTrue("Home shows", left.getValue(Pane.Home) in -254..-1)
+        assertEquals("Nothing is closed until it's let go", detail, navigation.nav)
+        letGo(560f)
+        var frames = 0
+        while (navigation.nav == detail && frames++ < 100) pass(16)
+        assertEquals(rest, navigation.nav)
+        repeat(20) {
+            pass(16)
+            assertEquals("At rest from then on", listOf(0, 256), listOf(left[Pane.Home], left[Pane.Active]))
+        }
+        assertEquals(before + 1, dispatched)
+        assertEquals("No width of nothing is kept", emptyList<Float?>(), kept)
+        assertEquals("One Home, from when it came into view", 2, composed.count { it == "Home" })
+        assertEquals(1, composed.count { it == "Active" })
+        assertEquals(1, disposed.count { it == "Detail" })
+    }
+
+    @Test fun reopenedItIsAsWideAsItWas() {
+        fraction = .4f
+        showDetail()
+        val was = left.getValue(Pane.Detail)
+        // Its line is further right than the default one.
+        send(MotionEvent.ACTION_DOWN, was - 1f to 400f)
+        for (x in listOf(450f, 500f, 560f, 620f)) send(MotionEvent.ACTION_MOVE, x to 400f)
+        repeat(12) { send(MotionEvent.ACTION_MOVE, 620f to 400f) }
+        letGo(620f)
+        pass(1000)
+        assertEquals(rest, navigation.nav)
+        go(detail)
+        pass(500)
+        assertEquals(.4f, fraction!!, 0f)
+        assertEquals(was, left[Pane.Detail])
+    }
+
+    @Test fun letGoBeforeTheThresholdTheDetailComesBack() {
+        showDetail()
+        pushTo(500f)
+        assertTrue(left.getValue(Pane.Home) in -254..-1)
+        letGo(500f)
+        pass(1000)
+        assertEquals(detail, navigation.nav)
+        assertEquals(240f / 672f, kept.single()!!, .001f)
+        assertEquals(listOf(0, 433), listOf(left[Pane.Active], left[Pane.Detail]))
+        assertEquals("Home is gone again", 2, disposed.count { it == "Home" })
+    }
+
+    @Test fun withHomeHiddenTheActivePaneTakesTheRoom() {
+        rail = 0f
+        showDetail()
+        pushTo(560f)
+        assertEquals(240, sizes[Pane.Detail])
+        assertFalse("Home" in composed)
+        assertEquals(left.getValue(Pane.Detail) - 1, sizes.getValue(Pane.Active))
+        assertTrue("Active fills up to the divider, actual=${sizes.getValue(Pane.Active)}", sizes.getValue(Pane.Active) in 540..565)
+        letGo(560f)
+        pass(1000)
+        assertEquals(rest, navigation.nav)
+        assertEquals(673, sizes[Pane.Active])
+    }
+
+    @Test fun pushingOutAnUnsavedEditAsksWithItBackInPlace() {
+        showDetail()
+        navigation.dirty = true
+        pushTo(600f)
+        letGo(600f)
+        assertTrue("Asked at once", navigation.pending != null)
+        pass(1000)
+        assertEquals(detail, navigation.nav)
+        assertEquals(433, left[Pane.Detail])
+        navigation.confirm(false)
+        pass(100)
+        assertEquals("Staying moves nothing", 433, left[Pane.Detail])
+        assertEquals(0, disposed.count { it == "Detail" })
+
+        navigation.dispatch(navigation.nav.closeDetail())
+        navigation.confirm(true)
+        pass(500)
+        assertEquals(rest, navigation.nav)
+        assertTrue("Detail" in disposed)
+    }
+
+    @Test fun anotherDetailOpenedMeanwhileIsNotClosed() {
+        showDetail()
+        pushTo(600f)
+        letGo(600f)
+        val other = rest.showDetail(ChatDetail.Info)
+        go(other)
+        pass(1000)
+        assertEquals(other, navigation.nav)
+        assertEquals(listOf(0, 337), listOf(left[Pane.Active], left[Pane.Detail]))
+        assertTrue(kept.isEmpty())
+    }
+
+    @Test fun aHingeArrivingUnderAHeldDividerClosesNothing() {
+        showDetail()
+        pushTo(600f)
+        crease = Posture(336, 0, 336, 800, horizontal = false, halfOpen = true, separating = true, occluding = false)
+        pass(100)
+        letGo(600f)
+        pass(1000)
+        assertEquals(detail, navigation.nav)
+        assertTrue(kept.isEmpty())
+        // Nor can it be pushed out from there.
+        pushTo(600f)
+        letGo(600f)
+        pass(1000)
+        assertEquals(detail, navigation.nav)
+        assertFalse("Close detail" in dividerActions().map { it.label })
+    }
+
+    private fun dividerActions(): List<CustomAccessibilityAction> {
+        fun root(view: View): RootForTest? = view as? RootForTest
+            ?: (view as? ViewGroup)?.let { group -> (0 until group.childCount).firstNotNullOfOrNull { root(group.getChildAt(it)) } }
+        fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
+        return all(requireNotNull(root(activity.window.decorView)).semanticsOwner.unmergedRootSemanticsNode)
+            .flatMap { it.config.getOrNull(SemanticsActions.CustomActions).orEmpty() }
+    }
+
+    @Test fun talkBackClosesTheDetailFromItsDivider() {
+        show()
+        assertFalse("Close detail" in dividerActions().map { it.label })
+        assertTrue("Hide Home" in dividerActions().map { it.label })
+        go(detail)
+        pass(500)
+        val close = dividerActions().single { it.label == "Close detail" }
+        assertTrue(close.action())
+        pass(500)
+        assertEquals(rest, navigation.nav)
     }
 }

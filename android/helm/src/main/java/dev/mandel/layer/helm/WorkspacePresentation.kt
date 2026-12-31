@@ -77,19 +77,19 @@ internal fun snapHomeFraction(value: Float, room: Float): Float {
 private const val CREASE_PULL = 12f
 
 /**
- * The share a divider let go at [lane] settles on. [velocity] is in dp per second, positive when it widens the lane.
- * Home can be thrown shut or back open once it's under its readable width. A detail always stays.
+ * The share a divider let go at [lane] settles on, or 0 to hide the lane. [velocity] is in dp per second, positive
+ * when it widens the lane. Once it's under its readable width, the lane can be thrown shut or back open.
  */
-internal fun settleDivider(lane: Float, velocity: Float, room: Float, home: Boolean, crease: Float? = null): Float {
+internal fun settleDivider(lane: Float, velocity: Float, room: Float, crease: Float? = null): Float {
     val at = lane / room
-    if (home && at <= homeMinFraction(room)) return when {
+    if (at <= homeMinFraction(room)) return when {
         velocity <= -LayerMotion.Fling.value -> 0f
         velocity >= LayerMotion.Fling.value -> homeMinFraction(room)
         else -> snapHomeFraction(at, room)
     }
     val fold = crease?.div(room)?.takeIf { detailFraction(it, room) == it }
     if (fold != null && abs(lane - crease) <= CREASE_PULL) return fold
-    return if (home) snapHomeFraction(at, room) else detailFraction(at, room)
+    return detailFraction(at, room)
 }
 
 /** Home beside something else leaves that the wider part. */
@@ -191,8 +191,8 @@ internal fun resolvePaneLayout(
 }
 
 /**
- * This layout with its divider under a finger, and the secondary [lane] dp wide. Home under its readable width keeps
- * that width and goes out past the edge, instead of wrapping its words ever narrower.
+ * This layout with its divider under a finger, and the secondary [lane] dp wide. Under its readable width it keeps
+ * that width and goes out past its edge, instead of wrapping its words ever narrower.
  */
 internal fun PaneLayout.dragged(lane: Float): PaneLayout {
     val side = secondary ?: return this
@@ -200,12 +200,12 @@ internal fun PaneLayout.dragged(lane: Float): PaneLayout {
     val shown = lane.coerceIn(0f, room)
     val gap = minOf(line.width, shown)
     val total = room + line.width
+    val content = maxOf(shown, homeMinFraction(room) * room)
     if (side.x > primary.x) return copy(
         primary = primary.copy(width = total - shown - gap),
         divider = line.copy(x = total - shown - gap, width = gap),
-        secondary = side.copy(x = total - shown, width = shown),
+        secondary = side.copy(x = total - shown, width = content),
     )
-    val content = maxOf(shown, homeMinFraction(room) * room)
     return copy(
         primary = primary.copy(x = shown + gap, width = total - shown - gap),
         divider = line.copy(x = shown, width = gap),
@@ -214,7 +214,10 @@ internal fun PaneLayout.dragged(lane: Float): PaneLayout {
 }
 
 /** Where the panes and the lines between them are, in pixels. What lies outside the window is cut off. */
-internal data class PaneArrangement(val panes: Map<Pane, IntRect>, val lines: List<IntRect>)
+internal data class PaneArrangement(val panes: Map<Pane, IntRect>, val lines: List<IntRect>) {
+    /** The line that's dragged. While Home comes in as a detail is pushed out there are two, and the detail's is the right one. */
+    fun handle(home: Boolean): IntRect? = if (home) lines.firstOrNull() else lines.lastOrNull()
+}
 
 /** Edges are rounded, never widths, so neighbours that share one always meet. */
 private fun PaneRect.pixels(density: Float) = IntRect(
