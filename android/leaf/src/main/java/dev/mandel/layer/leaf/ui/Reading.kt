@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,13 +15,21 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -122,6 +131,7 @@ fun Reading(activity: MainActivity, c: LeafController, current: Open, fold: Fold
             bars.isAppearanceLightStatusBars = !darkBars
             bars.isAppearanceLightNavigationBars = !darkBars
         }
+        DisposableEffect(activity) { onDispose { activity.brightness.restore() } }
     }
     Box(Modifier.fillMaxSize().layout { child, constraints ->
         val page = child.measure(constraints)
@@ -251,6 +261,9 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                 c.save(current, it)
             }
         }
+        // Read at touch time, so showing the controls does not recompose the page. A slide
+        // clears userNavigation, which a preview still needs for Read here.
+        r.slides = { !current.parked && !touch && panel == null && origin == null && r.image == null && !r.chrome }
         r.external = { if (it.startsWith("https://") || it.startsWith("http://")) external = it }
         r.markTapped = { id -> entries.find { it.mark?.id == id }?.let { show(Panel.Mark, it) } }
         r.selected = { action, target, verify ->
@@ -291,7 +304,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
     }
     val toc by produceState(listOf<Target>(), r) { value = withContext(Dispatchers.Default) { r.contents() } }
     val density = LocalDensity.current
-    var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color(look.paper))
         .onGloballyPositioned { offset = it.boundsInWindow().topLeft }) {
         val hinge = fold?.let { feature ->
@@ -312,7 +325,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
         val preferences = remember(look, plan.spread) { look.preferences(plan.spread) }
         LaunchedEffect(arrangement, maxWidth, pageHeight, look) { r.userNavigation = false }
         val anchor = preview?.locator ?: r.place
-        r.PageHost(activity, arrangement, preferences, anchor, viewport,
+        r.PageHost(activity, activity.brightness, arrangement, preferences, anchor, viewport,
             surface.background(Color(look.paper)).pointerInput(r) {
                 awaitPointerEventScope {
                     while (true) {
@@ -322,6 +335,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                     }
                 }
             })
+        BrightnessTrack(activity.brightness, Color(look.paper), surface)
         if (panel != null) {
             // Freeze the live anchor while reviewing excerpts or editing the selected passage.
             Box(surface.pointerInput(Unit) {
@@ -426,6 +440,39 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                 runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link))) }
                 external = null
             }) { Text("Open") } })
+    }
+}
+
+// Sits just inside the touched strip, clear of the thumb. The level is read only while
+// drawing, and flat fills match the position slider.
+@Composable private fun BrightnessTrack(brightness: Brightness, paper: Color, modifier: Modifier) {
+    val edge = brightness.edge
+    var side by remember { mutableStateOf<Edge?>(null) }
+    val fade = remember { Animatable(0f) }
+    LaunchedEffect(edge) {
+        if (edge != null) {
+            side = edge
+            fade.animateTo(1f)
+        } else if (side != null) {
+            delay(700)
+            fade.animateTo(0f)
+            side = null
+        }
+    }
+    val shown = side ?: return
+    val colors = MaterialTheme.colorScheme
+    Box(modifier) {
+        Canvas(Modifier.align(if (shown == Edge.Left) AbsoluteAlignment.CenterLeft else AbsoluteAlignment.CenterRight)
+            .padding(horizontal = 56.dp).graphicsLayer { alpha = fade.value }
+            .background(paper).border(1.dp, colors.outlineVariant).padding(12.dp).size(4.dp, 120.dp)
+            .semantics {
+                contentDescription = "Brightness"
+                progressBarRangeInfo = ProgressBarRangeInfo(brightness.level, 0f..1f)
+            }) {
+            val top = size.height * (1 - brightness.level)
+            drawRect(colors.secondaryContainer)
+            drawRect(colors.primary, Offset(0f, top), Size(size.width, size.height - top))
+        }
     }
 }
 

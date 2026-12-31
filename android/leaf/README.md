@@ -40,6 +40,10 @@ to the same name, a book can import successfully but fail to open. The script co
   local publication, inline SVG and image data URIs are eligible. AndroidSVG has no external
   resolver. Encoded images are limited to 32 MiB (4 MiB for SVG and inline data). Large rasters
   are subsampled when their decoded size exceeds the bitmap budget.
+- Slide up or down along either side of an EPUB or PDF page to adjust brightness. This sets
+  only Leaf's window override, starting from the current system level. Leaving the app or the
+  book restores system brightness. The slide is off while controls, a panel, a preview or an
+  image is showing, and with TalkBack touch exploration.
 - Margin shows the selected quote while checking the live range. Closing the panel cancels
   generation and releases the Layer service on a worker after the request finishes cleanup.
   The folded and unfolded activity tests hold cancellation open while checking dismissal.
@@ -81,6 +85,9 @@ Use an isolated device only after coordinating access. Test the minified builds 
    Sepia and Dark. In Pictures, hold the wolf, pinch and pan, then dismiss. Compare the
    reading area before and after dismissal, excluding system bars. A short tap on the same
    image should open *Little Red Riding-Hood*.
+   Slide brightness along both edges of an EPUB and a PDF, folded and unfolded. Check that edge
+   taps, page swipes, the Back gesture, long-press selection and pinch zoom still work there,
+   and that system brightness returns after Library, Home and screen lock.
 3. Exercise native page rendering, first and last spreads, rotation, zoom, text selection,
    rectangles and reattachment. Verify search preview, Return, Read here and volume controls.
 4. Put a unique future sentence immediately after a selection and on the facing page. Verify the

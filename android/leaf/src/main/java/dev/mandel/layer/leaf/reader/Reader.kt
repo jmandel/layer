@@ -50,6 +50,7 @@ class Reader(val book: OpenBook, val positions: List<Locator>, initial: Locator?
     var moved: (Locator) -> Unit = {}
     var external: (String) -> Unit = {}
     var markTapped: (String) -> Unit = {}
+    internal var slides: () -> Boolean = { false }
 
     // Only navigation after a real gesture can publish a new place. Loading and reflow
     // can emit arbitrarily late locator events, including on slow WebView starts.
@@ -164,8 +165,8 @@ internal fun PdfLayout.epubCss(vertical: Boolean) = RsProperties(
 enum class Viewport { Full, Tabletop }
 
 @Composable
-fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPreferences, start: Locator,
-                    viewport: Viewport, modifier: Modifier) {
+internal fun Reader.PageHost(activity: FragmentActivity, brightness: Brightness, layout: PdfLayout, prefs: EpubPreferences,
+                             start: Locator, viewport: Viewport, modifier: Modifier) {
     val manager = activity.supportFragmentManager
     val scope = rememberCoroutineScope()
     val reader = this
@@ -175,9 +176,14 @@ fun Reader.PageHost(activity: FragmentActivity, layout: PdfLayout, prefs: EpubPr
         container
     }
     AndroidView({ context ->
-        if (pdf != null) frame else ImagePress(context).apply {
+        val page = if (pdf != null) frame else ImagePress(context).apply {
             addView(frame)
             onImage = { userNavigation = false; image = it }
+        }
+        BrightnessSlide(context, brightness).apply {
+            addView(page)
+            enabled = { slides() }
+            onSlide = { userNavigation = false }
         }
     }, modifier)
     // Resizing a loaded multi-chapter XHTML resource can jump many columns. Restore

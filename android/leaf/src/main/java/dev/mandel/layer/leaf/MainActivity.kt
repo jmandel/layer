@@ -15,6 +15,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import dev.mandel.layer.design.LayerTheme
+import dev.mandel.layer.leaf.reader.Brightness
 import dev.mandel.layer.leaf.ui.Root
 
 class MainActivity : FragmentActivity() {
@@ -22,6 +23,7 @@ class MainActivity : FragmentActivity() {
     var incoming by mutableStateOf<List<Uri>>(emptyList())
     private var session: LayerSession? = null
     var volume: ((Int) -> Unit)? = null
+    internal val brightness by lazy { Brightness(window) }
     private val held = mutableSetOf<Int>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,7 +58,14 @@ class MainActivity : FragmentActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    override fun onPause() {
+        brightness.restore()
+        super.onPause()
+    }
+
     override fun onStop() {
+        // A paused window can still be visible and take touches in split screen.
+        brightness.restore()
         controller.flushPlace()
         controller.releaseParked()
         super.onStop()
