@@ -29,6 +29,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.Closeable
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 import kotlin.math.roundToInt
 
@@ -318,6 +319,7 @@ internal class TtsEngine(
     )
 
     private val mutex = Mutex()
+    private val speechGeneration = AtomicLong()
     private var session: TtsSynthesizerSession? = null
     private var loadedModelId: String? = null
     private var lastUsedAtMs = 0L
@@ -351,6 +353,8 @@ internal class TtsEngine(
         checkAccess: () -> Boolean = { true },
         emit: (LiveTtsEvent) -> Unit,
     ) {
+        // Invalidate even queued warm-ups before waiting for the scheduler or mutex.
+        val generation = if (req.warmUp) speechGeneration.get() else speechGeneration.incrementAndGet()
         val requestedId = req.modelId
         val spec = if (requestedId == null) {
             ModelCatalog.resolvePreferredTts(preferredTtsModelIdProvider()) { id -> installed(id) && available(id) }
@@ -429,7 +433,7 @@ internal class TtsEngine(
                         context.ensureActive()
                         emit(LiveTtsEvent.Ready(spec.id, spec.label))
                         val start = nowMs()
-                        val samples = generate(checkNotNull(session), req, output, context, embedding)
+                        val samples = generate(checkNotNull(session), req, output, context, embedding, generation)
                         LiveTtsEvent.Completed(samples, nowMs() - start)
                     } finally {
                         lastUsedAtMs = nowMs()
@@ -453,14 +457,18 @@ internal class TtsEngine(
         output: PcmOutput,
         context: CoroutineContext,
         embedding: FloatArray?,
+        generation: Long,
     ): Long {
+        // A preempted warm-up completes normally with zero samples, preserving the loaded session.
+        fun preempted() = req.warmUp && generation != speechGeneration.get()
+        if (preempted()) return 0
         val resampler = PcmResampler(synth.sampleRate, 1)
         var samples = 0L
         var failure: Throwable? = null
         context.ensureActive()
         synth.generate(if (req.warmUp) "Hello." else req.text, req, embedding) callback@{ chunk ->
             // Never unwind through JNI. Stop generation and propagate on the Kotlin side.
-            if (failure != null) return@callback 0
+            if (failure != null || preempted()) return@callback 0
             try {
                 context.ensureActive()
                 if (!req.warmUp && chunk.isNotEmpty()) samples += writePcm(resampler.processMono(chunk), output, context)

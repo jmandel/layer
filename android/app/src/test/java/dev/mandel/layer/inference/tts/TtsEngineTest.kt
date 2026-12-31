@@ -95,6 +95,39 @@ class TtsEngineTest {
     }
 
     @Test
+    fun realSpeechStopsWarmUpOnNextCallbackAndReusesSession() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val nextFrame = CountDownLatch(1)
+        val engine = engine { text, callback ->
+            if (text == "Hello.") {
+                assertEquals(1, callback(FloatArray(16)))
+                started.complete(Unit)
+                assertTrue(nextFrame.await(3, TimeUnit.SECONDS))
+                assertEquals(0, callback(FloatArray(16)))
+            } else assertEquals(1, callback(FloatArray(16)))
+        }
+        val warm = Output()
+        val warming = launch(Dispatchers.IO) {
+            engine.synthesize(WireRequest("", warmUp = true), warm) { events += it }
+        }
+        withTimeout(3000) {
+            started.await()
+            val real = mutableListOf<LiveTtsEvent>()
+            val speaking = launch(start = CoroutineStart.UNDISPATCHED) {
+                engine.synthesize(request, Output()) { real += it }
+            }
+            nextFrame.countDown()
+            warming.join()
+            speaking.join()
+            assertEquals(16L, (real.last() as LiveTtsEvent.Completed).samples)
+        }
+        assertTrue(warm.closed)
+        assertEquals(0L, (events.last() as LiveTtsEvent.Completed).samples)
+        assertEquals(1, loads)
+        assertEquals(0, closes)
+    }
+
+    @Test
     fun streamsBeforeGenerateReturnsClosesBeforeCompletionAndReusesWarmModel() = runBlocking {
         val output = Output()
         val texts = mutableListOf<String>()

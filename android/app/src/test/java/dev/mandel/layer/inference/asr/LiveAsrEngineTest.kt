@@ -107,6 +107,15 @@ class LiveAsrEngineTest {
     }
 
     @Test
+    fun fastSpeculationIsTwoFramesAfterLastVadSpeechFrame() {
+        val (events, inputs) = stream("ssss......", LiveAsrWire.WireRequest(speculativeSilenceMs = 64))
+        val final = events.filterIsInstance<LiveAsrEvent.Final>().single()
+        assertEquals(128L, final.endMs)
+        assertEquals(192L, events.filterIsInstance<LiveAsrEvent.Speculative>().single().atMs)
+        assertEquals(4 * 512, inputs.single().size)
+    }
+
+    @Test
     fun partialsRespectIntervalAndStopAtFirstSilentFrame() {
         val (events, inputs) = stream("sssss......", LiveAsrWire.WireRequest(partialIntervalMs = 64))
         assertEquals(listOf(64L, 128L), events.filterIsInstance<LiveAsrEvent.Partial>().map { it.atMs })
