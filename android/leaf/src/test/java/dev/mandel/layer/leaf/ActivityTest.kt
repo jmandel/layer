@@ -248,6 +248,10 @@ class ActivityTest {
             timedOut = !release.await(5, TimeUnit.SECONDS)
         }
         override fun reprioritize(requestId: String, anchorMs: Long) {}
+        override fun prewarm(modelId: String?, chat: Boolean) {}
+        override fun searchCloudModels(query: Bundle?, callback: IInferenceCallback?) {}
+        override fun setCloudModelOffered(accountId: String?, modelId: String?, offered: Boolean, callback: IInferenceCallback?) {}
+        override fun setCloudModelOffer(offer: Bundle?, callback: IInferenceCallback?) {}
     }
 
     @Test @Config(qualifiers = "w360dp-h800dp-mdpi")

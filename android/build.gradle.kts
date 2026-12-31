@@ -20,7 +20,7 @@ plugins {
 }
 
 // Shared release shrinking, ABI filtering, locale trimming, and packaging
-// hygiene for every Layer Android app (:pods, :app, :totp, :pass).
+// hygiene for every Layer Android app.
 //
 // Pass -Pabi=x86_64 to build R8-shrunk release APKs for the local emulator, or
 // -Pabi=universal for multi-ABI release APKs. Default release ABI is arm64-v8a;

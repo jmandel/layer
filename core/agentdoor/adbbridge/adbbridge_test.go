@@ -72,7 +72,7 @@ func TestValidateListenAddr(t *testing.T) {
 		"0.0.0.0:15555",
 		"[::]:15555",
 		"192.168.1.50:15555",
-		"100.92.187.79:15555",
+		"100.64.0.10:15555",
 		"example.com:15555",
 	}
 	for _, addr := range rejected {
