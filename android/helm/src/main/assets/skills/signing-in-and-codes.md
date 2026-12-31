@@ -10,7 +10,7 @@ if (!t) throw Error("Check the intended tab first")
 print(web.handoff(t, "Complete sign-in and return control"))
 ```
 
-Tell the owner to tap **Browser** in the chat bar. Stop until they return control. Verify the account without exposing secrets. In an app, reply with the step needed and let the owner tap the live screen or open the app on their phone per guide("using-apps"). In unattended runs report the blocker.
+This adds a card with your reason to the chat. The owner taps it, signs in and taps **Return to Helm**, which resumes the chat. Stop until then. Verify the account without exposing secrets. In an app, reply with the step needed and let the owner tap the live screen or open the app on their phone per guide("using-apps"). In unattended runs report the blocker.
 
 ## Passkeys and sessions
 

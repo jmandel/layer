@@ -1,12 +1,14 @@
 package dev.mandel.layer.helm.web
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.MutableContextWrapper
 import android.net.Uri
 import android.os.Message
 import android.webkit.*
 import androidx.webkit.ProfileStore
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebStorageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -16,7 +18,34 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 internal const val PERSISTENT_PROFILE = "helm_browser"
 internal const val EPHEMERAL_PREFIX = "helm_eph_"
 
-internal class WebHost(private val app: Context) {
+/**
+ * Lets every page be zoomed, as Chrome's "Force enable zoom" does. The head stays watched, because a page may write its
+ * viewport later or put it back.
+ */
+internal const val FORCE_ZOOM = """(() => {
+  const relax = meta => {
+    const was = meta.getAttribute('content') || '';
+    const now = was
+      .replace(/user-scalable\s*=\s*(?:no|false|0(?:\.\d+)?)(?![\w.])/gi, 'user-scalable=yes')
+      .replace(/maximum-scale\s*=\s*([\d.]+)/gi, (all, n) => Number(n) < 5 ? 'maximum-scale=5' : all);
+    if (now !== was) meta.setAttribute('content', now);
+  };
+  const scan = () => document.querySelectorAll('meta[name="viewport" i]').forEach(relax);
+  const watch = new MutationObserver(scan);
+  const changes = {childList: true, subtree: true, attributes: true, attributeFilter: ['content']};
+  watch.observe(document.documentElement || document, changes);
+  scan();
+  const ready = () => {
+    scan();
+    watch.disconnect();
+    if (document.head) watch.observe(document.head, changes);
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ready, {once: true});
+  else ready();
+})();"""
+
+/** [activity] is the one in front, if any: only a view made with it can reach the phone's autofill service. */
+internal class WebHost(private val app: Context, private val activity: () -> Activity?) {
     val isMultiProfileSupported by lazy {
         runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }.getOrDefault(false)
     }
@@ -35,9 +64,10 @@ internal class WebHost(private val app: Context) {
     }
 
     private fun named(profile: String): WebView {
+        val context: Context = activity() ?: app
         require(profile == PERSISTENT_PROFILE || profile.startsWith(EPHEMERAL_PREFIX))
         check(isMultiProfileSupported)
-        val view = WebView(MutableContextWrapper(app))
+        val view = WebView(MutableContextWrapper(context))
         try {
             WebViewCompat.setProfile(view, profile)
             return view
@@ -60,8 +90,19 @@ internal class WebHost(private val app: Context) {
                 allowContentAccess = false
                 setSupportMultipleWindows(true)
                 javaScriptCanOpenWindowsAutomatically = true
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
                 userAgentString = userAgentString.replace("; wv)", ")").replace("Version/4.0 ", "")
             }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.PAYMENT_REQUEST)) {
+                WebSettingsCompat.setPaymentRequestEnabled(view.settings, true)
+                WebSettingsCompat.setHasEnrolledInstrumentEnabled(view.settings, true)
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+                WebViewCompat.addDocumentStartJavaScript(view, FORCE_ZOOM, setOf("*"))
             WebViewCompat.getProfile(view).cookieManager.apply {
                 setAcceptCookie(true)
                 setAcceptThirdPartyCookies(view, true)

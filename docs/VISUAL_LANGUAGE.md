@@ -468,7 +468,7 @@ All paths below have been visually rendered and inspected at `72 dp` (grid), `24
 
 ### Dock
 
-In Helm, one bar above the composer shows what's live in a chat, and only that. What's finished or only open has its place in Files, and its receipt in the thread.
+In Helm, one bar above the composer shows what's live in a chat, and its browser for as long as it has tabs. Whatever else is finished or only open has its place in Files, and its receipt in the thread. A browser nobody is using comes last, with its icon in place of a mark.
 
 - **Bar:** `40 dp` to look at in a `48 dp` target, `surfaceContainer` with a `1 dp` `outlineVariant` stroke. One item has its whole label and a chevron. With more, the bar is split like the header's Files and More: the lead takes the width it's left and opens what it names, and a toggle that never shrinks shows `+N` and a chevron.
 - **Order:** a call under way, a failed or stopped watch, whatever else waits for the owner, what's running (browser, live screen, agents, tasks), then what's set to run (a preview, a watch, the plan). A call to approve has its own card above the dock instead.
@@ -481,6 +481,10 @@ In Helm, one bar above the composer shows what's live in a chat, and only that. 
 ### Receipts
 
 A step that started something keeps a `48 dp` line under it: an icon, a few words and a chevron, in the thread's quiet ink. Agents have one from the moment they're spawned (`3 agents`, and `· 1 waiting` when none of them is running). A call has one once it was answered and is over (`Call · Cedar Dental · 4m`). It opens the board, or the call with its transcript. A receipt is part of its step's list item but outside the fold, so it stays when finished steps are folded.
+
+### Tab cards
+
+A page Helm shows or hands over is a card in the thread, like a deliverable: `surfaceContainer`, `TileShape`, one tap target, no picture. It has the page's title (`titleMedium`, two lines), its real host with how it stands (`Needs you`, `You're in control`, `Live`, `Reopens page`, or nothing), and Helm's note (`bodyMedium`, three lines). Only a card that needs the owner has the `1.5 dp` `attention` edge. It's under its step, then under the finished answer, outside the fold. The newest card of a tab is whole and the earlier ones are receipts.
 
 ### Chat and composer
 
@@ -503,6 +507,8 @@ A page and a phone screen that Helm drives share one frame (`Ownership.kt`). It'
 | You | `stroke` | The editable address, or "You're in control" | **Return to Helm**, neutral |
 
 - There's one way to change hands at a time. Taking control answers the request, so it's never beside a second button that ends it.
+- A page opened from a card while Helm isn't using it is on loan: the owner can use it, the frame stays Helm's, and it goes back when the pane closes or they send a message. **Take control** keeps it until **Return to Helm**.
+- **Return to Helm** after a handoff also tells an idle chat "Done, back to you.", so Helm goes on by itself.
 - The browser has one `52 dp` bar with `48 dp` targets. Back a page, Forward, Reload, Close tab and, with more than one, Close all tabs are in its overflow. Below `600 dp` the tabs are behind an "N tabs" button; from there up they're a strip.
 - The live screen goes back to Helm a few seconds after the last touch, and says so.
 - **Open screen**, under a miniature, does what tapping the miniature does: it shows the live screen inside Helm, which keeps working. **Move to phone** pauses Helm and moves the app to the phone's own display. It's in the live screen's controls, and replaces **Open screen** only when the preview is blocked and Helm keeps getting stuck.

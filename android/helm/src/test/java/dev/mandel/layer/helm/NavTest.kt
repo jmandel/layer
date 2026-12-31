@@ -22,7 +22,7 @@ class NavTest {
         ChatDetail.Board, worker, folder, ChatDetail.Files(), ChatDetail.Files(""),
         ChatDetail.Tasks("root", "preview", folder), ChatDetail.Tasks("root"),
         ChatDetail.Info, sides, thread, ChatDetail.SideThread("worker", "quote", worker),
-        ChatDetail.Browser("root"), ChatDetail.Browser("worker", "tab", thread),
+        ChatDetail.Browser("root"), ChatDetail.Browser("worker", thread),
         ChatDetail.Browser("root", up = ChatDetail.Files()), ChatDetail.Call("root", "call"), ChatDetail.Call("root", "call", ChatDetail.Files()),
         ChatDetail.Screen("root"), ChatDetail.Screen("worker", 123, thread),
         ChatDetail.Screen("worker", 123, ChatDetail.Board), artifact,
@@ -32,11 +32,11 @@ class NavTest {
         RoutineDetail.Playbook, RoutineDetail.File("script.js"), RoutineDetail.NewFile,
     ).map { trigger.copy(detail = it) }
 
-    @Test fun browserTracksItsSourceTabAndParent() {
-        val browser = ChatDetail.Browser("worker", "tab", thread)
+    @Test fun browserTracksItsSourceAndParent() {
+        val browser = ChatDetail.Browser("worker", thread)
         val nav = Nav().open(chat)
         assertEquals("worker", browser.source("root"))
-        assertEquals("browser/worker/tab", browser.entityKey(chat))
+        assertEquals("browser/worker", browser.entityKey(chat))
         assertEquals(nav.showDetail(thread), nav.showDetail(browser).back())
         assertEquals(nav, nav.showDetail(ChatDetail.Browser("root")).back())
     }
@@ -44,7 +44,7 @@ class NavTest {
     @Test fun whatWasOpenedFromFilesGoesBackThere() {
         val chatOnly = Nav().open(chat)
         val files = ChatDetail.Files()
-        for (dest in listOf(ChatDetail.Call("root", "call", files), ChatDetail.Browser("root", "tab", files))) {
+        for (dest in listOf(ChatDetail.Call("root", "call", files), ChatDetail.Browser("root", files))) {
             assertEquals(chatOnly.showDetail(files), chatOnly.showDetail(dest).back())
         }
         assertEquals(chatOnly, chatOnly.showDetail(ChatDetail.Call("root", "call")).back())

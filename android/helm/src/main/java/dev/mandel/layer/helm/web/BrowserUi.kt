@@ -24,7 +24,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,17 +84,24 @@ internal fun compactTabLabel(tab: BrowserTabSummary): String {
 internal fun canUseSavedBrowser(tab: BrowserTabSummary, chatId: String) = tab.ephemeral && tab.chatId == chatId
 
 private val BAR = 52.dp
+private const val REOPENED = "Reopened. Anything typed there before is gone."
 
 @Composable
 internal fun BrowserPane(agent: Agent, detail: ChatDetail.Browser, gutter: Dp, unfolded: Boolean, back: () -> Unit) {
     val browser = agent.browser
     val all by browser.tabs.collectAsState()
     val tabs = all.filter { it.chatId == detail.sourceChatId || agent.rootFor(it.chatId) == detail.sourceChatId }
-    var selected by rememberSaveable(detail) { mutableStateOf(detail.tabId) }
-    val tab = tabs.find { it.id == selected } ?: tabs.firstOrNull { it.handoffReason != null }
-        ?: tabs.firstOrNull { !it.crashed } ?: tabs.firstOrNull()
-    LaunchedEffect(tab?.id) { selected = tab?.id }
+    val source = detail.sourceChatId
+    val chosen by browser.selected.collectAsState()
+    val shown = pickTab(tabs, chosen[source])
+    val tab = tabs.find { it.id == shown }
+    DisposableEffect(browser, source) {
+        browser.paneOpened(source)
+        onDispose { browser.paneClosed(source) }
+    }
+    LaunchedEffect(browser, source, tabs.map { it.id }) { browser.settle(source, tabs.map { it.id }) }
     val scope = rememberCoroutineScope()
+    fun select(id: String) { scope.launch { browser.select(source, id) } }
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
         if (tab == null) {
@@ -105,11 +111,18 @@ internal fun BrowserPane(agent: Agent, detail: ChatDetail.Browser, gutter: Dp, u
             }
             return@Column
         }
-        val driver = Driver.of(tab.ownerControl, tab.handoffReason)
-        BrowserTopBar(browser, tab, tabs, driver, unfolded, { selected = it }, back)
-        if (tabs.size > 1 && unfolded) TabStrip(tabs, tab, { selected = it }) { scope.launch { browser.closeTab(it) } }
+        // On loan the owner can use the page, but Helm still has it. Taking it for longer is one tap.
+        val driver = Driver.of(tab.taken, tab.handoffReason)
+        BrowserTopBar(agent, tab, tabs, driver, unfolded, ::select, back)
+        if (tabs.size > 1 && unfolded) TabStrip(tabs, tab, ::select) { scope.launch { browser.closeTab(it) } }
         key(tab.id) {
-            if (tab.crashed) {
+            // Only the one on screen loads.
+            var unreachable by remember { mutableStateOf(false) }
+            LaunchedEffect(tab.asleep) { if (tab.asleep) unreachable = runCatching { browser.wakeFromUi(tab.id) }.isFailure }
+            if (tab.asleep) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(if (unreachable) "Couldn’t reopen page" else "Opening…", style = MaterialTheme.typography.bodyMedium,
+                    color = if (unreachable) colors.error else colors.onSurfaceVariant)
+            } else if (tab.crashed) {
                 var opening by remember { mutableStateOf(false) }
                 var failed by remember { mutableStateOf(false) }
                 Column(Modifier.fillMaxSize().padding(gutter), verticalArrangement = Arrangement.Center,
@@ -122,9 +135,7 @@ internal fun BrowserPane(agent: Agent, detail: ChatDetail.Browser, gutter: Dp, u
                         Button({
                             opening = true
                             scope.launch {
-                                runCatching { browser.reopenFromUi(tab.id) }
-                                    .onSuccess { selected = it }
-                                    .onFailure { failed = true }
+                                runCatching { browser.reopenFromUi(tab.id) }.onFailure { failed = true }
                                 opening = false
                             }
                         }, enabled = !opening) { Text(if (opening) "Opening…" else "Reopen") }
@@ -132,8 +143,10 @@ internal fun BrowserPane(agent: Agent, detail: ChatDetail.Browser, gutter: Dp, u
                 }
             } else Column(Modifier.weight(1f).fillMaxWidth().ownershipFrame(driver, RectangleShape)) {
                 if (driver == Driver.NeedsYou) OwnershipReason("Helm needs you: ${tab.handoffReason}")
-                if (tab.ephemeral && driver == Driver.You) GuestNote(if (!canUseSavedBrowser(tab, detail.sourceChatId)) null else ({
-                    scope.launch { runCatching { browser.openInSavedBrowserFromUi(tab.id) }.onSuccess { selected = it } }
+                if (tab.reopened) Text(REOPENED, Modifier.fillMaxWidth().background(colors.surfaceContainer).padding(horizontal = 16.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                if (tab.ephemeral && driver == Driver.You) GuestNote(if (!canUseSavedBrowser(tab, source)) null else ({
+                    scope.launch { runCatching { browser.openInSavedBrowserFromUi(tab.id) }.onSuccess(::select) }
                 }))
                 // Working on the page is taking it.
                 val touched = if (driver != Driver.NeedsYou) Modifier else Modifier.pointerInput(tab.id) {
@@ -219,9 +232,10 @@ private fun TabsButton(tabs: List<BrowserTabSummary>, current: BrowserTabSummary
 
 @Composable
 private fun BrowserTopBar(
-    browser: Browser, tab: BrowserTabSummary, tabs: List<BrowserTabSummary>, driver: Driver, unfolded: Boolean,
+    agent: Agent, tab: BrowserTabSummary, tabs: List<BrowserTabSummary>, driver: Driver, unfolded: Boolean,
     select: (String) -> Unit, onBack: () -> Unit,
 ) {
+    val browser = agent.browser
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
@@ -241,7 +255,7 @@ private fun BrowserTopBar(
         if (roomy) {
             if (tabs.size > 1 && !unfolded) TabsButton(tabs, tab, select)
             if (!tab.crashed) OwnershipButton(driver, "Take control", short = !unfolded) {
-                scope.launch { if (driver == Driver.You) browser.returnToAgent(tab.id) else browser.takeControl(tab.id) }
+                scope.launch { if (driver == Driver.You) agent.returnTab(tab.id) else browser.takeControl(tab.id) }
             }
             ActionMenu(buildList {
                 if (tab.ownerControl && !tab.crashed) {
@@ -337,6 +351,8 @@ private fun BrowserViewport(browser: Browser, tab: BrowserTabSummary) {
     DisposableEffect(tab.ownerControl) { onDispose { complete(null) } }
     AndroidView(factory = { container }, modifier = Modifier.fillMaxSize()) {
         it.descendantFocusability = if (tab.ownerControl) ViewGroup.FOCUS_AFTER_DESCENDANTS else ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        it.importantForAutofill = if (tab.ownerControl) View.IMPORTANT_FOR_AUTOFILL_YES
+            else View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         it.importantForAccessibility = if (tab.ownerControl) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         if (!tab.ownerControl) it.clearFocus()

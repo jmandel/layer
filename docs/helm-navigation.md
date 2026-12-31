@@ -51,11 +51,12 @@ Three controls have distinct, non-overlapping meanings:
 
 ## 3. Bottom Context Expandables (Zero Auto-Open)
 
-Background runtime events (**swarms, live screens, live previews, background tasks, sync**) **never** call `navigate(...)` or move panes. They light the [Dock](VISUAL_LANGUAGE.md#dock) above the chat composer: the lead item on the bar, the rest in the tray its toggle opens. Only what's live is there.
+Background runtime events (**swarms, live screens, live previews, background tasks, sync**) **never** call `navigate(...)` or move panes. They light the [Dock](VISUAL_LANGUAGE.md#dock) above the chat composer: the lead item on the bar, the rest in the tray its toggle opens. Only what's live is there, and the browser for as long as the chat has a tab.
 
 | Item | Opens in Detail | Notes |
 |---|---|---|
 | `2 working · 1 queued` | `Board` | While any agent runs or is queued |
+| `Browser · example.org` / `Browser · N tabs` | `Browser(sourceChatId)` | Stays while the chat has open or sleeping tabs, also after a run and a restart. Which tab shows is the browser's own state and not part of the destination: a tapped card's, then a handoff not seen yet, then the last one viewed, then the last one used. A handoff that arrives while the pane is open doesn't change the tab. |
 | `Screen live` | `Screen(sourceChatId)` | Follows new sessions of the same chat. If multiple screens exist, opens `Board` |
 | `Transcode · 12m` / `Live :8137` / `N tasks` | `Tasks(sourceChatId, focusedId)` | One item for background Linux tasks and previews. Shows elapsed time, live log tails, **Stop**, preview expiry, **Open in browser**, **Close preview** and recent exits. |
 | Plan / Watch | Existing bottom sheets | Lightweight transient overlays, not Detail |
@@ -65,7 +66,7 @@ Background runtime events (**swarms, live screens, live previews, background tas
 - An item that was live while its Detail was open stays until that Detail closes, so `"Screen ended"` / `"Cedar Dental · Ended"` remains coherent. Something already over, opened from elsewhere, never enters the dock.
 - The open tray takes Back first, and only while it's open.
 
-**Finished and parked things** are at the top of `Files`, each only when there's something: `Agents & board`, `Browser` (with **Close all** unless a tab is in use by a run, waits for the owner or is under their control), `Plan`, `Tasks`, and `Calls` (under way, and those that were answered). `Call`, `Browser` and `Tasks` opened there have `up = Files`, so Back returns to it. `Board` has no `up`, so Back from it closes Detail. Receipts in the thread open `Board` and `Call` with nothing above them.
+**Finished and parked things** are at the top of `Files`, each only when there's something: `Agents & board`, `Browser` (with **Close all** unless a tab is in use by a run, waits for the owner or is under their control), `Plan`, `Tasks`, and `Calls` (under way, and those that were answered). `Call`, `Browser` and `Tasks` opened there have `up = Files`, so Back returns to it. `Board` has no `up`, so Back from it closes Detail. Receipts in the thread open `Board` and `Call`, and tab cards open `Browser`, with nothing above them. A tab card is a link and not a toggle: with the browser already open it only changes the tab.
 
 ## 4. Typed Navigation State (`Nav.kt`)
 

@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import dev.mandel.layer.helm.web.BrowserTabStore
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -139,8 +140,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..17) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 17 }
+            check(d.version in 0..18) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 18 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -263,6 +264,10 @@ class ChatDb(val file: File, private val old: File) {
                     execSQL("alter table agent_members add column origin_entry_id text")
                 version = 17
             }
+            if (d.version < 18) d.transact {
+                if (tables !== TABLES) TAB_SCHEMA.forEach(::execSQL)
+                version = 18
+            }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
         return d
@@ -364,6 +369,7 @@ class ChatDb(val file: File, private val old: File) {
     fun traces(id: String): List<TurnTrace> = db { traces(id) }
 
     internal val artifactComments = ArtifactComments(this)
+    internal val browserTabs = BrowserTabStore(this)
 
     private val revision = MutableStateFlow(0L)
     internal val traceRevision = revision.asStateFlow()
@@ -474,7 +480,7 @@ class ChatDb(val file: File, private val old: File) {
         db {
             transact {
                 for (chat in childIds(id) + id) {
-                    for (t in listOf("artifact_comments", "side_messages", "side_threads", "turn_traces", "entries", "uses")) delete(t, "chat_id = ?", arrayOf(chat))
+                    for (t in listOf("artifact_comments", "browser_tabs", "tab_cards", "side_messages", "side_threads", "turn_traces", "entries", "uses")) delete(t, "chat_id = ?", arrayOf(chat))
                     removeVoiceRows(chat)
                     delete("chats", "id = ?", arrayOf(chat))
                 }
@@ -484,6 +490,7 @@ class ChatDb(val file: File, private val old: File) {
             }
         }
         artifactComments.changed()
+        browserTabs.changed()
         unread -= f.name
         lost.update { it - id }
         revision.update { it + 1 }
@@ -715,12 +722,25 @@ class ChatDb(val file: File, private val old: File) {
             "create index if not exists voice_entries_time on voice_call_entries(call_id, at_ms asc)",
         )
 
+        /** The saved browser's tabs, and the pages put in a thread. */
+        private val TAB_SCHEMA = listOf(
+            """create table if not exists browser_tabs(tab_id text primary key not null, chat_id text not null,
+                url text not null, title text not null, position integer not null, used_at integer not null,
+                viewed_at integer not null default 0, owner_control integer not null default 0,
+                handoff_reason text, handoff_at integer not null default 0)""",
+            "create index if not exists browser_tabs_chat on browser_tabs(chat_id, position)",
+            """create table if not exists tab_cards(id text primary key not null, chat_id text not null,
+                entry_id text not null, tab_id text not null, kind text not null, note text not null,
+                url text not null, title text not null, guest integer not null default 0, created_at integer not null)""",
+            "create index if not exists tab_cards_chat on tab_cards(chat_id, created_at)",
+        )
+
         /** The files each chat uses, from [Chat.uses]; and those that chats came from, as each was then, with the days since and when one was last counted. */
         private val BESIDE = listOf(
             "create table uses(chat_id text not null, file text not null, primary key(chat_id, file)) without rowid",
             "create index uses_file on uses(file)",
             "create table imports(file text primary key not null, size integer not null, modified integer not null, days integer not null, at integer not null)",
-        ) + TRACE_SCHEMA + COORDINATION + SIDE_SCHEMA + COMMENT_SCHEMA + VOICE_SCHEMA
+        ) + TRACE_SCHEMA + COORDINATION + SIDE_SCHEMA + COMMENT_SCHEMA + VOICE_SCHEMA + TAB_SCHEMA
     }
 }
 

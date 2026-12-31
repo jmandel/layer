@@ -58,6 +58,38 @@ class BridgeTest {
         } finally { js.close() }
     }
 
+    @Test fun tabsAreShownWithANoteAndHandedOverWithAReason() = runBlocking {
+        val seen = mutableListOf<Pair<String, org.json.JSONObject>>()
+        val bridge: suspend (String, org.json.JSONObject) -> String = { op, args ->
+            seen += op to args
+            """{"tab":"t"}"""
+        }
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }, does = bridge)
+        try {
+            assertEquals("t 3 Say what the owner should do", js.run("""
+                const t = {tab:"t", url:"https://example.org/", title:"Form"}
+                const shown = show(t, {note:"Check the dates"}); show(t, "Look"); show(t, {title:"Old habit"}); show(t)
+                let refused = 0, why
+                for (const reason of [undefined, "", "  "]) try { web.handoff(t, reason) } catch (e) { refused++; why = e.message }
+                web.handoff(t, " Sign in ")
+                print(shown.tab, refused, why)
+            """, 5000) {})
+        } finally { js.close() }
+        assertEquals(listOf("show", "show", "show", "show", "web"), seen.map { it.first })
+        assertEquals(listOf("Check the dates", "Look", "Old habit", ""), seen.take(4).map { it.second.getString("note") })
+        assertTrue(seen.take(4).all { it.second.getString("tab") == "t" && !it.second.has("url") && !it.second.has("title") })
+        assertEquals("Sign in", seen.last().second.getString("reason"))
+
+        seen.clear()
+        val trial = JsSession({ "const _trialProgram = true;\n" + File("src/main/assets/prelude.js").readText() }, does = bridge)
+        try {
+            assertEquals("Browser tabs can't be shown in a trial", trial.run("""
+                try { show({tab:"t"}, "Look") } catch (e) { print(e.message) }
+            """, 5000) {})
+        } finally { trial.close() }
+        assertTrue(seen.isEmpty())
+    }
+
     @Test fun showForwardsOnlyTheSelectedSourceAndPrintsWarnings() = runBlocking {
         val seen = mutableListOf<org.json.JSONObject>()
         val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->

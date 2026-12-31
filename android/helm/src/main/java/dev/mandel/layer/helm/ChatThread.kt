@@ -7,6 +7,7 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -92,6 +93,13 @@ import androidx.compose.ui.unit.toSize
 import dev.mandel.layer.design.LayerIcons
 import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
+import dev.mandel.layer.helm.web.PlacedTabCard
+import dev.mandel.layer.helm.web.TabCard
+import dev.mandel.layer.helm.web.TabCardStatus
+import dev.mandel.layer.helm.web.cardHost
+import dev.mandel.layer.helm.web.compactTabLabel
+import dev.mandel.layer.helm.web.tabCardRows
+import dev.mandel.layer.helm.web.tabCardStatus
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -124,6 +132,12 @@ internal fun ChatPane(
     val receipts = remember(calls, summary, queuedAgents, chat.id) {
         if (link != null) emptyMap() else threadReceipts(calls.filter { it.chatId == chat.id }, summary, queuedAgents)
     }
+    val tabStore = agent.chats.db.browserTabs
+    val tabRevision by tabStore.revision.collectAsState()
+    val tabCards by produceState(emptyList<TabCard>(), chat.id, tabRevision) {
+        value = withContext(Dispatchers.IO) { runCatching { tabStore.cards(chat.id) }.getOrDefault(emptyList()) }
+    }
+    val tabRows = remember(path, tabCards) { tabCardRows(path, tabCards) }
     val contextUsage by remember(agent, chat.id) { agent.observeContext(chat.id) }.collectAsState()
     val trialPreviews by agent.trialPreviews.collectAsState()
     val trialPreview = trialPreviews[chat.id]
@@ -209,8 +223,19 @@ internal fun ChatPane(
         if (entry.kind == Entry.Kind.THINKING) 0
         else entry.text.length + (entry.tool?.let { t -> t.args.length + t.output.length } ?: 0)
     } ?: 0
+    /** A link and not a toggle: a page that's there already stays. */
+    fun openTab(card: TabCard) {
+        scrollScope.launch {
+            runCatching { agent.openTabCard(card) }.onSuccess {
+                if ((selected as? ChatDetail.Browser)?.sourceChatId != chat.id) onDetail(ChatDetail.Browser(chat.id))
+            }.onFailure {
+                if (it !is java.util.concurrent.CancellationException)
+                    android.widget.Toast.makeText(context, "Couldn’t open page", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     val interrupting = run?.status == "Interrupting"
-    LaunchedEffect(chat.id, chat.leaf, end, grown, receipts.values.sumOf { it.size }, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
+    LaunchedEffect(chat.id, chat.leaf, end, grown, receipts.values.sumOf { it.size }, tabCards.size, run?.screen, run?.transfer, run?.queued, interrupting, active?.id, active?.draft?.page) {
         if (newestJob != null) return@LaunchedEffect
         if (active != null) {
             if (follow || (active.focusHeading && !spine.visible)) state.scrollToItem(end)
@@ -325,6 +350,7 @@ internal fun ChatPane(
                                         }
                                     }
                                     deliveries[e.id]?.let { DeliverableCards(it) { file, gallery -> openFile(file, gallery) } }
+                                    tabRows[e.id]?.let { TabCards(agent, it, run, ::openTab) }
                                     // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
                                     if (link == null && versions.size > 1 && e.kind == Entry.Kind.OWNER) Box(Modifier.reading(), Alignment.CenterEnd) {
                                         Versions(versions, e, idle) { agent.show(chat.id, it) }
@@ -663,13 +689,49 @@ private fun WorkSummary(run: WorkRun, open: Boolean, modifier: Modifier, toggle:
 
 /** What a step started, and the way back to it. */
 @Composable
-private fun ReceiptRow(receipt: ThreadReceipt, modifier: Modifier, onOpen: () -> Unit) {
+private fun ReceiptRow(
+    receipt: ThreadReceipt, modifier: Modifier,
+    kind: ActivityKind = if (receipt.callId == null) ActivityKind.Board else ActivityKind.Call, onOpen: () -> Unit,
+) {
     val scheme = MaterialTheme.colorScheme
-    val kind = if (receipt.callId == null) ActivityKind.Board else ActivityKind.Call
     Row(modifier.heightIn(min = TouchMin).clickable(role = Role.Button, onClick = onOpen), verticalAlignment = Alignment.CenterVertically) {
         Icon(painterResource(kind.icon), null, Modifier.padding(end = 12.dp).size(18.dp), tint = HelmTheme.signals.ink3)
         Text(receipt.text, Modifier.weight(1f, fill = false), style = HelmText.trace.tabular, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.padding(start = 4.dp).size(18.dp), tint = scheme.onSurfaceVariant)
+    }
+}
+
+/** Pages Helm put in front of the owner, each with how it stands now. Only one of them ever stands out: the one that waits. */
+@Composable
+private fun TabCards(agent: Agent, cards: List<PlacedTabCard>, run: Run?, onOpen: (TabCard) -> Unit) {
+    val tabs by agent.browser.tabs.collectAsState()
+    val scheme = MaterialTheme.colorScheme
+    val attention = HelmTheme.signals.attention
+    for ((card, full) in cards) key(card.id) {
+        val tab = tabs.find { it.id == card.tabId }
+        val host = cardHost(tab?.url?.ifBlank { null } ?: card.url)
+        val title = tab?.let(::compactTabLabel) ?: card.title.ifBlank { host }
+        if (!full) ReceiptRow(ThreadReceipt(if (title == host) host else "$title · $host"), Modifier.reading(), ActivityKind.Browser) { onOpen(card) }
+        else {
+            val status = tabCardStatus(tab, run)
+            val waits = status == TabCardStatus.NeedsYou
+            Surface(
+                { onOpen(card) }, Modifier.fillMaxWidth().padding(vertical = 8.dp), shape = TileShape, color = scheme.surfaceContainer,
+                border = if (waits) BorderStroke(1.5.dp, attention) else null,
+            ) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row {
+                        Text(if (card.guest) "$host · Guest" else host, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        status.label?.let {
+                            Text(" · $it", style = MaterialTheme.typography.bodySmall, color = if (waits) attention else scheme.onSurfaceVariant, maxLines = 1, softWrap = false)
+                        }
+                    }
+                    if (card.note.isNotBlank()) Text(card.note, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }
 

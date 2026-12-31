@@ -239,6 +239,9 @@ $profile See guide("web").
 web.open(url|[urls],{ephemeral?}), web.tabs(), web.goto(t,url|"back"|"forward"|"reload"), web.see(t,{within?,around?,maxChars?}), web.find(t,query), web.wait(t,query,seconds?), web.click(t,target), web.type(t,target,text), web.key(t,key), web.scroll(t,dy,target?), web.eval(t,exprOrFn,arg?), web.look(t), web.handoff(t,reason), web.close(t)."""
     }
 
+    private const val TAB_CARDS = """
+show(t,{note}) puts a tab in the chat as a card for the owner to look over. A handoff adds its own card, with the reason."""
+
     private const val SEARCH = """
 web.search(query, opts?) returns {provider,kind,results,truncated}. Use kind "context" for source chunks. Public queries only. See guide("web")."""
 
@@ -292,7 +295,9 @@ linux.exposePort(port,{title?,expiresIn?}) or show({port,title?,expiresIn?}) ope
             if (Group.WEB !in off && !privateData) {
                 append("\n\nWeb:")
                 if (search) append(SEARCH)
-                append(browserDescription(browserAccess(authority, off, privateData, browser)))
+                val access = browserAccess(authority, off, privateData, browser)
+                append(browserDescription(access))
+                if (authority.coordinator && access != BrowserAccess.NONE) append(TAB_CARDS)
                 append(WEB)
             }
             append(routineDoc)

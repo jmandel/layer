@@ -281,7 +281,10 @@ const web = Object.freeze({
   eval: (t, expression, arg, opts = {}) => _web({action:'eval', tab:_tabId(t),
     expression:String(expression), isFunction:typeof expression === 'function', arg, ..._normTarget(opts)}),
   look: (t, opts = {}) => _op('web', {action:'look', tab:_tabId(t), ..._normTarget(opts)}),
-  handoff: (t, reason = '') => _web({action:'handoff', tab:_tabId(t), reason:String(reason)}),
+  handoff: (t, reason) => {
+    if (typeof reason !== 'string' || !reason.trim()) throw new Error('Say what the owner should do');
+    return _web({action:'handoff', tab:_tabId(t), reason:reason.trim()});
+  },
   close: t => _web({action:'close', tab:_tabId(t)}),
 });
 const guide = (name, {section} = {}) => _op('guide', { name, section });
@@ -431,6 +434,11 @@ const show = _coordinator || (typeof _trialProgram !== 'undefined' && _trialProg
   const live = typeof source === 'string' && /^linux:http:\/\/127\.0\.0\.1:(\d+)\/?$/.exec(source);
   if (live) return linux.exposePort(Number(live[1]), opts);
   if (source && typeof source === 'object' && 'port' in source) return linux.exposePort(source.port, source);
+  if (source && typeof source === 'object' && 'tab' in source) {
+    if (!_coordinator || (typeof _trialProgram !== 'undefined' && _trialProgram)) throw new Error("Browser tabs can't be shown in a trial");
+    const note = typeof opts === 'string' ? opts : opts?.note ?? opts?.title ?? '';
+    return JSON.parse(_op('show', {tab:_tabId(source), note:String(note)}));
+  }
   const file = typeof source === 'string' ? {name:opts.name, title:opts.title, mime:opts.mime, path:source} : source;
   const result = JSON.parse(_op('show', file));
   for (const warning of result.warnings) print(warning);

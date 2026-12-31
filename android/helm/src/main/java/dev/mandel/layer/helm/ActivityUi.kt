@@ -127,7 +127,7 @@ internal fun ChatDock(
             ActivityKind.Call -> toggle(dockCall?.let { ChatDetail.Call(chat.id, it.id) })
             ActivityKind.Board -> toggle(ChatDetail.Board)
             ActivityKind.Tasks -> toggle(ChatDetail.Tasks(chat.id, (live.map { it.id } + mine.filter { it.active }.map { it.id }).singleOrNull()))
-            ActivityKind.Browser -> toggle(ChatDetail.Browser(chat.id, (tabs.firstOrNull { it.handoffReason != null } ?: tabs.firstOrNull())?.id))
+            ActivityKind.Browser -> toggle(ChatDetail.Browser(chat.id))
             ActivityKind.Screen -> toggle(screens.singleOrNull()?.let { ChatDetail.Screen(it.chatId) } ?: ChatDetail.Board)
         }
     }

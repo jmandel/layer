@@ -1013,7 +1013,7 @@ private fun SettingsScreen(host: Host, gutter: Dp, modifier: Modifier, onBack: (
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("Clear browser data?") },
-            text = { Text("This closes browser tabs in all chats, clears site data, and signs you out of websites in Helm.") },
+            text = { Text("This closes browser tabs in all chats, removes their cards, clears site data, and signs you out of websites in Helm.") },
             dismissButton = { TextButton({ confirmClear = false }) { Text("Cancel") } },
             confirmButton = {
                 TextButton({

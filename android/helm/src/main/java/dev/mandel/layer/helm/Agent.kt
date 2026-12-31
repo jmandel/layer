@@ -342,6 +342,31 @@ class Agent(private val app: Context) {
     private fun browserKey(id: String) = if (authority(id).unattendedCoordinator)
         "$id:${store.run(id)?.runToken ?: "run"}" else id
 
+    private fun browserOwner(id: String) = BrowserOwner(id, browserKey(id), browserAccessFor(id)) { browserAccessFor(id) }
+
+    /** Puts a page in the thread, under the step [entry]. Its title and address come from the browser and not from a program. */
+    private suspend fun addTabCard(id: String, entry: String, owner: BrowserOwner, tabId: String, kind: TabCard.Kind, note: String): BrowserTabSummary {
+        val tab = browser.find(owner, tabId) ?: error("Unknown browser tab")
+        validateHttpUrl(tab.url)
+        withContext(Dispatchers.IO) {
+            chats.db.browserTabs.add(TabCard(newId(), id, entry, tabId, kind, note.trim().take(500), tab.url, tab.title, tab.ephemeral, System.currentTimeMillis()))
+        }
+        return tab
+    }
+
+    /** show(tab): the page for the owner to look over. */
+    private suspend fun showTab(id: String, entry: String, a: JSONObject): String {
+        check(trials[id] == null) { "Browser tabs can't be shown in a trial" }
+        check(authority(id).coordinator) { "Only coordinator programs can show tabs" }
+        val owner = browserOwner(id)
+        check(owner.access != BrowserAccess.NONE) { "Browser access denied" }
+        val step = chatForRun(id)?.entry(entry)
+        check(step?.kind == Entry.Kind.TOOL && step.tool?.name == "js") { "No active program" }
+        val tab = addTabCard(id, entry, owner, a.getString("tab"), TabCard.Kind.REVIEW, a.optString("note"))
+        browser.awaitReview(tab.id)
+        return tab.toJson(redactForAgent = true).toString()
+    }
+
     private fun closeBrowser(id: String) {
         scope.launch {
             withContext(NonCancellable) {
@@ -670,6 +695,7 @@ class Agent(private val app: Context) {
                     }
                 }
                 store.found { chats.db.heads() }
+                browser.remember(chats.db.browserTabs, ::browserAccessFor)
                 watches.recover()
                 Phone.watches = watches
                 ready.complete(Unit)
@@ -1096,10 +1122,32 @@ class Agent(private val app: Context) {
                 store.add(Chat(id, text.lineSequence().first().ifBlank { files.firstOrNull()?.name.orEmpty() }.take(60), model = model ?: _model.value, updatedAt = System.currentTimeMillis(), off = _off.value))
         }
         store.sort()
+        returnLoans(id)
         return id
     }
 
+    /** The owner has turned back to the chat, so a page they only had a look at is Helm's again. */
+    private fun returnLoans(id: String) {
+        if (browser.tabs.value.any { it.onLoan && it.chatId == id }) scope.launch { browser.returnLoans(id) }
+    }
+
+    /** The owner gives a page back. If Helm had asked them for it and isn't at work, that's also its cue to go on. */
+    internal suspend fun returnTab(tabId: String) {
+        val source = browser.tabs.value.find { it.id == tabId }?.chatId ?: return
+        val handedOff = browser.returnToAgent(tabId)
+        val root = rootFor(source)
+        if (resumesAfterReturn(handedOff, worker.working(root) || worker.working(source), chat(root)?.pendingQuestions() != null))
+            send(root, HANDED_BACK)
+    }
+
+    internal suspend fun openTabCard(card: TabCard) {
+        browser.remembered()
+        val tab = browser.tabs.value.find { it.id == card.tabId }
+        browser.openCard(card, browserOwner(card.chatId), busy = tab?.usedIn(runs.value[card.chatId]) == true)
+    }
+
     internal fun answerQuestions(id: String, leaf: String, entry: String, answers: List<Selection>): Boolean {
+        returnLoans(id)
         if (!worker.answerQuestions(id, leaf, entry, answers)) return false
         questionDrafts.drop(id, entry)
         RunService.clear(app, id)
@@ -1131,6 +1179,7 @@ class Agent(private val app: Context) {
     /** Asks [entryId] differently, on a branch of its own. */
     fun rewrite(chatId: String, entryId: String, text: String) {
         val old = chat(chatId)?.entry(entryId) ?: return
+        returnLoans(chatId)
         parking.evict(chatId)
         worker.rewrite(chatId, Entry(parent = old.parent, kind = Entry.Kind.OWNER, text = text, seen = old.seen, files = old.files))
     }
@@ -2681,7 +2730,7 @@ class Agent(private val app: Context) {
             return "error: only available in a scheduled script"
         }
         val desk = desks.getValue(id)
-        if (what == "show") return deliver(id, desk.entry, server, a)
+        if (what == "show") return if (a.has("tab")) showTab(id, desk.entry, a) else deliver(id, desk.entry, server, a)
         if (what == "report") {
             desk.report.mode(a.getString("mode"))
             return ""
@@ -2739,8 +2788,13 @@ class Agent(private val app: Context) {
         "appApiList", "appApiDescribe", "appApiCall" -> appOperation(id, desk, what, a)
         "http" -> http(id, a, browserAccessFor(id) != BrowserAccess.NONE)
         "web" -> {
-            val owner = BrowserOwner(id, browserKey(id), browserAccessFor(id)) { browserAccessFor(id) }
+            val owner = browserOwner(id)
+            if (owner.access != BrowserAccess.NONE) browser.remembered()
             val result = WebTools.dispatch(browser, owner, a)
+            // The owner has the page by now, so a card that can't be made is no reason to say it failed.
+            if (a.optString("action") == "handoff" && trials[id] == null && authority(id).coordinator)
+                runCatching { addTabCard(id, desk.entry, owner, a.getString("tab"), TabCard.Kind.HANDOFF, a.getString("reason")) }
+                    .onFailure { currentCoroutineContext().ensureActive() }
             if (result is ByteArray) {
                 val whole = android.graphics.BitmapFactory.decodeByteArray(result, 0, result.size)
                     ?: error("Unable to decode browser screenshot")

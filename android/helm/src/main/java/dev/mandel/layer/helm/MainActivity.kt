@@ -201,6 +201,7 @@ class MainActivity : HelmActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        browser.foreground(this)
         val saved = savedInstanceState?.getSerializable("nav", Nav::class.java)
         navigation = OwnerNavigation(saved ?: Nav()) { next ->
             agent.handBack()
@@ -335,6 +336,7 @@ class MainActivity : HelmActivity() {
 
     override fun onResume() {
         super.onResume()
+        browser.foreground(this)
         showing = chat
         agent.foreground(true)
         jobs.repair()
@@ -354,6 +356,11 @@ class MainActivity : HelmActivity() {
         showing = null
         agent.foreground(false)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        browser.gone(this)
+        super.onDestroy()
     }
 
     companion object {

@@ -1656,7 +1656,7 @@ class CallManagerTest {
         }
         db.close()
         db = openDb()
-        assertEquals(17, db.db { version })
+        assertEquals(18, db.db { version })
         val manager = newManager()
         val call = manager.requestCall("chat", spec.copy(driver = DriverConfig.Cascade("fast")))
         val partial = TranscriptEntry("turn", 1, TranscriptSpeaker.REMOTE, "te", TranscriptStatus.PARTIAL, 1)

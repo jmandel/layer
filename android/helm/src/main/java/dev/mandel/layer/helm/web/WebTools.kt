@@ -92,6 +92,7 @@ internal object WebTools {
         if (action == WebAction.OPEN) openUrls(args)
         if (action == WebAction.GOTO && args.getString("url") !in setOf("back", "forward", "reload"))
             validateHttpUrl(args.getString("url"))
+        if (action == WebAction.HANDOFF) require(args.optString("reason").isNotBlank()) { HANDOFF_NEEDS_REASON }
         return backend.execute(owner, action, args)
     }
 }

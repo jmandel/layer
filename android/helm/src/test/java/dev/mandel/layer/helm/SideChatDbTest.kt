@@ -34,7 +34,7 @@ class SideChatDbTest {
         }
         db.close()
         db = ChatDb(file, dir)
-        assertEquals(17, db.db { version })
+        assertEquals(18, db.db { version })
         db.saveSide(thread)
         db.saveSide(thread.copy(sideId = "two", archivedAt = 100, updatedAt = thread.updatedAt + 1))
         db.close()
@@ -52,7 +52,7 @@ class SideChatDbTest {
         db.saveSide(thread)
         assertEquals(0L, db.db { count("select count(*) from entries_fts where entries_fts match 'sidequestion'") })
         assertEquals(listOf(root.head), db.heads())
-        for (name in listOf("SIDE_THREADS", "side_messages")) {
+        for (name in listOf("SIDE_THREADS", "side_messages", "Browser_Tabs", "tab_cards")) {
             val result = Lookup.answer(file, "select * from main.[$name]", JSONArray())
             assertTrue(JSONObject(result).has("error"))
         }
@@ -65,7 +65,7 @@ class SideChatDbTest {
         }
         db.only(root.id, copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(17, it.version)
+            assertEquals(18, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'side_%'"))
         }
     }

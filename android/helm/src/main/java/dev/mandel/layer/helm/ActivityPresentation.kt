@@ -157,7 +157,7 @@ internal fun List<CallSummary>.kept() = filter { it.ongoing || it.state == CallS
 
 /** Whether the owner can close them all without taking a page from anyone. */
 internal fun List<BrowserTabSummary>.closable(runs: Map<String, Run>) = isNotEmpty() &&
-    none { it.usedIn(runs[it.chatId]) || it.handoffReason != null || it.ownerControl }
+    none { it.usedIn(runs[it.chatId]) || it.handoffReason != null || it.taken }
 
 /** What's going on in a chat, with what matters most to the owner first. */
 internal fun activitySegments(
@@ -174,7 +174,7 @@ internal fun activitySegments(
     if (notice != null) add(notice.segment())
     if (browserTabs.isNotEmpty() || browserSelected) {
         val waiting = browserTabs.firstOrNull { it.handoffReason != null }
-        val needsYou = browserTabs.any { it.handoffReason != null || it.ownerControl }
+        val needsYou = browserTabs.any { it.handoffReason != null || it.taken }
         val host = browserTabs.singleOrNull()?.hostOrTitle?.removePrefix("www.")?.ifBlank { "Browser" }
         val label = when {
             needsYou -> "Browser · Needs you"
@@ -226,5 +226,8 @@ internal fun activitySegments(
         val label = "${checklist.progress} · ${step.text}"
         add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, if (idle) Presence.Idle else Presence.Armed))
     }
-}.filter { it.presence != Presence.Idle || (it.selected && it.kind == held) }
+}.filter {
+    // Pages stay within reach for as long as the chat has any. Whatever else is over makes room.
+    it.presence != Presence.Idle || (it.selected && it.kind == held) || (it.kind == ActivityKind.Browser && browserTabs.isNotEmpty())
+}
     .sortedWith(compareBy({ it.rank }, { it.kind }))

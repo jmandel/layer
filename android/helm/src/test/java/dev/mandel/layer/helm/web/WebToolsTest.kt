@@ -131,7 +131,7 @@ class WebToolsTest {
         var count = 0
         val backend = WebBrowserBackend { _, action, _ -> count++; action.name.lowercase() }
         for (name in WebTools.actions.keys) {
-            val args = json("action" to name, "text" to "secret", "url" to "https://secret.test/")
+            val args = json("action" to name, "text" to "secret", "url" to "https://secret.test/", "reason" to "Sign in")
             assertEquals(if (name in mutations) "web.$name" else null, WebTools.stepLabel(args))
             assertEquals(WebTools.stepLabel(args), dev.mandel.layer.helm.Told.step("web", args))
             for (access in BrowserAccess.entries) {
@@ -142,6 +142,15 @@ class WebToolsTest {
                     assertEquals(before, count)
                 } else assertEquals(name, result.getOrThrow())
             }
+        }
+    }
+
+    @Test fun aHandoffSaysWhatTheOwnerShouldDo() = runBlocking {
+        val backend = WebBrowserBackend { _, _, _ -> error("Not to be asked") }
+        val owner = BrowserOwner("chat", "chat", BrowserAccess.PERSISTENT)
+        for (reason in listOf(null, "", " \n")) {
+            val args = json("action" to "handoff", "tab" to "t").apply { if (reason != null) put("reason", reason) }
+            assertEquals(HANDOFF_NEEDS_REASON, runCatching { WebTools.dispatch(backend, owner, args) }.exceptionOrNull()?.message)
         }
     }
 
@@ -290,7 +299,7 @@ class BrowserParkingTest {
     private fun tab(): Pair<String, WebView> {
         val constructor = Browser::class.java.declaredClasses.single { it.simpleName == "Tab" }
             .declaredConstructors.single().apply { isAccessible = true }
-        val tab = constructor.newInstance(browser, owner, PERSISTENT_PROFILE, null, null)
+        val tab = constructor.newInstance(browser, owner, PERSISTENT_PROFILE, null, null, null)
         val view = WebView(MutableContextWrapper(app))
         setField(tab, "view", view)
         val id = getField<String>(tab, "id")
@@ -343,6 +352,65 @@ class BrowserParkingTest {
         advance(5_000)
         assertEquals(View.GONE, view.visibility)
         browser.closeTab(id)
+    }
+
+    private fun info(id: String) = browser.tabs.value.single { it.id == id }
+
+    @Test fun autofillIsForTheOwnerAndTheirAnswerIsToldOnce() = runBlocking {
+        val (id, view) = tab()
+        browser.execute(owner, WebAction.HANDOFF, json("tab" to id, "reason" to "Sign in"))
+        assertEquals("Sign in", info(id).handoffReason)
+        assertTrue(info(id).handoffAt > 0)
+        assertEquals(View.IMPORTANT_FOR_AUTOFILL_YES, view.importantForAutofill)
+        browser.takeControl(id)
+        assertNull(info(id).handoffReason)
+        assertTrue("Taking it isn't giving it back", browser.returnToAgent(id))
+        assertFalse(info(id).ownerControl)
+        assertEquals(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS, view.importantForAutofill)
+        assertFalse(browser.returnToAgent(id))
+        browser.takeControl(id)
+        assertFalse("Nobody asked", browser.returnToAgent(id))
+        browser.closeTab(id)
+    }
+
+    @Test fun aCardLendsThePageUntilThePaneCloses() = runBlocking {
+        val (id, _) = tab()
+        val card = TabCard("card", "chat", "step", id, TabCard.Kind.REVIEW, "Check it", "https://example.org/", "Form", false, 1)
+        browser.openCard(card, owner, busy = true)
+        assertFalse("Helm is using it", info(id).ownerControl)
+        browser.openCard(card, owner, busy = false)
+        assertTrue(info(id).ownerControl && info(id).onLoan && !info(id).taken)
+        assertEquals(id, browser.selected.value["chat"])
+        browser.paneOpened("chat")
+        browser.paneClosed("chat")
+        browser.paneOpened("chat")
+        advance(400)
+        assertTrue("Only laid out anew", info(id).onLoan)
+        browser.paneClosed("chat")
+        advance(400)
+        assertFalse(info(id).ownerControl)
+        assertNull(browser.selected.value["chat"])
+
+        browser.openCard(card, owner, busy = false)
+        browser.takeControl(id)
+        browser.returnLoans("chat")
+        assertTrue("Taken for good", info(id).taken)
+        browser.closeTab(id)
+    }
+
+    @Test fun whatArrivesDoesNotTakeThePageAway() = runBlocking {
+        val (a, _) = tab()
+        val (b, _) = tab()
+        browser.select("chat", a)
+        browser.execute(owner, WebAction.HANDOFF, json("tab" to b, "reason" to "Sign in"))
+        browser.settle("chat", listOf(a, b))
+        assertEquals(a, browser.selected.value["chat"])
+        browser.closeTab(a)
+        browser.settle("chat", listOf(b))
+        assertEquals(b, browser.selected.value["chat"])
+        browser.closeTab(b)
+        browser.settle("chat", emptyList())
+        assertNull(browser.selected.value["chat"])
     }
 
     @Test fun closeTabsCancelsOnlySelectedTimers() = runBlocking {

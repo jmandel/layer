@@ -1,15 +1,19 @@
 package dev.mandel.layer.helm.web
 
+import android.app.Activity
 import android.content.Context
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.URI
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -24,13 +28,27 @@ internal data class BrowserTabSummary(
     val ephemeral: Boolean = false, val openerId: String? = null,
     val canGoBack: Boolean = false, val canGoForward: Boolean = false,
     val usedAt: Long = System.currentTimeMillis(),
+    /** Remembered, with no page in memory. It loads again when someone needs it. */
+    val asleep: Boolean = false,
+    val viewedAt: Long = 0, val handoffAt: Long = 0, val reviewAt: Long = 0,
+    /** The owner has it only while it's on screen. It goes back to Helm by itself. */
+    val onLoan: Boolean = false,
+    /** A card brought it back, without what was typed in it. */
+    val reopened: Boolean = false,
+    val position: Int = 0,
 ) {
     val hostOrTitle: String
         get() = runCatching { URI(url).host }.getOrNull() ?: title.ifBlank { "New tab" }
 
+    /** The owner has it until they give it back. */
+    val taken get() = ownerControl && !onLoan
+    /** Helm asked for a look at it, and what's filled in there hasn't been seen. */
+    val awaitsReview get() = reviewAt > viewedAt
+
     fun toJson(redactForAgent: Boolean = false) = json("tab" to id, "loading" to loading,
         "ephemeral" to ephemeral, "openerId" to (openerId ?: JSONObject.NULL),
         "ownerControl" to ownerControl, "handoffReason" to handoffReason).apply {
+        if (asleep) put("asleep", true)
         if (!redactForAgent || !ownerControl) {
             put("url", url)
             put("title", title)
@@ -117,7 +135,9 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
 
     private val main = Dispatchers.Main.immediate
     private val scope = CoroutineScope(SupervisorJob() + main)
-    private val host = WebHost(app)
+    /** The one in front, for the views made while it's there. It's let go when it's destroyed. */
+    @Volatile private var activity = WeakReference<Activity>(null)
+    private val host = WebHost(app) { activity.get()?.takeUnless { it.isDestroyed } }
     val isSupported get() = host.isMultiProfileSupported
     private val display = WebDisplay(app)
     private val live = linkedMapOf<String, Tab>()
@@ -130,6 +150,41 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     val tabs = summaries.asStateFlow()
     private var clearing = false
     private var idleSweeper: Job? = null
+    /** Tabs of the saved browser that have no WebView now. */
+    private val asleep = linkedMapOf<String, Pair<BrowserOwner, BrowserTabSummary>>()
+    private var nextPosition = 0
+    private val chosen = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** The tab showing in each chat whose browser is open. */
+    val selected = chosen.asStateFlow()
+    /** How many panes show each chat's browser. Two for a moment, while the screen is laid out anew. */
+    private val panes = mutableMapOf<String, Int>()
+    @Volatile private var store: BrowserTabStore? = null
+    @Volatile private var loading: Job? = null
+    /** What the store has. Null until it was read, and nothing is written before that. */
+    private var saved: List<BrowserTabSummary>? = null
+
+    fun foreground(front: Activity) { activity = WeakReference(front) }
+    fun gone(front: Activity) { if (activity.get() === front) activity = WeakReference(null) }
+
+    /** Brings back the tabs of the last time, asleep. */
+    fun remember(kept: BrowserTabStore, access: (String) -> BrowserAccess) {
+        store = kept
+        loading = scope.launch {
+            // Without them there's nothing to compare with, so what can't be read isn't written over.
+            val rows = runCatching { withContext(Dispatchers.IO) { kept.load() } }.getOrElse {
+                currentCoroutineContext().ensureActive()
+                return@launch
+            }
+            for (row in rows) if (row.id !in live) asleep[row.id] =
+                BrowserOwner(row.chatId, row.chatId, BrowserAccess.PERSISTENT) { access(row.chatId) } to row
+            nextPosition = maxOf(nextPosition, (rows.maxOfOrNull { it.position } ?: -1) + 1)
+            saved = rows
+            publish()
+        }
+    }
+
+    /** Waits until the tabs of the last time are known. */
+    suspend fun remembered() { loading?.join() }
 
     private fun ensureIdleSweeper() {
         if (idleSweeper?.isActive == true || live.isEmpty()) return
@@ -138,21 +193,36 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 delay(5 * 60_000L)
                 val cutoff = System.nanoTime() - 20L * 60 * 1_000_000_000L
                 live.values.filter {
-                    it.used < cutoff && canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi, it.opening)
-                }.toList().forEach { dispose(it, "Closed after 20 min idle") }
+                    it.used < cutoff && !it.info.awaitsReview &&
+                        canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi, it.opening)
+                }.toList().forEach { sleep(it, "Closed after 20 min idle") }
             }
             idleSweeper = null
         }
     }
 
     private fun publish() {
-        summaries.value = live.values.map { it.info } + history.values.map { it.second }.filter { it.crashed }
+        summaries.value = (live.values.map { it.info } + asleep.values.map { it.second } +
+            history.values.map { it.second }.filter { it.crashed }).sortedBy { it.position }
+        val was = saved ?: return
+        val now = summaries.value.filter { !it.ephemeral && it.url.isNotBlank() }.map { it.kept() }
+        if (now == was) return
+        saved = now
+        store?.save(now)
     }
 
-    private inner class Tab(val owner: BrowserOwner, val profile: String, val bootstrap: String?, openerId: String?) : WebHost.Client {
-        val id = UUID.randomUUID().toString()
+    /** Changes what's known of a tab, awake or asleep. */
+    private fun amend(id: String, change: (BrowserTabSummary) -> BrowserTabSummary) {
+        live[id]?.let { it.info = change(it.info); it.autofill() }
+        asleep[id]?.let { (owner, info) -> asleep[id] = owner to change(info) }
+    }
+
+    private inner class Tab(val owner: BrowserOwner, val profile: String, val bootstrap: String?, openerId: String?,
+                            kept: BrowserTabSummary?) : WebHost.Client {
+        val id = kept?.id ?: UUID.randomUUID().toString()
         val lock = Mutex()
-        var info = BrowserTabSummary(id, owner.chatId, ephemeral = profile != PERSISTENT_PROFILE, openerId = openerId)
+        var info = kept?.copy(asleep = false, loading = true, error = null, crashed = false)
+            ?: BrowserTabSummary(id, owner.chatId, ephemeral = profile != PERSISTENT_PROFILE, openerId = openerId, position = nextPosition++)
         var used = System.nanoTime()
         lateinit var view: WebView
         var connection: CdpConnection? = null
@@ -194,9 +264,17 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             return info.toJson(redactForAgent = true)
         }
 
+        /** Filling in is for the owner. While Helm has the page, the phone isn't to offer anything there. */
+        fun autofill() {
+            view.importantForAutofill = if (ownerControl) View.IMPORTANT_FOR_AUTOFILL_YES
+                else View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+
         override fun update(url: String?, title: String?, loading: Boolean, error: String?) {
             if (live[id] !== this) return
-            info = info.copy(url = url ?: info.url, title = title ?: info.title, loading = loading,
+            // The page it's found by isn't where it is.
+            val starting = bootstrap != null && url == bootstrap
+            info = info.copy(url = url?.takeUnless { starting } ?: info.url, title = title?.takeUnless { starting } ?: info.title, loading = loading,
                 canGoBack = view.canGoBack(), canGoForward = view.canGoForward(),
                 error = if (loading) null else error ?: info.error)
             publish()
@@ -206,7 +284,10 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             if (clearing || live[id] !== this) return null
             if (!canOpenPopup(info, live.values.map { it.info })) return null
             val popup = runCatching { create(owner, profile, openerId = id) }.getOrNull() ?: return null
-            if (ownerControl) popup.control(true)
+            if (ownerControl) {
+                amend(popup.id) { it.copy(ownerControl = true, onLoan = info.onLoan) }
+                publish()
+            }
             scope.launch {
                 yield() // Let WebViewTransport install the new WebContents first.
                 try {
@@ -221,11 +302,6 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         }
 
         override fun close(crashed: Boolean) = dispose(this, if (crashed) "Renderer crashed" else null, crashed)
-
-        fun control(enabled: Boolean, reason: String? = null) {
-            info = info.copy(ownerControl = enabled, handoffReason = reason)
-            publish()
-        }
 
         suspend fun <T> operate(block: suspend () -> T) = lock.withLock {
             check(live[id] === this) { "Tab closed" }
@@ -309,11 +385,14 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         }
     }
 
-    private fun create(owner: BrowserOwner, profile: String, bootstrap: String? = null, openerId: String? = null): Tab {
-        val tab = Tab(owner, profile, bootstrap, openerId)
+    /** With [kept], that tab again, and as much the owner's as it was before anything loads. */
+    private fun create(owner: BrowserOwner, profile: String, bootstrap: String? = null, openerId: String? = null,
+                       kept: BrowserTabSummary? = null): Tab {
+        val tab = Tab(owner, profile, bootstrap, openerId, kept)
         if (live.isEmpty()) WebView.setWebContentsDebuggingEnabled(true)
         try {
             tab.view = host.create(profile, tab, bootstrap)
+            tab.autofill()
             try {
                 display.returnToHeadless(tab.view)
             } catch (e: Throwable) {
@@ -322,6 +401,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 throw e
             }
             live[tab.id] = tab
+            asleep.remove(tab.id)
+            history.remove(tab.id)
             ensureIdleSweeper()
             publish()
             return tab
@@ -334,7 +415,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         if (live.remove(tab.id) == null) return
         tab.cancelPark()
         if (reason != null) {
-            history[tab.id] = tab.owner to tab.info.copy(loading = false, crashed = crashed, error = reason)
+            history[tab.id] = tab.owner to tab.info.copy(loading = false, crashed = crashed, error = reason,
+                ownerControl = tab.info.taken, onLoan = false)
             if (history.size > 32) history.remove(history.keys.first())
         }
         tab.attachedContainer = null
@@ -352,6 +434,58 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         }
         publish()
         if (tab.info.ephemeral) releaseProfileIfIdle(tab.owner.ownerKey)
+    }
+
+    /** Lets the page go and keeps the tab. A guest's sign-ins end with its page, so it can only be closed, with [reason]. */
+    private fun sleep(tab: Tab, reason: String, kept: BrowserTabSummary = tab.info) {
+        if (tab.info.ephemeral || runCatching { validateHttpUrl(kept.url) }.isFailure) return dispose(tab, reason)
+        asleep[tab.id] = tab.owner to kept.kept().copy(openerId = kept.openerId, reviewAt = kept.reviewAt)
+        dispose(tab)
+    }
+
+    /** Loads a tab again for the owner. CDP can wait until Helm needs it. */
+    private fun rise(owner: BrowserOwner, kept: BrowserTabSummary, profile: String): Tab {
+        check(!clearing && owner.accessCheck() != BrowserAccess.NONE) { "Browser access revoked" }
+        val url = validateHttpUrl(kept.url)
+        val tab = create(owner, profile, kept = kept)
+        tab.view.loadUrl(url)
+        tab.finishOpening()
+        return tab
+    }
+
+    /** Loads a sleeping tab again for Helm. If that fails it sleeps on. */
+    private suspend fun rouse(id: String, load: Boolean) {
+        val (tab, kept) = lifecycle.withLock {
+            val (owner, kept) = asleep[id] ?: return
+            check(!clearing && owner.accessCheck() == BrowserAccess.PERSISTENT) { "Browser access revoked" }
+            create(owner, PERSISTENT_PROFILE, "https://${UUID.randomUUID()}.invalid/", kept = kept) to kept
+        }
+        try {
+            tab.operate {
+                val bootstrap = checkNotNull(tab.bootstrap)
+                tab.view.loadUrl(bootstrap)
+                val page = tab.connect(bootstrap)
+                if (load) withContext(Dispatchers.Default) { page.navigate(kept.url) }
+                tab.view.clearHistory()
+            }
+        } catch (e: Throwable) {
+            if (live[id] === tab) {
+                if (tab.ownerControl || tab.attachedToUi) tab.view.loadUrl(kept.url) else sleep(tab, "Couldn’t reopen", kept)
+            }
+            throw e
+        } finally {
+            tab.finishOpening()
+        }
+    }
+
+    /** Under [lifecycle]. */
+    private suspend fun profileFor(ephemeral: Boolean, key: String): String {
+        if (!ephemeral) return PERSISTENT_PROFILE
+        if (!sweptOrphanProfiles) {
+            host.sweepOrphans(leases.values)
+            sweptOrphanProfiles = true
+        }
+        return leases.getOrPut(key) { "$EPHEMERAL_PREFIX${UUID.randomUUID()}" }
     }
 
     private fun releaseProfileIfIdle(key: String) {
@@ -373,13 +507,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         try {
             lifecycle.withLock {
                 check(owner.accessCheck() == owner.access && !clearing) { "Browser access revoked" }
-                if (ephemeral && !sweptOrphanProfiles) {
-                    host.sweepOrphans(leases.values)
-                    sweptOrphanProfiles = true
-                }
-                val profile = if (!ephemeral) PERSISTENT_PROFILE else leases.getOrPut(owner.ownerKey) {
-                    "$EPHEMERAL_PREFIX${UUID.randomUUID()}"
-                }
+                val profile = profileFor(ephemeral, owner.ownerKey)
                 // Reserve the entire batch before suspending for discovery or navigation, and protect
                 // queued tabs from eviction until the batch finishes or cancels.
                 try {
@@ -425,9 +553,27 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         check(owner.access != BrowserAccess.NONE && !clearing)
         if (action == WebAction.OPEN) return@withContext open(owner, args)
         if (action == WebAction.TABS) return@withContext JSONArray(
-            live.values.filter { owner.canAccess(it.owner, it.info.ephemeral) }.map { it.info.toJson(redactForAgent = true) }
+            (live.values.map { it.owner to it.info } + asleep.values)
+                .filter { (original, info) -> owner.canAccess(original, info.ephemeral) }
+                .map { it.second }.sortedBy { it.position }.map { it.toJson(redactForAgent = true) }
         )
         val id = args.getString("tab")
+        asleep[id]?.takeIf { owner.canAccess(it.first, false) }?.let { (_, info) ->
+            check(!info.ownerControl) { "Owner took control of tab $id" }
+            when (action) {
+                WebAction.CLOSE -> {
+                    asleep.remove(id)
+                    publish()
+                    return@withContext true
+                }
+                WebAction.HANDOFF -> {
+                    control(id, true, args.optString("reason"), handoff = true)
+                    return@withContext asleep.getValue(id).second.toJson(redactForAgent = true)
+                }
+                // Where it was doesn't matter to a program that's going elsewhere.
+                else -> rouse(id, load = action != WebAction.GOTO || !args.getString("url").startsWith("http", ignoreCase = true))
+            }
+        }
         val tab = live[id]?.takeIf { owner.canAccess(it.owner, it.info.ephemeral) } ?: run {
             val old = history[id]?.takeIf { owner.canAccess(it.first, it.second.ephemeral) }?.second
             if (old == null) error("Unknown browser tab")
@@ -437,7 +583,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         tab.operate {
             if (action == WebAction.HANDOFF) {
                 tab.work = null
-                control(tab, true, args.optString("reason"))
+                control(id, true, args.optString("reason"), handoff = true)
                 return@operate tab.info.toJson(redactForAgent = true)
             }
             if (action == WebAction.CLOSE) {
@@ -464,35 +610,129 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         }
     }
 
-    private fun control(tab: Tab, enabled: Boolean, reason: String? = null) {
-        val seen = mutableSetOf<String>()
-        var root = tab
-        while (seen.add(root.id)) root = root.info.openerId?.let(live::get) ?: break
-        val group = ArrayDeque(listOf(root))
-        val visited = mutableSetOf(root.id)
-        while (group.isNotEmpty()) {
-            val member = group.removeFirst()
-            for (child in live.values) if (child.info.openerId == member.id && visited.add(child.id)) group += child
-            member.control(enabled, reason)
-            if (enabled) member.work?.cancel()
+    private fun openTabs() = live.values.map { it.info } + asleep.values.map { it.second }
+
+    /** Hands over [id] with what belongs to it, and says whether Helm had asked the owner for any of it. */
+    private fun control(id: String, enabled: Boolean, reason: String? = null, handoff: Boolean = false, loan: Boolean = false): Boolean {
+        val open = openTabs()
+        val group = controlGroup(open, id)
+        val asked = open.any { it.id in group && it.handoffAt > 0 }
+        val now = System.currentTimeMillis()
+        for (member in group) {
+            amend(member) {
+                it.copy(ownerControl = enabled, onLoan = loan, handoffReason = reason?.ifBlank { null },
+                    // Taking the page doesn't answer the request. Giving it back does.
+                    handoffAt = if (!enabled) 0 else if (handoff && member == id) now else it.handoffAt)
+            }
+            if (enabled) live[member]?.work?.cancel()
         }
+        publish()
+        return asked
     }
 
     suspend fun takeControl(tabId: String) = withContext(main) {
-        val tab = live[tabId] ?: return@withContext
-        control(tab, true)
+        control(tabId, true)
+        Unit
     }
 
-    suspend fun returnToAgent(tabId: String) = withContext(main) {
-        val tab = live[tabId] ?: return@withContext
-        control(tab, false)
-        host.flushCookies(tab.profile)
+    /** True if that's the answer to a handoff. */
+    suspend fun returnToAgent(tabId: String): Boolean = withContext(main) {
+        val asked = control(tabId, false)
+        live[tabId]?.let { tab -> runCatching { host.flushCookies(tab.profile) } }
+        asked
     }
 
     private suspend fun fromUi(tabId: String, action: WebView.() -> Unit) = withContext(main) {
         val tab = live[tabId] ?: return@withContext
-        if (!tab.ownerControl) control(tab, true)
+        if (!tab.ownerControl) control(tabId, true)
         tab.view.action()
+    }
+
+    // ---- what's on screen ----
+
+    /** A tab of [owner]'s, for a card. */
+    suspend fun find(owner: BrowserOwner, tabId: String): BrowserTabSummary? = withContext(main) {
+        live[tabId]?.takeIf { owner.canAccess(it.owner, it.info.ephemeral) }?.info
+            ?: asleep[tabId]?.takeIf { owner.canAccess(it.first, false) }?.second
+    }
+
+    /** What's in it stays until the owner has seen it. */
+    suspend fun awaitReview(tabId: String) = withContext(main) {
+        amend(tabId) { it.copy(reviewAt = System.currentTimeMillis()) }
+        publish()
+    }
+
+    private fun viewed(tabId: String) {
+        amend(tabId) { it.copy(viewedAt = System.currentTimeMillis()) }
+        publish()
+    }
+
+    /** Shows [tabId] in the browser of [chatId], and loads it if it sleeps. */
+    suspend fun select(chatId: String, tabId: String) = withContext(main) {
+        chosen.update { it + (chatId to tabId) }
+        viewed(tabId)
+    }
+
+    fun paneOpened(chatId: String) { panes[chatId] = (panes[chatId] ?: 0) + 1 }
+
+    /** The page being shown stays. Only when there's none, or it's gone, is one picked from [tabIds]. */
+    fun settle(chatId: String, tabIds: Collection<String>) {
+        val current = chosen.value[chatId]
+        if (current in tabIds) return viewed(checkNotNull(current))
+        val picked = pickTab(tabs.value.filter { it.id in tabIds })
+        chosen.update { if (picked == null) it - chatId else it + (chatId to picked) }
+        if (picked != null) viewed(picked)
+    }
+
+    fun paneClosed(chatId: String) {
+        val left = (panes[chatId] ?: 1) - 1
+        if (left > 0) { panes[chatId] = left; return }
+        panes.remove(chatId)
+        scope.launch {
+            delay(300) // Folding the phone closes it and opens it again.
+            if (chatId in panes) return@launch
+            chosen.value[chatId]?.let(::viewed)
+            chosen.update { it - chatId }
+            for (tab in openTabs()) if (tab.chatId == chatId && tab.reopened) amend(tab.id) { it.copy(reopened = false) }
+            publish()
+            returnLoans(chatId)
+        }
+    }
+
+    /** What the owner was only looking at is Helm's again. */
+    suspend fun returnLoans(chatId: String) = withContext(main) {
+        for (tab in openTabs()) if (tab.onLoan && tab.chatId == chatId) {
+            control(tab.id, false)
+            live[tab.id]?.let { runCatching { host.flushCookies(it.profile) } }
+        }
+    }
+
+    /** Wakes the tab on screen. */
+    suspend fun wakeFromUi(tabId: String) = withContext(main) {
+        lifecycle.withLock { asleep[tabId]?.let { (owner, kept) -> rise(owner, kept, PERSISTENT_PROFILE) } }
+        Unit
+    }
+
+    /**
+     * Shows a card's page: as it is, or loaded again under the same id. Unless Helm is [busy] with it or it's the owner's
+     * already, they have it on loan. A crashed one waits for the owner to reopen it.
+     */
+    suspend fun openCard(card: TabCard, owner: BrowserOwner, busy: Boolean) = withContext(main) {
+        val id = card.tabId
+        lifecycle.withLock {
+            val kept = asleep[id]
+            if (kept != null) rise(kept.first, kept.second.copy(reopened = true), PERSISTENT_PROFILE)
+            else if (id !in live && history[id]?.second?.crashed != true) {
+                check(!clearing && owner.accessCheck() != BrowserAccess.NONE) { "Browser access revoked" }
+                val guest = card.guest || owner.access == BrowserAccess.EPHEMERAL
+                val profile = profileFor(guest, owner.ownerKey)
+                rise(owner, BrowserTabSummary(id, card.chatId, card.url, card.title, ephemeral = guest, reopened = true,
+                    position = nextPosition++), profile)
+            }
+            Unit
+        }
+        if (!busy && live[id]?.ownerControl == false) control(id, true, loan = true)
+        select(card.chatId, id)
     }
 
     suspend fun navigateFromUi(tabId: String, url: String) = fromUi(tabId) { loadUrl(validateHttpUrl(url)) }
@@ -514,6 +754,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         live[tabId]?.takeIf { ownsContainer(it.attachedContainer, it.view.parent, container) }?.let {
             it.attachedContainer = null
             it.ownerChrome = null
+            it.used = System.nanoTime()
             if (!it.info.ephemeral) runCatching { host.flushCookies(it.profile) }
             display.returnToHeadless(it.view)
             it.schedulePark()
@@ -527,20 +768,19 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         val url = validateHttpUrl(current.view.url ?: current.info.url)
         val owner = current.owner.copy(ownerKey = current.owner.chatId)
         val result = open(owner, json("url" to url, "ephemeral" to false)) as JSONObject
-        val replacement = live.getValue(result.getString("tab"))
+        val replacement = result.getString("tab")
         control(replacement, true)
-        replacement.id
+        replacement
     }
 
-    suspend fun reopenFromUi(tabId: String): String = withContext(main) {
-        val (owner, old) = checkNotNull(history[tabId])
-        check(old.crashed && !clearing)
-        val result = open(owner, json("url" to validateHttpUrl(old.url), "ephemeral" to old.ephemeral)) as JSONObject
-        val replacement = live.getValue(result.getString("tab"))
-        if (old.ownerControl) control(replacement, true, old.handoffReason)
-        history.remove(tabId)
-        publish()
-        replacement.id
+    /** The same tab again, with whoever had it. */
+    suspend fun reopenFromUi(tabId: String) = withContext(main) {
+        lifecycle.withLock {
+            val (owner, old) = checkNotNull(history[tabId])
+            check(old.crashed && !clearing)
+            rise(owner, old, profileFor(old.ephemeral, owner.ownerKey))
+        }
+        Unit
     }
 
     suspend fun closeTab(tabId: String) = closeTabs(listOf(tabId))
@@ -548,6 +788,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     suspend fun closeTabs(ids: Collection<String>) = withContext(main) {
         for (id in ids) {
             live[id]?.close(false)
+            asleep.remove(id)
             history.remove(id)
         }
         publish()
@@ -556,6 +797,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     suspend fun closeTabsForChat(chatId: String) = withContext(main) {
         lifecycle.withLock {
             live.values.filter { it.owner.chatId == chatId }.forEach { it.close(false) }
+            asleep.entries.removeAll { it.value.first.chatId == chatId }
             history.entries.removeAll { it.value.first.chatId == chatId }
             publish()
         }
@@ -574,13 +816,17 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     }
 
     suspend fun clearAllBrowserData() = withContext(main + NonCancellable) {
+        remembered()
         lifecycle.withLock {
             clearing = true
             try {
                 live.values.toList().forEach { it.close(false) }
+                asleep.clear()
                 history.clear()
                 leases.clear()
+                chosen.value = emptyMap()
                 publish()
+                store?.let { kept -> withContext(Dispatchers.IO) { kept.clear() } }
                 host.clearAllProfiles()
             } finally {
                 clearing = false
@@ -591,7 +837,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     fun onTrimMemory() {
         scope.launch {
             live.values.filter { canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi, it.opening) }
-                .minByOrNull { it.used }?.let { dispose(it, "Evicted for low memory") }
+                // A form the owner hasn't seen yet goes last.
+                .minWithOrNull(compareBy({ it.info.awaitsReview }, { it.used }))?.let { sleep(it, "Evicted for low memory") }
         }
     }
 }

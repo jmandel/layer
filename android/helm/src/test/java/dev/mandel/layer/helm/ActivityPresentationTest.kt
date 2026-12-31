@@ -56,9 +56,9 @@ class ActivityPresentationTest {
         fun show(vararg runs: Run) = activitySegments(emptyList(), group(), browserTabs = listOf(tab),
             runs = runs.associateBy { it.chatId })
         val worker = Run("worker", now, "Reading", statusAt = 0)
-        assertTrue(show().isEmpty())
-        assertTrue(show(worker.copy(chatId = "root")).isEmpty())
-        assertTrue(show(worker.copy(startedAt = now + 1)).isEmpty())
+        assertEquals(Presence.Idle, show().single().presence)
+        assertEquals(Presence.Idle, show(worker.copy(chatId = "root")).single().presence)
+        assertEquals(Presence.Idle, show(worker.copy(startedAt = now + 1)).single().presence)
         assertEquals(Presence.Running, show(worker).single().presence)
     }
 
@@ -73,7 +73,10 @@ class ActivityPresentationTest {
         assertEquals(ActivityKind.Browser, single.kind)
         assertEquals("Browser · example.org", single.full)
         for (idle in listOf(false, true)) {
-            assertTrue(activitySegments(emptyList(), group(), browserTabs = listOf(tab), idle = idle).isEmpty())
+            val open = activitySegments(emptyList(), group(), browserTabs = listOf(tab), idle = idle).single()
+            assertEquals("Within reach for as long as there's a tab", "Browser · example.org", open.full)
+            assertEquals(Presence.Idle, open.presence)
+            assertFalse(open.urgent || open.selected)
             assertEquals(Presence.Running, segment(tab, second.copy(loading = true), idle = idle).presence)
         }
         val www = segment(tab.copy(url = "https://www.example.org/"))
@@ -86,6 +89,10 @@ class ActivityPresentationTest {
             assertEquals("Browser · Needs you", waiting.full)
             assertEquals(request.handoffReason, waiting.detail)
         }
+        assertEquals("Only looking", Presence.Idle, segment(tab.copy(ownerControl = true, onLoan = true), idle = true).presence)
+        assertEquals("Asleep", Presence.Idle, segment(tab.copy(asleep = true), idle = true).presence)
+        assertEquals("What moves comes first", ActivityKind.Browser, activitySegments(listOf(watch), group(MemberState.Working), now,
+            browserTabs = listOf(tab), idle = true).last().kind)
         val ended = segment(selected = true)
         assertTrue(ended.selected)
         assertEquals(Presence.Idle, ended.presence)

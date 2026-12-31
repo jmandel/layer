@@ -326,7 +326,7 @@ internal fun ChatFiles(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val detail = tabs.singleOrNull()?.hostOrTitle?.removePrefix("www.")?.ifBlank { "New tab" } ?: "${tabs.size} tabs"
                         Box(Modifier.weight(1f)) {
-                            ReviewRow("Browser", detail) { show(ChatDetail.Browser(chat.id, tabs.singleOrNull()?.id, filesDetail)) }
+                            ReviewRow("Browser", detail) { show(ChatDetail.Browser(chat.id, filesDetail)) }
                         }
                         if (tabs.closable(runs)) TextButton({ scope.launch { agent.browser.closeTabs(tabs.map { it.id }) } },
                             Modifier.heightIn(min = TouchMin)) { Text("Close all") }
