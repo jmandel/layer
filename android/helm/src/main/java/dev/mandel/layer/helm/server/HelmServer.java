@@ -598,6 +598,18 @@ public final class HelmServer extends IHelmServer.Stub {
                 drawn(s);
                 SystemClock.sleep(1000); // its first picture is blank
                 settle(s, 3000);
+                // Prime item refs on the restored display so an immediate ui.tap(N) on a follow-up turn works.
+                long primeEnd = SystemClock.uptimeMillis() + 1500;
+                while (true) {
+                    try {
+                        Reading now = new Reading(elements(id));
+                        s.reading = now;
+                        if (!now.getEmpty() || SystemClock.uptimeMillis() >= primeEnd) break;
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                    SystemClock.sleep(200);
+                }
                 return true;
             }
         } catch (Exception e) {
