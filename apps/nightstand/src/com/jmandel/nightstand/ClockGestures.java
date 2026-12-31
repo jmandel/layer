@@ -18,7 +18,18 @@ final class ClockGestures {
         void writingStarted();
         void handwriting(Ink ink);
         void backspace();
-        void back();
+        /** Letters, a spoken match, or a pause that spelling made are still waiting for the owner. */
+        boolean spellingActive();
+        /** While {@code shown}, lifting the held finger would call {@link #cancelSpelling}. */
+        void cancelHint(boolean shown);
+        void cancelSpelling();
+        void exit();
+
+        /** Back, from an edge or from Android, leaves spelling first and Nightstand only after that. */
+        default void back() {
+            if (spellingActive()) cancelSpelling();
+            else exit();
+        }
     }
 
     private final Handler handler;
@@ -31,7 +42,9 @@ final class ClockGestures {
     private int edgeDirection;
     private long downTime;
     private int penId;
-    private boolean moved, slidingVolume, hasMovement, heardTitle, leftSlopBeforeHold;
+    // moved and cannotHold are about the finger that's down. hasMovement is about every stroke so far.
+    private boolean moved, slidingVolume, hasMovement, heardTitle, cannotHold;
+    private boolean cancelOnLift, volumeStepped, hinting;
     private float volumeX;
     private int count, lastVolumeStep;
     private final Runnable complete = this::complete, held = this::startVolume;
@@ -59,7 +72,7 @@ final class ClockGestures {
                 previousX = downX;
                 travelX = 0;
                 farthest = 0;
-                leftSlopBeforeHold = false;
+                cannotHold = false;
                 edgeDirection = downX <= 20 * density ? 1 : downX >= width - 20 * density ? -1 : 0;
                 downTime = event.getEventTime();
                 moved = false;
@@ -74,8 +87,13 @@ final class ClockGestures {
             case MotionEvent.ACTION_POINTER_DOWN:
                 if (stroke != null) {
                     addPoints(event);
-                    // Keep tracing the writing finger. An extra contact cancels a hold or volume slide.
-                    if (!hasMovement && (!moved || slidingVolume)) cancel();
+                    // Keep tracing the writing finger. An extra contact ends a hold or volume slide.
+                    if (slidingVolume) endHold();
+                    else if (!hasMovement && !moved) cancel();
+                    else {
+                        cannotHold = true;
+                        handler.removeCallbacks(held);
+                    }
                 }
                 break;
             case MotionEvent.ACTION_POINTER_UP:
@@ -93,20 +111,51 @@ final class ClockGestures {
 
     /** A finger held still changes the volume from here on, whichever way it then goes. */
     private void startVolume() {
-        if (stroke == null || moved || hasMovement || leftSlopBeforeHold) return;
+        // Earlier strokes of a letter don't matter: a finger can rest between two of them.
+        if (stroke == null || moved || cannotHold) return;
         slidingVolume = moved = true;
+        volumeStepped = false;
         volumeX = previousX;
+        cancelOnLift = actions.spellingActive();
         actions.volume(0); // shows the bar
+        hint(cancelOnLift);
+    }
+
+    /** The finger was lifted on purpose. If it never changed the volume, it was to get out of spelling. */
+    private void liftHold() {
+        if (cancelOnLift && !volumeStepped) {
+            reset();
+            actions.cancelSpelling();
+        } else {
+            endHold();
+        }
+    }
+
+    /** Ends a hold and nothing else. A letter that was under way waits for its next stroke again. */
+    private void endHold() {
+        if (!hasMovement) {
+            cancel();
+            return;
+        }
+        hint(false);
+        stroke = null;
+        handler.postDelayed(complete, Handwriting.PEN_UP_MS);
+    }
+
+    private void hint(boolean show) {
+        if (hinting == show) return;
+        hinting = show;
+        actions.cancelHint(show);
     }
 
     private void finishStroke(MotionEvent event) {
         handler.removeCallbacks(held);
         trackMovement(event);
-        long duration = event.getEventTime() - downTime;
-        if (slidingVolume || (!moved && !hasMovement && duration >= VOLUME_HOLD_MS)) {
-            cancel();
+        if (slidingVolume) {
+            liftHold();
             return;
         }
+        long duration = event.getEventTime() - downTime;
         float dx = event.getX(event.getActionIndex()) - downX;
         float distance = Math.abs(dx);
         // Allow jitter and the small correction after Android resamples a fast finger's position.
@@ -140,6 +189,9 @@ final class ClockGestures {
             // Consume travel even at the volume cap, so reversing works on the next step.
             actions.volume(step - lastVolumeStep);
             lastVolumeStep = step;
+            // Sliding back to where it began is still a volume change, not a cancel.
+            volumeStepped = true;
+            hint(false);
         }
     }
 
@@ -162,7 +214,7 @@ final class ClockGestures {
         float distance = (float) Math.hypot(dx, dy);
         long elapsed = time - downTime;
         farthest = Math.max(farthest, distance);
-        if (distance > slop && elapsed < VOLUME_HOLD_MS) leftSlopBeforeHold = true;
+        if (distance > slop && elapsed < VOLUME_HOLD_MS) cannotHold = true;
         // A fingertip can roll on a quick tap. A larger stroke, a deliberate small
         // stroke, or a small stroke that doubles back can start handwriting.
         if (!moved && farthest > slop && (farthest > tapRadius || elapsed > QUICK_TAP_MS
@@ -203,5 +255,6 @@ final class ClockGestures {
         hasMovement = false;
         ink = Ink.builder();
         stroke = null;
+        hint(false);
     }
 }

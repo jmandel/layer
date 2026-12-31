@@ -12,6 +12,10 @@ very low volume. No buttons to press, nothing out loud, no vibration.
   The volume bar appears once you've held long enough. From there the finger can go any way:
   only how far it moves sideways counts. Right is louder and left is quieter. The default cap is 20%.
   You can adjust the volume while a show name is being read. Spoken names use the same media volume and cap.
+- **While spelling, hold still and lift without sliding to cancel.** Once you've held long enough,
+  "Lift to cancel · slide for volume" takes the place of the letters. Lifting brings back the clock,
+  and the podcast too if a stroke is what paused it (on the speaker, only within a minute).
+  Once the volume has changed, lifting keeps the letters, even if you slid back to where you began.
 - **Write a few letters of a title anywhere on the clock with one finger.** The first stroke pauses the podcast.
   Write side by side,
   or pause about half a second between letters to reuse the same spot. The
@@ -29,6 +33,7 @@ its gestures are gone: a tap low on the screen that rolls slightly upward used
 to count as "swipe up to unlock" and light the phone to the lock screen, and
 swipes down (shade) and in from the edges (switch screensaver) are gone too.
 To leave Nightstand, swipe inward from either side edge or use the power button.
+While you're spelling, the first swipe or Back only cancels that.
 - **Turn off the Bose:** pauses.
 
 If a podcast is already playing on the speaker when the screensaver starts,

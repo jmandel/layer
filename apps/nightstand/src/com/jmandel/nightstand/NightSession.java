@@ -61,6 +61,7 @@ final class NightSession implements ClockGestures.Actions {
     private SpokenMatches voice;
     private MediaItem selected, heardOnTouch;
     private int matchRequest, playRequest;
+    private int playbackGeneration;         // counts playback requests other than spelling's pause
     private CompletableFuture<List<Handwriting.Reading>> query;
     private long lastLetterAt, lastShownAt;
     private boolean writingInProgress, choosingOnTouch;
@@ -70,6 +71,18 @@ final class NightSession implements ClockGestures.Actions {
     private MediaController pausedController;
     private String pausedEpisode;
     private long pausedOnSpeakerAt;         // when we paused speaker playback (0 = we didn't)
+    private final SpellingPause spellingPause = new SpellingPause(new SpellingPause.Player() {
+        @Override public Object controller() { return controller; }
+        @Override public String episode() { return controller == null ? null : episodeKey(); }
+        @Override public int generation() { return playbackGeneration; }
+        @Override public boolean playing() { return canPause(); }
+        @Override public boolean paused() {
+            PlaybackState s = controller == null ? null : controller.getPlaybackState();
+            return s != null && s.getState() == PlaybackState.STATE_PAUSED;
+        }
+        @Override public boolean mayResume() { return headphonesAreOutput() || speakerUndoAllowed(); }
+        @Override public void play() { resume(headphonesAreOutput()); }
+    });
 
     private final AudioDeviceCallback deviceCallback = new AudioDeviceCallback() {
         @Override
@@ -154,7 +167,7 @@ final class NightSession implements ClockGestures.Actions {
     }
 
     private final MediaController.Callback playbackChanges = new MediaController.Callback() {
-        @Override public void onPlaybackStateChanged(PlaybackState state) { trackProgress(); refresh(); }
+        @Override public void onPlaybackStateChanged(PlaybackState state) { spellingPause.changed(); trackProgress(); refresh(); }
         @Override public void onMetadataChanged(MediaMetadata metadata) { trackProgress(); refresh(); }
     };
 
@@ -172,7 +185,7 @@ final class NightSession implements ClockGestures.Actions {
     };
 
     private void cancelRequests() {
-        playRequest++;
+        newPlayRequest();
         pausedOnSpeakerAt = 0;
         clearWriting();
         heardOnTouch = null;
@@ -270,7 +283,7 @@ final class NightSession implements ClockGestures.Actions {
     private void togglePlay(boolean allowNewEpisode) {
         // A tap can arrive while the screensaver is still binding to an already-playing AntennaPod.
         handler.removeCallbacks(autoStart);
-        int request = ++playRequest;
+        int request = newPlayRequest();
         podcasts.connect().thenAccept(c -> {
             if (request != playRequest) return;
             attachController(c);
@@ -278,20 +291,34 @@ final class NightSession implements ClockGestures.Actions {
             boolean sameEpisode = c == pausedController && Objects.equals(pausedEpisode, episodeKey());
             boolean headphones = headphonesAreOutput();
             if (headphones && (sameEpisode || (allowNewEpisode && currentIsPodcast()))) {
-                clampVolume();
+                resume(true);
             } else if (headphones && allowNewEpisode) {
                 startListening();
-                return;
-            } else if (!sameEpisode || pausedOnSpeakerAt == 0
-                    || SystemClock.elapsedRealtime() - pausedOnSpeakerAt > SPEAKER_UNDO_MS || !speakerIsOutput()) {
+            } else if (sameEpisode && speakerUndoAllowed()) {
+                resume(false);
+            } else {
                 refuse();
-                return;
             }
-            pausedController = null;
-            pausedOnSpeakerAt = 0;
-            onHeadphones = headphones;
-            c.getTransportControls().play();
         });
+    }
+
+    /** For anything asked of playback except the pause a spelling stroke makes. */
+    private int newPlayRequest() {
+        playbackGeneration++;
+        return ++playRequest;
+    }
+
+    private boolean speakerUndoAllowed() {
+        return pausedOnSpeakerAt != 0
+                && SystemClock.elapsedRealtime() - pausedOnSpeakerAt <= SPEAKER_UNDO_MS && speakerIsOutput();
+    }
+
+    private void resume(boolean headphones) {
+        if (headphones) clampVolume();
+        pausedController = null;
+        pausedOnSpeakerAt = 0;
+        onHeadphones = headphones;
+        controller.getTransportControls().play();
     }
 
     private String episodeKey() {
@@ -371,7 +398,25 @@ final class NightSession implements ClockGestures.Actions {
         writingInProgress = false;
     }
 
-    @Override public void back() { exit.run(); }
+    @Override public void exit() { exit.run(); }
+
+    @Override public boolean spellingActive() {
+        return query != null || voice.active() || writingInProgress || spellingPause.active();
+    }
+
+    @Override public void cancelHint(boolean shown) { view.showCancelHint(shown); }
+
+    /** The clock and the audio coming back say it all: no vibration, no message. */
+    @Override public void cancelSpelling() {
+        gestures.reset();
+        voice.stop();
+        clearWriting();
+        heardOnTouch = null;
+        choosingOnTouch = false;
+        // A player that's still connecting must not be paused by the stroke any more.
+        playRequest++;
+        if (spellingPause.undo()) handler.removeCallbacks(autoStart);
+    }
 
     @Override public void writingStarted() {
         writingInProgress = true;
@@ -384,7 +429,8 @@ final class NightSession implements ClockGestures.Actions {
         podcasts.connect().thenAccept(c -> {
             if (request != playRequest) return;
             attachController(c);
-            pauseForUser();
+            // A later stroke finds it paused already, and the first one's pause still counts.
+            if (pauseForUser()) spellingPause.made();
         });
     }
 
@@ -457,7 +503,7 @@ final class NightSession implements ClockGestures.Actions {
         Log.i(TAG, "selected for this session: " + feed.getDescription().getTitle());
         pausedController = null;
         pausedOnSpeakerAt = 0;
-        playRequest++;
+        newPlayRequest();
         handler.removeCallbacks(autoStart);
         if (headphonesAreOutput()) startListening();
     }
@@ -465,7 +511,7 @@ final class NightSession implements ClockGestures.Actions {
     /** Plays the newest eligible episode from the session selection or the configured default. */
     private void startListening() {
         if (!headphonesAreOutput()) { refuse(); return; }
-        int request = ++playRequest;
+        int request = newPlayRequest();
         podcasts.connect().thenAccept(c -> {
             if (request != playRequest) return;
             attachController(c);

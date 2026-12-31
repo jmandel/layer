@@ -24,13 +24,14 @@ import java.util.Locale;
 class NightView extends View {
     private static final long VOLUME_SHOWN_MS = 2500;
     static final long READING_SHOWN_MS = 5000;
+    private static final String CANCEL_HINT = "Lift to cancel · slide for volume";
 
     private final Paint clock = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bar = new Paint();
     private SimpleDateFormat fmt;
     private float sizeFraction;
-    private boolean drift, showStatus;
+    private boolean drift, showStatus, cancelHint;
     private String status, reading, alternative, title;
     private int volume, volumeMax;
     private long volumeShownAt;
@@ -76,6 +77,12 @@ class NightView extends View {
         invalidate();
     }
 
+    /** Takes the place of the letters while lifting a held finger would cancel spelling. */
+    void showCancelHint(boolean shown) {
+        cancelHint = shown;
+        invalidate();
+    }
+
     void setOfferedTitle(String name) {
         removeCallbacks(clearTitle);
         title = name;
@@ -113,9 +120,11 @@ class NightView extends View {
         float dy = drift ? (float) Math.cos(minute * 0.5) * h * 0.12f : 0;
 
         float side = Math.min(w, h);
-        if (reading != null || title != null) {
-            boolean both = reading != null && title != null;
-            if (reading != null) {
+        if (cancelHint || reading != null || title != null) {
+            boolean both = (cancelHint || reading != null) && title != null;
+            if (cancelHint) {
+                drawBlock(c, CANCEL_HINT, h * .06f, h * (both ? .40f : .78f), side * .14f, false);
+            } else if (reading != null) {
                 float available = h * (both ? .40f : .78f);
                 float mainHeight = alternative == null ? available : available * .65f;
                 drawBlock(c, reading, h * .06f, mainHeight, side * .19f, true);

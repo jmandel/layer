@@ -11,7 +11,7 @@ public class NightDream extends DreamService {
     private static final String TAG = Podcasts.TAG;
     private NightView view;
     private NightSession session;
-    private final OnBackInvokedCallback back = this::wakeUp;
+    private final OnBackInvokedCallback back = () -> session.back();
     private OnBackInvokedDispatcher backDispatcher;
 
     /**
@@ -59,10 +59,10 @@ public class NightDream extends DreamService {
     @Override
     public void onDreamingStarted() {
         super.onDreamingStarted();
-        backDispatcher = getWindow().getOnBackInvokedDispatcher();
-        backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back);
         session = new NightSession(this, view, getWindow(), this::wakeUp);
         session.start();
+        backDispatcher = getWindow().getOnBackInvokedDispatcher();
+        backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back);
     }
 
     @Override

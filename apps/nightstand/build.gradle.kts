@@ -33,4 +33,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // android.jar's org.json is stubs; unit tests need the real one.
     testImplementation("org.json:json:20240303")
+    // Real touch events, and a clock the tests can move.
+    testImplementation("org.robolectric:robolectric:4.16")
 }

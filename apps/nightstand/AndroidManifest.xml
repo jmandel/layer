@@ -20,6 +20,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.DeviceDefault"
+        android:enableOnBackInvokedCallback="true"
         android:allowBackup="false">
         <activity android:name=".SettingsActivity" android:exported="true"
             android:launchMode="singleTop"

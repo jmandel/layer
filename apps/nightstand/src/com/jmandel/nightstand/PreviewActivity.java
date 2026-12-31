@@ -5,12 +5,15 @@ import android.os.Bundle;
 import android.view.WindowManager;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 /** Full-screen visual preview or an interactive Nightstand session while unplugged. */
 public class PreviewActivity extends Activity {
     static final String INTERACTIVE = "interactive";
     private NightView view;
     private NightSession session;
+    private final OnBackInvokedCallback back = () -> session.back();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -39,11 +42,13 @@ public class PreviewActivity extends Activity {
         if (getIntent().getBooleanExtra(INTERACTIVE, false)) {
             session = new NightSession(this, view, getWindow(), this::finish);
             session.start();
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back);
         }
     }
 
     @Override protected void onPause() {
         if (session != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(back);
             session.close();
             session = null;
         }
