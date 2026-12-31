@@ -51,7 +51,7 @@ val PassTexts = VaultTexts(
     removedBody = "This phone was removed from the vault, or its request was denied.",
     allowWhat = "asks to read every password in the TEST vault.",
     denyHint = "If you didn't just set up Pass on that device, deny.",
-    devicesIntro = "Each can unwrap the vault key; names and urls are readable by Pass on every layer device.",
+    devicesIntro = "TEST VAULT · sample data only. These devices can read passwords. Entry names and websites are visible on all Layer devices.",
     removeBody = "It loses access, and the vault key is replaced: every entry is re-encrypted and the other devices get the new key. Anything it already copied stays readable to it, as with any lost device.",
     created = "Created the TEST vault",
 )

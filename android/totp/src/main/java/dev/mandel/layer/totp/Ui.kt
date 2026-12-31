@@ -562,7 +562,7 @@ private fun ServiceHeader(a: Account, gutter: Dp) = Text(
 private fun Logo(a: Account, logos: Map<String, String>, modifier: Modifier) {
     val ctx = LocalContext.current
     val fetched = logos[normalizeIssuer(a.issuer)]
-    val img: ImageBitmap? = remember(a.issuer, a.label, a.icon, fetched) {
+    val img = remember<ImageBitmap?>(a.issuer, a.label, a.icon, fetched) {
         fetched?.let { Icons.decode(it) }?.asImageBitmap()
             ?: Icons.iconFor(ctx, a.issuer, a.label)?.asImageBitmap()
             ?: a.icon?.let { b64 ->
