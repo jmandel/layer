@@ -441,4 +441,30 @@ class PodsStateCacheTest {
         assertEquals("Episode Two", recentDetail!!.episode.title)
         assertFalse(recentDetail.showNotesLoaded)
     }
+
+    @Test
+    fun patchPlayedResetsPositionOnlyWhenAsked() {
+        fun patched(patch: PodsStateCache.() -> Unit): Episode {
+            val cache = PodsStateCache()
+            cache.putEpisodes(listOf(ep1))
+            cache.patch()
+            return cache.getEpisode("f1", "ep1")!!
+        }
+        val target = listOf("f1" to "ep1")
+
+        // Finished: position is zeroed at once, as the DB write will.
+        val finished = patched { patchPlayed(target, played = true, now = 9_999L, resetPosition = true) }
+        assertTrue(finished.played)
+        assertEquals(0L, finished.positionMs)
+        assertEquals(9_999L, finished.completedAt)
+
+        // Marked by hand: position survives for Undo.
+        val marked = patched { patchPlayed(target, played = true, now = 9_999L) }
+        assertTrue(marked.played)
+        assertEquals(123_456L, marked.positionMs)
+
+        val unplayed = patched { patchPlayed(target, played = false, now = 9_999L) }
+        assertFalse(unplayed.played)
+        assertEquals(0L, unplayed.positionMs)
+    }
 }

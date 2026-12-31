@@ -170,7 +170,7 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
             when {
                 current && (playback.isPlaying || playback.isLoading) -> SheetItem(PodsIcons.Pause, "Pause") { done { a.togglePlayPause() } }
-                ep.played && !current -> SheetItem(PodsIcons.Replay, "Replay", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
+                ep.played && (!current || Fmt.ended(playback)) -> SheetItem(PodsIcons.Replay, "Replay", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
                 ep.isInProgress -> SheetItem(PodsIcons.PlayArrow, "Resume", Fmt.left(ep)) { done { a.play(ep) } }
                 else -> SheetItem(PodsIcons.PlayArrow, "Play", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
             }

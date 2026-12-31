@@ -112,7 +112,7 @@ private fun RecentRow(
         subtitleStyled = styled,
         modifier = modifier,
         active = active,
-        dim = ep.played && !current,
+        dim = Fmt.playedIdle(ep.played, current, playing, loading),
         description = "${ep.title}, ${line.text}, ${Fmt.offline(ep)}",
         onClick = { a.openEpisode(ep.feedId, ep.id, besideHome = true) },
         onLongClick = { a.episodeSheet(ep, fromShow = false, predicted = false) },
@@ -126,8 +126,6 @@ private fun RecentRow(
             onRetry = { a.tick(); a.c.retryDownload(ep.feedId, ep.id) },
         )
         if (current) LiveRowPlayButton(a, ep, playing, loading)
-        else RowPlayButton(
-            if (ep.played) 0f else ep.progressFraction, playing, loading, ep.title, played = ep.played && !current,
-        ) { a.play(ep) }
+        else RowPlayButton(ep.progressFraction, false, false, ep.title, played = ep.played) { a.play(ep) }
     }
 }

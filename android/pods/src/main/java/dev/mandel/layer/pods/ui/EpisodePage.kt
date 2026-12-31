@@ -180,6 +180,8 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, p
     val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
     // ⏸ from the moment Play is tapped (connecting counts), ▶ from the moment Pause is.
     val playing = current && (playback.isPlaying || playback.isLoading)
+    // Ran to the end: still loaded, but a tap starts over, so the buttons say Replay.
+    val resumable = current && !Fmt.ended(playback)
     val onPlayPause = { a.play(ep) }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
@@ -223,9 +225,9 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, p
         // From ~480 dp (open Fold, landscape) timestamps move into a left gutter; one comfortable text column either way.
         val wide = maxWidth >= 480.dp
         LazyColumn(state = listState, contentPadding = padding, modifier = Modifier.fillMaxSize()) {
-            item(key = "head") { Header(s, current, playing, onPlayPause) }
+            item(key = "head") { Header(s, resumable, playing, onPlayPause) }
             item(key = "progress") { Progress(ep, current, playback) }
-            item(key = "actions") { ActionRow(a, ep, current, playing, onPlayPause) }
+            item(key = "actions") { ActionRow(a, ep, resumable, playing, onPlayPause) }
             item(key = "tabs") {
                 DetailTabs(
                     tabs, tab, transcribing = t?.status?.isActive == true, chapterCount = s.chapters.size,
@@ -361,12 +363,12 @@ private fun Header(s: EpisodeDetailState, current: Boolean, playing: Boolean, on
     }
 }
 
-/** How far in, only once started (live for the episode that's playing). */
+/** How far in, only once started and until finished (live for the episode that's playing). */
 @Composable
 private fun Progress(ep: Episode, current: Boolean, p: PlaybackStateUi) {
     val dur = if (current && p.durationMs > 0) p.durationMs else ep.effectiveDurationMs
     val pos = if (current) rememberLivePosition(p).value else ep.positionMs
-    if (dur <= 0 || pos <= 0 || ep.played && !current) return
+    if (dur <= 0 || pos <= 0 || pos >= dur || Fmt.playedIdle(ep.played, current, p.isPlaying, Fmt.loading(p))) return
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         LinearProgressIndicator(
             progress = { (pos.toFloat() / dur).coerceIn(0f, 1f) }, modifier = Modifier.weight(1f).height(4.dp).clip(CircleShape),

@@ -231,7 +231,11 @@ fun LiveRowPlayButton(a: Actions, ep: Episode, playing: Boolean, loading: Boolea
             } else ep.progressFraction
         }
     }
-    RowPlayButton(fraction, playing, loading, ep.title) { a.play(ep) }
+    // The player knows first that an episode finished; the row knows first when it's marked played mid-play.
+    val livePlayed by remember(pb, ep.mediaId) {
+        derivedStateOf { pb.value.episode?.let { it.mediaId == ep.mediaId && it.played } == true }
+    }
+    RowPlayButton(fraction, playing, loading, ep.title, played = livePlayed || ep.played) { a.play(ep) }
 }
 
 /**
@@ -249,14 +253,17 @@ fun EpisodeRow(
     selecting: Boolean, selected: Boolean, onSelect: (() -> Unit)?, fromShow: Boolean,
     modifier: Modifier = Modifier,
     interactive: Boolean = true,
-    /** This is the current episode and a play is in flight (connecting, probing, buffering). */
+    /** A play is in flight (connecting, probing, buffering); like [playing], only counts while [current]. */
     loading: Boolean = false,
     /** Its page is open in the right half. */
     active: Boolean = false,
 ) {
     val snippet = if (display.descriptionLines > 0) rememberSnippet(ep.summary) else ""
     // The check (and dimming) replaces "Played" in the subtitle, so TalkBack hears it here instead.
-    val playedDone = ep.played && !current
+    // [playing] and [loading] may be the player's global state: only the current episode's count here.
+    val isPlaying = current && playing
+    val isLoading = current && loading
+    val playedDone = Fmt.playedIdle(ep.played, current, playing, loading)
     TwoLineRow(
         title = ep.title, subtitle = subtitle, modifier = modifier,
         tinted = selected, active = active, dim = playedDone,
@@ -290,12 +297,11 @@ fun EpisodeRow(
             ep, interactive = interactive && !selecting,
             onCancel = { a.cancelDownload(ep) }, onRetry = { a.tick(); a.c.retryDownload(ep.feedId, ep.id) },
         )
-        val isPlaying = current && playing
         when {
             !interactive -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                PlayRing(ep.progressFraction, playing = isPlaying, played = playedDone)
+                PlayRing(ep.progressFraction, playing = isPlaying, loading = isLoading, played = playedDone)
             }
-            current -> LiveRowPlayButton(a, ep, isPlaying, loading)
+            current -> LiveRowPlayButton(a, ep, isPlaying, isLoading)
             else -> RowPlayButton(ep.progressFraction, false, false, ep.title, played = playedDone) { a.play(ep) }
         }
     }

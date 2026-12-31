@@ -413,4 +413,32 @@ class PlaybackSessionCoordinatorTest {
         assertFalse(PlaybackStateUi(canUndoAdSkip = false).recentAdSkipActive)
         assertTrue(PlaybackStateUi(canUndoAdSkip = true, lastSkippedAdLabel = "Ad").recentAdSkipActive)
     }
+
+    @Test
+    fun syncPausedPlayedStateUpdatesOnlyThePausedLoadedEpisode() {
+        val coord = PlaybackSessionCoordinator()
+        assertFalse("Nothing loaded", coord.syncPausedPlayedState("f1.epA", true, 5_000L, 5_000L))
+
+        coord.beginPlayRequest(epA, feed, alreadyReady = true)
+        val playing = coord.state.value
+        assertFalse(coord.syncPausedPlayedState("f1.epA", true, 5_000L, 5_000L))
+        assertEquals(playing, coord.state.value)
+        assertTrue(coord.isDesiredPlaying())
+
+        coord.pauseImmediately()
+        val paused = coord.state.value
+        assertFalse("Another episode", coord.syncPausedPlayedState("f1.epB", true, 5_000L, 5_000L))
+        assertEquals(paused, coord.state.value)
+
+        assertTrue(coord.syncPausedPlayedState("f1.epA", played = true, playedAt = 5_000L, completedAt = 5_000L))
+        assertEquals(
+            paused.copy(episode = paused.episode!!.copy(played = true, playedAt = 5_000L, completedAt = 5_000L)),
+            coord.state.value,
+        )
+
+        // Undo restores the flag; the playhead never moved.
+        assertTrue(coord.syncPausedPlayedState("f1.epA", played = false, playedAt = 0L, completedAt = 0L))
+        assertFalse(coord.state.value.episode!!.played)
+        assertEquals(45_000L, coord.state.value.positionMs)
+    }
 }

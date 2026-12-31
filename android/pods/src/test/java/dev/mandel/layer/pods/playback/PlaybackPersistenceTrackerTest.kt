@@ -122,4 +122,30 @@ class PlaybackPersistenceTrackerTest {
         assertTrue(onDestroy.saveLocal)
         assertFalse("Remote synced state must not echo back to Layer", onDestroy.pushLayer)
     }
+
+    @Test
+    fun shortEpisodeAtItsEndNeverClearsPlayed() {
+        // Too short for isNearEnd (<= 30 s), so only the at-the-end guard protects it.
+        val short = ep(posMs = 0L, played = true).copy(durationMs = 20_000L)
+        assertFalse(PlaybackPersistenceTracker.shouldClearPlayedOnReplay(short, positionMs = 20_000L, durationMs = 20_000L))
+        assertFalse(PlaybackPersistenceTracker.shouldClearPlayedOnReplay(short, positionMs = 20_050L, durationMs = 20_000L))
+        // Genuinely replaying it still clears played.
+        assertTrue(PlaybackPersistenceTracker.shouldClearPlayedOnReplay(short, positionMs = 6_000L, durationMs = 20_000L))
+    }
+
+    @Test
+    fun userPlayedStateIsHeldUntilPlaybackMovesOn() {
+        val tracker = PlaybackPersistenceTracker()
+        assertFalse(tracker.isPlayedStateHeld("feed1.ep1"))
+
+        tracker.holdPlayedState("feed1.ep1")
+        assertTrue(tracker.isPlayedStateHeld("feed1.ep1"))
+        assertFalse(tracker.isPlayedStateHeld("feed1.ep2"))
+        tracker.releasePlayedState()
+        assertFalse(tracker.isPlayedStateHeld("feed1.ep1"))
+
+        tracker.holdPlayedState("feed1.ep1")
+        tracker.onEpisodeStarted(nowMs = 1_000L)
+        assertFalse(tracker.isPlayedStateHeld("feed1.ep1"))
+    }
 }

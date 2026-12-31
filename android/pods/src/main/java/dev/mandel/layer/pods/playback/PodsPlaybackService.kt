@@ -744,6 +744,7 @@ class PodsPlaybackService : MediaLibraryService() {
         forwardingPlayer.seekTo(positionMs.coerceAtLeast(0L))
         publishUiState()
         val isPlaying = ::exoPlayer.isInitialized && exoPlayer.isPlaying
+        if (currentEpisode?.played == false) persistenceTracker.releasePlayedState()
         // Scrubbing while paused only moves the playhead; it never finishes the episode.
         persistCurrentPosition(force = true, pushToLayer = !isPlaying, finishNearEnd = false)
     }
@@ -870,6 +871,32 @@ class PodsPlaybackService : MediaLibraryService() {
                 undoBypassCut = null
                 forwardingPlayer.seekTo(targetPos)
             }
+            publishUiState()
+        }
+    }
+
+    /**
+     * Syncs local Mark Played / Mark Unplayed / Undo onto the paused `currentEpisode` without
+     * seeking ExoPlayer, and keeps the parked playhead from being persisted over it until playback moves on.
+     */
+    fun syncPausedPlayedState(
+        mediaId: String,
+        played: Boolean,
+        playedAt: Long,
+        completedAt: Long,
+    ) {
+        runOnMainImmediate {
+            if (destroyed) return@runOnMainImmediate
+            val ep = currentEpisode ?: return@runOnMainImmediate
+            if (ep.mediaId != mediaId) return@runOnMainImmediate
+            if (coordinator.isDesiredPlaying()) return@runOnMainImmediate
+            if (::exoPlayer.isInitialized && (exoPlayer.isPlaying || exoPlayer.playWhenReady)) return@runOnMainImmediate
+            currentEpisode = ep.copy(
+                played = played,
+                playedAt = playedAt,
+                completedAt = completedAt,
+            )
+            persistenceTracker.holdPlayedState(mediaId)
             publishUiState()
         }
     }
@@ -1175,6 +1202,7 @@ class PodsPlaybackService : MediaLibraryService() {
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) {
+                persistenceTracker.releasePlayedState()
                 cancelIdleStop()
                 ensureForegroundForPlayback()
                 if (exoPlayer.playbackState == Player.STATE_READY && !forwardingPlayer.probingPreRoll) {
@@ -1261,8 +1289,15 @@ class PodsPlaybackService : MediaLibraryService() {
         activelyPlayingMediaIdSnapshot = null
         playingLocalPathSnapshot = null
         val now = System.currentTimeMillis()
-        val completedEp = ep.copy(positionMs = 0L, programmeDurationMs = dur, played = true, playedAt = now)
+        val completedEp = ep.copy(
+            positionMs = 0L,
+            programmeDurationMs = dur,
+            played = true,
+            playedAt = now,
+            completedAt = now,
+        )
         currentEpisode = completedEp
+        app.controllerImpl.onEpisodeCompletedOptimistic(ep.feedId, ep.id, now)
         val decision = persistenceTracker.evaluate(completedEp, nowMs = now, force = true)
         runOnIo {
             app.repo.updateEpisodeProgress(
@@ -1343,8 +1378,15 @@ class PodsPlaybackService : MediaLibraryService() {
      * while every list, the episode page and other devices see it played right away.
      */
     private fun markNearEndPlayed(ep: Episode, dur: Long, now: Long) {
-        val completedEp = ep.copy(positionMs = 0L, programmeDurationMs = dur, played = true, playedAt = now)
+        val completedEp = ep.copy(
+            positionMs = 0L,
+            programmeDurationMs = dur,
+            played = true,
+            playedAt = now,
+            completedAt = now,
+        )
         currentEpisode = completedEp
+        app.controllerImpl.onEpisodeCompletedOptimistic(ep.feedId, ep.id, now)
         val decision = persistenceTracker.evaluate(completedEp, nowMs = now, force = true)
         runOnIo {
             app.repo.updateEpisodeProgress(
@@ -1388,6 +1430,12 @@ class PodsPlaybackService : MediaLibraryService() {
         ) {
             return
         }
+        // Post-STATE_ENDED callbacks (e.g. onIsPlayingChanged(false)) must never overwrite the
+        // completed `played = true, positionMs = 0` record with the terminal player position.
+        if (exoPlayer.playbackState == Player.STATE_ENDED && ep.played) {
+            return
+        }
+        if (persistenceTracker.isPlayedStateHeld(ep.mediaId)) return
         val now = System.currentTimeMillis()
         val pos = forwardingPlayer.currentPosition.coerceAtLeast(0L)
         val dur = forwardingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: ep.effectiveDurationMs

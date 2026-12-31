@@ -29,11 +29,28 @@ internal class PlaybackPersistenceTracker(
 
     private var lastLocalSaveAtMs: Long = UNSET
     private var lastPushedKey: PushedKey? = null
+    private var heldMediaId: String? = null
 
     /** Resets local save cadence when a new episode starts playing. */
     fun onEpisodeStarted(nowMs: Long) {
         lastLocalSaveAtMs = nowMs
+        heldMediaId = null
     }
+
+    /**
+     * The user marked the paused [mediaId] played or unplayed (or undid it): that record stands, so the
+     * parked playhead must not be persisted over it (idle stop, teardown, episode switch) and flip it back.
+     */
+    fun holdPlayedState(mediaId: String) {
+        heldMediaId = mediaId
+    }
+
+    /** Playback moved on (resumed, or scrubbed while unplayed): the playhead is worth saving again. */
+    fun releasePlayedState() {
+        heldMediaId = null
+    }
+
+    fun isPlayedStateHeld(mediaId: String): Boolean = heldMediaId == mediaId
 
     /** Records remotely synced state so a later idle/teardown persist does not echo it back to Layer. */
     fun recordSyncedState(episode: Episode) {
@@ -102,6 +119,7 @@ internal class PlaybackPersistenceTracker(
         ): Boolean {
             if (!episode.played) return false
             if (positionMs < REPLAY_CLEAR_PLAYED_THRESHOLD_MS) return false
+            if (durationMs > 0L && positionMs >= durationMs) return false
             val probe = episode.copy(
                 played = false,
                 positionMs = positionMs,

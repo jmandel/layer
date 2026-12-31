@@ -211,7 +211,7 @@ private fun PredictionRow(
             onCancel = { a.cancelDownload(ep) }, onRetry = { a.tick(); a.c.retryDownload(ep.feedId, ep.id) },
         )
         if (current) LiveRowPlayButton(a, ep, playing, loading)
-        else RowPlayButton(0f, playing, loading, ep.title) { a.play(ep) }
+        else RowPlayButton(0f, false, false, ep.title, played = ep.played) { a.play(ep) }
     }
 }
 

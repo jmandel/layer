@@ -264,6 +264,30 @@ class PlaybackSessionCoordinator {
         true
     }
 
+    /**
+     * Syncs local Mark Played / Mark Unplayed / Undo onto the currently loaded episode while paused
+     * without disturbing the playhead or active playback.
+     */
+    fun syncPausedPlayedState(
+        mediaId: String,
+        played: Boolean,
+        playedAt: Long,
+        completedAt: Long,
+    ): Boolean = synchronized(lock) {
+        if (desiredPlaying) return false
+        val cur = _state.value
+        val ep = cur.episode ?: return false
+        if (ep.mediaId != mediaId || cur.isPlaying) return false
+        _state.value = cur.copy(
+            episode = ep.copy(
+                played = played,
+                playedAt = playedAt,
+                completedAt = completedAt,
+            ),
+        )
+        true
+    }
+
     /** Advances live loading status text if [seq] is still active (or updates SEEKING even when paused). */
     fun onLoadStage(seq: Long, stage: PlaybackLoadStage) = synchronized(lock) {
         if (stage == PlaybackLoadStage.SEEKING) {

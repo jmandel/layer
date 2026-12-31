@@ -674,6 +674,63 @@ class PodsControllerImpl(
         }
     }
 
+    /** Optimistically marks a just-finished episode played in memory on Frame 0 (ShowPage, EpisodePage, Recent). */
+    internal fun onEpisodeCompletedOptimistic(feedId: String, episodeId: String, now: Long) {
+        val targets = listOf(feedId to episodeId)
+        stateCache.patchPlayed(targets, played = true, now = now, resetPosition = true)
+        patchRecentPlayed(targets, played = true, now = now, resetPosition = true)
+    }
+
+    private fun patchRecentPlayed(
+        targets: List<Pair<String, String>>,
+        played: Boolean,
+        now: Long,
+        resetPosition: Boolean = false,
+    ) {
+        val mediaIds = targets.mapTo(HashSet(targets.size)) { (fid, eid) -> Keys.queueId(fid, eid) }
+        _recentState.update { cur ->
+            // Marked unplayed leaves Recent (as in the DB query) instead of flashing under "In progress"; Undo reloads it.
+            if (!played) return@update cur.copy(episodes = cur.episodes.filterNot { it.episode.mediaId in mediaIds })
+            var changed = false
+            val updated = cur.episodes.map { item ->
+                if (item.episode.mediaId in mediaIds) {
+                    changed = true
+                    item.copy(
+                        episode = item.episode.copy(
+                            played = true,
+                            playedAt = now,
+                            completedAt = now,
+                            positionMs = if (resetPosition) 0L else item.episode.positionMs,
+                        ),
+                    )
+                } else item
+            }
+            if (!changed) cur else cur.copy(episodes = updated)
+        }
+    }
+
+    private fun restoreRecentPlayed(snapshots: List<PlayedUndoSnapshot>) {
+        val byMediaId = snapshots.associateBy { Keys.queueId(it.feedId, it.episodeId) }
+        _recentState.update { cur ->
+            var changed = false
+            val updated = cur.episodes.map { item ->
+                val s = byMediaId[item.episode.mediaId]
+                if (s != null) {
+                    changed = true
+                    item.copy(
+                        episode = item.episode.copy(
+                            played = s.played,
+                            positionMs = s.positionMs.coerceAtLeast(0L),
+                            playedAt = s.playedAt,
+                            completedAt = s.completedAt,
+                        ),
+                    )
+                } else item
+            }
+            if (!changed) cur else cur.copy(episodes = updated)
+        }
+    }
+
     internal fun consumePendingSleepTimer(): Int? {
         val v = pendingSleepTimerMinutes
         pendingSleepTimerMinutes = null
@@ -1228,8 +1285,9 @@ class PodsControllerImpl(
         } else if (curEp != null) {
             play(
                 target = PlayTarget.SpecificEpisode(curEp.feedId, curEp.id),
-                // A finished episode (ended, or stopped in its last 30 s) replays from the top, never from its stale tail.
-                startPositionOverrideMs = if (curEp.played) 0L else cur.positionMs.takeIf { it > 0L },
+                // A finished episode (ended, or stopped in its last 30 s) replays from the top, never from its stale tail,
+                // even once it's been marked unplayed.
+                startPositionOverrideMs = if (curEp.played || (cur.durationMs > 0L && cur.positionMs >= cur.durationMs)) 0L else cur.positionMs.takeIf { it > 0L },
                 preferForegroundService = preferForegroundService,
             )
         } else {
@@ -1550,6 +1608,14 @@ class PodsControllerImpl(
 
         // Optimistically patch in-memory caches immediately on Frame 0
         stateCache.patchPlayed(episodes, played, now)
+        patchRecentPlayed(episodes, played, now)
+        val loadedMediaId = PodsPlaybackService.instance?.currentLoadedMediaId()
+            ?: playbackState.value.episode?.mediaId
+        if (loadedMediaId != null && episodes.any { (fid, eid) -> Keys.queueId(fid, eid) == loadedMediaId }) {
+            val completedAt = if (played) now else 0L
+            playbackCoordinator.syncPausedPlayedState(loadedMediaId, played, now, completedAt)
+            PodsPlaybackService.instance?.syncPausedPlayedState(loadedMediaId, played, now, completedAt)
+        }
 
         // Hold auto-delete sweep for 6 seconds (cancellable on restorePlayedState — C5)
         if (played) {
@@ -1595,6 +1661,26 @@ class PodsControllerImpl(
         }
         // Optimistically restore exact played/position state in memory on Frame 0
         stateCache.restorePlayed(snapshots)
+        restoreRecentPlayed(snapshots)
+        val loadedMediaId = PodsPlaybackService.instance?.currentLoadedMediaId()
+            ?: playbackState.value.episode?.mediaId
+        val restoredCurrent = loadedMediaId?.let { mid ->
+            snapshots.firstOrNull { Keys.queueId(it.feedId, it.episodeId) == mid }
+        }
+        if (restoredCurrent != null) {
+            playbackCoordinator.syncPausedPlayedState(
+                mediaId = loadedMediaId,
+                played = restoredCurrent.played,
+                playedAt = restoredCurrent.playedAt,
+                completedAt = restoredCurrent.completedAt,
+            )
+            PodsPlaybackService.instance?.syncPausedPlayedState(
+                mediaId = loadedMediaId,
+                played = restoredCurrent.played,
+                playedAt = restoredCurrent.playedAt,
+                completedAt = restoredCurrent.completedAt,
+            )
+        }
 
         scope.launch {
             repo.restorePlayedStates(snapshots)

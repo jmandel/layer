@@ -421,6 +421,7 @@ class PodsStateCache(
         targets: List<Pair<String, String>>,
         played: Boolean,
         now: Long,
+        resetPosition: Boolean = !played,
     ) {
         val byFeed = targets.groupBy({ it.first }, { it.second })
         for ((feedId, epIds) in byFeed) {
@@ -431,7 +432,7 @@ class PodsStateCache(
                         played = played,
                         playedAt = now,
                         completedAt = if (played) now else 0L,
-                        positionMs = if (!played) 0L else ep.positionMs,
+                        positionMs = if (resetPosition) 0L else ep.positionMs,
                     )
                 }
             }
@@ -444,7 +445,7 @@ class PodsStateCache(
                             played = played,
                             playedAt = now,
                             completedAt = if (played) now else 0L,
-                            positionMs = if (!played) 0L else ep.positionMs,
+                            positionMs = if (resetPosition) 0L else ep.positionMs,
                         )
                         episodes[nextEp.mediaId] = nextEp
                         nextEp

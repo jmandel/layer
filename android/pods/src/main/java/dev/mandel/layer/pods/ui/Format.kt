@@ -351,6 +351,18 @@ object Fmt {
         else -> "Play"
     }
 
+    /**
+     * A row's finished look (filled check, dimmed): played, with no play in flight for this episode.
+     * A finished episode stays loaded in the mini-player, so [current] alone never hides it; [playing] and
+     * [loading] may be the player's global state, so they only count while [current].
+     */
+    fun playedIdle(played: Boolean, current: Boolean, playing: Boolean, loading: Boolean): Boolean =
+        played && !(current && (playing || loading))
+
+    /** The loaded episode ran to its very end and nothing is in flight: the next tap starts it over. */
+    fun ended(p: PlaybackStateUi): Boolean =
+        p.episode != null && !p.isPlaying && !loading(p) && p.durationMs > 0L && p.positionMs >= p.durationMs
+
     /** The played toggle's action in the long-press sheet and the multi-select bar. */
     fun markPlayedLabel(played: Boolean): String = if (played) "Mark unplayed" else "Mark played"
 

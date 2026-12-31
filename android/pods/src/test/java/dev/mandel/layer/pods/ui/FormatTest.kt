@@ -898,4 +898,27 @@ class FormatTest {
         assertEquals("A secure connection to the server failed", tlsCert.message)
         assertEquals(true, tlsCert.canPause)
     }
+
+    @Test fun finishedEpisodeStillLoadedLooksPlayed() {
+        // Finished, still loaded in the mini-player.
+        assertEquals(true, Fmt.playedIdle(played = true, current = true, playing = false, loading = false))
+        // Replay tapped: connecting, then playing.
+        assertEquals(false, Fmt.playedIdle(played = true, current = true, playing = false, loading = true))
+        assertEquals(false, Fmt.playedIdle(played = true, current = true, playing = true, loading = false))
+        // Another episode loading or playing never un-checks this one.
+        assertEquals(true, Fmt.playedIdle(played = true, current = false, playing = false, loading = true))
+        assertEquals(true, Fmt.playedIdle(played = true, current = false, playing = true, loading = true))
+        assertEquals(false, Fmt.playedIdle(played = false, current = true, playing = false, loading = false))
+        assertEquals(false, Fmt.playedIdle(played = false, current = false, playing = false, loading = false))
+    }
+
+    @Test fun endedOnlyAtTheVeryEndWithNothingInFlight() {
+        val p = PlaybackStateUi(episode = e, positionMs = hour, durationMs = hour)
+        assertEquals(true, Fmt.ended(p))
+        assertEquals(false, Fmt.ended(p.copy(positionMs = hour - 10_000)))
+        assertEquals(false, Fmt.ended(p.copy(isPlaying = true)))
+        assertEquals(false, Fmt.ended(p.copy(isLoading = true)))
+        assertEquals(false, Fmt.ended(p.copy(positionMs = 0, durationMs = 0)))
+        assertEquals(false, Fmt.ended(PlaybackStateUi()))
+    }
 }
