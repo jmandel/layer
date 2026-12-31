@@ -16,6 +16,23 @@ class TranscriptPresentationTest {
         assertEquals("You stopped this", toolNote(tool(ToolRun.State.STOPPED, "")))
     }
 
+    @Test fun aFailedCommandSaysWhy() {
+        fun note(output: String) = toolNote(tool(ToolRun.State.FAILED, output))
+        val bare = "error: Error: Linux command failed (exit 1)"
+        assertEquals("Parse error near line 2: no such column: sl.gluten",
+            note("$bare\nParse error near line 2: no such column: sl.gluten\n  at q (<input>:4:105)"))
+        assertEquals("no such table: x", note("error: Linux command failed (exit 1)\n\nno such table: x"))
+        val token = """Error: in prepare, unrecognized token: "\""""
+        assertEquals(token, note("$bare\n$token"))
+        val frames = "    at q (<input>:4:105)\n    at <eval> (<input>:9:1)\n    at <anonymous> (native)\n    at call (native)"
+        assertEquals("Printed output after stack frames is not treated as stderr", "Linux command failed (exit 1)", note("$bare\n$frames\nprinted stdout"))
+        assertEquals("Only a frame is skipped", "at least one file is needed", note("$bare\nat least one file is needed"))
+        for (nothing in listOf("", "\n$frames", "\n$PRINTED_NOTHING"))
+            assertEquals("Linux command failed (exit 1)", note(bare + nothing))
+        assertEquals("Any other error is on its first line", "TypeError: x is null", note("error: TypeError: x is null\n$frames\nprinted"))
+        assertEquals(120, note("$bare\n" + "x".repeat(200))!!.length)
+    }
+
     private fun numeric(vararg cells: String) = numericColumns(listOf(listOf("Heading")) + cells.map { listOf(it) }).single()
 
     @Test fun columnsOfNumbersAreFound() {

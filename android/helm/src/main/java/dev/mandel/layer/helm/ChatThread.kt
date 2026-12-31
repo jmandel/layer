@@ -762,10 +762,21 @@ private fun Thought(e: Entry, live: Boolean, phaseAt: Long? = null) {
     }
 }
 
+/** Says only that a command failed. What it printed about why is on the lines after. */
+private val BARE_FAILURE = Regex("""(?:Error: )?(Linux command failed \(exit -?\d+\))""")
+
+/** Where in a program an error was thrown, like "at q (<input>:4:105)". */
+private val JS_FRAME = Regex("""at (?:.*<(?:input|eval|anonymous)>.*|\S+ \((?:native|\S+:\d+)\))""")
+
 /** What went wrong or cut a step short. Success says nothing: its raw output is one tap away. */
 internal fun toolNote(t: ToolRun): String? = when (t.state) {
-    ToolRun.State.FAILED -> t.output.removePrefix("error: ").lineSequence().firstOrNull { it.isNotBlank() }
-        ?.trim()?.takeIf { it != PRINTED_NOTHING }?.take(120) ?: "Didn't finish"
+    ToolRun.State.FAILED -> {
+        val lines = t.output.removePrefix("error: ").lineSequence().map { it.trim() }.filter { it.isNotEmpty() && it != PRINTED_NOTHING }
+        val first = lines.firstOrNull()
+        val bare = first?.let(BARE_FAILURE::matchEntire)?.groupValues?.get(1)
+        val note = if (bare == null) first else lines.drop(1).takeWhile { !JS_FRAME.matches(it) }.firstOrNull() ?: bare
+        note?.take(120) ?: "Didn't finish"
+    }
     ToolRun.State.STOPPED -> cutShort(t.output)
     else -> null
 }
