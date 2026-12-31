@@ -133,6 +133,24 @@ class PodsPlaybackService : MediaLibraryService() {
     private var lastSkippedCut: AdCutSegment? = null
     private var lastSkippedAtMs: Long = 0L
     private var sleepEndAtMs: Long? = null
+    private val listening = ListeningClock(android.os.SystemClock::elapsedRealtime) { speed, seconds ->
+        app.localPrefs.recordSpeed(speed, seconds)
+    }
+
+    private val taps = MediaTapRecognizer(
+        clock = android.os.SystemClock::uptimeMillis,
+        schedule = { delay, action ->
+            val task = Runnable { action() }
+            main.postDelayed(task, delay)
+            val cancel: () -> Unit = { main.removeCallbacks(task) }
+            cancel
+        },
+        generation = { coordinator.currentSeq() to currentEpisode?.mediaId },
+        toggle = { togglePlayPause() },
+        forward = { skipForward() },
+        backward = { skipBackward() },
+    )
+
     private val persistenceTracker = PlaybackPersistenceTracker()
 
     private val idleStopRunnable = Runnable {
@@ -215,6 +233,8 @@ class PodsPlaybackService : MediaLibraryService() {
             .build()
 
         exoPlayer = ExoPlayer.Builder(this, renderersFactory)
+            .setSeekForwardIncrementMs(30_000L)
+            .setSeekBackIncrementMs(10_000L)
             .setAudioAttributes(audioAttrs, /* handleAudioFocus= */ true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
@@ -490,6 +510,8 @@ class PodsPlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        taps.reset()
+        listening.boundary(false, 1f)
         destroyed = true
         inForeground = false
         persistCurrentPosition(force = true)
@@ -1092,6 +1114,7 @@ class PodsPlaybackService : MediaLibraryService() {
             }
         }
         exoPlayer.setWakeMode(PlaybackPersistenceTracker.wakeModeForSource(localFile != null))
+        listening.boundary(exoPlayer.isPlaying, exoPlayer.playbackParameters.speed)
         persistenceTracker.onEpisodeStarted(System.currentTimeMillis())
 
         val previousMediaUrl = currentEpisode?.mediaUrl
@@ -1298,7 +1321,12 @@ class PodsPlaybackService : MediaLibraryService() {
     // -------------------------------------------------------------------------
 
     private val playerListener = object : Player.Listener {
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            listening.boundary(exoPlayer.isPlaying && !destroyed, playbackParameters.speed)
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            listening.boundary(isPlaying && !destroyed, exoPlayer.playbackParameters.speed)
             if (isPlaying) {
                 persistenceTracker.releasePlayedState()
                 cancelIdleStop()
@@ -1576,6 +1604,7 @@ class PodsPlaybackService : MediaLibraryService() {
         val updatedEp = candidateEp
         val decision = persistenceTracker.evaluate(updatedEp, nowMs = now, force = force || clearPlayed, pushToLayer = pushToLayer)
         if (!decision.saveLocal) return
+        listening.boundary(exoPlayer.isPlaying && !destroyed, exoPlayer.playbackParameters.speed)
 
         val crossedIntoInProgress = ep.positionMs <= 10_000L && pos > 10_000L
         currentEpisode = updatedEp
@@ -1633,7 +1662,7 @@ class PodsPlaybackService : MediaLibraryService() {
         }
 
         val ui = PlaybackStateUi(
-            episode = ep?.copy(positionMs = pos, programmeDurationMs = dur),
+            episode = ep?.withLatestStar(coordinator.state.value.episode)?.copy(positionMs = pos, programmeDurationMs = dur),
             feed = feed,
             isPlaying = playerIsPlaying,
             isBuffering = ::forwardingPlayer.isInitialized && forwardingPlayer.playbackState == Player.STATE_BUFFERING,
@@ -1784,6 +1813,17 @@ class PodsPlaybackService : MediaLibraryService() {
     }
 
     private val libraryCallback = object : MediaLibrarySession.Callback {
+
+        @Suppress("DEPRECATION")
+        override fun onMediaButtonEvent(
+            session: MediaSession, controllerInfo: MediaSession.ControllerInfo, intent: Intent,
+        ): Boolean {
+            val key = intent.getParcelableExtra<android.view.KeyEvent>(Intent.EXTRA_KEY_EVENT) ?: return false
+            Log.d(TAG, "keyCode=${key.keyCode} action=${key.action} repeatCount=${key.repeatCount} " +
+                "downTime=${key.downTime} eventTime=${key.eventTime} deviceId=${key.deviceId} source=${key.source} " +
+                "controllerPackage=${controllerInfo.packageName} controllerVersion=${controllerInfo.controllerVersion}")
+            return taps.handle(key.keyCode, key.action, key.repeatCount, key.eventTime, key.deviceId, controllerInfo.packageName)
+        }
 
         override fun onConnect(
             session: MediaSession,

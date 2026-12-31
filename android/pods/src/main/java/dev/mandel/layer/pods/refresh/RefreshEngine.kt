@@ -117,21 +117,18 @@ class RefreshEngine(
     val feedStates: StateFlow<Map<String, FeedFetchState>> get() = coordinator.feedStates
 
     /** True when the device has an active network with validated internet reachability. */
-    fun isNetworkAvailable(): Boolean {
-        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
-        return runCatching {
-            val net = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(net) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        }.getOrDefault(true)
-    }
+    fun isNetworkAvailable(): Boolean = hasValidatedNetwork(context)
+
+    @Volatile var onNetworkChanged: (() -> Unit)? = null
 
     private fun registerNetworkRecoveryCallback() {
         runCatching {
             val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) { onNetworkChanged?.invoke() }
+
                 override fun onAvailable(network: Network) {
+                    onNetworkChanged?.invoke()
                     val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return
                     if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                         caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
@@ -141,6 +138,7 @@ class RefreshEngine(
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    onNetworkChanged?.invoke()
                     if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                         networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     ) {
@@ -612,4 +610,14 @@ class BootReceiver : BroadcastReceiver() {
             (context.applicationContext as? PodsApp)?.refreshEngine?.scheduleNextWake()
         }
     }
+}
+
+internal fun hasValidatedNetwork(context: Context): Boolean {
+    val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+    return runCatching {
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }.getOrDefault(false)
 }

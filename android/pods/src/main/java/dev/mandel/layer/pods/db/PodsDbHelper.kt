@@ -10,7 +10,7 @@ import android.database.sqlite.SQLiteOpenHelper
  */
 object PodsDbSchema {
     const val DB_NAME = "pods.db"
-    const val DB_VERSION = 9
+    const val DB_VERSION = 10
 
     val V1_STATEMENTS: List<String> = listOf(
         """
@@ -404,6 +404,14 @@ object PodsDbSchema {
 
     val V9_CREATE_STATEMENTS: List<String> = V8_CREATE_STATEMENTS
 
+    val MIGRATE_V9_TO_V10_STATEMENTS = listOf(
+        "ALTER TABLE episodes ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE episodes ADD COLUMN starred_at INTEGER NOT NULL DEFAULT 0",
+        "CREATE INDEX IF NOT EXISTS idx_episodes_starred ON episodes(starred_at DESC) WHERE starred = 1",
+        "CREATE INDEX IF NOT EXISTS idx_episodes_star_changes ON episodes(starred_at) WHERE starred_at > 0",
+    )
+    val V10_CREATE_STATEMENTS = V9_CREATE_STATEMENTS + MIGRATE_V9_TO_V10_STATEMENTS
+
     /** Ordered manual Up Next queue joined with playable episodes from non-deleted feeds. */
     const val QUEUED_EPISODES_SQL = """
         SELECT
@@ -413,7 +421,7 @@ object PodsDbSchema {
             e.position_ms, e.played, e.played_at, e.file_size_bytes,
             e.download_state, e.local_path, e.download_progress,
             e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
-            e.season, e.episode_number, e.completed_at
+            e.season, e.episode_number, e.completed_at, e.starred, e.starred_at
         FROM queue_entries q
         INNER JOIN episodes e ON e.feed_id = q.feed_id AND e.id = q.ep_id
         INNER JOIN feeds f ON f.id = q.feed_id AND f.deleted = 0
@@ -440,7 +448,7 @@ object PodsDbSchema {
             f.archived, f.last_refresh_at, f.etag, f.last_modified,
             f.next_check_at, f.consecutive_misses, f.median_gap_hours, f.cadence_summary,
             f.last_listen_at, f.last_error,
-            COALESCE(p.auto_refresh, d.auto_refresh, 1)
+            COALESCE(p.auto_refresh, d.auto_refresh, 1), e.starred, e.starred_at
         FROM episodes e
         INNER JOIN feeds f ON f.id = e.feed_id AND f.deleted = 0
         LEFT JOIN feed_prefs p ON p.feed_id = f.id
@@ -463,7 +471,7 @@ object PodsDbSchema {
             e.position_ms, e.played, e.played_at, e.file_size_bytes,
             e.download_state, e.local_path, e.download_progress,
             e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
-            e.season, e.episode_number, e.completed_at
+            e.season, e.episode_number, e.completed_at, e.starred, e.starred_at
         FROM episodes e
         INNER JOIN feeds f ON f.id = e.feed_id
         WHERE e.played_at > 0
@@ -550,7 +558,7 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        for (sql in PodsDbSchema.V9_CREATE_STATEMENTS) {
+        for (sql in PodsDbSchema.V10_CREATE_STATEMENTS) {
             db.execSQL(sql)
         }
     }
@@ -595,6 +603,9 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
             for (sql in PodsDbSchema.MIGRATE_V8_TO_V9_STATEMENTS) {
                 db.execSQL(sql)
             }
+        }
+        if (oldVersion < 10) {
+            for (sql in PodsDbSchema.MIGRATE_V9_TO_V10_STATEMENTS) db.execSQL(sql)
         }
     }
 

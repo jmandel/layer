@@ -168,4 +168,29 @@ class DownloadQueueOwnershipTest {
         assertEquals("sqlite3 failed ($code): $output", 0, code)
         return output.trim()
     }
+
+    @Test fun deferredIdsAreExcludedBeforeLimitAndPromotionsSurviveRetry() {
+        val db = File.createTempFile("pods-deferred-", ".db")
+        try {
+            val setup = PodsDbSchema.V10_CREATE_STATEMENTS.joinToString("") { "$it;\n" }
+            val pending = DownloadState.QUEUED.code
+            val active = DownloadState.DOWNLOADING.code
+            runSqlite(db, setup + """
+                WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i < 50)
+                INSERT INTO episodes(feed_id,id,media_url,title,published_at,download_state,download_origin)
+                SELECT 'f', i, 'u','title',i,$pending,'MANUAL' FROM rows;
+            """)
+            val excluded = (2..50).joinToString { "'f.$it'" }
+            assertEquals("1", runSqlite(db, """
+                SELECT e.id FROM episodes e WHERE e.download_state=$pending
+                  AND (e.feed_id || '.' || e.id) NOT IN ($excluded) ORDER BY e.published_at DESC LIMIT 1;
+            """))
+            assertEquals("$pending|MANUAL", runSqlite(db, """
+                UPDATE episodes SET download_state=$active,download_origin='AUTO_CACHE' WHERE id='1';
+                UPDATE episodes SET download_origin='MANUAL' WHERE id='1';
+                UPDATE episodes SET download_state=$pending WHERE id='1' AND download_state=$active;
+                SELECT download_state,download_origin FROM episodes WHERE id='1';
+            """))
+        } finally { db.delete() }
+    }
 }

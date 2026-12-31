@@ -63,6 +63,8 @@ import dev.mandel.layer.pods.model.SearchFilter
 import dev.mandel.layer.pods.model.SearchResults
 import dev.mandel.layer.pods.model.ShowDefaults
 import dev.mandel.layer.pods.model.ShowDefaultsSummary
+import dev.mandel.layer.pods.model.StarState
+import dev.mandel.layer.pods.playback.speedKey
 import dev.mandel.layer.pods.model.ShowDetailState
 import dev.mandel.layer.pods.model.SleepTimerPresets
 import dev.mandel.layer.pods.model.TastePayloadPreview
@@ -255,6 +257,12 @@ class PodsControllerImpl(
     private var queueWritesPending = 0
 
     internal val downloadTracker = DownloadQueueTracker()
+    override fun isOnline() = refreshEngine.isNetworkAvailable()
+
+    private fun refreshDownloadNetwork() {
+        downloadTracker.updateNetwork(isOnline(), EpisodeDownloader.isUnmeteredNetworkAvailable(context))
+    }
+
     override val downloadsState: StateFlow<DownloadsActivityState> = downloadTracker.state
 
     private val _archivedFeeds = MutableStateFlow<List<Feed>>(emptyList())
@@ -317,6 +325,8 @@ class PodsControllerImpl(
     private var pendingSleepTimerMinutes: Int? = null
 
     init {
+        refreshEngine.onNetworkChanged = ::refreshDownloadNetwork
+        refreshDownloadNetwork()
         playbackCoordinator.applyOptimisticSpeed(localPrefs.playbackSpeed)
 
         // Two-phase cold startup:
@@ -372,6 +382,11 @@ class PodsControllerImpl(
                         PodsRepository.TABLE_FEEDS in tables
                     ) {
                         reloadShowDefaultsSummaryFast()
+                    }
+                    if (PodsRepository.TABLE_STARS in tables) {
+                        playbackState.value.episode?.let { ep ->
+                            repo.getEpisode(ep.feedId, ep.id)?.let(playbackCoordinator::patchStar)
+                        }
                     }
                     val activeFeeds = reloadHomeFeedsFast()
                     reloadRecentFast(preloadedFeeds = activeFeeds)
@@ -1326,6 +1341,36 @@ class PodsControllerImpl(
         }
     }
 
+    private val starWrites = Dispatchers.IO.limitedParallelism(1)
+    private val speedWrites = Dispatchers.IO.limitedParallelism(1)
+
+    override fun toggleStar(feedId: String, episodeId: String) = changeStar(feedId, episodeId, null)
+
+    override fun setStarred(feedId: String, episodeId: String, starred: Boolean) =
+        changeStar(feedId, episodeId, starred)
+
+    private fun changeStar(feedId: String, episodeId: String, desired: Boolean?) {
+        val cached = stateCache.getEpisode(feedId, episodeId)
+            ?: playbackState.value.episode?.takeIf { it.mediaId == Keys.queueId(feedId, episodeId) }
+        val at = maxOf(System.currentTimeMillis(), (cached?.starredAt ?: 0L) + 1)
+        if (cached != null) {
+            if (desired == cached.starred) return
+            val updated = cached.copy(starred = desired ?: !cached.starred, starredAt = at)
+            stateCache.putEpisode(updated)
+            stateCache.patchStar(feedId, episodeId, updated.starred, at)
+            playbackCoordinator.patchStar(updated)
+        }
+        scope.launch(starWrites) {
+            val ep = repo.getEpisode(feedId, episodeId) ?: return@launch
+            val value = desired ?: !(cached ?: ep).starred
+            if (ep.starred == value) return@launch
+            val time = maxOf(at, ep.starredAt + 1)
+            if (repo.setEpisodeStarred(feedId, episodeId, value, time)) {
+                layerSync.pushStar(feedId, episodeId, StarState(value, time))
+            }
+        }
+    }
+
     override fun dismissPrediction(episodeId: String) {
         scope.launch {
             val ep = repo.findEpisodeByIdOrMediaId(episodeId) ?: return@launch
@@ -1607,14 +1652,26 @@ class PodsControllerImpl(
     }
 
     override fun setPlaybackSpeed(speed: Float) {
-        val clamped = ShowDefaults.clampSpeed(speed)
         val cur = playbackState.value
-        val feedId = cur.episode?.feedId
-        if (feedId != null && cur.isSpeedCustomForShow) {
-            setShowPlaybackSpeed(feedId, clamped)
-        } else {
-            setGlobalPlaybackSpeed(clamped)
+        val feedId = cur.episode?.feedId ?: return
+        val clamped = speedKey(speed) / 100f
+        if (clamped == 1f && cur.speed != 1f) localPrefs.recordSpeed(cur.speed, feedId = feedId)
+        localPrefs.recordSpeed(clamped, feedId = feedId)
+        setShowPlaybackSpeed(feedId, clamped)
+    }
+
+    override val suggestedSpeeds: List<Float>
+        get() {
+            val cur = playbackState.value
+            return localPrefs.suggestedSpeeds(cur.speed, longPressTargetSpeed(cur.episode?.feedId, 1f))
         }
+
+    override fun longPressTargetSpeed(feedId: String?, currentSpeed: Float) =
+        localPrefs.targetSpeed(feedId, currentSpeed, _showDefaults.value.playbackSpeed)
+
+    override fun toggleOneXSpeed() {
+        val cur = playbackState.value
+        setPlaybackSpeed(longPressTargetSpeed(cur.episode?.feedId, cur.speed))
     }
 
     override fun setGlobalPlaybackSpeed(speed: Float) {
@@ -1626,14 +1683,14 @@ class PodsControllerImpl(
     override fun setShowPlaybackSpeed(feedId: String, speed: Float?) {
         val clamped = speed?.let(ShowDefaults::clampSpeed)
         val existing = stateCache.getFeedPrefs(feedId) ?: FeedPrefs(feedId = feedId)
-        val updated = existing.copy(playbackSpeed = clamped)
+        stateCache.putFeedPrefs(existing.copy(playbackSpeed = clamped))
         if (playbackState.value.episode?.feedId == feedId) {
             val effective = clamped ?: _showDefaults.value.playbackSpeed
             val isCustom = clamped != null
             playbackCoordinator.applyOptimisticSpeed(effective, isCustomForShow = isCustom)
             PodsPlaybackService.instance?.setPlaybackSpeed(effective, isCustomForShow = isCustom)
         }
-        scope.launch {
+        scope.launch(speedWrites) {
             val dbPrev = repo.getFeedPrefs(feedId)
             val dbNext = dbPrev.copy(playbackSpeed = clamped)
             stateCache.putFeedPrefs(dbNext)
@@ -2448,11 +2505,7 @@ class PodsControllerImpl(
                         val defaults = repo.getShowDefaults()
                         val displayPrefs = localPrefs.episodeDisplayPrefs
                         val feedPrefs = repo.getAllFeedPrefs()
-                        val touchedByFeed = if (options.includePlaybackHistory) {
-                            repo.getAllTouchedEpisodesByFeed()
-                        } else {
-                            emptyMap()
-                        }
+                        val touchedByFeed = repo.getAllTouchedEpisodesByFeed(options.includePlaybackHistory)
                         val validFeedIds = allFeeds.asSequence().filter { it.url.isNotBlank() }.map { it.id }.toHashSet()
                         val exportedPrefsCount = feedPrefs.count { (fid, p) ->
                             fid in validFeedIds && PodsBackup.hasNonDefaultPrefs(p)

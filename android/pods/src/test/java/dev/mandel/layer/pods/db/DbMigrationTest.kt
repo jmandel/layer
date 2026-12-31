@@ -539,7 +539,7 @@ class DbMigrationTest {
         try {
             val now = 1_760_000_000_000L
             val setup = buildString {
-                for (stmt in PodsDbSchema.V7_CREATE_STATEMENTS) {
+                for (stmt in PodsDbSchema.V10_CREATE_STATEMENTS) {
                     append(stmt).append(";\n")
                 }
                 append(
@@ -581,7 +581,7 @@ class DbMigrationTest {
             val detailPlan = runSqlite(db, "EXPLAIN QUERY PLAN $detailSql")
             assertTrue("EPISODE_DETAIL_SQL must use primary key index, got: $detailPlan", detailPlan.contains("SEARCH e USING INDEX sqlite_autoindex_episodes_1"))
             val detailFields = runSqlite(db, detailSql).split("|")
-            assertEquals("EPISODE_DETAIL_SQL should return 43 columns", 43, detailFields.size)
+            assertEquals("EPISODE_DETAIL_SQL should return 45 columns", 45, detailFields.size)
             assertEquals("ep_prog", detailFields[0])
             assertEquals("<p>Full HTML notes</p>", detailFields[24])
             assertEquals("The Allusionist", detailFields[28])
@@ -751,7 +751,7 @@ class DbMigrationTest {
 
             runSqlite(db, PodsDbSchema.MIGRATE_V8_TO_V9_STATEMENTS.joinToString("") { "$it;\n" })
 
-            assertEquals(9, PodsDbSchema.DB_VERSION)
+            assertEquals(10, PodsDbSchema.DB_VERSION)
             assertEquals("0", runSqlite(db, "SELECT COUNT(*) FROM queue_entries;"))
             assertEquals("ep1|42000", runSqlite(db, "SELECT id, position_ms FROM episodes;"))
         } finally {
@@ -765,7 +765,7 @@ class DbMigrationTest {
         try {
             val keys = (0..10).map { PodsRepository.formatQueueSortKey(it) }
             assertEquals("text order is numeric order", keys, keys.sorted())
-            val setup = PodsDbSchema.V9_CREATE_STATEMENTS.joinToString("") { "$it;\n" } +
+            val setup = PodsDbSchema.V10_CREATE_STATEMENTS.joinToString("") { "$it;\n" } +
                 """
                 INSERT INTO feeds(id, url, title, image_url, archived, deleted) VALUES
                     ('live', 'https://a/rss', 'Live Show', 'https://a/show.jpg', 0, 0),
@@ -795,5 +795,22 @@ class DbMigrationTest {
         } finally {
             db.delete()
         }
+    }
+
+    @Test fun migrateV9ToV10PreservesPlaybackAndIndexesActiveStars() {
+        val db = File.createTempFile("pods-v10-", ".db")
+        try {
+            runSqlite(db, PodsDbSchema.V9_CREATE_STATEMENTS.joinToString("") { "$it;\n" } +
+                "INSERT INTO episodes(feed_id,id,title,media_url,position_ms) VALUES('f','e','Title','u',4321);")
+            runSqlite(db, PodsDbSchema.MIGRATE_V9_TO_V10_STATEMENTS.joinToString("") { "$it;\n" })
+            assertEquals("4321|0|0", runSqlite(db, "SELECT position_ms,starred,starred_at FROM episodes;"))
+            val query = "SELECT id FROM episodes WHERE starred = 1 ORDER BY starred_at DESC;"
+            assertTrue(runSqlite(db, "EXPLAIN QUERY PLAN $query").contains("idx_episodes_starred"))
+            runSqlite(db, "UPDATE episodes SET starred=1,starred_at=55; UPDATE episodes SET title='Updated';")
+            assertEquals("e", runSqlite(db, query))
+            runSqlite(db, "UPDATE episodes SET starred=0,starred_at=65;")
+            assertEquals("", runSqlite(db, query))
+            assertEquals("65", runSqlite(db, "SELECT starred_at FROM episodes;"))
+        } finally { db.delete() }
     }
 }

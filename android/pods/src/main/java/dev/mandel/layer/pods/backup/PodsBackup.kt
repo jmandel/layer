@@ -55,6 +55,8 @@ data class BackupEpisode(
     val played: Boolean = false,
     val playedAt: Long = 0L,
     val completedAt: Long = 0L,
+    val starred: Boolean = false,
+    val starredAt: Long = 0L,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
 ) {
@@ -277,12 +279,15 @@ object PodsBackup {
         }
         root.put("feedPrefs", prefsObj)
 
-        if (includePlaybackHistory) {
+        if (includePlaybackHistory || touchedEpisodesByFeedId.isNotEmpty()) {
             val epsObj = JSONObject()
             for (feed in validFeeds) {
                 val touched = touchedEpisodesByFeedId[feed.id]
-                    ?.filter { it.played || it.positionMs > 0L || it.playedAt > 0L || it.completedAt > 0L }
-                    ?.sortedWith(compareByDescending<Episode> { it.playedAt }.thenByDescending { it.publishedAt }.thenBy { it.id })
+                    ?.filter { ep ->
+                        ep.starredAt > 0L || ep.starred || (includePlaybackHistory &&
+                            (ep.played || ep.positionMs > 0L || ep.playedAt > 0L || ep.completedAt > 0L))
+                    }
+                    ?.sortedWith(compareByDescending<Episode> { if (includePlaybackHistory) it.playedAt else 0L }.thenByDescending { it.publishedAt }.thenBy { it.id })
                     .orEmpty()
                 if (touched.isEmpty()) continue
                 val arr = JSONArray()
@@ -294,10 +299,16 @@ object PodsBackup {
                             if (ep.mediaUrl.isNotBlank()) put("mediaUrl", ep.mediaUrl)
                             if (ep.title.isNotBlank()) put("title", ep.title)
                             if (ep.publishedAt > 0L) put("publishedAt", ep.publishedAt)
-                            put("played", ep.played)
-                            if (ep.playedAt > 0L) put("playedAt", ep.playedAt)
-                            if (ep.completedAt > 0L) put("completedAt", ep.completedAt)
-                            if (ep.positionMs > 0L) put("positionMs", ep.positionMs)
+                            if (ep.starredAt > 0L || ep.starred) {
+                                put("starred", ep.starred)
+                                put("starredAt", ep.starredAt.coerceAtLeast(1))
+                            }
+                            if (includePlaybackHistory) {
+                                put("played", ep.played)
+                                if (ep.playedAt > 0L) put("playedAt", ep.playedAt)
+                                if (ep.completedAt > 0L) put("completedAt", ep.completedAt)
+                                if (ep.positionMs > 0L) put("positionMs", ep.positionMs)
+                            }
                             val dur = ep.effectiveDurationMs
                             if (dur > 0L) put("durationMs", dur)
                         },
@@ -306,7 +317,7 @@ object PodsBackup {
                 val key = urlByFeedId[feed.id] ?: continue
                 epsObj.put(key, arr)
             }
-            root.put("episodes", epsObj)
+            if (includePlaybackHistory || epsObj.length() > 0) root.put("episodes", epsObj)
         }
 
         val liveQuotes = quotes
@@ -428,12 +439,14 @@ object PodsBackup {
                         title = eo.optString("title", "").trim(),
                         publishedAt = eo.optLong("publishedAt", 0L).coerceAtLeast(0L),
                         played = eo.optBoolean("played", false),
+                        starred = eo.optBoolean("starred", false),
+                        starredAt = eo.optLong("starredAt", 0L).coerceAtLeast(if (eo.optBoolean("starred")) 1L else 0L),
                         playedAt = eo.optLong("playedAt", 0L).coerceAtLeast(0L),
                         completedAt = eo.optLong("completedAt", 0L).coerceAtLeast(0L),
                         positionMs = eo.optLong("positionMs", 0L).coerceAtLeast(0L),
                         durationMs = eo.optLong("durationMs", 0L).coerceAtLeast(0L),
                     )
-                    if (ep.resolveId() != null && (ep.played || ep.positionMs > 0L || ep.playedAt > 0L || ep.completedAt > 0L)) {
+                    if (ep.resolveId() != null && (ep.played || ep.positionMs > 0L || ep.playedAt > 0L || ep.completedAt > 0L || ep.starredAt > 0L)) {
                         list += ep
                     }
                 }

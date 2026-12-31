@@ -21,6 +21,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import dev.mandel.layer.pods.model.StarState
 import org.junit.rules.TemporaryFolder
 import java.io.File
 
@@ -129,6 +130,11 @@ class PodsLayerSyncOptionalTest {
     private class FakeLocalStore(
         override var layerGranted: Boolean = false,
     ) : PodsSyncLocalStore {
+        val stars = mutableMapOf<String, StarState>()
+        override fun starChanges() = stars.toMap()
+        override fun applyStar(feedId: String, episodeId: String, state: StarState) {
+            stars[Keys.queueId(feedId, episodeId)] = state
+        }
         val feeds = linkedMapOf<String, Feed>()
         val deletedFeedIds = mutableSetOf<String>()
         val episodes = linkedMapOf<Pair<String, String>, Episode>()
@@ -477,5 +483,32 @@ class PodsLayerSyncOptionalTest {
         clock += PodsLayerSync.SELF_ECHO_SUPPRESS_MS + 100L
         transport.observerCallbacks[Keys.epColl(targetFeedId)]?.invoke()
         assertTrue("external observer event should trigger sync pass", transport.listCalls > listBefore)
+    }
+
+    @Test fun starsSyncBeforeGrantAndFeedHydrationWithDeterministicTies() {
+        val store = FakeLocalStore()
+        store.stars["f.a"] = StarState(false, 10)
+        store.stars["f.b"] = StarState(false, 12)
+        store.stars["f.c"] = StarState(true, 15)
+        val transport = FakeTransport(installed = true)
+        val remote = mutableMapOf(
+            "f.a" to JSONObject().put("starred", true).put("changedAt", 10),
+            "f.b" to JSONObject().put("starred", true).put("changedAt", 11),
+            "f.d" to JSONObject().put("starred", true).put("changedAt", 25),
+        )
+        transport.collections[Keys.COLL_STARS] = remote
+        val sync = newSync(transport, store)
+        sync.start(0)
+        assertTrue(Keys.COLL_STARS in transport.registeredObservers)
+        assertEquals(StarState(true, 10), store.stars["f.a"])
+        assertFalse(remote.getValue("f.b").getBoolean("starred"))
+        assertTrue(remote.getValue("f.c").getBoolean("starred"))
+        assertEquals(StarState(true, 25), store.stars["f.d"])
+        assertFalse(store.layerGranted)
+        val writes = transport.setCalls
+        sync.pushStar("f", "d", StarState(false, 26))
+        assertEquals(writes + 1, transport.setCalls)
+        assertFalse(remote.getValue("f.d").getBoolean("starred"))
+        assertEquals(26L, remote.getValue("f.d").getLong("changedAt"))
     }
 }

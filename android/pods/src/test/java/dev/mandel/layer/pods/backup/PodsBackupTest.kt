@@ -407,4 +407,29 @@ class PodsBackupTest {
         val newerQ1 = q1.copy(body = "Edited quote body", updatedAt = q1.updatedAt + 5000L)
         assertEquals(newerQ1, PodsBackup.mergeQuote(local = q1, imported = newerQ1))
     }
+
+    @Test fun starOnlyAndUnstarredEpisodesRoundTripWithoutProgress() {
+        val feed = sampleFeeds.first()
+        val ep = Episode(id = "one", feedId = feed.id, mediaUrl = "u", title = "Star", starred = true, starredAt = 20)
+        val other = ep.copy(id = "two", mediaUrl = "v", starred = false, starredAt = 30)
+        val json = PodsBackup.exportJson(sampleFeeds, ShowDefaults(), EpisodeDisplayPrefs(), emptyMap(),
+            mapOf(feed.id to listOf(ep, other)))
+        val episodes = PodsBackup.parseAny(json).episodesByFeedId.getValue(feed.id)
+        assertEquals(setOf(true to 20L, false to 30L), episodes.map { it.starred to it.starredAt }.toSet())
+    }
+
+    @Test fun backupWithoutHistoryPreservesStarsWithoutPlaybackFields() {
+        val feed = sampleFeeds.first()
+        val ep = Episode(id = "one", feedId = feed.id, mediaUrl = "u", title = "Star", starred = true,
+            starredAt = 30, played = true, playedAt = 20, completedAt = 21, positionMs = 12345)
+        val json = PodsBackup.exportJson(sampleFeeds, ShowDefaults(), EpisodeDisplayPrefs(), emptyMap(),
+            mapOf(feed.id to listOf(ep)), includePlaybackHistory = false)
+        val restored = PodsBackup.parseAny(json).episodesByFeedId.getValue(feed.id).single()
+        assertTrue(restored.starred)
+        assertEquals(30L, restored.starredAt)
+        assertFalse(restored.played)
+        assertEquals(0L, restored.playedAt)
+        assertEquals(0L, restored.completedAt)
+        assertEquals(0L, restored.positionMs)
+    }
 }

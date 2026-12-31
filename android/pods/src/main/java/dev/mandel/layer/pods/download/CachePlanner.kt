@@ -25,6 +25,9 @@ object CachePlanner {
         val sizeBytes: Long,
         val played: Boolean,
         val subscribed: Boolean,
+        val starred: Boolean = false,
+        val starredAt: Long = 0,
+        val inProgress: Boolean = false,
     ) {
         val mediaId: String get() = "$feedId.$episodeId"
     }
@@ -122,17 +125,35 @@ object CachePlanner {
             )
         }
 
-        // Greedy selection by effective score (already-cached preferred on ties, then smaller size)
+        fun tier(item: PackItem): Int {
+            val ep = predById[item.mediaId]?.episode
+            val copy = (item as? PackItem.Existing)?.entry
+            return when {
+                ep?.isInProgress == true || copy?.inProgress == true -> 1
+                ep?.starred == true || copy?.starred == true -> 2
+                else -> 3
+            }
+        }
+
         val sortedPool = pool.sortedWith(
-            compareByDescending<PackItem> { it.effectiveScore }
+            compareBy<PackItem> { tier(it) }
+                .thenByDescending {
+                    if (tier(it) == 2) predById[it.mediaId]?.episode?.starredAt
+                        ?: (it as? PackItem.Existing)?.entry?.starredAt ?: 0L else 0L
+                }
+                .thenByDescending { it.effectiveScore }
                 .thenByDescending { it.isExisting }
                 .thenBy { it.sizeBytes },
         )
 
         var usedBytes = 0L
+        var starBytes = 0L
         val selectedIds = HashSet<String>()
         for (item in sortedPool) {
-            if (usedBytes + item.sizeBytes <= safeBudget) {
+            val star = tier(item) == 2
+            if (star && item.sizeBytes > safeBudget / 2 - starBytes) continue
+            if (item.sizeBytes <= safeBudget - usedBytes) {
+                if (star) starBytes += item.sizeBytes
                 selectedIds += item.mediaId
                 usedBytes += item.sizeBytes
             }
@@ -140,10 +161,9 @@ object CachePlanner {
 
         val keep = retained.filter { it.mediaId in selectedIds }
         val displaced = retained.filter { it.mediaId !in selectedIds }
-        val toDownload = pool
+        val toDownload = sortedPool
             .filterIsInstance<PackItem.Candidate>()
             .filter { it.mediaId in selectedIds }
-            .sortedByDescending { it.prediction.score }
             .map { it.prediction }
 
         return CachePlan(

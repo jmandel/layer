@@ -19,6 +19,7 @@ interface PodsController {
     val predictionsState: StateFlow<PredictionsState>
     val playbackState: StateFlow<PlaybackStateUi>
     val queueState: StateFlow<List<QueuedEpisode>>
+    fun isOnline(): Boolean
     val downloadsState: StateFlow<DownloadsActivityState>
     val archivedFeeds: StateFlow<List<Feed>>
     val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs>
@@ -61,6 +62,8 @@ interface PodsController {
     fun pinDownload(episodeId: String)
     fun pinDownload(feedId: String, episodeId: String)
     /** Records negative online-learning feedback and hides from top predictions. Accepts `episode.mediaId` or `episode.id`. */
+    fun toggleStar(feedId: String, episodeId: String)
+    fun setStarred(feedId: String, episodeId: String, starred: Boolean)
     fun dismissPrediction(episodeId: String)
     fun dismissPrediction(feedId: String, episodeId: String)
 
@@ -79,6 +82,9 @@ interface PodsController {
     fun skipBackward(deltaMs: Long = 10_000L)
     fun undoLastAdSkip()
     fun setPlaybackSpeed(speed: Float)
+    fun toggleOneXSpeed()
+    fun longPressTargetSpeed(feedId: String?, currentSpeed: Float): Float
+    val suggestedSpeeds: List<Float>
     /** Updates the global default playback speed (applies immediately if current show inherits speed). */
     fun setGlobalPlaybackSpeed(speed: Float)
     /** Sets a per-show playback speed override, or clears it (`null`) to inherit the global default. */

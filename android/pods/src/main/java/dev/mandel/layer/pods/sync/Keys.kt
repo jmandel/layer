@@ -9,6 +9,7 @@ import java.security.MessageDigest
 object Keys {
     const val COLL_FEED = "antennapod.feed"
     const val COLL_QUEUE = "antennapod.queue"
+    const val COLL_STARS = "pods.stars"
     const val COLL_USAGE = "pods.usage"
     const val COLL_FEEDPREF = "pods.feedpref"
     const val COLL_DEFAULTS = "pods.defaults"

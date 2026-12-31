@@ -423,6 +423,14 @@ class PlaybackSessionCoordinator {
         true
     }
 
+    fun patchStar(episode: Episode) = synchronized(lock) {
+        _state.update { cur ->
+            val current = cur.episode ?: return@update cur
+            val merged = current.withLatestStar(episode)
+            if (merged === current) cur else cur.copy(episode = merged)
+        }
+    }
+
     /** Optimistically updates playback speed synchronously (works even when service is dead — H10). */
     fun applyOptimisticSpeed(speed: Float, isCustomForShow: Boolean? = null) = synchronized(lock) {
         val clamped = dev.mandel.layer.pods.model.ShowDefaults.clampSpeed(speed)

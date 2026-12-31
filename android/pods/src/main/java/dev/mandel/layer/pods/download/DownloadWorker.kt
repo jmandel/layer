@@ -22,6 +22,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import dev.mandel.layer.pods.PodsApp
+import dev.mandel.layer.pods.refresh.hasValidatedNetwork
 import dev.mandel.layer.pods.db.PodsRepository
 import dev.mandel.layer.pods.model.DownloadOrigin
 import dev.mandel.layer.pods.model.DownloadProgress
@@ -217,7 +218,36 @@ internal class DownloadCancelledException : IOException("Download cancelled")
 internal sealed interface CancellableDownloadResult {
     data class Completed(val file: File, val bytes: Long) : CancellableDownloadResult
     data object Cancelled : CancellableDownloadResult
-    data class Failed(val error: Throwable) : CancellableDownloadResult
+    data class Deferred(val error: Throwable) : CancellableDownloadResult
+    data class PermanentFailure(val error: Throwable) : CancellableDownloadResult
+}
+
+internal fun episodeRequest(url: String, userAgent: UserAgentMode): Request? = try {
+    Request.Builder().url(url).tag(UserAgentMode::class.java, userAgent).build()
+} catch (_: IllegalArgumentException) {
+    null
+}
+
+internal class HttpDownloadError(val status: Int) : IOException("HTTP $status")
+private class NetworkReadError(val error: IOException) : IOException(error)
+
+internal fun classifyDownloadError(error: Throwable, online: Boolean): CancellableDownloadResult {
+    val transient = when (error) {
+        is DownloadCancelledException -> return CancellableDownloadResult.Cancelled
+        is HttpDownloadError -> error.status == 408 || error.status == 429 || error.status in 500..599
+        is SSLException -> !online
+        is java.net.MalformedURLException -> false
+        is IOException -> true // Only network I/O reaches this classifier.
+        else -> false
+    }
+    return if (transient) CancellableDownloadResult.Deferred(error)
+    else CancellableDownloadResult.PermanentFailure(error)
+}
+
+private inline fun <T> networkRead(block: () -> T): T = try {
+    block()
+} catch (e: IOException) {
+    throw NetworkReadError(e)
 }
 
 /**
@@ -234,6 +264,8 @@ internal fun executeCancellableDownload(
     target: File,
     expectedSizeBytes: Long,
     cancelRegistry: DownloadCancelRegistry,
+    online: () -> Boolean = { true },
+    allowBytes: (Long) -> Boolean = { true },
     progressIntervalMs: Long = 250L,
     clockMs: () -> Long = { System.currentTimeMillis() },
     onProgress: (Float) -> Unit = {},
@@ -249,12 +281,12 @@ internal fun executeCancellableDownload(
         return CancellableDownloadResult.Cancelled
     }
     return try {
-        call.execute().use { resp ->
+        networkRead { call.execute() }.use { resp ->
             if (cancelRegistry.isCancelled(mediaId) || call.isCanceled()) {
                 throw DownloadCancelledException()
             }
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            val body = resp.body ?: error("Empty body")
+            if (!resp.isSuccessful) throw HttpDownloadError(resp.code)
+            val body = resp.body ?: throw NetworkReadError(java.io.EOFException("Empty body"))
             val contentLen = body.contentLength().coerceAtLeast(expectedSizeBytes).coerceAtLeast(0L)
             if (contentLen > 0L) {
                 onProgressBytes(0L, contentLen, 0f)
@@ -270,12 +302,13 @@ internal fun executeCancellableDownload(
                             call.cancel()
                             throw DownloadCancelledException()
                         }
-                        val n = input.read(buf)
+                        val n = networkRead { input.read(buf) }
                         if (n < 0) break
                         if (cancelRegistry.isCancelled(mediaId) || call.isCanceled()) {
                             call.cancel()
                             throw DownloadCancelledException()
                         }
+                        if (!allowBytes(written + n)) throw DownloadCancelledException()
                         out.write(buf, 0, n)
                         written += n
                         val now = clockMs()
@@ -291,16 +324,22 @@ internal fun executeCancellableDownload(
             if (cancelRegistry.isCancelled(mediaId) || call.isCanceled()) {
                 throw DownloadCancelledException()
             }
+            // RSS size is only an estimate. The response length is authoritative.
+            if (written == 0L || written < body.contentLength()) {
+                throw NetworkReadError(java.io.EOFException("Incomplete audio stream"))
+            }
             if (target.exists()) target.delete()
             check(part.renameTo(target)) { "Failed to finalize ${target.name}" }
             CancellableDownloadResult.Completed(target, target.length())
         }
     } catch (t: Throwable) {
         runCatching { part.delete() }
-        if (t is DownloadCancelledException || cancelRegistry.isCancelled(mediaId) || call.isCanceled()) {
-            CancellableDownloadResult.Cancelled
-        } else {
-            CancellableDownloadResult.Failed(t)
+        when {
+            t is DownloadCancelledException || cancelRegistry.isCancelled(mediaId) -> CancellableDownloadResult.Cancelled
+            t is NetworkReadError -> classifyDownloadError(t.error, online())
+            t is HttpDownloadError -> classifyDownloadError(t, online())
+            t is IOException -> CancellableDownloadResult.PermanentFailure(IOException("Cannot save audio: ${t.message}", t))
+            else -> CancellableDownloadResult.PermanentFailure(t)
         }
     } finally {
         cancelRegistry.unregisterCall(mediaId, call)
@@ -606,9 +645,9 @@ class EpisodeDownloader(
         ep: Episode,
         origin: DownloadOrigin,
         workerToken: String = "single-${System.nanoTime()}",
+        cacheLimit: Long = Long.MAX_VALUE,
         onProgress: (Float) -> Unit = {},
     ): File? = withContext(Dispatchers.IO) {
-        if (ep.mediaUrl.isBlank()) return@withContext null
         val mediaId = ep.mediaId
         if (!ownershipGate.tryAcquire(mediaId, workerToken)) {
             Log.d(TAG, "Skipping ${ep.title}: already owned by another download worker")
@@ -649,13 +688,22 @@ class EpisodeDownloader(
                 totalBytes = initialTotal,
             )
 
-            val req = Request.Builder()
-                .url(ep.mediaUrl)
-                .tag(UserAgentMode::class.java, prefs.userAgent)
-                .build()
-
-            when (
-                val outcome = executeCancellableDownload(
+            val req = episodeRequest(ep.mediaUrl, prefs.userAgent)
+            var overBudget = false
+            var limit = if (effectiveOrigin == DownloadOrigin.AUTO_CACHE) cacheLimit else Long.MAX_VALUE
+            val outcome = when {
+                req == null -> CancellableDownloadResult.PermanentFailure(IllegalArgumentException("Invalid episode URL"))
+                !hasValidatedNetwork(context) -> CancellableDownloadResult.Deferred(UnknownHostException())
+                else -> executeCancellableDownload(
+                    allowBytes = { bytes ->
+                        if (bytes > limit) {
+                            if (repo.getEpisode(ep.feedId, ep.id)?.downloadOrigin == DownloadOrigin.MANUAL) {
+                                limit = Long.MAX_VALUE
+                            } else overBudget = true
+                        }
+                        !overBudget
+                    },
+                    online = { hasValidatedNetwork(context) },
                     mediaId = mediaId,
                     request = req,
                     callFactory = http,
@@ -677,7 +725,6 @@ class EpisodeDownloader(
                                     episodeId = ep.id,
                                     state = DownloadState.DOWNLOADING,
                                     progress = frac,
-                                    origin = liveOrigin,
                                 )
                             }
                             emitPatch(
@@ -693,7 +740,8 @@ class EpisodeDownloader(
                         }
                     },
                 )
-            ) {
+            }
+            when (outcome) {
                 is CancellableDownloadResult.Completed -> {
                     val finalOrigin = if (repo.getEpisode(ep.feedId, ep.id)?.downloadOrigin == DownloadOrigin.MANUAL) {
                         DownloadOrigin.MANUAL
@@ -726,40 +774,50 @@ class EpisodeDownloader(
                 CancellableDownloadResult.Cancelled -> {
                     Log.i(TAG, "download ($effectiveOrigin) cancelled for ${ep.title}")
                     runCatching { part.delete() }
-                    if (cancelRegistry.isCancelled(mediaId)) {
-                        repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
-                        emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
-                    } else if (effectiveOrigin != DownloadOrigin.AUTO_CACHE) {
-                        // Preempted by OS/WorkManager rather than user cancel: keep row QUEUED for retry.
-                        repo.requeueDownloadIfDownloading(ep.feedId, ep.id)
-                        emitPatch(ep.feedId, ep.id, DownloadState.QUEUED, 0f, origin = effectiveOrigin, totalBytes = initialTotal)
-                    }
-                    null
-                }
-                is CancellableDownloadResult.Failed -> {
-                    val errMsg = formatDownloadError(outcome.error)
-                    Log.w(TAG, "download ($effectiveOrigin) failed for ${ep.title}: $errMsg")
-                    runCatching { part.delete() }
-                    if (effectiveOrigin == DownloadOrigin.AUTO_CACHE) {
-                        // Don't leave failed error badges on speculative background auto-cache items
+                    if (overBudget && repo.clearSpeculativeDownload(ep.feedId, ep.id)) {
+                        emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, origin = DownloadOrigin.NONE)
+                    } else if (cancelRegistry.isCancelled(mediaId)) {
                         repo.updateDownloadState(ep.feedId, ep.id, DownloadState.NONE, localPath = null, progress = 0f)
                         emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, localPath = null, origin = DownloadOrigin.NONE)
                     } else {
-                        repo.updateDownloadState(ep.feedId, ep.id, DownloadState.FAILED, progress = 0f, origin = effectiveOrigin)
-                        emitPatch(
-                            feedId = ep.feedId,
-                            episodeId = ep.id,
-                            state = DownloadState.FAILED,
-                            progress = 0f,
-                            origin = effectiveOrigin,
-                            error = errMsg,
-                        )
+                        deferDownload(ep, initialTotal)
+                    }
+                    null
+                }
+                is CancellableDownloadResult.Deferred -> {
+                    deferDownload(ep, initialTotal)
+                    null
+                }
+                is CancellableDownloadResult.PermanentFailure -> {
+                    val originNow = repo.finishDownloadAttempt(ep.feedId, ep.id, DownloadState.FAILED)
+                    if (originNow != null) {
+                        emitPatch(ep.feedId, ep.id, DownloadState.FAILED, 0f, origin = originNow,
+                            error = formatDownloadError(outcome.error))
                     }
                     null
                 }
             }
         } finally {
             ownershipGate.release(mediaId, workerToken)
+        }
+    }
+
+    /** Deferred speculative picks must still qualify on the next optimization pass. */
+    internal fun discardStaleCacheRequests(selected: Set<String>) {
+        for (ep in repo.getEpisodesByDownloadStates(listOf(DownloadState.QUEUED, DownloadState.DOWNLOADING))) {
+            if (ep.downloadOrigin != DownloadOrigin.AUTO_CACHE || ep.mediaId in ownershipGate.activeMediaIds()) continue
+            if (ep.mediaId in selected && ep.downloadState == DownloadState.QUEUED) continue
+            if (repo.clearSpeculativeDownload(ep.feedId, ep.id)) {
+                emitPatch(ep.feedId, ep.id, DownloadState.NONE, 0f, origin = DownloadOrigin.NONE)
+            }
+        }
+    }
+
+    private fun deferDownload(ep: Episode, total: Long) {
+        val origin = repo.finishDownloadAttempt(ep.feedId, ep.id, DownloadState.QUEUED) ?: return
+        emitPatch(ep.feedId, ep.id, DownloadState.QUEUED, 0f, origin = origin, totalBytes = total)
+        if (origin == DownloadOrigin.MANUAL && ep.downloadOrigin != DownloadOrigin.MANUAL) {
+            scheduleDownloadWorker(requireUnmetered = false, policy = ExistingWorkPolicy.KEEP)
         }
     }
 
@@ -773,11 +831,12 @@ class EpisodeDownloader(
             repo.recoverOrphanedDownloadingRows(ownershipGate.activeMediaIds())
 
             var completedInPass = 0
-            while (true) {
+            val attempted = mutableSetOf<String>()
+            while (hasValidatedNetwork(context)) {
                 val allowAuto = isUnmeteredNetwork()
                 val claimed = repo.claimNextQueuedDownload(
                     allowAuto = allowAuto,
-                    excludedMediaIds = ownershipGate.activeMediaIds(),
+                    excludedMediaIds = ownershipGate.activeMediaIds() + attempted,
                 ) ?: break
 
                 if (cancelRegistry.isCancelled(claimed.mediaId)) {
@@ -815,7 +874,9 @@ class EpisodeDownloader(
                         currentTitle = claimed.title,
                     )
                 }
-                completedInPass++
+                if (file == null) attempted += claimed.mediaId else completedInPass++
+                // Bound the SQL parameter count on older Android SQLite builds.
+                if (attempted.size >= 900) break
                 if (file != null && effectiveOrigin == DownloadOrigin.AUTO) {
                     trimKeepCount(claimed.feedId, prefs.keepCount)
                 }
@@ -836,7 +897,8 @@ class EpisodeDownloader(
             val parsed = Keys.parseQueueId(mediaId) ?: continue
             if (!cancelRegistry.isCancelled(mediaId)) {
                 runCatching { partFileFor(parsed.first, parsed.second).delete() }
-                repo.requeueDownloadIfDownloading(parsed.first, parsed.second)
+                val origin = repo.finishDownloadAttempt(parsed.first, parsed.second, DownloadState.QUEUED)
+                if (origin != null) emitPatch(parsed.first, parsed.second, DownloadState.QUEUED, 0f, origin = origin)
             }
         }
     }

@@ -540,4 +540,15 @@ class PlaybackSessionCoordinatorTest {
         assertFalse(coord.refreshParked(seq, epB, epB, emptyList()))
         assertEquals(parked, coord.state.value)
     }
+
+    @Test fun starsApplyOnlyToCurrentEpisodeAndIgnoreLateSnapshots() {
+        val coord = PlaybackSessionCoordinator()
+        coord.beginPlayRequest(epA, feed)
+        coord.patchStar(epA.copy(starred = true, starredAt = 100))
+        coord.patchStar(epA.copy(starred = false, starredAt = 90))
+        coord.patchStar(epA.copy(id = "other", starred = false, starredAt = 200))
+        assertTrue(coord.state.value.episode!!.starred)
+        coord.patchStar(epA.copy(starred = false, starredAt = 101))
+        assertFalse(coord.state.value.episode!!.starred)
+    }
 }

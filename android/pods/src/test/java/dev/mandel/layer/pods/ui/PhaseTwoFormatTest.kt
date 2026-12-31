@@ -327,4 +327,10 @@ class PhaseTwoFormatTest {
         assertEquals("Updated just now", Fmt.tasteUpdated(now - 5_000L, now))
         assertEquals("Updated 3 h ago", Fmt.tasteUpdated(now - 3 * 3_600_000L, now))
     }
+
+    @Test fun starsIntersectWithStatusAndDownloaded() {
+        val star = ep("star", played = true, dl = DownloadState.DOWNLOADED).copy(starred = true)
+        val items = listOf(star, star.copy(starred = false), star.copy(played = false), star.copy(downloadState = DownloadState.NONE))
+        assertEquals(listOf(star), Fmt.filterEpisodes(items, setOf(EpisodeFilter.STARRED, EpisodeFilter.PLAYED, EpisodeFilter.DOWNLOADED)))
+    }
 }

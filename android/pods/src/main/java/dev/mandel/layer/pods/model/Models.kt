@@ -95,6 +95,7 @@ enum class FeedViewMode(val wire: String, val label: String) {
 }
 
 enum class SearchFilter {
+    STARRED,
     DOWNLOADED,
     IN_PROGRESS,
     PLAYED,
@@ -234,6 +235,10 @@ data class Feed(
     val recencyAt: Long get() = maxOf(newestReleaseAt, lastListenAt)
 }
 
+data class StarState(val starred: Boolean, val changedAt: Long) : Comparable<StarState> {
+    override fun compareTo(other: StarState) = compareValuesBy(this, other, StarState::changedAt, StarState::starred)
+}
+
 data class Episode(
     val id: String,
     val feedId: String,
@@ -259,7 +264,14 @@ data class Episode(
     val adCutTotalMs: Long = 0L,
     val season: Int? = null,
     val episodeNumber: Int? = null,
+    val starred: Boolean = false,
+    val starredAt: Long = 0L,
 ) {
+    fun withLatestStar(other: Episode?): Episode =
+        if (other != null && mediaId == other.mediaId &&
+            (other.starredAt > starredAt || (other.starredAt == starredAt && other.starred && !starred))
+        ) copy(starred = other.starred, starredAt = other.starredAt) else this
+
     /** Plain-text cleaned episode description snippet (alias for [summary]). */
     val description: String get() = summary
 
@@ -449,12 +461,17 @@ data class DownloadQueueItem(
     val error: String? = null,
 )
 
+enum class DownloadWaitReason { NONE, OFFLINE, NEEDS_WIFI }
+
 data class DownloadsActivityState(
+    val waitReason: DownloadWaitReason = DownloadWaitReason.NONE,
     val active: List<DownloadQueueItem> = emptyList(),
     val queued: List<DownloadQueueItem> = emptyList(),
     val failed: List<DownloadQueueItem> = emptyList(),
     val completedInBatch: Int = 0,
 ) {
+    val activeCount: Int get() = active.size
+    val queuedCount: Int get() = queued.size
     val activeAndQueuedCount: Int get() = active.size + queued.size
     val batchTotal: Int get() = completedInBatch + activeAndQueuedCount
     val hasActivity: Boolean get() = active.isNotEmpty() || queued.isNotEmpty() || failed.isNotEmpty()

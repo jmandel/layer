@@ -19,6 +19,7 @@ import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.playback.PodsPlaybackService
 import dev.mandel.layer.pods.sync.Keys
+import dev.mandel.layer.pods.predict.ListenPredictor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -144,6 +145,7 @@ class PredictiveCacheManager(
         if (!runMutex.tryLock()) return@withContext
         try {
             refreshStatus(isRunning = true, currentTitle = "Clearing cache…", lastError = null)
+            downloader.discardStaleCacheRequests(emptySet())
             val entries = repo.getAutoCachedEntries()
             for (entry in entries) {
                 evictSingleAutoEntry(entry)
@@ -186,13 +188,18 @@ class PredictiveCacheManager(
             refreshStatus(isRunning = true, currentTitle = "Ranking episodes…", lastError = null)
 
             val budgetBytes = prefs.predictiveCacheBudgetBytes
-            val predictions = repo.computePredictions(maxResults = 120, dayAheadTimeSlot = true)
+            val feeds = repo.getAllFeeds()
+            val predictions = ListenPredictor.cacheCandidates(
+                repo.computePredictions(maxResults = 120, dayAheadTimeSlot = true, preloadedFeeds = feeds),
+                repo.getCachePriorityEpisodes(), feeds.associateBy { it.id },
+            )
             val existingAuto = repo.getAutoCachedEntries()
             val usage = repo.getCacheUsageSummary()
             // Never evict what's queued or waiting on the deck. Only copies that exist are protected: the
             // planner skips protected ids as downloads too, and a queued pick is still worth caching.
             val upNextIds = repo.getQueuedMediaIds() + setOfNotNull(prefs.parkedEpisodeMediaId)
-            val protectedIds = usage.manualMediaIds + existingAuto.map { it.mediaId }.filter { it in upNextIds }
+            val protectedIds = usage.manualMediaIds + setOfNotNull(PodsPlaybackService.instance?.currentLoadedMediaId()) +
+                existingAuto.map { it.mediaId }.filter { it in upNextIds }
 
             val plan = CachePlanner.plan(
                 predictions = predictions,
@@ -210,6 +217,7 @@ class PredictiveCacheManager(
             // Phase 1: Evict displaced/played/unsubscribed AUTO_CACHE files FIRST so disk stays within budget
             lastErr = networkError()
             if (lastErr != null || !prefs.predictiveCacheEnabled) return@withContext false
+            downloader.discardStaleCacheRequests(plan.download.mapTo(hashSetOf()) { it.episode.mediaId })
             for (entry in plan.evict) {
                 evictSingleAutoEntry(entry)
             }
@@ -217,6 +225,9 @@ class PredictiveCacheManager(
 
             // Phase 2: Download newly selected episodes + run :adcut analysis for .adcut.json sidecar
             var currentAutoBytes = repo.getCacheUsageSummary().autoUsedBytes
+            var starBytes = repo.getAutoCachedEntries().filter {
+                it.starred && !it.played && !it.inProgress && it.mediaId !in protectedIds
+            }.sumOf { it.sizeBytes }
             for (pred in plan.download) {
                 if (!prefs.predictiveCacheEnabled) return@withContext false
                 val currentBudget = prefs.predictiveCacheBudgetBytes
@@ -224,12 +235,16 @@ class PredictiveCacheManager(
 
                 // Re-verify episode wasn't manually/auto downloaded or played concurrently
                 val fresh = repo.getEpisode(pred.feed.id, pred.episode.id) ?: continue
+                val star = fresh.starred && !fresh.isInProgress
+                val estimate = ListenPredictor.estimateEpisodeBytes(fresh)
+                if (estimate > currentBudget - currentAutoBytes || (star && estimate > currentBudget / 2 - starBytes)) continue
+                if (fresh.starredAt != pred.episode.starredAt || fresh.isInProgress != pred.episode.isInProgress) continue
                 if (fresh.played ||
                     fresh.downloadOrigin == DownloadOrigin.MANUAL ||
                     fresh.downloadOrigin == DownloadOrigin.AUTO ||
                     fresh.downloadState == DownloadState.DOWNLOADED ||
                     fresh.downloadState == DownloadState.DOWNLOADING ||
-                    fresh.downloadState == DownloadState.QUEUED
+                    (fresh.downloadState == DownloadState.QUEUED && fresh.downloadOrigin != DownloadOrigin.AUTO_CACHE)
                 ) {
                     continue
                 }
@@ -240,8 +255,11 @@ class PredictiveCacheManager(
                     return@withContext false
                 }
                 refreshStatus(isRunning = true, currentTitle = fresh.title, lastError = null)
-                val file = downloader.downloadSingleEpisode(fresh, origin = DownloadOrigin.AUTO_CACHE)
+                val remaining = currentBudget - currentAutoBytes
+                val maxBytes = if (star) minOf(remaining, currentBudget / 2 - starBytes) else remaining
+                val file = downloader.downloadSingleEpisode(fresh, origin = DownloadOrigin.AUTO_CACHE, cacheLimit = maxBytes)
                 if (file != null) {
+                    if (star) starBytes += file.length()
                     currentAutoBytes = repo.getCacheUsageSummary().autoUsedBytes
                     refreshStatus(isRunning = true, currentTitle = fresh.title, lastError = null)
                 } else if (!downloader.cancelRegistry.isCancelled(fresh.mediaId)) {
@@ -270,17 +288,10 @@ class PredictiveCacheManager(
     private fun evictSingleAutoEntry(entry: CachePlanner.CachedEntry) {
         // Never evict the episode actively loaded by ExoPlayer (M10)
         if (PodsPlaybackService.instance?.currentLoadedMediaId() == Keys.queueId(entry.feedId, entry.episodeId)) return
-        // Double-check origin in SQLite right before deleting so a concurrent manual/auto download is never evicted
-        val fresh = repo.getEpisode(entry.feedId, entry.episodeId)
-        if (fresh != null && fresh.downloadOrigin != DownloadOrigin.AUTO_CACHE) return
-        downloader.deleteFilesFor(entry.feedId, entry.episodeId, entry.localPath)
-        repo.updateDownloadState(
-            feedId = entry.feedId,
-            episodeId = entry.episodeId,
-            state = DownloadState.NONE,
-            localPath = null,
-            progress = 0f,
-        )
+        if (entry.mediaId == prefs.parkedEpisodeMediaId) return
+        repo.evictAutoCacheIfUnchanged(entry) {
+            downloader.deleteFilesFor(entry.feedId, entry.episodeId, entry.localPath)
+        }
     }
 
     companion object {

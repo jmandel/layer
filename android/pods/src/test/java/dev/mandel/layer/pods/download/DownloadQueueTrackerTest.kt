@@ -1,6 +1,7 @@
 package dev.mandel.layer.pods.download
 
 import dev.mandel.layer.pods.model.DownloadOrigin
+import dev.mandel.layer.pods.model.DownloadWaitReason
 import dev.mandel.layer.pods.model.DownloadQueueItem
 import dev.mandel.layer.pods.model.DownloadState
 import dev.mandel.layer.pods.model.DownloadsActivityState
@@ -336,5 +337,24 @@ class DownloadQueueTrackerTest {
         assertFalse(registry.isCancelled("f1.e1"))
         assertTrue(registry.wasReEnqueuedAfter("f1.e1", watermark))
         assertFalse(registry.wasReEnqueuedAfter("f1.e2", watermark))
+    }
+
+    @Test fun waitReasonFollowsConnectivityOriginAndActivity() {
+        val tracker = DownloadQueueTracker()
+        tracker.updateNetwork(false, false)
+        assertEquals(DownloadWaitReason.NONE, tracker.state.value.waitReason)
+        tracker.onEnqueued(listOf(sampleItem("x", origin = DownloadOrigin.AUTO)))
+        assertEquals(DownloadWaitReason.OFFLINE, tracker.state.value.waitReason)
+        tracker.updateNetwork(true, false)
+        assertEquals(DownloadWaitReason.NEEDS_WIFI, tracker.state.value.waitReason)
+        tracker.onEnqueued(listOf(sampleItem("y")))
+        assertEquals(DownloadWaitReason.NONE, tracker.state.value.waitReason)
+        tracker.updateNetwork(false, false)
+        tracker.onPatch(EpisodeDownloadPatch("f1", "y", DownloadState.DOWNLOADING, .3f))
+        assertEquals(DownloadWaitReason.NONE, tracker.state.value.waitReason)
+        tracker.onPatch(EpisodeDownloadPatch("f1", "y", DownloadState.FAILED, 0f))
+        tracker.retryItem("f1", "y")
+        assertEquals(DownloadWaitReason.OFFLINE, tracker.state.value.waitReason)
+        assertEquals(2, tracker.state.value.queuedCount)
     }
 }

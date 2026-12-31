@@ -240,6 +240,7 @@ enum class EpisodeFilter(val label: String) {
     IN_PROGRESS("In progress"),
     PLAYED("Played"),
     DOWNLOADED("Downloaded"),
+    STARRED("Starred"),
 }
 
 /** Never started (or only sampled), started but unfinished (incl. the last 30 s), or played. */
@@ -255,10 +256,10 @@ fun Fmt.statusOf(ep: Episode): EpisodeFilter = when {
  */
 fun Fmt.filterEpisodes(episodes: List<Episode>, filters: Set<EpisodeFilter>): List<Episode> {
     if (filters.isEmpty()) return episodes
-    val statuses = filters - EpisodeFilter.DOWNLOADED
+    val statuses = filters - EpisodeFilter.DOWNLOADED - EpisodeFilter.STARRED
     val downloaded = EpisodeFilter.DOWNLOADED in filters
     return episodes.filter { ep ->
-        (statuses.isEmpty() || statusOf(ep) in statuses) && (!downloaded || ep.isReadyOffline)
+        (EpisodeFilter.STARRED !in filters || ep.starred) && (statuses.isEmpty() || statusOf(ep) in statuses) && (!downloaded || ep.isReadyOffline)
     }
 }
 
@@ -269,6 +270,7 @@ fun Fmt.filterSummary(filters: Set<EpisodeFilter>, shown: Int): String =
 
 /** "downloaded unplayed or in progress": the filters as words for an empty state. */
 fun Fmt.filterPhrase(filters: Set<EpisodeFilter>): String = listOfNotNull(
+    "starred".takeIf { EpisodeFilter.STARRED in filters },
     "downloaded".takeIf { EpisodeFilter.DOWNLOADED in filters },
-    EpisodeFilter.entries.filter { it != EpisodeFilter.DOWNLOADED && it in filters }.joinToString(" or ") { it.label.lowercase() }.ifBlank { null },
+    EpisodeFilter.entries.filter { it != EpisodeFilter.DOWNLOADED && it != EpisodeFilter.STARRED && it in filters }.joinToString(" or ") { it.label.lowercase() }.ifBlank { null },
 ).joinToString(" ")

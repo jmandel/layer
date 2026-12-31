@@ -1,5 +1,7 @@
 package dev.mandel.layer.pods.sync
 
+import dev.mandel.layer.pods.model.StarState
+
 import android.content.Context
 import android.database.ContentObserver
 import android.os.Build
@@ -109,6 +111,8 @@ internal class AndroidLayerSyncTransport(context: Context) : LayerSyncTransport 
 
 /** Local persistence boundary for [PodsLayerSync] (production backed by SQLite + SharedPreferences). */
 internal interface PodsSyncLocalStore {
+    fun starChanges(): Map<String, StarState> = emptyMap()
+    fun applyStar(feedId: String, episodeId: String, state: StarState) {}
     var layerGranted: Boolean
     fun setPlaybackSpeed(speed: Float)
     fun getAllFeedIds(includeArchived: Boolean, includeDeleted: Boolean = false): List<String>
@@ -133,6 +137,11 @@ internal class RepoPodsSyncLocalStore(
     private val localPrefs: PodsLocalPrefs,
     private val tasteRepo: TasteRepository? = null,
 ) : PodsSyncLocalStore {
+    override fun starChanges() = repo.getStarChanges()
+    override fun applyStar(feedId: String, episodeId: String, state: StarState) {
+        repo.setEpisodeStarred(feedId, episodeId, state.starred, state.changedAt)
+    }
+
     override var layerGranted: Boolean
         get() = localPrefs.layerGranted
         set(value) { localPrefs.layerGranted = value }
@@ -335,7 +344,7 @@ class PodsLayerSync internal constructor(
     private fun ensureObserversRegisteredLocked() {
         if (!observing) {
             observing = true
-            for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF, Keys.COLL_DEFAULTS, Keys.COLL_TASTE)) {
+            for (coll in listOf(Keys.COLL_FEED, Keys.COLL_USAGE, Keys.COLL_FEEDPREF, Keys.COLL_DEFAULTS, Keys.COLL_TASTE, Keys.COLL_STARS)) {
                 runCatching { transport.registerObserver(coll) { onObservedCollectionChanged(coll) } }
             }
         }
@@ -559,6 +568,7 @@ class PodsLayerSync internal constructor(
             syncShowDefaultsLocked()
             syncFeedPrefsLocked()
             syncTasteProfileLocked()
+            syncStarsLocked()
 
             // Now attempt antennapod.* (requires one-time owner grant)
             val remoteFeedsObj = try {
@@ -796,6 +806,37 @@ class PodsLayerSync internal constructor(
         }
         if (writes.isNotEmpty()) transport.batch(writes)
         base.save(coll, newBase, baseRecs)
+    }
+
+    private fun writeStar(id: String, state: StarState) {
+        transport.set(Keys.COLL_STARS, id, JSONObject()
+            .put("starred", state.starred).put("changedAt", state.changedAt))
+    }
+
+    fun pushStar(feedId: String, episodeId: String, state: StarState) {
+        if (providerConfirmedAbsent) return
+        execute {
+            if (safeIsProviderInstalled()) runCatching { writeStar(Keys.queueId(feedId, episodeId), state) }
+        }
+    }
+
+    private fun syncStarsLocked() {
+        val remote = runCatching { transport.list(Keys.COLL_STARS) }.getOrNull() ?: return
+        val local = localStore.starChanges()
+        // Absence is never a deletion. Only an explicit newer false clears a star.
+        for (id in local.keys + remote.keys().asSequence()) {
+            val (feedId, episodeId) = Keys.parseQueueId(id) ?: continue
+            val obj = remote.optJSONObject(id)
+            val theirs = obj?.let {
+                val value = it.opt("starred") as? Boolean ?: return@let null
+                StarState(value, it.optLong("changedAt")).takeIf { state -> state.changedAt > 0 }
+            }
+            val ours = local[id]
+            when {
+                theirs != null && (ours == null || theirs > ours) -> localStore.applyStar(feedId, episodeId, theirs)
+                ours != null && (theirs == null || ours > theirs) -> runCatching { writeStar(id, ours) }
+            }
+        }
     }
 
     private fun syncUsageLocked() {

@@ -566,6 +566,24 @@ object ListenPredictor {
         return exp(-ageHours / tauHours).coerceIn(0.0, 1.0)
     }
 
+    /** Extend only the cache plan. Learned scores and the For You candidate pool stay unchanged. */
+    fun cacheCandidates(
+        ranked: List<PredictedEpisode>,
+        priority: List<Episode>,
+        feeds: Map<String, Feed>,
+    ): List<PredictedEpisode> {
+        val picks = ranked.associateByTo(linkedMapOf()) { it.episode.mediaId }
+        for (episode in priority) {
+            val feed = feeds[episode.feedId] ?: continue
+            if (feed.archived || episode.played || episode.mediaUrl.isBlank()) continue
+            if (!episode.starred && !episode.isInProgress) continue
+            picks[episode.mediaId] = picks[episode.mediaId]?.copy(episode = episode)
+                ?: PredictedEpisode(episode, feed, 0f, if (episode.isInProgress) "In progress" else "Starred",
+                    estimatedBytes = estimateEpisodeBytes(episode))
+        }
+        return picks.values.toList()
+    }
+
     fun estimateEpisodeBytes(ep: Episode): Long = when {
         ep.fileSizeBytes > 0L -> ep.fileSizeBytes
         ep.effectiveDurationMs > 0L -> (ep.effectiveDurationMs / 1000L) * 16_000L // ~128 kbps

@@ -118,12 +118,12 @@ class PodsStateCache(
         trimEpisodesIfNeeded()
     }
 
-    private fun preserveSummary(existing: Episode?, incoming: Episode): Episode =
-        if (incoming.summary.isEmpty() && existing != null && existing.summary.isNotEmpty()) {
-            incoming.copy(summary = existing.summary)
-        } else {
-            incoming
-        }
+    private fun preserveSummary(existing: Episode?, incoming: Episode): Episode {
+        val current = incoming.withLatestStar(existing)
+        return if (current.summary.isEmpty() && existing != null && existing.summary.isNotEmpty()) {
+            current.copy(summary = existing.summary)
+        } else current
+    }
 
     fun putEpisodeDetails(
         episode: Episode,
@@ -132,7 +132,7 @@ class PodsStateCache(
         showNotesHtml: String,
     ) {
         feeds.putIfAbsent(feed.id, feed)
-        episodes[episode.mediaId] = episode
+        putEpisode(episode)
         if (episodeChapters.isNotEmpty()) {
             chapters[episode.mediaId] = episodeChapters
         }
@@ -364,10 +364,16 @@ class PodsStateCache(
         return builder(ep, feed, cachedChapters, cachedNotes, playback, showNotesLoaded, isFeedRefreshing, canAutoRefresh)
     }
 
-    /**
-     * H4: Patches download state/progress directly into in-memory `episodeCache`, `showCache`,
-     * and `showFlows` without re-querying SQLite.
-     */
+    fun patchStar(feedId: String, episodeId: String, starred: Boolean, at: Long) {
+        fun patch(ep: Episode) = ep.copy(starred = starred, starredAt = at)
+        episodes.computeIfPresent("$feedId.$episodeId") { _, ep -> patch(ep) }
+        shows.computeIfPresent(feedId) { _, state ->
+            state.copy(episodes = state.episodes.map { if (it.id == episodeId) patch(it) else it })
+                .also { showFlows[feedId]?.value = it }
+        }
+    }
+
+    /** Patch episode and show caches without re-querying SQLite. */
     fun patchDownload(patch: EpisodeDownloadPatch) {
         val mediaId = "${patch.feedId}.${patch.episodeId}"
         episodes.computeIfPresent(mediaId) { _, ep -> applyDownloadPatch(ep, patch) }

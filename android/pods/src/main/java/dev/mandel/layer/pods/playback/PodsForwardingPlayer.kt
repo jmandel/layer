@@ -177,6 +177,9 @@ class PodsForwardingPlayer(
         return super.isCommandAvailable(command)
     }
 
+    override fun getSeekForwardIncrement() = 30_000L
+    override fun getSeekBackIncrement() = 10_000L
+
     override fun seekForward() {
         seekTo(currentPosition + 30_000L)
     }

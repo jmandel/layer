@@ -1,6 +1,9 @@
 package dev.mandel.layer.pods.db
 
 import android.content.Context
+import dev.mandel.layer.pods.playback.SpeedHistory
+import dev.mandel.layer.pods.playback.speedKey
+import dev.mandel.layer.pods.playback.toggleTarget
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
 import dev.mandel.layer.pods.model.FeedSortMode
 import dev.mandel.layer.pods.model.FeedViewMode
@@ -12,6 +15,36 @@ import dev.mandel.layer.pods.model.SleepTimerPresets
  */
 class PodsLocalPrefs(context: Context) {
     private val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val history by lazy {
+        val saved = sp.getStringSet("speedHistory", null).orEmpty().mapNotNull { line ->
+            runCatching {
+                val (key, seconds, updated, last) = line.split(',')
+                SpeedHistory.Entry(key.toInt(), seconds.toDouble(), updated.toLong(), last.toLong())
+            }.getOrNull()
+        }
+        SpeedHistory(System.currentTimeMillis(), saved)
+    }
+
+    @Synchronized fun recordSpeed(speed: Float, seconds: Double = 0.0, feedId: String? = null) {
+        history.record(speed, seconds, System.currentTimeMillis())
+        val rows = history.snapshot().mapTo(mutableSetOf()) {
+            "${it.hundredths},${it.decayedSeconds},${it.updatedAtMs},${it.lastUsedAtMs}"
+        }
+        val editor = sp.edit().putStringSet("speedHistory", rows)
+        val key = speedKey(speed)
+        if (feedId != null && key != 100) {
+            editor.putInt("lastNonOne:$feedId", key).putInt("lastNonOneGlobal", key)
+        }
+        editor.apply()
+    }
+
+    fun targetSpeed(feedId: String?, current: Float, default: Float) = toggleTarget(
+        current, feedId?.let { sp.getInt("lastNonOne:$it", 0) }, sp.getInt("lastNonOneGlobal", 0), default,
+    )
+
+    @Synchronized fun suggestedSpeeds(current: Float, last: Float?) =
+        history.topSpeeds(current, last, nowMs = System.currentTimeMillis())
 
     var feedSortMode: FeedSortMode
         get() = FeedSortMode.fromWire(sp.getString(KEY_FEED_SORT, FeedSortMode.ALPHABETICAL.wire))

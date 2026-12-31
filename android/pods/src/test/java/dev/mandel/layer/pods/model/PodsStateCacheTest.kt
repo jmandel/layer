@@ -467,4 +467,14 @@ class PodsStateCacheTest {
         assertFalse(unplayed.played)
         assertEquals(0L, unplayed.positionMs)
     }
+
+    @Test fun starPatchPreservesOtherEpisodeFieldsAndUnstarTime() {
+        val cache = PodsStateCache()
+        cache.putEpisode(ep1)
+        cache.patchStar(ep1.feedId, ep1.id, true, 12)
+        assertEquals(ep1.copy(starred = true, starredAt = 12), cache.getEpisode(ep1.feedId, ep1.id))
+        cache.patchStar(ep1.feedId, ep1.id, false, 15)
+        cache.putEpisode(ep1.copy(starred = true, starredAt = 12))
+        assertEquals(ep1.copy(starredAt = 15), cache.getEpisode(ep1.feedId, ep1.id))
+    }
 }

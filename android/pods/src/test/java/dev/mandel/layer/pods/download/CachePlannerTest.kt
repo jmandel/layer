@@ -196,4 +196,37 @@ class CachePlannerTest {
         assertTrue(plan.keep.isEmpty())
         assertEquals(0L, plan.projectedUsedBytes)
     }
+
+    @Test fun tiersBeatScoreAndNewestStarsShareHalfTheBudget() {
+        val ongoing = pred("resume", .01f, 30).let { it.copy(episode = it.episode.copy(positionMs = 20000)) }
+        fun star(id: String, time: Long, size: Long) = pred(id, .02f, size).let {
+            it.copy(episode = it.episode.copy(starred = true, starredAt = time))
+        }
+        val picks = listOf(pred("big", 1f, 100), pred("fill", .9f, 20), star("old", 1, 25),
+            star("new", 3, 30), star("middle", 2, 20), ongoing, ongoing)
+        val plan = CachePlanner.plan(picks, emptyList(), budgetBytes = 100)
+        assertEquals(listOf("resume", "new", "middle", "fill"), plan.download.map { it.episode.id })
+        assertEquals(100L, plan.projectedUsedBytes)
+    }
+
+    @Test fun existingStarsCountAgainstCapAndLoseBoostAfterPlayback() {
+        val existing = cached("star", 50).copy(starred = true, starredAt = 7)
+        val played = existing.copy(episodeId = "done", played = true)
+        val other = pred("other", .06f, 50).let { it.copy(episode = it.episode.copy(starred = true, starredAt = 7)) }
+        val plan = CachePlanner.plan(listOf(other), listOf(existing, played), budgetBytes = 100)
+        assertEquals(listOf(existing), plan.keep)
+        assertEquals(listOf(played), plan.evict)
+        assertTrue(plan.download.isEmpty())
+    }
+
+    @Test fun cacheUnionBypassesBothPredictionLimitsWithoutRescoring() {
+        val ranked = pred("0", .72f, 100)
+        val stars = (0..150).map { pred("$it", .4f, 100).episode.copy(starred = true) }
+        val picks = dev.mandel.layer.pods.predict.ListenPredictor.cacheCandidates(
+            listOf(ranked), stars + stars.first().copy(id = "played", played = true), mapOf("f" to ranked.feed))
+        assertEquals(151, picks.size)
+        assertEquals(.72f, picks.first().score)
+        assertTrue(picks.all { it.episode.starred })
+        assertFalse(ranked.episode.starred)
+    }
 }

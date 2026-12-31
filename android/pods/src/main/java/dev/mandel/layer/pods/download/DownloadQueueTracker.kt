@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.download
 
+import dev.mandel.layer.pods.model.DownloadWaitReason
 import dev.mandel.layer.pods.model.DownloadOrigin
 import dev.mandel.layer.pods.model.DownloadQueueItem
 import dev.mandel.layer.pods.model.DownloadState
@@ -232,6 +233,15 @@ class DownloadQueueTracker {
         dismissed
     }
 
+    private var online = true
+    private var unmetered = true
+
+    fun updateNetwork(online: Boolean, unmetered: Boolean) = synchronized(lock) {
+        this.online = online
+        this.unmetered = unmetered
+        publishLocked()
+    }
+
     private fun publishLocked() {
         val active = mutableListOf<DownloadQueueItem>()
         val queued = mutableListOf<DownloadQueueItem>()
@@ -252,6 +262,12 @@ class DownloadQueueTracker {
             queued = queued,
             failed = failed,
             completedInBatch = completedInBatch,
+            waitReason = when {
+                active.isNotEmpty() || queued.isEmpty() -> DownloadWaitReason.NONE
+                !online -> DownloadWaitReason.OFFLINE
+                !unmetered && queued.none { it.origin == DownloadOrigin.MANUAL } -> DownloadWaitReason.NEEDS_WIFI
+                else -> DownloadWaitReason.NONE
+            },
         )
     }
 

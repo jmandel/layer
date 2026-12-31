@@ -706,9 +706,7 @@ internal fun SpeedOverlay(a: Actions) {
 }
 
 /**
- * Playback speed picker. The chip in the header says what a tap changes: the
- * default for all shows, or only this show once "Only for …" is on. It stays
- * open, so speed can be nudged and its scope switched in one visit.
+ * Player picks always customize the current show. Turning the override off restores inheritance.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -735,7 +733,7 @@ internal fun SpeedSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Unit) {
                     contentColor = if (onlyThisShow) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                 ) {
                     Text(
-                        if (onlyThisShow) "This show" else "All shows", style = MaterialTheme.typography.labelMedium, maxLines = 1,
+                        if (onlyThisShow) "This show" else "Default", style = MaterialTheme.typography.labelMedium, maxLines = 1,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
@@ -743,8 +741,7 @@ internal fun SpeedSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Unit) {
             Spacer(Modifier.height(16.dp))
             SpeedChips(p.speed, Modifier.padding(horizontal = 24.dp)) { s ->
                 a.tick()
-                if (ep != null && p.isSpeedCustomForShow) a.c.setShowPlaybackSpeed(ep.feedId, s)
-                else a.c.setGlobalPlaybackSpeed(s)
+                a.c.setPlaybackSpeed(s)
             }
             if (ep != null) {
                 val show = (p.feed?.title ?: ep.showTitle).ifBlank { "this show" }
@@ -761,7 +758,7 @@ internal fun SpeedSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Unit) {
                     Column(Modifier.weight(1f)) {
                         Text("Only for $show", style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text(
-                            if (onlyThisShow) "Default is ${Fmt.speed(defaults.playbackSpeed)}" else "Leave off to update all shows",
+                            if (onlyThisShow) "Default is ${Fmt.speed(defaults.playbackSpeed)}" else "Using the default speed",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }

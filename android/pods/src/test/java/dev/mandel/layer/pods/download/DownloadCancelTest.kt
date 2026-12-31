@@ -190,7 +190,7 @@ class DownloadCancelTest {
     }
 
     @Test
-    fun nonCancelledHttpErrorStillReportsFailedAndUnlinksPart() {
+    fun http503DefersAndUnlinksPart() {
         val dir = Files.createTempDirectory("pods-dl-fail-test").toFile()
         try {
             val part = File(dir, "f1_ep3.part")
@@ -215,7 +215,7 @@ class DownloadCancelTest {
                 expectedSizeBytes = 0L,
                 cancelRegistry = registry,
             )
-            assertTrue(result is CancellableDownloadResult.Failed)
+            assertTrue(result is CancellableDownloadResult.Deferred)
             assertFalse(part.exists())
             assertFalse(target.exists())
         } finally {
@@ -269,5 +269,54 @@ class DownloadCancelTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test fun classifyTransientVersusPermanentFailures() {
+        for (e in listOf(java.net.UnknownHostException(), java.net.ConnectException(), java.net.SocketException(),
+            java.net.SocketTimeoutException(), java.net.NoRouteToHostException(), java.io.EOFException(),
+            HttpDownloadError(408), HttpDownloadError(429), HttpDownloadError(500), HttpDownloadError(599))) {
+            assertTrue(classifyDownloadError(e, true) is CancellableDownloadResult.Deferred)
+        }
+        for (e in listOf(HttpDownloadError(404), HttpDownloadError(410), HttpDownloadError(400), IllegalArgumentException())) {
+            assertTrue(classifyDownloadError(e, false) is CancellableDownloadResult.PermanentFailure)
+        }
+        val ssl = javax.net.ssl.SSLException("TLS")
+        assertTrue(classifyDownloadError(ssl, false) is CancellableDownloadResult.Deferred)
+        assertTrue(classifyDownloadError(ssl, true) is CancellableDownloadResult.PermanentFailure)
+    }
+
+    @Test fun truncatedResponseDefersButLocalWriteErrorIsPermanentEvenOffline() {
+        val dir = Files.createTempDirectory("pods-short").toFile()
+        try {
+            val target = File(dir, "target")
+            fun run(part: File) = executeCancellableDownload("f.e", Request.Builder().url("https://example.com").build(),
+                Call.Factory { req -> FakeCancellableCall(req, contentLength = 50, bodyFactory = { Buffer().writeUtf8("short") }) },
+                part, target, 0, DownloadCancelRegistry(), online = { false })
+            assertTrue(run(File(dir, "part")) is CancellableDownloadResult.Deferred)
+            val bad = File(dir, "not-a-folder").apply { writeText("x") }
+            assertTrue(run(File(bad, "part")) is CancellableDownloadResult.PermanentFailure)
+            assertFalse(target.exists())
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun malformedUrlsAreRejectedBeforeOpeningACall() {
+        val agent = dev.mandel.layer.pods.model.UserAgentMode.AUTO
+        assertEquals(null, episodeRequest("file:///bad", agent))
+        assertEquals(null, episodeRequest("https://", agent))
+        assertTrue(episodeRequest("https://example.com/audio", agent) != null)
+    }
+
+    @Test fun underestimatedCacheEntryCannotWritePastItsBudget() {
+        val dir = Files.createTempDirectory("pods-budget").toFile()
+        try {
+            val part = File(dir, "part")
+            val target = File(dir, "target")
+            val outcome = executeCancellableDownload("f.e", Request.Builder().url("https://example.com").build(),
+                Call.Factory { req -> FakeCancellableCall(req, contentLength = -1, bodyFactory = { Buffer().writeUtf8("audio") }) },
+                part, target, 0, DownloadCancelRegistry(), allowBytes = { it <= 4L })
+            assertEquals(CancellableDownloadResult.Cancelled, outcome)
+            assertFalse(part.exists())
+            assertFalse(target.exists())
+        } finally { dir.deleteRecursively() }
     }
 }

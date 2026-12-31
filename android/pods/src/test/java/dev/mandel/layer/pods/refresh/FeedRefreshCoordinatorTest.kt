@@ -8,6 +8,8 @@ import dev.mandel.layer.pods.model.RefreshErrorKind
 import dev.mandel.layer.pods.model.ShowDefaults
 import dev.mandel.layer.pods.model.UserAgentMode
 import dev.mandel.layer.pods.rss.RssParser
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -254,12 +256,13 @@ class FeedRefreshCoordinatorTest {
         assertTrue(f1Entered.await(2, TimeUnit.SECONDS))
 
         // Second refreshAll while first is still active MUST join the same pass (M4)
-        val second = async(Dispatchers.Default) { coord.refreshFeeds(null) }
+        // Run through shared.await() on the coordinator dispatcher before releasing f1.
+        val second = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { coord.refreshFeeds(null) }
         releaseF1.countDown()
 
         assertEquals(3, first.await())
         assertEquals(3, second.await())
-        collector.cancel()
+        collector.cancelAndJoin()
 
         // Each feed was fetched exactly once (no overlapping second 79-feed pass!)
         assertEquals(1, backend.fetchCounts["f1"]?.get())
