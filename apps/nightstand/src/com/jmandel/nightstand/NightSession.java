@@ -82,6 +82,7 @@ final class NightSession implements ClockGestures.Actions {
     private MediaItem selected, heardOnTouch;
     private boolean selectedWaits;          // chosen without headphones; starts when they connect
     private String selectedAfter;           // and then with the episode after this one, if set
+    private InterruptedEpisode pendingResume; // exact episode waiting for headphones
     private int matchRequest, playRequest;
     private int playbackGeneration;         // counts playback requests other than the pause for choosing
     private CompletableFuture<List<Handwriting.Reading>> query;
@@ -100,6 +101,7 @@ final class NightSession implements ClockGestures.Actions {
     private int simulatedVolume;
     private final Deck.Simulated simulated = new Deck.Simulated(SystemClock::elapsedRealtime, this::playerChanged);
     private ShowHistory realShows = new ShowHistory(), simulatedShows = new ShowHistory();
+    private InterruptedEpisode realInterrupted, simulatedInterrupted;
     private boolean showsUnsaved;
     private long showsSavedAt;
 
@@ -188,10 +190,13 @@ final class NightSession implements ClockGestures.Actions {
         pausedOnSpeakerAt = 0;
         pausedDeck = null;
         selected = null;
+        pendingResume = null;
         simulatedVolume = Math.min(settings.startVolume(), maxVolume());
         String saved = history().getString("shows", "{}");
         realShows = ShowHistory.fromJson(saved);
         simulatedShows = ShowHistory.fromJson(saved);
+        realInterrupted = InterruptedEpisode.fromJson(history().getString("interrupted", null));
+        simulatedInterrupted = realInterrupted;
         handwriting = new Handwriting(context);
         voice = new SpokenMatches(context, handler, this::headphoneRoute, this::speechGain, title -> {
             lastShownAt = SystemClock.uptimeMillis();
@@ -215,6 +220,11 @@ final class NightSession implements ClockGestures.Actions {
     private void realChanged() {
         trackProgress();
         trackListening();
+        if (real != null && real.playing() && realInterrupted != null
+                && (realInterrupted.matches(real.playableId()) || realInterrupted.matches(real.episode()))) {
+            realInterrupted = null;
+            saveInterrupted();
+        }
         seedSimulation();
         playerChanged();
     }
@@ -389,6 +399,9 @@ final class NightSession implements ClockGestures.Actions {
     /** Whether the deck has an episode of the chosen show, or anything at all if none is chosen. */
     private boolean matchesWanted(Deck d) {
         if (d == null || !d.loaded()) return false;
+        if (pendingResume != null) {
+            return pendingResume.matches(d.playableId()) || pendingResume.matches(d.episode());
+        }
         String wanted = selected == null ? settings.podcast() : title(selected);
         return wanted.isEmpty() || d.isFrom(wanted);
     }
@@ -591,8 +604,9 @@ final class NightSession implements ClockGestures.Actions {
     }
 
     private ShelfState buildShelf() {
-        return new ShelfState(currentShow(), settings.podcast(), shows().ranked(System.currentTimeMillis()),
-                List.copyOf(feeds.keySet()));
+        InterruptedEpisode back = activeInterrupted();
+        return new ShelfState(currentShow(), back == null ? null : back.label(), settings.podcast(),
+                shows().ranked(System.currentTimeMillis()), List.copyOf(feeds.keySet()));
     }
 
     private void sayShelfItem() {
@@ -605,6 +619,17 @@ final class NightSession implements ClockGestures.Actions {
         ShelfState.Item item = shelf.item();
         if (item.kind == ShelfState.Kind.HOME) {
             backToClock();
+            return;
+        }
+        if (item.kind == ShelfState.Kind.RESUME) {
+            InterruptedEpisode back = activeInterrupted();
+            if (back == null) {
+                backToClock();
+                return;
+            }
+            voice.stop();
+            toClock();
+            resumeInterrupted(back);
             return;
         }
         voice.stop();
@@ -791,6 +816,7 @@ final class NightSession implements ClockGestures.Actions {
     /** A show picked from the Shelf or by spelling. The one that's paused right now simply carries on. */
     private void choose(MediaItem feed) {
         String show = title(feed);
+        if (!settings.podcast().isEmpty() && settings.podcast().equals(show)) rememberBeforeBedtime(show);
         Deck d = deck();
         boolean pausedHere = show.equals(showOf(d)) && (d.paused() || spellingPause.active());
         shows().picked(show, System.currentTimeMillis());
@@ -806,11 +832,50 @@ final class NightSession implements ClockGestures.Actions {
     private void select(MediaItem feed) {
         trackProgress();
         selected = feed;
+        pendingResume = null;
         selectedWaits = false;
         view.showTitle(title(feed));
         Log.i(TAG, "selected for this session: " + title(feed));
         newPlayRequest();
         handler.removeCallbacks(autoStart);
+    }
+
+    private void resumeInterrupted(InterruptedEpisode ep) {
+        trackProgress();
+        selected = ep.show == null ? null : feeds.get(ep.show);
+        selectedAfter = null;
+        pausedDeck = null;
+        pausedOnSpeakerAt = 0;
+        handler.removeCallbacks(autoStart);
+        view.showTitle(ep.label());
+        if (canListen()) {
+            pendingResume = null;
+            selectedWaits = false;
+            int request = newPlayRequest();
+            withPlayer(request, () -> playSaved(ep));
+        } else {
+            pendingResume = ep;
+            selectedWaits = true;
+            newPlayRequest();
+        }
+    }
+
+    private void playSaved(InterruptedEpisode ep) {
+        if (!canListen()) { refuse(); return; }
+        Deck d = deck();
+        if (d == null) return;
+        Log.i(TAG, "resuming interrupted " + ep.mediaId + " " + ep.label());
+        if (volumeChosen) clampVolume();
+        else useStartVolume();
+        onHeadphones = d == real;
+        if (ep.show != null) {
+            shows().picked(ep.show, System.currentTimeMillis());
+            saveShows();
+        }
+        d.play(ep.mediaId, ep.show, ep.title, ep.position);
+        setInterrupted(null);
+        String detail = ep.title == null || ep.title.equals(ep.label()) ? "" : ": " + ep.title;
+        caption("Back to " + ep.label() + detail);
     }
 
     /** Plays the show's newest unfinished episode, or the one after {@code after}, now or once there are headphones. */
@@ -828,7 +893,9 @@ final class NightSession implements ClockGestures.Actions {
             caption("BT connected · auto-play is off");
             return;
         }
-        String show = selectedWaits ? title(selected) : settings.podcast().isEmpty() ? lastShow() : settings.podcast();
+        String show = pendingResume != null ? pendingResume.label()
+                : selectedWaits ? title(selected)
+                : settings.podcast().isEmpty() ? lastShow() : settings.podcast();
         caption("BT connected → " + (show == null ? "nothing played yet" : show));
         // Let the route settle before starting.
         handler.removeCallbacks(autoStart);
@@ -841,7 +908,10 @@ final class NightSession implements ClockGestures.Actions {
         voice.stop();
         toClock();
         volumeChosen = false;
-        if (!selectedWaits) selected = null;
+        if (!selectedWaits) {
+            selected = null;
+            pendingResume = null;
+        }
         startListening();
     }
 
@@ -855,6 +925,13 @@ final class NightSession implements ClockGestures.Actions {
         if (!canListen()) { refuse(); return; }
         int request = newPlayRequest();
         withPlayer(request, () -> {
+            if (pendingResume != null) {
+                InterruptedEpisode ep = pendingResume;
+                pendingResume = null;
+                selectedWaits = false;
+                playSaved(ep);
+                return;
+            }
             if (selected != null) {
                 String after = selectedWaits ? selectedAfter : null;
                 selectedWaits = false;
@@ -872,6 +949,7 @@ final class NightSession implements ClockGestures.Actions {
                 String show = settings.podcast().isEmpty() ? lastShow() : settings.podcast();
                 MediaItem feed = show == null ? null : feeds.get(show);
                 if (feed != null) {
+                    if (!settings.podcast().isEmpty()) rememberBeforeBedtime(show);
                     loadEpisodes(feed, new NextEpisode<>(null), 0, request);
                 } else {
                     Log.w(TAG, "no subscription named " + show);
@@ -992,6 +1070,43 @@ final class NightSession implements ClockGestures.Actions {
 
     /** What was listened to orders the Shelf. The simulation has its own copy, which is never saved. */
     private ShowHistory shows() { return simulating() ? simulatedShows : realShows; }
+
+    private InterruptedEpisode interrupted() {
+        return simulating() ? simulatedInterrupted : realInterrupted;
+    }
+
+    private InterruptedEpisode activeInterrupted() {
+        InterruptedEpisode ep = interrupted();
+        if (ep == null || ep.label() == null) return null;
+        Deck d = deck();
+        if (d != null && (ep.matches(d.playableId()) || ep.matches(d.episode()))) return null;
+        return ep;
+    }
+
+    private void setInterrupted(InterruptedEpisode ep) {
+        if (simulating()) {
+            simulatedInterrupted = ep;
+        } else {
+            realInterrupted = ep;
+            saveInterrupted();
+        }
+    }
+
+    private void saveInterrupted() {
+        SharedPreferences.Editor e = history().edit();
+        if (realInterrupted == null) e.remove("interrupted");
+        else e.putString("interrupted", realInterrupted.toJson());
+        e.apply();
+    }
+
+    private void rememberBeforeBedtime(String incomingShow) {
+        Deck d = deck();
+        if (d == null || !d.loaded() || d.isFrom(incomingShow)) return;
+        InterruptedEpisode existing = interrupted();
+        InterruptedEpisode next = InterruptedEpisode.capture(
+                d.playableId(), showOf(d), d.title(), d.position(), incomingShow, existing);
+        if (!Objects.equals(next, existing)) setInterrupted(next);
+    }
 
     private void trackListening() {
         String playing = real != null && real.playing() ? showOf(real) : null;

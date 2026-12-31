@@ -17,6 +17,8 @@ interface Deck {
     boolean active();
     boolean paused();
     String episode();
+    /** A media ID that {@link #play(String, String, String, long)} can resume directly, or null. */
+    String playableId();
     String title();
     /** The show's name as the player gives it, or null. */
     String show();
@@ -58,6 +60,11 @@ interface Deck {
             var description = m.getDescription();
             if (description.getMediaId() != null) return description.getMediaId();
             return description.getTitle() == null ? null : description.getTitle() + "\n" + description.getSubtitle();
+        }
+
+        @Override public String playableId() {
+            MediaMetadata m = controller.getMetadata();
+            return m == null ? null : m.getDescription().getMediaId();
         }
 
         @Override public String title() {
@@ -128,6 +135,7 @@ interface Deck {
         @Override public boolean active() { return playing; }
         @Override public boolean paused() { return loaded() && !playing; }
         @Override public String episode() { return episode; }
+        @Override public String playableId() { return episode; }
         @Override public String title() { return title; }
         @Override public String show() { return show; }
         @Override public boolean isFrom(String name) { return Objects.equals(show, name); }

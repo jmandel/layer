@@ -56,4 +56,23 @@ public class ShelfStateTest {
         late.right();
         assertEquals("B", late.item().spoken());
     }
+
+    @Test public void interruptedEpisodeAppearsRightAfterNextEpisodeWithoutTakingAShowSlot() {
+        ShelfState shelf = new ShelfState("Spilled Milk", "Ezra Klein", "Spilled Milk",
+                List.of("Ezra Klein", "A", "B", "C", "D"), SUBSCRIBED);
+        assertEquals(
+                List.of("Shelf", "Next episode, Spilled Milk", "Back to Ezra Klein", "A", "B", "C", "D", "E"),
+                spoken(shelf));
+    }
+
+    @Test public void interruptedEpisodeStillWorksWhenSubscribedListIsEmptyYet() {
+        ShelfState early = new ShelfState("Spilled Milk", "Ezra Klein", "Spilled Milk", List.of(), List.of());
+        assertFalse(early.hasShows());
+        assertEquals(ShelfState.Step.MOVED, early.right());
+        assertEquals(ShelfState.Kind.NEXT_EPISODE, early.item().kind);
+        assertEquals(ShelfState.Step.MOVED, early.right());
+        assertEquals(ShelfState.Kind.RESUME, early.item().kind);
+        assertEquals("Back to Ezra Klein", early.item().spoken());
+        assertEquals(ShelfState.Step.END, early.right());
+    }
 }
