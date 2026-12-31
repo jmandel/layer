@@ -186,7 +186,16 @@ internal fun validatePaste(options: JSONObject) {
 internal fun ModelChoice.selector(): String =
     if (accountId != null && modelId != null) "$accountId/$modelId" else "auto"
 
-internal fun selectCallModel(chatModel: ModelChoice?, models: List<ModelChoice> = emptyList()): ModelChoice? {
+internal fun isFastTier(optionsJson: String?): Boolean =
+    runCatching { JSONObject(optionsJson!!).optString("serviceTier").equals("fast", ignoreCase = true) }.getOrDefault(false)
+
+/** Prefers a model configured for the fast tier, then the chat's own, then any cloud model. */
+internal fun selectCallModel(
+    chatModel: ModelChoice?, models: List<ModelChoice> = emptyList(), fastTier: Set<Pair<String, String>> = emptySet(),
+): ModelChoice? {
+    models.firstOrNull {
+        !it.onPhone && it.accountId != null && it.modelId != null && (it.accountId to it.modelId) in fastTier
+    }?.let { return it }
     if (chatModel != null && !chatModel.onPhone && chatModel.modelId != null) return chatModel
     return models.firstOrNull { !it.onPhone && it.accountId != null && it.modelId != null }
 }
@@ -469,6 +478,9 @@ class Agent(private val app: Context) {
     val liveVoiceProviders: StateFlow<Set<String>> = _liveVoiceProviders.asStateFlow()
     private val _models = MutableStateFlow<List<ModelChoice>>(emptyList())
     val models: StateFlow<List<ModelChoice>> = _models.asStateFlow()
+    private val _fastCallModels = MutableStateFlow<Set<Pair<String, String>>>(emptySet())
+    /** Connected cloud models, as account to model, configured with the fast service tier. */
+    val fastCallModels: StateFlow<Set<Pair<String, String>>> = _fastCallModels.asStateFlow()
 
     private val _model = MutableStateFlow(ModelChoice(prefs.getString("modelLabel", null) ?: "Auto", prefs.getString("modelAccount", null), prefs.getString("modelId", null)))
     /** For new chats: the last one chosen. */
@@ -582,7 +594,7 @@ class Agent(private val app: Context) {
 
     internal val watches = WatchManager(app, scope, worker, store, ::interactiveWatch, disabled = { chat(it)?.off.orEmpty() }, linux = linux, installationOff = ::without)
     private fun defaultCallModel(chatId: String? = null): ModelChoice? =
-        selectCallModel(chatId?.let(::chat)?.model ?: model.value, _models.value)
+        selectCallModel(chatId?.let(::chat)?.model ?: model.value, _models.value, _fastCallModels.value)
 
     internal val calls: CallManager = CallManager(app, chats.db, inference,
         modelCallFactory = { selector ->
@@ -854,6 +866,7 @@ class Agent(private val app: Context) {
             if (k.first != null && k.first in connectedAccounts) nextOptions[k] = v
         }
         val nextEffective = HashMap<Pair<String?, String?>, String>()
+        val nextFast = HashSet<Pair<String, String>>()
         for ((k, v) in previousEffective) {
             if (k.first != null && k.first in connectedAccounts) nextEffective[k] = v
         }
@@ -868,6 +881,7 @@ class Agent(private val app: Context) {
             if (opt != null) nextOptions[key] = opt else nextOptions.remove(key)
             val eff = m.effectiveOptionsJson?.takeIf { it.isNotBlank() }
             if (eff != null) nextEffective[key] = eff else nextEffective.remove(key)
+            if (!m.provider.local && m.accountId in connectedAccounts && isFastTier(eff ?: opt)) nextFast += m.accountId to m.id
         }
         val cloudProfiles = caps.profiles.filter { !it.local }
         val defaultId = caps.defaults[Tier.SMART_CLOUD]
@@ -895,6 +909,7 @@ class Agent(private val app: Context) {
             blind = nextBlind
             capabilityRevision.update { it + 1 }
         }
+        _fastCallModels.value = nextFast
         _models.value = listOf(ModelChoice()) + caps.models.filter { !it.provider.local || it.availability == Availability.READY }
             .map { ModelChoice(if (it.provider.local) it.label + " · On this phone" else it.label, it.accountId, it.id) }
     }

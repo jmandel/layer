@@ -295,4 +295,18 @@ class CascadeDriverTest {
             assertEquals("Sure. I can help.", heard)
         } finally { driver.close() }
     }
+
+    @Test fun slowReplyIsCoveredByAHoldCue() = runBlocking {
+        val spoken = Channel<String>(Channel.UNLIMITED)
+        val asr = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val driver = CascadeDriver(LiveSpeechSource { asr.receiveAsFlow() }, TestSynth(spoken), InterruptibleAudioSink(),
+            CallLlmClient { flow { awaitCancellation() } }, fillerDelayMs = 40)
+        try {
+            withTimeout(3000) {
+                driver.start(CallBrief("id", "number", "goal", emptyList()))
+                asr.send(LiveAsrEvent.Final(1, 1, "Are you there?", 0, 500, 10))
+                assertEquals("Just a moment while I check on that.", spoken.receive())
+            }
+        } finally { driver.close() }
+    }
 }

@@ -72,6 +72,9 @@ class CallVoiceTest {
             assertEquals(FastModel("Chat default (${haiku.label})", null), fastModel(selector, haiku, models))
         }
         assertEquals("Chat default (${flash.label})", fastModel("", local, models).label)
+        val tier = setOf("openrouter" to "anthropic/haiku")
+        assertEquals("Fast default (${haiku.label})", fastModel("", flash, models, tier).label)
+        assertEquals("Chat default (${flash.label})", fastModel("", flash, models, setOf("openrouter" to "gone")).label)
         assertEquals(haiku, fastModel("haiku", flash, models).choice)
         // What the picker saves has to lead back to the same model.
         for (model in fastModels(models)) assertEquals(model, fastModel(model.selector(), null, models).choice)

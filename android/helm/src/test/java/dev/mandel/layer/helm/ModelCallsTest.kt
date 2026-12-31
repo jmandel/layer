@@ -31,6 +31,24 @@ class ModelCallsTest {
         assertEquals(other, selectCallModel(ModelChoice("Gemma", ModelChoice.ON_PHONE, "gemma"), local + other))
     }
 
+    @Test fun callModelPrefersFastTierCloudModel() {
+        val phone = ModelChoice("Gemma", ModelChoice.ON_PHONE, "gemma")
+        val chat = ModelChoice("Chat", "api", "chat")
+        val fast = ModelChoice("Fast", "api", "fast")
+        val models = listOf(ModelChoice(), phone, chat, fast)
+        val tier = setOf(ModelChoice.ON_PHONE to "gemma", "api" to "fast")
+        assertEquals(fast, selectCallModel(chat, models, tier))
+        assertEquals(chat, selectCallModel(chat, models, setOf(ModelChoice.ON_PHONE to "gemma")))
+        assertEquals(fast, selectCallModel(fast, models))
+        assertEquals(chat, selectCallModel(phone, models))
+    }
+
+    @Test fun fastTierIsReadFromOptions() {
+        assertTrue(isFastTier("""{"serviceTier":"fast"}"""))
+        assertTrue(isFastTier("""{"serviceTier":"FAST"}"""))
+        for (json in listOf(null, "", "nope", "{}", """{"serviceTier":null}""", """{"serviceTier":"flex"}""")) assertFalse(isFastTier(json))
+    }
+
     @Test fun plainAndSystemCalls() = runBlocking {
         val sent = mutableListOf<InferenceRequest>()
         val calls = calls {

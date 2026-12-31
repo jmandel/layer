@@ -131,7 +131,7 @@ class VirtualExchangeTest {
     }
 
     @Test fun peerIgnoresOnlyBlankOrStandaloneHoldPhrases() {
-        for (text in listOf("  ", "...", "One moment.", "JUST a moment!", "Hold   on", "One, second…")) {
+        for (text in listOf("  ", "...", "One moment.", "JUST a moment!", "Just a moment while I check on that.", "Hold   on", "One, second…")) {
             assertTrue(text, isEmptyOrHoldFiller(text))
         }
         assertFalse(isEmptyOrHoldFiller("One moment, I need an appointment."))

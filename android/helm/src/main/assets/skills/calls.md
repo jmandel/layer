@@ -25,7 +25,7 @@ Confirm the owner accepts the driver's data sharing. Only share approved facts. 
 
 Set `driver.kind` accordingly. Autonomous drivers accept `driver.systemPrompt`. Both live audio providers also accept `driver.model`, `driver.voice` and `driver.options`. GPT-Live accepts only `"low"`, `"medium"` or `"high"` for `speech_eagerness` in options. Gemini Live accepts `generationConfig.thinkingConfig.thinkingLevel` and `realtimeInputConfig.automaticActivityDetection` with `startOfSpeechSensitivity`, `endOfSpeechSensitivity`, `prefixPaddingMs` and `silenceDurationMs`.
 
-Prefer `fast-voice` for ordinary conversations, voicemail and timing-sensitive replies, including calls using a cloned voice. Omit `driver.modelSelector` for the chat default, or choose a configured low-latency cloud model such as DeepSeek or Flash. Use the selector from `capabilities().models`.
+Prefer `fast-voice` for ordinary conversations, voicemail and timing-sensitive replies, including calls using a cloned voice. Omit `driver.modelSelector` to use a configured fast-tier cloud model if there is one, otherwise the chat default, or choose a configured low-latency cloud model such as DeepSeek or Flash. Use the selector from `capabilities().models`.
 
 For `fast-voice` and `direct`, set `driver.tts` independently of the conversation model. Choose `default` (built-in voice, never a clone), `supertonic`, `zonos` (built-in), or `saved-clone` (the owner's saved Layer voice). Only the owner can choose a one-call recording during approval. Live drivers use their provider's voice and reject `tts`. The owner can override the proposal. Check `call.status(id).driver.tts` for the approved choice. If synthesis fails, the Android system voice may be used.
 

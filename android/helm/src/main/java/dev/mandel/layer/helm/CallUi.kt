@@ -122,8 +122,8 @@ private fun driverRoleSummary(driver: DriverConfig): String = when (driver) {
 
 private val DEFAULT_SELECTORS = setOf("", "fast", "fast-local")
 
-/** What thinks for a fast voice: its [label], whether it's the chat's own, and why it can't be used, if it can't. */
-internal data class FastModel(val label: String, val choice: ModelChoice?, val problem: String? = null)
+/** What thinks for a fast voice: its [label], the [choice] if picked by name, why it can't be used, if it can't, and whether it's a [fastTier] default. */
+internal data class FastModel(val label: String, val choice: ModelChoice?, val problem: String? = null, val fastTier: Boolean = false)
 
 /** The models a fast voice may use. One on the phone would compete with live listening. */
 internal fun fastModels(models: List<ModelChoice>) = models.filter { !it.onPhone && it.accountId != null && it.modelId != null }
@@ -135,7 +135,9 @@ private const val NO_CLOUD_MODEL =
  * Names the model a call will really get, by the same rules it's resolved with when dialing.
  * [models] is empty until Layer answers. After that it always has at least the automatic choice.
  */
-internal fun fastModel(selector: String, chatModel: ModelChoice?, models: List<ModelChoice>): FastModel {
+internal fun fastModel(
+    selector: String, chatModel: ModelChoice?, models: List<ModelChoice>, fastTier: Set<Pair<String, String>> = emptySet(),
+): FastModel {
     val usable = fastModels(models)
     val unavailable = when {
         models.isEmpty() -> "Checking Layer for cloud models… If this doesn't finish, open Layer and come back."
@@ -143,11 +145,13 @@ internal fun fastModel(selector: String, chatModel: ModelChoice?, models: List<M
         else -> null
     }
     if (selector.trim() in DEFAULT_SELECTORS) {
-        val model = selectCallModel(chatModel, models)
+        val model = selectCallModel(chatModel, models, fastTier)
         // A connected account still runs a model it no longer lists, so only the account has to be there.
         val problem = unavailable ?: if (usable.any { it.accountId == model?.accountId }) null
             else "${model?.label} is no longer connected. Choose another model, or reconnect it in Layer, under AI & Models."
-        return FastModel(if (model == null) "Chat default" else "Chat default (${model.label})", null, problem)
+        val fast = model != null && (model.accountId to model.modelId) in fastTier
+        val name = if (fast) "Fast default" else "Chat default"
+        return FastModel(if (model == null) name else "$name (${model.label})", null, problem, fast)
     }
     if (unavailable != null) return FastModel(selector, null, unavailable)
     val found = runCatching { resolveModelChoice(models, selector) }.getOrNull()
@@ -180,6 +184,7 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
     val detail = flow.collectAsState().value ?: return
     val providers by agent.liveVoiceProviders.collectAsState()
     val models by agent.models.collectAsState()
+    val fastTier by agent.fastCallModels.collectAsState()
     val synthesis by agent.synthesisCapabilities.collectAsState()
     val protocol by agent.ttsProtocolVersion.collectAsState()
     val chats by agent.open.collectAsState()
@@ -212,7 +217,7 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
     // models always has the default once Layer has answered.
     val options = remember(models.isNotEmpty(), protocol, synthesis) { VoiceOptions(models.isNotEmpty(), protocol, synthesis) }
     val chatModel = (chats[row.chatId] ?: agent.chat(row.chatId))?.model ?: agent.model.collectAsState().value
-    val fast = (selected as? DriverConfig.Cascade)?.let { fastModel(it.modelSelector, chatModel, models) }
+    val fast = (selected as? DriverConfig.Cascade)?.let { fastModel(it.modelSelector, chatModel, models, fastTier) }
     val scheme = MaterialTheme.colorScheme
     val name = recipientName(row.displayLabel)
     var choosing by rememberSaveable(row.id) { mutableStateOf<CallChoice?>(null) }
@@ -294,8 +299,9 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
                 agent.choose(row.id) { now -> (now.pendingDriver as? DriverConfig.Cascade ?: selected).copy(modelSelector = selector) }
                 close()
             }
-            val default = fastModel("", chatModel, models)
-            ChoiceOption(default.label, default.problem ?: "Follows the model this chat uses.",
+            val default = fastModel("", chatModel, models, fastTier)
+            ChoiceOption(default.label, default.problem ?: if (default.fastTier) "Uses your configured fast-tier cloud model."
+                else "Follows the model this chat uses.",
                 selected.modelSelector.trim() in DEFAULT_SELECTORS, default.problem == null) { pick("") }
             for (model in fastModels(models)) {
                 ChoiceOption(model.label.substringBefore(" · "), model.label.substringAfter(" · ", ""), model == fast.choice) { pick(model.selector()) }

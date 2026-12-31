@@ -49,7 +49,7 @@ class LayerPeerSpeechRecognizer(private val source: LiveSpeechSource) : PeerSpee
 
 internal fun isEmptyOrHoldFiller(text: String): Boolean =
     when (text.lowercase().replace(Regex("""[\p{P}\s]+"""), " ").trim()) {
-        "", "one moment", "just a moment", "hold on", "one second" -> true
+        "", "one moment", "just a moment", "just a moment while i check on that", "hold on", "one second" -> true
         else -> false
     }
 

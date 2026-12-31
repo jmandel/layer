@@ -190,7 +190,7 @@ class CascadeDriver(
                 delay(fillerDelayMs)
                 if (phase == CallPhase.HUMAN) {
                     filling = true
-                    say("One moment.")
+                    say("Just a moment while I check on that.")
                 }
             } else null
             try {
