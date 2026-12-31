@@ -57,7 +57,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 28;
+    public static final int VERSION = 29;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -95,6 +95,7 @@ public final class HelmServer extends IHelmServer.Stub {
         ImageReader reader;
         Image last;
         long lastFrameAt;
+        long parkedUntil; // uptime, guarded by ownership; zero while active
         volatile Reading reading = new Reading(List.of());
         final List<Integer> taskIds = new ArrayList<>();
         volatile Transfer transfer;
@@ -394,6 +395,7 @@ public final class HelmServer extends IHelmServer.Stub {
 
     @Override public int createScreen(int width, int height, int dpi) {
         checkCaller();
+        evictParked();
         long me = Binder.clearCallingIdentity();
         try {
             Screen s = new Screen();
@@ -432,6 +434,63 @@ public final class HelmServer extends IHelmServer.Stub {
         } finally {
             Binder.restoreCallingIdentity(me);
         }
+    }
+
+    @Override public void parkScreen(int id, long ttlMs) {
+        checkCaller();
+        if (ttlMs <= 0) throw new IllegalArgumentException("invalid parking duration");
+        synchronized (ownership) {
+            Screen s = screen(id);
+            if (s.transfer != null || s.parkedUntil != 0) throw new IllegalStateException();
+            evictParked();
+            s.parkedUntil = SystemClock.uptimeMillis() + Math.min(ttlMs, 75_000L);
+        }
+    }
+
+    // A new display or app launch takes precedence over the one idle display.
+    private void evictParked() {
+        synchronized (ownership) {
+            Screen parked = null;
+            synchronized (screens) {
+                for (int i = 0; i < screens.size(); i++) {
+                    Screen s = screens.valueAt(i);
+                    if (s.parkedUntil != 0) { parked = s; break; }
+                }
+            }
+            if (parked != null) releaseScreen(parked.id);
+        }
+    }
+
+    @Override public boolean unparkScreen(int id) {
+        checkCaller();
+        synchronized (ownership) {
+            Screen s;
+            synchronized (screens) { s = screens.get(id); }
+            if (s == null || s.parkedUntil == 0) return false;
+            // The owner may have taken the app since the last watch tick.
+            long me = Binder.clearCallingIdentity();
+            try {
+                if (!s.taken && s.transfer == null && !ownerTookTask(s) &&
+                        SystemClock.uptimeMillis() < s.parkedUntil) {
+                    s.parkedUntil = 0;
+                    return true;
+                }
+            } catch (Exception e) {
+                System.err.println("unpark: " + e);
+            } finally {
+                Binder.restoreCallingIdentity(me);
+            }
+            releaseScreen(id);
+            return false;
+        }
+    }
+
+    private boolean ownerTookTask(Screen s) throws Exception {
+        for (Object t : rootTasks(0)) {
+            int task = (Integer) field(t, "taskId");
+            synchronized (s.taskIds) { if (s.taskIds.contains(task)) return true; }
+        }
+        return false;
     }
 
     @Override public void releaseScreen(int id) {
@@ -540,8 +599,22 @@ public final class HelmServer extends IHelmServer.Stub {
 
     // ---- apps ----
 
+    // A different run can finish while am start is in flight.
+    private boolean conflicts(int id, int on) {
+        if (id == on) return false;
+        synchronized (ownership) {
+            Screen other;
+            synchronized (screens) { other = screens.get(on); }
+            if (other == null) return false;
+            if (other.parkedUntil == 0) return true;
+            releaseScreen(on);
+            return false;
+        }
+    }
+
     @Override public String open(int id, String[] intent, String pkg) {
         Screen s = screen(id);
+        evictParked();
         long me = Binder.clearCallingIdentity();
         try {
             s.reading = new Reading(List.of());
@@ -554,11 +627,7 @@ public final class HelmServer extends IHelmServer.Stub {
                     android.content.ComponentName base = (android.content.ComponentName) field(t, "baseActivity");
                     if (base == null || !pkg.equals(base.getPackageName())) continue;
                     int on = (Integer) field(t, "displayId");
-                    synchronized (screens) {
-                        if (on != id && screens.get(on) != null) {
-                            return "error: another of your chats is using that app; wait, or do something else first";
-                        }
-                    }
+                    if (conflicts(id, on)) return "error: another of your chats is using that app; wait, or do something else first";
                 }
             }
             List<String> cmd = new ArrayList<>(List.of("am", "start", "-W", "--display", "" + id));
@@ -584,6 +653,7 @@ public final class HelmServer extends IHelmServer.Stub {
 
     @Override public boolean takeBack(int id, String pkg) {
         Screen s = screen(id);
+        evictParked();
         long me = Binder.clearCallingIdentity();
         try {
             for (Object t : rootTasks(0)) {
@@ -657,7 +727,7 @@ public final class HelmServer extends IHelmServer.Stub {
                 if (base == null || !pkg.equals(base.getPackageName())) continue;
                 int on = (Integer) field(t, "displayId");
                 if (on == 0 && (Boolean) field(t, "visible")) return "the owner is using that app right now; do something else or ask";
-                synchronized (screens) { if (on != s.id && screens.get(on) != null) return "another of your chats is using that app; wait, or do something else first"; }
+                if (conflicts(s.id, on)) return "another of your chats is using that app; wait, or do something else first";
                 System.err.println("bringing over " + pkg + " from display " + on);
                 synchronized (ownership) {
                     if (reserved(pkg)) return "the owner has that app on the phone";
@@ -704,7 +774,7 @@ public final class HelmServer extends IHelmServer.Stub {
 
     /**
      * If the owner opens an app Helm is using, Android moves its one window to
-     * the main display. Take it back and show it inside Helm instead.
+     * the main display. Active screens show it inside Helm. Parked screens yield to the owner.
      */
     private void watchOwner() {
         while (true) {
@@ -712,6 +782,19 @@ public final class HelmServer extends IHelmServer.Stub {
             synchronized (ownership) {
                 List<Screen> all = new ArrayList<>();
                 synchronized (screens) { for (int i = 0; i < screens.size(); i++) all.add(screens.valueAt(i)); }
+                // Never pull a parked task back or launch Helm over the owner.
+                for (var it = all.iterator(); it.hasNext();) {
+                    Screen s = it.next();
+                    if (s.parkedUntil == 0) continue;
+                    try {
+                        if (SystemClock.uptimeMillis() >= s.parkedUntil || ownerTookTask(s)) {
+                            it.remove();
+                            releaseScreen(s.id);
+                        }
+                    } catch (Exception e) {
+                        System.err.println("parked screen: " + e);
+                    }
+                }
                 if (all.isEmpty()) continue;
                 if (SystemClock.uptimeMillis() - keptAwakeAt > 4_000) {
                     keptAwakeAt = SystemClock.uptimeMillis();
@@ -724,7 +807,7 @@ public final class HelmServer extends IHelmServer.Stub {
                         int task = (Integer) field(t, "taskId");
                         if (all.stream().anyMatch(s -> s.transfer != null && s.transfer.task == task)) continue;
                         for (Screen s : all) {
-                            if (s.transfer != null) continue;
+                            if (s.transfer != null || s.parkedUntil != 0) continue;
                             boolean ours;
                             synchronized (s.taskIds) { ours = s.taskIds.contains(task); }
                             if (s.taken) continue;

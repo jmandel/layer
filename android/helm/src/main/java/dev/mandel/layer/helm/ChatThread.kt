@@ -910,9 +910,14 @@ private fun ColumnScope.LeftBehindPicture(b: ImageBitmap, onClick: (() -> Unit)?
 @Composable
 private fun LeftBehind(host: Host, chat: Chat) {
     if (chat.pictureAt == null || chat.pictureAt != chat.leaf) return
+    val agent = LocalContext.current.agent
     val picture = rememberPicture(chat)
     Column(Modifier.padding(vertical = 8.dp)) {
-        picture?.let { LeftBehindPicture(it, chat.lastApp?.let { app -> { host.openApp(app) } }) } ?: Spacer(Modifier.height(364.dp))
+        picture?.let {
+            LeftBehindPicture(it, chat.lastApp?.let { app ->
+                { agent.releaseParkedScreen(chat.id); host.openApp(app) }
+            })
+        } ?: Spacer(Modifier.height(364.dp))
     }
 }
 

@@ -14,6 +14,8 @@ interface IHelmServer {
     int createScreen(int width, int height, int dpi);
     /** Closes a hidden screen. Its apps go to the back of the owner's recents, still running. */
     void releaseScreen(int screen);
+    void parkScreen(int id, long ttlMs);
+    boolean unparkScreen(int id);
 
     /** Draws a screen live onto a surface, at any size. Returns a token for unmirror. */
     int mirror(int screen, in Surface surface, int width, int height);

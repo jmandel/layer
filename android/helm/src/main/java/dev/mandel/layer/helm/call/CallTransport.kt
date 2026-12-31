@@ -50,13 +50,14 @@ interface CallLine {
  */
 internal class CellularRxLeveler(
     private val targetRms: Float = 0.068f,
-    private val minGateRms: Float = 0.0022f,
-    private val maxGain: Float = 8.0f,
+    private val minGateRms: Float = 0.0040f,
+    private val maxGain: Float = 12.0f,
     private val peakCeiling: Float = 0.85f,
-    private val attackUp: Float = 0.10f,
+    private val attackUp: Float = 0.35f,
     private val releaseDown: Float = 0.30f,
     private val hangoverFrames: Int = 15,
-    private val decayRate: Float = 0.04f,
+    private val decayRate: Float = 0.05f,
+    private val txFreezeHangoverFrames: Int = 8,
 ) {
     var agcGain: Float = 1.0f
         private set
@@ -67,6 +68,7 @@ internal class CellularRxLeveler(
     var speechActive = false
         private set
     private var quietFrames = 0
+    private var echoFrames = 0
 
     fun reset() {
         agcGain = 1.0f
@@ -74,6 +76,7 @@ internal class CellularRxLeveler(
         noiseFloor = 0.001f
         speechActive = false
         quietFrames = 0
+        echoFrames = 0
     }
 
     fun process(frame: ShortArray, freezeUp: Boolean = false) {
@@ -89,7 +92,11 @@ internal class CellularRxLeveler(
         val rms = sqrt(sumSq / frame.size).toFloat() / 32768f
         val peakNorm = peak / 32768f
 
-        val enterGate = maxOf(minGateRms, noiseFloor * 3.0f)
+        // Keep both envelopes from rebounding between words or just after TX.
+        val frozen = freezeUp || echoFrames > 0
+        if (freezeUp) echoFrames = txFreezeHangoverFrames else if (echoFrames > 0) echoFrames--
+
+        val enterGate = maxOf(minGateRms, noiseFloor * 2.3f)
         val exitGate = maxOf(minGateRms * 0.7f, noiseFloor * 2.0f)
         speechActive = if (speechActive) rms >= exitGate else rms >= enterGate
 
@@ -107,7 +114,7 @@ internal class CellularRxLeveler(
             noiseFloor = (noiseFloor + activeFloorAlpha * (rms - noiseFloor)).coerceIn(0.0003f, 0.015f)
             quietFrames = 0
             val desired = (targetRms / rms).coerceIn(1.0f, maxGain)
-            if (!freezeUp || desired < agcGain) {
+            if (!frozen || desired < agcGain) {
                 val alpha = if (desired > agcGain) attackUp else releaseDown
                 agcGain += alpha * (desired - agcGain)
             }
@@ -116,7 +123,7 @@ internal class CellularRxLeveler(
 
         val prevApplied = appliedGain
         val peakCap = if (peakNorm > 0f) peakCeiling / peakNorm else Float.POSITIVE_INFINITY
-        val nextApplied = minOf(agcGain, peakCap)
+        val nextApplied = minOf(agcGain, peakCap, if (frozen) prevApplied else maxGain)
         appliedGain = nextApplied
 
         if (prevApplied == 1.0f && nextApplied == 1.0f && peakNorm <= peakCeiling) return

@@ -567,6 +567,10 @@ class Worker(
 
     // ---- runs ----
 
+    internal fun finishedNormally(id: String) = synchronized(lock) {
+        busy[id]?.let { !it.stopped && !it.job.isCancelled && it.outcome == null && it.wake == null } == true
+    }
+
     fun working(id: String) = synchronized(lock) { id in busy }
 
     /** Changes a chat nothing is working in, and with [go] answers it. */

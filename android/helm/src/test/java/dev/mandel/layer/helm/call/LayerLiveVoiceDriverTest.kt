@@ -334,6 +334,38 @@ class LayerLiveVoiceDriverTest {
         assertNull(withTimeoutOrNull(950) { driver.events.first() })
     }
 
+    @Test fun cellularRxLevelerRescuesBriefRestaurantReplyAfterTxEchoTail() {
+        val leveler = CellularRxLeveler()
+        val chatter = ShortArray(FRAME) { if (it % 2 == 0) 58 else -58 } // -55 dBFS
+        repeat(100) { leveler.process(chatter.copyOf(), freezeUp = true) }
+        assertFalse(leveler.speechActive)
+        repeat(8) { leveler.process(chatter.copyOf()) } // 160 ms pause after TX
+        assertEquals(1f, leveler.appliedGain, 0f)
+
+        repeat(20) { frame -> // 400 ms at -44.7 dBFS
+            val reply = ShortArray(FRAME) { (271 * kotlin.math.sin(2 * kotlin.math.PI * 500 * it / 16000)).toInt().toShort() }
+            leveler.process(reply)
+            assertTrue(leveler.speechActive)
+            assertTrue(reply.all { kotlin.math.abs(it.toInt()) < 27_852 })
+            if (frame == 4) {
+                assertTrue(leveler.appliedGain > 6f)
+                val rms = kotlin.math.sqrt(reply.sumOf { it.toDouble() * it } / reply.size) / 32768
+                assertTrue(20 * kotlin.math.log10(rms) > -27)
+            }
+        }
+
+        // A peak can pull the limiter below the AGC. Neither may rebound during echo.
+        leveler.process(ShortArray(FRAME) { 30000 }, freezeUp = true)
+        val limited = leveler.appliedGain
+        val gain = leveler.agcGain
+        repeat(9) {
+            leveler.process(ShortArray(FRAME) { 200 }, freezeUp = it == 0)
+            assertTrue(leveler.appliedGain <= limited && leveler.agcGain <= gain)
+        }
+        leveler.process(ShortArray(FRAME) { 200 })
+        assertTrue(leveler.appliedGain > limited)
+    }
+
     @Test fun cellularRxLevelerBoostsQuietSpeechDecaysOnSilenceAndLimitsPeaks() {
         val leveler = CellularRxLeveler()
         // Constant -54 dBFS line noise stays below speech-qualified adaptive gate (no boost!).

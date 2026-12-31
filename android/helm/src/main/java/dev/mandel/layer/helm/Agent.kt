@@ -1040,6 +1040,7 @@ class Agent(private val app: Context) {
         fun Set<Tools.Group>.with() = if (on) this - g else this + g
         if (chatId != null) return synchronized(worker.lock) {
             store.edit(chatId) { it.copy(off = it.off.with()) }
+            if (!on && g == Tools.Group.PHONE) parking.evict(chatId)
             if (!on && g == Tools.Group.WEB) {
                 closeBrowser(chatId)
                 for (child in store.children(chatId)) closeBrowser(child)
@@ -1120,6 +1121,7 @@ class Agent(private val app: Context) {
     fun rerun(chatId: String, entryId: String, model: ModelChoice? = null) {
         val q = chat(chatId)?.question(entryId) ?: return
         worker.idle(chatId, go = true) {
+            parking.evict(chatId)
             watches.stopScreen(chatId)
             if (model != null) choose(model, chatId)
             store.edit(chatId) { it.copy(leaf = q.id) }
@@ -1129,11 +1131,13 @@ class Agent(private val app: Context) {
     /** Asks [entryId] differently, on a branch of its own. */
     fun rewrite(chatId: String, entryId: String, text: String) {
         val old = chat(chatId)?.entry(entryId) ?: return
+        parking.evict(chatId)
         worker.rewrite(chatId, Entry(parent = old.parent, kind = Entry.Kind.OWNER, text = text, seen = old.seen, files = old.files))
     }
 
     /** Shows the branch through [entryId]. */
     fun show(chatId: String, entryId: String) = worker.idle(chatId, go = false) {
+        parking.evict(chatId)
         watches.stopScreen(chatId)
         store.edit(chatId) { it.copy(leaf = it.newestLeaf(entryId)) }
     }
@@ -1141,6 +1145,7 @@ class Agent(private val app: Context) {
     /** Copies the chat up to [entryId] into a new one. Returns its id. */
     fun branch(chatId: String, entryId: String): String? {
         val from = chat(chatId) ?: return null
+        parking.evict(chatId)
         watches.stopScreen(chatId)
         val c = from.branch(entryId)
         store.branch(chatId, c)
@@ -1217,6 +1222,7 @@ class Agent(private val app: Context) {
     fun delete(id: String) {
         synchronized(worker.lock) {
             linuxTasks.clear(id)
+            parking.evict(id)
             watches.deleteChat(id)
             stop(id)
         }
@@ -1238,6 +1244,7 @@ class Agent(private val app: Context) {
     internal suspend fun purgeNow(id: String) {
         synchronized(worker.lock) {
             linuxTasks.clear(id)
+            parking.evict(id)
             watches.deleteChat(id)
             stop(id)
         }
@@ -1268,6 +1275,7 @@ class Agent(private val app: Context) {
 
     private fun deleteFamily(id: String, purge: Boolean): Set<String> = synchronized(worker.lock) {
         linuxPreviews.closeForChat(id)
+        parking.evict(id)
         val children = store.children(id)
         worker.agents.forgetQueued(id)
         worker.cancelWakes(id)
@@ -1332,8 +1340,13 @@ class Agent(private val app: Context) {
         for (r in store.runs.value.values) if (r.ownership == ScreenOwnership.OwnerPreview) r.screen?.let { preview(it, false) }
     }
 
-    fun handoffToOwner(chatId: String) = transfer(chatId) { run ->
-        run.screen?.let { run.ownership.open(chatId, it, run.screenApp.orEmpty()) }
+    internal fun releaseParkedScreen(chatId: String) = parking.evict(chatId)
+
+    fun handoffToOwner(chatId: String) {
+        releaseParkedScreen(chatId)
+        transfer(chatId) { run ->
+            run.screen?.let { run.ownership.open(chatId, it, run.screenApp.orEmpty()) }
+        }
     }
 
     fun reclaimFromOwner(chatId: String, token: String) = transfer(chatId) { it.ownership.requestReturn(token) }
@@ -1732,6 +1745,8 @@ class Agent(private val app: Context) {
 
     // ---- one run, as Worker has it ----
 
+    private val parking = ScreenParking()
+
     /** The phone each run began with. */
     private val servers = java.util.concurrent.ConcurrentHashMap<String, IHelmServer>()
 
@@ -1747,7 +1762,10 @@ class Agent(private val app: Context) {
                 if (!linux.ready) store.phase(id, "Checking Linux")
                 linux.refresh()
             }
-            if (Tools.Group.PHONE in off) return
+            if (Tools.Group.PHONE in off) {
+                parking.evict(id)
+                return
+            }
             if (Phone.server.value?.asBinder()?.isBinderAlive != true) store.phase(id, "Connecting phone")
             val server = (if (Phone.connect(app)) Phone.server.value else null) ?: return
             store.run(id)?.takeIf { it.sessionId != null }?.let { run ->
@@ -1755,6 +1773,17 @@ class Agent(private val app: Context) {
                 store.withHelm(id) { run.screen?.let(server::resetScreenReading) }
             }
             servers[id] = server
+            synchronized(worker.lock) {
+                val run = store.run(id)
+                if (run?.ownership == ScreenOwnership.Helm && run.screen == null && run.sessionId == null &&
+                    authority(id) == TurnAuthority.Interactive && Tools.Group.PHONE !in disabled(id)) {
+                    parking.reclaim(id, store.chat(id), server)?.let { old ->
+                        val preview = server.availability(old.screenId)
+                        store.change(id) { it.copy(screen = old.screenId, shape = old.shape, screenApp = old.appPkg,
+                            displaySession = old.displaySession, preview = preview) }
+                    }
+                }
+            }
             findFunctions(server, id)
         }
 
@@ -1855,7 +1884,17 @@ class Agent(private val app: Context) {
                     store.edit(id) { it.copy(pictureAt = leaf) }
                 }
             }
-            if (leaving.sessionId != null) watches.leave(leaving) else runCatching { server.releaseScreen(screen) }
+            if (leaving.sessionId != null) {
+                watches.leave(leaving)
+                return
+            }
+            val parked = synchronized(worker.lock) {
+                leaf != null && turn == TurnAuthority.Interactive && worker.finishedNormally(id) &&
+                    store.run(id)?.ownership == ScreenOwnership.Finished && store.chat(id)?.leaf == leaf &&
+                    Tools.Group.PHONE !in disabled(id) &&
+                    parking.park(ParkedScreen(id, leaf, screen, server, leaving.screenApp, leaving.shape, leaving.displaySession))
+            }
+            if (!parked) runCatching { server.releaseScreen(screen) }
         }
 
         override suspend fun perform(id: String, call: Entry): String = try {
@@ -3094,20 +3133,19 @@ class Agent(private val app: Context) {
     }
 
     private fun screen(id: String, server: IHelmServer): Int = runState(id)?.screen ?: (stage ?: Shape.PHONE).let { shape ->
+        parking.evict()
         server.createScreen(shape.width, shape.height, Shape.DPI).also { s -> changeRun(id) { it.copy(screen = s, displaySession = System.nanoTime(), shape = shape, preview = PreviewAvailability.Unknown, screenErrors = 0, screenApp = null) } }
     }
 
-    /** After an answer the app went to the owner's recents. If this goes on from there, take it back as it was. */
+    /** If arrive could not reclaim a live display, try the app in the owner's recents on first use. */
     private fun existing(id: String, server: IHelmServer): Int? = runState(id)?.screen ?: chatForRun(id)?.lastApp?.takeIf { !trials.containsKey(id) && runState(id)?.lookedForApp != true }?.let { last ->
         changeRun(id) { it.copy(lookedForApp = true) }
         // Don't expose a tentative display to the owner until takeBack has succeeded.
         val shape = stage ?: Shape.PHONE
-        val s = server.createScreen(shape.width, shape.height, Shape.DPI)
-        if (runCatching { server.takeBack(s, last) }.getOrDefault(false)) {
+        parking.takeBack(server, shape, last)?.also { s ->
             val preview = server.availability(s)
             changeRun(id) { it.copy(screen = s, displaySession = System.nanoTime(), shape = shape, preview = preview, screenErrors = 0, screenApp = last) }
-            s
-        } else { server.releaseScreen(s); null }
+        }
     }
 
     /** Opens an app, link, file, settings page or exact intent on the chat's screen. */
@@ -3173,6 +3211,7 @@ class Agent(private val app: Context) {
     }
     private fun launchOnDisplay(id:String,server:IHelmServer,display:Int,args:Array<String>,pkg:String?):String{
         changeRun(id) { it.copy(preview = PreviewAvailability.Unknown, screenErrors = 0, screenApp = null) }
+        parking.evict()
         val r = server.open(display, args, pkg)
         val preview = server.availability(display)
         val top = runCatching { server.topApp(display) }.getOrNull()

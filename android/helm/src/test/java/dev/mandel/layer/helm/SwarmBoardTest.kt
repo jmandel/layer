@@ -927,7 +927,7 @@ class SwarmBoardTest : World {
         agents.swarmModel(root, "read", model)
         pair.forEach {
             assertEquals(model, store.chat(it.chatId)!!.model)
-            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.CALLS, Tools.Group.WEB), chats.db.read(it.chatId)!!.off)
+            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.CALLS, Tools.Group.APPS, Tools.Group.WEB), chats.db.read(it.chatId)!!.off)
         }
         agents.swarmKill(root, "read-1")
         assertTrue(runCatching { agents.swarmModel(root, "read-1", model) }.isFailure)
