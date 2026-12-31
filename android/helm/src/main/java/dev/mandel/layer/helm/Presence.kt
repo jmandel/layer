@@ -113,7 +113,7 @@ private fun runningLine(state: ChatLiveState, run: Run?, calls: List<CallSummary
     val call = calls.firstOrNull()
     val agents = state.workingAgents + state.queuedAgents
     val (step, since) = when {
-        call != null -> "On call · ${call.displayLabel}" to call.startedAt
+        call != null -> "On call · ${call.displayLabel}" to call.connectedAt
         run != null -> run.ownerStatus to run.startedAt
         agents > 0 -> "${pluralize(agents, "agent")} working" to null
         state.running -> "Working" to null

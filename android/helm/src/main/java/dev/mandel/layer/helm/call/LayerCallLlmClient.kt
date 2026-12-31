@@ -45,7 +45,7 @@ class LayerCallLlmClient(
         val encoded = Conversation(system, listOf(ChatMessage.User(prompt))).encode()
         val bytes = encoded.toByteArray()
         val started = System.nanoTime()
-        Log.i("HelmCall", "llm[agent] start model=${model?.label ?: "smart-cloud"} spec=${request.speculative} input=${request.text.take(80)}")
+        Log.i("HelmCall", "llm[agent] start model=${model?.label ?: "smart-cloud"} spec=${request.speculative}")
         var fd: ParcelFileDescriptor? = null
         val part = if (bytes.size <= 32_768) {
             Part.Text(encoded)

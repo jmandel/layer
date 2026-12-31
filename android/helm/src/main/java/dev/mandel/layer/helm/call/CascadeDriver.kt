@@ -4,6 +4,9 @@ import dev.mandel.layer.client.inference.LiveAsrEvent
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ChannelResult
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import org.json.JSONObject
 
 class CascadeDriver(
@@ -13,14 +16,20 @@ class CascadeDriver(
     private val llm: CallLlmClient,
     private val fillersEnabled: Boolean = true,
     private val fillerDelayMs: Long = 2800,
+    private val ownerInControl: () -> Boolean = { false },
+    private val timing: (String, JSONObject.() -> Unit) -> Unit = { _, _ -> },
 ) : ScriptDriver(source, synth, sink) {
-    private data class Prediction(
-        val id: Long?, val text: String, val tokens: Channel<String>, val producer: Job,
-    ) {
+    private class Clause(val text: String, val pcm: Channel<ByteArray>? = null) {
+        val consumed = CompletableDeferred<Unit>()
+    }
+
+    private class Prediction(val id: Long?, val text: String) {
+        val clauses = Channel<Clause>(16)
+        lateinit var producer: Job
         @Volatile var failed = false
         fun cancel() {
             producer.cancel()
-            tokens.cancel()
+            clauses.cancel()
         }
     }
 
@@ -35,29 +44,98 @@ class CascadeDriver(
         // The triggering utterance travels separately from the prior conversation.
         val history = entries.filterNot { id != null && it.utteranceId == "remote-$id" }
         val request = CallLlmRequest(brief, history, phase, text, speculative)
-        val tokens = Channel<String>(Channel.UNLIMITED)
-        lateinit var result: Prediction
-        val producer = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+        val turn = Prediction(id, text)
+        if (speculative) timing("speculative") { put("utteranceId", id) }
+        turn.producer = scope.launch {
+            val tokens = Channel<String>(256)
+            val llmJob = launch(Dispatchers.IO) {
+                var first = true
+                try {
+                    llm.stream(request).collect {
+                        if (first && it.isNotEmpty()) {
+                            first = false
+                            timing("llmFirstToken") { put("utteranceId", id).put("speculative", speculative) }
+                        }
+                        tokens.send(it)
+                    }
+                    tokens.close()
+                } catch (e: Exception) {
+                    if (isActive) turn.failed = true
+                    tokens.close(e)
+                }
+            }
             try {
-                llm.stream(request).collect { tokens.send(it) }
-                tokens.close()
+                val reader = ClauseReader(tokens)
+                var first = true
+                while (isActive) {
+                    val clause = reader.read(first) ?: break
+                    if (clause.startsWith('[')) {
+                        turn.clauses.send(Clause(clause))
+                        if (clause.startsWith("[END_CALL") || clause == "[PHASE:HOLD]") break
+                        continue
+                    }
+                    val early = first && speculative && prediction === turn && synth is SpeculativeSpeech
+                    if (first) timing("firstClause") { put("utteranceId", id).put("speculative", early) }
+                    val item = Clause(clause, if (early) privatePcm(turn, clause) else null)
+                    turn.clauses.send(item)
+                    // Let tokens accumulate during synthesis, then batch only what is ready.
+                    item.consumed.await()
+                    first = false
+                }
+                turn.clauses.close()
             } catch (e: Exception) {
-                result.failed = true
-                tokens.close(e)
+                turn.failed = true
+                turn.clauses.close(e)
+            } finally {
+                llmJob.cancel()
             }
         }
-        result = Prediction(id, text, tokens, producer)
-        producer.start()
-        return result
+        return turn
     }
 
-    private fun discard() {
-        prediction?.cancel()
+    private fun CoroutineScope.privatePcm(turn: Prediction, text: String): Channel<ByteArray> {
+        // At most 58 x 8192 bytes queued (~15 seconds). Backpressure also covers late finals.
+        val pcm = Channel<ByteArray>(58)
+        launch {
+            var sent = false
+            try {
+                (synth as SpeculativeSpeech).synthesizePrivate(text) { bytes ->
+                    if (bytes.isNotEmpty()) {
+                        if (!sent) timing("ttsFirstPcm") { put("utteranceId", turn.id).put("speculative", true) }
+                        sent = true
+                        var offset = 0
+                        while (offset < bytes.size) {
+                            val end = minOf(offset + 8192, bytes.size)
+                            pcm.send(if (end == bytes.size && offset == 0) bytes else bytes.copyOfRange(offset, end))
+                            offset = end
+                        }
+                    }
+                }
+                pcm.close()
+            } catch (e: Exception) {
+                // Never replay a partially streamed clause or invoke a fallback while speculative.
+                if (isActive) turn.failed = true
+                pcm.close(if (sent) e else null)
+            }
+        }
+        return pcm
+    }
+
+    private fun discard(reason: String = "context", outcome: String = "cancelled") {
+        val turn = prediction ?: return
         prediction = null
+        turn.cancel()
+        timing("specOutcome") { put("utteranceId", turn.id).put("outcome", outcome).put("reason", reason) }
+    }
+
+    override suspend fun stopReplies() = withContext(serial) {
+        discard("deadline")
+        notes.clear()
+        super.stopReplies()
     }
 
     override fun interrupt(reason: InterruptReason) {
-        discard()
+        discard(reason.name)
         if (reason == InterruptReason.BARGE_IN) {
             committed?.let { interruptedInput = it.id to it.text }
         } else interruptedInput = null
@@ -69,26 +147,34 @@ class CascadeDriver(
     }
 
     override fun onAsr(event: LiveAsrEvent) {
+        if (ownerInControl()) return
         when (event) {
-            is LiveAsrEvent.Partial -> discard()
+            is LiveAsrEvent.Partial -> discard("partial")
             is LiveAsrEvent.Speculative -> {
-                discard()
+                discard("superseded")
                 if (phase != CallPhase.HOLD && event.text.isNotBlank()) {
                     prediction = predict(event.utteranceId, event.text, true)
                 }
             }
             is LiveAsrEvent.Final -> {
+                timing("final") {
+                    put("utteranceId", event.utteranceId).put("decodeMs", event.decodeMs).put("endMs", event.endMs)
+                }
                 val retry = interruptedInput
                 interruptedInput = null
                 if (phase == CallPhase.HOLD || event.text.isBlank()) {
-                    discard()
+                    discard("empty", "miss")
                     if (phase != CallPhase.HOLD && retry != null && notes.isEmpty() && reply == null)
                         respond(predict(retry.first, retry.second, false))
                     else flushNotes()
                     return
                 }
                 val match = prediction?.takeIf { !it.failed && it.id == event.utteranceId && it.text == event.text }
-                if (match == null) discard() else prediction = null
+                if (match == null) discard(if (prediction?.failed == true) "failed" else "mismatch", "miss")
+                else {
+                    prediction = null
+                    timing("specOutcome") { put("utteranceId", match.id).put("outcome", "hit").put("reason", "match") }
+                }
                 if (reply != null) interrupt(InterruptReason.REPLACED)
                 respond(match ?: predict(event.utteranceId, event.text, false))
             }
@@ -108,20 +194,21 @@ class CascadeDriver(
                 }
             } else null
             try {
-                val buffer = StringBuilder()
-                for (delta in turn.tokens) {
+                var first = true
+                for (item in turn.clauses) {
+                    if (filling) filler?.join() else filler?.cancel()
                     ensureActive()
-                    buffer.append(delta)
-                    while (true) {
-                        val clause = nextClause(buffer, false) ?: break
-                        if (filling) filler?.join() else filler?.cancel()
-                        if (!execute(clause)) return@launch
+                    if (stopping || phase == CallPhase.HOLD) break
+                    if (item.text.startsWith('[')) {
+                        if (!execute(item.text)) break
+                    } else {
+                        val measure = {
+                            timing("ttsFirstPcm") { put("utteranceId", turn.id).put("speculative", false) }
+                        }
+                        queueClause(item.text, item.pcm, if (first) measure else null)
+                        item.consumed.complete(Unit)
+                        first = false
                     }
-                }
-                if (filling) filler?.join() else filler?.cancel()
-                while (true) {
-                    val clause = nextClause(buffer, true) ?: break
-                    if (!execute(clause)) break
                 }
                 drainSpeech()
             } catch (e: CancellationException) {
@@ -141,12 +228,63 @@ class CascadeDriver(
         }
     }
 
+    private inner class ClauseReader(val tokens: Channel<String>) {
+        private val buffer = StringBuilder()
+        private var finished = false
+
+        private fun take(delta: ChannelResult<String>) {
+            delta.exceptionOrNull()?.let { throw it }
+            if (delta.isClosed) finished = true else buffer.append(delta.getOrThrow())
+        }
+
+        @OptIn(ExperimentalCoroutinesApi::class)
+        suspend fun read(first: Boolean): String? {
+            var text: String
+            while (true) {
+                val end = clauseEnd(buffer, finished)
+                if (end != null) {
+                    text = buffer.substring(0, end).trim()
+                    buffer.delete(0, end)
+                    break
+                }
+                if (finished) return null
+                take(tokens.receiveCatching())
+            }
+            if (text.startsWith('[')) return text
+            if (first && (text.length > 24 || text.split(WHITESPACE).size > 2)) return text
+
+            // Only a tiny opener may wait. The deadline spans all remaining token reads.
+            // Cancelling a receive can lose the token it just took. A select's timeout can't.
+            val deadline = System.nanoTime() + 80_000_000L
+            while (first && !finished && '[' !in buffer && clauseEnd(buffer, false) == null) {
+                val left = (deadline - System.nanoTime()) / 1_000_000L
+                take(select<ChannelResult<String>?> {
+                    tokens.onReceiveCatching { it }
+                    onTimeout(left) { null }
+                } ?: break)
+            }
+            while (!finished && buffer.length < 100 && '[' !in buffer) {
+                val delta = tokens.tryReceive()
+                delta.exceptionOrNull()?.let { throw it }
+                if (delta.isClosed) finished = true
+                buffer.append(delta.getOrNull() ?: break)
+            }
+            while (text.length < 100) {
+                val end = clauseEnd(buffer, finished) ?: break
+                if (buffer.first() == '[' || text.length + 1 + end > 100) break
+                text += " " + buffer.substring(0, end).trim()
+                buffer.delete(0, end)
+            }
+            return text
+        }
+    }
+
     // Hold incomplete directives across arbitrary token boundaries. Never read them aloud.
     // Never split on commas/semicolons or abbreviations like "Dr." / "a.m." — mid-sentence TTS gaps invite false barge-ins.
-    private fun nextClause(buffer: StringBuilder, finished: Boolean): String? {
+    private fun clauseEnd(buffer: StringBuilder, finished: Boolean): Int? {
         while (buffer.isNotEmpty() && buffer.first().isWhitespace()) buffer.deleteCharAt(0)
         if (buffer.isEmpty()) return null
-        val end = if (buffer.first() == '[') {
+        return if (buffer.first() == '[') {
             val close = buffer.indexOf("]")
             if (close < 0) return null
             close + 1
@@ -158,7 +296,7 @@ class CascadeDriver(
                 if (c == '\n') { split = i + 1; break }
                 if (c in ".!?") {
                     val atEnd = i + 1 == buffer.length
-                    if (atEnd && !finished) break
+                    if (atEnd && !finished && c == '.' && buffer.getOrNull(i - 1)?.isDigit() == true) break
                     if (atEnd || buffer[i + 1].isWhitespace() || buffer[i + 1] == '[') {
                         if (c == '.' && isAbbreviation(buffer, i, finished)) continue
                         split = i + 1
@@ -172,7 +310,6 @@ class CascadeDriver(
                 else -> return null
             }
         }
-        return buffer.substring(0, end).trim().also { buffer.delete(0, end) }
     }
 
     private fun isAbbreviation(buffer: CharSequence, dotIndex: Int, finished: Boolean): Boolean {
@@ -187,17 +324,13 @@ class CascadeDriver(
     }
 
     private companion object {
+        val WHITESPACE = Regex("\\s+")
         val ABBREVIATIONS = setOf("dr", "mr", "mrs", "ms", "st", "jr", "sr", "inc", "prof", "am", "pm")
     }
 
     private suspend fun execute(clause: String): Boolean {
         currentCoroutineContext().ensureActive()
-        if (phase == CallPhase.HOLD) return false
-        if (!clause.startsWith('[')) {
-            queueClause(clause)
-            return true
-        }
-        if (!drainSpeech()) return false
+        if (!drainSpeech() || stopping) return false
         val tag = clause.drop(1).dropLast(1)
         val value = tag.substringAfter(':', "").trim()
         when (tag.substringBefore(':')) {
@@ -251,7 +384,7 @@ class CascadeDriver(
     }
 
     private fun flushNotes() {
-        if (notes.isEmpty() || remoteSpeaking || reply != null || phase == CallPhase.HOLD) return
+        if (stopping || ownerInControl() || notes.isEmpty() || remoteSpeaking || reply != null || phase == CallPhase.HOLD) return
         val text = notes.joinToString("\n")
         notes.clear()
         respond(predict(null, text, false))

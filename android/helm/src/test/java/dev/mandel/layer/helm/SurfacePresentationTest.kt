@@ -17,13 +17,23 @@ import org.junit.Test
 
 class SurfacePresentationTest {
     private val call = CallSummary("c", "chat", "+9995550100", "+9995550100", "Clinic", "Book", emptyList(),
-        DriverConfig.GeminiLive("", ""), CallState.ACTIVE, DriverState.READY, CallPhase.HUMAN, AudioControl(), 0, null, null, 600)
+        DriverConfig.GeminiLive("", ""), CallState.ACTIVE, DriverState.READY, CallPhase.HUMAN, AudioControl(), 0, null, null, 600, connectedAt = 0)
 
     @Test fun aCallSaysWhetherItsOnForHowLongAndWhatSpeaks() {
         assertEquals("Live · 02:00 · Gemini Live", callSubtitle(call, 120))
         assertEquals("Ended · 02:00 · Gemini Live", callSubtitle(call.copy(state = CallState.ENDED), 120))
         assertEquals("You're talking · 00:05 · Gemini Live",
             callSubtitle(call.copy(control = AudioControl(localMic = true, agentOutput = false, agentListen = false)), 5))
+        assertEquals("Ringing · Gemini Live", callSubtitle(call.copy(state = CallState.RINGING, connectedAt = null), 0))
+        assertEquals("Ended · Gemini Live", callSubtitle(call.copy(state = CallState.ENDED, connectedAt = null), 0))
+    }
+
+    @Test fun aCallSaysItsLimitOnlyWhenItHasOne() {
+        assertEquals("No time limit · Hang up or take over anytime", callLimit(null))
+        for ((seconds, words) in listOf(1 to "1 second", 60 to "1 minute", 75 to "75 seconds", 120 to "2 minutes"))
+            assertEquals("$words after answer · Allows time to finish speaking", callLimit(seconds))
+        assertEquals("01:05", callClock(65, null))
+        assertEquals("01:05 of 01:15", callClock(65, 75))
     }
 
     @Test fun onlySilenceThatStillGrowsIsOpen() {

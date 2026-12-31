@@ -212,6 +212,11 @@ internal class LiveAsrSession(
         }
 
         if (speech) {
+            speculative?.let {
+                // Invalidate the prediction on this frame without another decoder pass.
+                emit(LiveAsrEvent.Partial(id, ++rev, it.text, now))
+                lastPartialMs = now
+            }
             speculative = null
             speechEnd = position
             speechSampleCount = size

@@ -122,7 +122,8 @@ class LiveAsrEngineTest {
         assertEquals(1, events.filterIsInstance<LiveAsrEvent.SpeechStart>().size)
         val final = events.filterIsInstance<LiveAsrEvent.Final>().single()
         assertEquals(1L, final.utteranceId)
-        assertEquals(3, final.rev)
+        assertEquals(LiveAsrEvent.Partial(1, 2, "yes", 320), events.filterIsInstance<LiveAsrEvent.Partial>().single())
+        assertEquals(4, final.rev)
         assertEquals("yes please", final.text)
     }
 

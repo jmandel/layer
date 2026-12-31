@@ -501,10 +501,10 @@ A page and a phone screen that Helm drives share one frame (`Ownership.kt`). It'
 
 ### Calls
 
-- The bar says `Live · 02:00 · Gemini Live`. Under it is the sound of the last few seconds, theirs going left in `ink` and Helm's right in `accent`. The engine, line, phase and bridge counters are in Call details.
+- The bar says `Live · 02:00 · Gemini Live`. Time counts from the answer; until then the bar and the dock say `Dialing`, `Ringing` or `Connecting` instead. Under it is the sound of the last few seconds, theirs going left in `ink` and Helm's right in `accent`. The engine, line, phase and bridge counters are in Call details.
 - Who speaks is in weight 600. Notes and lookups are indented and `ink2`.
 - A silence that was too long is a thin red rule with its length. Only one that's still going has `errorContainer`.
-- To approve a call: "Call <name>?", what will be shared, the voice behind one row, then **Approve & dial** and **Deny**. A request left open when Helm restarts becomes one line, "Approval expired · Request again".
+- To approve a call: "Call <name>?", its time limit or that it has none, what will be shared, the voice behind one row, then **Approve & dial** and **Deny**. A request left open when Helm restarts becomes one line, "Approval expired · Request again".
 
 ### Deck, routines and lists
 

@@ -42,7 +42,7 @@ private fun JSONObject.driver(): DriverConfig {
 
 private fun JSONObject.spec() = CallSpec(
     text("number"), text("goal"), strings("sharedFacts"), driver(), optString("displayLabel"),
-    if (has("maxDurationSec")) number("maxDurationSec", 1, Int.MAX_VALUE.toLong()).toInt() else 600,
+    if (has("maxDurationSec")) number("maxDurationSec", 1, Int.MAX_VALUE.toLong()).toInt() else null,
     CallPhase.valueOf(optString("phase", "HUMAN").uppercase()),
     wakeOnRemoteFinal = flag("wakeOnRemoteFinal") ?: optJSONObject("driver")?.flag("wakeOnRemoteFinal"),
 )
@@ -71,7 +71,7 @@ private fun CallSummary.info() = JSONObject().put("id", id).put("state", state.n
     .put("number", normalizedNumber).put("displayLabel", displayLabel).put("goal", goal)
     .put("driver", JSONObject().put("kind", driver.publicKind).put("tts", driver.tts?.wire))
     .put("driverState", driverState.name)
-    .put("phase", phase.name).put("startedAt", startedAt).put("endedAt", endedAt).put("endReason", endReason)
+    .put("phase", phase.name).put("startedAt", startedAt).put("connectedAt", connectedAt).put("endedAt", endedAt).put("endReason", endReason)
     .put("maxDurationSec", maxDurationSec).put("control", JSONObject(control.json()))
 
 /** Shared by every JS entry from one model response. */

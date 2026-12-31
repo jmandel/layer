@@ -72,7 +72,7 @@ class PresenceTest {
         val call = CallSummary("c", "a", "+1", "+1", "Cedar Dental", "Book", emptyList(), DriverConfig.Script(), CallState.AWAITING_OWNER,
             DriverState.IDLE, CallPhase.HUMAN, AudioControl(), now - 3 * 60_000, null, null, 600)
         assertEquals(ChatPresence(Presence.NeedsYou, "Approve call · Cedar Dental"), of(calls = listOf(call)))
-        assertEquals(ChatPresence(Presence.Running, "On call · Cedar Dental · 3m"), of(run = run, calls = listOf(call.copy(state = CallState.ACTIVE))))
+        assertEquals(ChatPresence(Presence.Running, "On call · Cedar Dental · 3m"), of(run = run, calls = listOf(call.copy(state = CallState.ACTIVE, startedAt = now - 9 * 60_000, connectedAt = now - 3 * 60_000))))
         assertEquals(Presence.Idle, of(calls = listOf(call.copy(state = CallState.ENDED))).presence)
         assertEquals(ChatPresence(Presence.Running, "1 task running"), of(tasks = listOf(LinuxTask("t-1", "a", "Build", 0, 100))))
         assertEquals(ChatPresence(Presence.Idle, "Live on :8138 · Booked for May 3"), of(ports = listOf(8138)))

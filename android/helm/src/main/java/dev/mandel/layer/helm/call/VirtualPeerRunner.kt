@@ -280,7 +280,7 @@ internal class VirtualPeerRunner(
                     is DriverEvent.TranscriptDelta -> {
                         val entry = event.entry
                         if (entry.speaker == TranscriptSpeaker.REMOTE || entry.speaker == TranscriptSpeaker.AGENT)
-                            Log.i("HelmCall", "peer[${callId.take(8)}] ${entry.speaker} ${entry.text}")
+                            Log.i("HelmCall", "peer[${callId.take(8)}] ${entry.speaker} status=${entry.status} len=${entry.text.length}")
                     }
                     is DriverEvent.DelegationRequested -> driver.resolve(event.requestId,
                         "Handle it yourself using your office policy.", Urgency.SILENT)

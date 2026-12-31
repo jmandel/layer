@@ -9,6 +9,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.selects.select
 
+/** Private PCM only. No playback, fallback or changes to failure policy. */
+internal interface SpeculativeSpeech {
+    suspend fun synthesizePrivate(text: String, emit: suspend (ByteArray) -> Unit)
+}
+
 class LayerTtsSynthesizer internal constructor(
     private val synthesize: (LiveTtsRequest) -> Flow<LiveTtsEvent>,
     private val fallback: Lazy<SpeechSynthesizer>,
@@ -23,7 +28,7 @@ class LayerTtsSynthesizer internal constructor(
     private val allowFallback: Boolean = true,
     private val onFallback: () -> Unit = {},
     private val createPipe: () -> Array<ParcelFileDescriptor> = { ParcelFileDescriptor.createPipe() },
-) : SpeechSynthesizer {
+) : SpeechSynthesizer, SpeculativeSpeech {
     constructor(
         inference: LayerInference, fallback: Lazy<SpeechSynthesizer>, voiceRate: Float = 1f,
         speech: ApprovedSpeech, ttsProtocolVersion: Int,
@@ -42,7 +47,12 @@ class LayerTtsSynthesizer internal constructor(
     /** Preview streams to the owner's player without ever consulting Android TTS. */
     internal suspend fun preview(text: String, play: suspend (ByteArray) -> Unit) {
         check(!allowFallback)
-        request(text, false, play)
+        request(text, false, offer = play)
+    }
+
+    override suspend fun synthesizePrivate(text: String, emit: suspend (ByteArray) -> Unit) {
+        if (useFallbackOnly) return
+        for (part in segments(text)) request(part, false, speculative = true, offer = emit)
     }
 
     private fun segments(text: String) = sequence {
@@ -59,7 +69,7 @@ class LayerTtsSynthesizer internal constructor(
         if (start < text.length) yield(text.substring(start))
     }
 
-    private suspend fun request(text: String, warm: Boolean, offer: suspend (ByteArray) -> Unit) = coroutineScope {
+    private suspend fun request(text: String, warm: Boolean, speculative: Boolean = false, offer: suspend (ByteArray) -> Unit) = coroutineScope {
         check(ttsProtocolVersion >= InferenceWire.TTS_PROTOCOL_VERSION) { "Update Layer for explicit voice selection." }
         val pipe = createPipe()
         val ready = CompletableDeferred<Unit>()
@@ -112,7 +122,7 @@ class LayerTtsSynthesizer internal constructor(
                     }
                     is LiveTtsEvent.Failed -> {
                         Log.w("HelmCall", "Layer TTS failed code=${event.error.code} msg=${event.error.message}")
-                        if (event.error.code in permanent) useFallbackOnly = true
+                        if (!speculative && event.error.code in permanent) useFallbackOnly = true
                         error(event.error.message)
                     }
                     LiveTtsEvent.Cancelled -> error("Layer synthesis cancelled")
@@ -170,13 +180,7 @@ class LayerTtsSynthesizer internal constructor(
                 for (part in segments(text)) {
                     if (generation != sink.generation) return false
                     request(part, false) { bytes ->
-                        val samples = bytes.size / 2
-                        while (sink.generation == generation && sink.availableSamples() < samples) {
-                            currentCoroutineContext().ensureActive()
-                            delay(20L)
-                        }
-                        if (sink.offer(AudioChunk(generation, itemId, pcm16k = bytes)) != generation)
-                            throw CancellationException("Playback cut")
+                        sink.offerPcm(generation, itemId, bytes)
                         offered = true
                     }
                 }

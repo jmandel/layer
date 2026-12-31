@@ -2,7 +2,9 @@ package dev.mandel.layer.helm.call
 
 import java.io.Closeable
 import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 
 internal fun ByteArray.sample(index: Int): Int =
     (this[index * 2].toInt() and 255) or (this[index * 2 + 1].toInt() shl 8)
@@ -98,6 +100,7 @@ class InterruptibleAudioSink(private val prebufferFrames: Int = 3) : Closeable {
         private set
     @Volatile var rmsLevel = 0f
         private set
+    @Volatile internal var onFirstPcm: (() -> Unit)? = null
     internal var onCut: ((PlaybackReceipt) -> Unit)? = null
     val stats get() = synchronized(lock) { PlayoutStats(pulled, underruns, generation, overflow, buffered) }
 
@@ -116,6 +119,12 @@ class InterruptibleAudioSink(private val prebufferFrames: Int = 3) : Closeable {
 
     fun availableSamples(): Int = synchronized(lock) { MAX_SAMPLES - buffered }
 
+    internal suspend fun offerPcm(expected: Long, itemId: String, bytes: ByteArray) {
+        while (generation == expected && availableSamples() < bytes.size / 2) delay(20L)
+        if (offer(AudioChunk(expected, itemId, pcm16k = bytes)) != expected)
+            throw CancellationException("Playback cut")
+    }
+
     fun offer(chunk: AudioChunk): Long = synchronized(lock) {
         if (closed || chunk.generation != generation) return generation
         require(chunk.sampleRateHz > 0 && chunk.pcm16k.size % 2 == 0)
@@ -131,6 +140,7 @@ class InterruptibleAudioSink(private val prebufferFrames: Int = 3) : Closeable {
             overflow += count - n
         }
         if (n > 0) {
+            onFirstPcm?.let { onFirstPcm = null; it() }
             var write = (read + buffered) % pcm.size
             repeat(n) {
                 pcm[write++] = bytes.sample(it).toShort()

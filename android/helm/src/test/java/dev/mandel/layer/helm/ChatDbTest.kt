@@ -101,6 +101,25 @@ class ChatDbTest {
         assertEquals("e", pending.list("other", row.target).single().id)
     }
 
+    @Test fun optionalCallLimitUsesZeroWithoutChangingHistoricalLimits() {
+        val store = db(folder())
+        val call = CallSummary("call", "root", "123", "123", "Clinic", "Book", emptyList(),
+            DriverConfig.Script(), CallState.ENDED, DriverState.CLOSED, CallPhase.HUMAN, AudioControl(), 10, 40, "Done")
+        store.upsertCall(call)
+        assertEquals(call, store.getCall(call.id))
+        store.db {
+            rawQuery("select max_duration_sec from voice_calls", null).use {
+                assertTrue(it.moveToFirst())
+                assertFalse(it.isNull(0))
+                assertEquals(0, it.getInt(0))
+            }
+            execSQL("update voice_calls set max_duration_sec = -1")
+        }
+        assertNull(store.getCall(call.id)!!.maxDurationSec)
+        store.upsertCall(call.copy(maxDurationSec = 600))
+        assertEquals(600, store.getCall(call.id)!!.maxDurationSec)
+    }
+
     @Test fun versionSixteenBackfillsOnlyCallsWithRemoteSpeech() {
         val root = folder()
         val old = db(root)

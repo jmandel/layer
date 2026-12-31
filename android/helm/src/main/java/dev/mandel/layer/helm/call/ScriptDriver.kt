@@ -14,7 +14,7 @@ data class SayResult(val ok: Boolean, val interrupted: Boolean, val spokenText: 
 
 open class ScriptDriver(
     private val source: LiveSpeechSource,
-    private val synth: SpeechSynthesizer,
+    protected val synth: SpeechSynthesizer,
     protected val sink: InterruptibleAudioSink,
     wakeOnRemoteFinal: Boolean = true,
 ) : ConversationDriver {
@@ -126,6 +126,13 @@ open class ScriptDriver(
         Unit
     }
 
+    protected var stopping = false
+    override suspend fun stopReplies() = withContext(serial) {
+        stopping = true
+        finishingInput = true
+        while (queued.lastOrNull()?.let { it.endMs == null } == true) delay(10)
+    }
+
     @Volatile private var finishingInput = false
 
     override suspend fun finishRemoteInput(timeoutMs: Long) {
@@ -180,12 +187,28 @@ open class ScriptDriver(
         return item
     }
 
-    protected suspend fun queueClause(text: String) = synthesize(enqueueSpeech(text))
+    protected suspend fun queueClause(text: String, pcm: Channel<ByteArray>?, firstPcm: (() -> Unit)?) =
+        synthesize(enqueueSpeech(text), pcm, firstPcm)
 
-    private suspend fun synthesize(item: SpokenItem) {
+    private suspend fun synthesize(item: SpokenItem, pcm: Channel<ByteArray>? = null, firstPcm: (() -> Unit)? = null) {
         val id = queued.first().entry.utteranceId
         val generation = speechGeneration
-        val ok = synth.speakToSink(item.entry.text, generation, id, sink)
+        var streamed = false
+        if (pcm != null) {
+            for (bytes in pcm) {
+                currentCoroutineContext().ensureActive()
+                sink.offerPcm(generation, id, bytes)
+                streamed = true
+            }
+        }
+        // A private attempt that yielded no audio may use normal fallback only after commit.
+        val ok = if (streamed) {
+            sink.offer(AudioChunk(generation, id, pcm16k = byteArrayOf(), endOfTurn = true)) == generation
+        } else {
+            sink.onFirstPcm = firstPcm
+            try { synth.speakToSink(item.entry.text, generation, id, sink) }
+            finally { if (sink.onFirstPcm === firstPcm) sink.onFirstPcm = null }
+        }
         currentCoroutineContext().ensureActive()
         check(ok && generation == sink.generation) { "TTS failed" }
         item.endMs = sink.offeredMs(id)
@@ -208,7 +231,7 @@ open class ScriptDriver(
             val end = item.endMs ?: offered
             val duration = (end - item.startMs).coerceAtLeast(0.0)
             val heard = (played - item.startMs).coerceIn(0.0, duration)
-            val complete = !cut || (duration > 0 && item.endMs != null && heard >= duration)
+            val complete = !cut || (duration > 0 && item.endMs != null && heard >= kotlin.math.floor(duration))
             val fraction = if (duration > 0) heard / duration else 0.0
             val text = item.entry.text
             item.spokenText = if (complete) text else text.take((text.length * fraction).toInt())
@@ -233,6 +256,7 @@ open class ScriptDriver(
 
     suspend fun say(text: String, expectedRemoteSeq: Long? = null): SayResult = withContext(serial) {
         playback.withLock {
+            if (stopping) return@withLock SayResult(false, false, "", "duration_limit")
             if (remoteSpeaking || (expectedRemoteSeq != null && remoteFinalSeq > expectedRemoteSeq)) {
                 if (remoteSpeaking && !interruptedAwaitingFinal) {
                     lastInterruptedSpoken = ""
@@ -267,6 +291,7 @@ open class ScriptDriver(
 
     internal suspend fun sendDtmfWithReceipt(digits: String) = withContext(serial) {
         playback.withLock {
+            check(!stopping)
             val generation = sink.generation
             val chunk = AudioChunk(generation, UUID.randomUUID().toString(), pcm16k = DtmfGenerator.generate(digits), endOfTurn = true)
             transcript(entry("DTMF $digits", TranscriptSpeaker.TOOL))
@@ -288,6 +313,7 @@ open class ScriptDriver(
     /** Plays [TestSignal]. Its echo or a voicemail greeting must not cut it short, but the owner still can. */
     internal suspend fun testTone(): SayResult = withContext(serial) {
         playback.withLock {
+            check(!stopping)
             val generation = sink.generation
             transcript(entry("Audio test: 440 Hz, 1 kHz, sweep, then \"${TestSignal.SENTENCE}\"", TranscriptSpeaker.TOOL))
             promptDuringDtmf = null
@@ -321,6 +347,13 @@ open class ScriptDriver(
     }
 
     internal suspend fun takeOver() = withContext(serial) { interrupt(InterruptReason.OWNER_TAKEOVER) }
+
+    internal suspend fun cutForHangup(): List<TranscriptEntry> = withContext(serial) {
+        if (queued.isEmpty()) return@withContext emptyList()
+        val before = entries.size
+        interrupt(InterruptReason.HANGUP)
+        entries.drop(before)
+    }
 
     override suspend fun setPhase(phase: CallPhase) = withContext(serial) { this@ScriptDriver.phase = phase }
 

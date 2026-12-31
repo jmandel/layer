@@ -391,6 +391,103 @@ class CallManagerTest {
         } finally { line.hangup() }
     }
 
+    @Test fun omittedLimitIsUnlimitedInDialGrantAndStatus() = runBlocking {
+        val manager = newManager()
+        suspend fun call(op: String, args: JSONObject) =
+            JSONObject(manager.dispatchCall("chat", TurnAuthority.Interactive, emptySet(), op, args))
+        val args = JSONObject().put("number", spec.number).put("goal", "test")
+            .put("driver", JSONObject().put("kind", "direct"))
+        val id = call("callDial", args).getString("id")
+        try {
+            manager.approveCall(id)
+            val state = manager.detail(id).value!!
+            assertNull(state.summary.maxDurationSec)
+            assertNull(state.grant!!.maxDurationSec)
+            delay(1100)
+            val status = call("callStatus", JSONObject().put("id", id))
+            assertFalse(status.has("maxDurationSec"))
+            assertEquals("ACTIVE", status.getString("state"))
+            assertTrue(status.getLong("durationSec") >= 1)
+            assertTrue(runCatching { call("callDial", args.put("maxDurationSec", 0)) }.isFailure)
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun explicitLimitStartsAtAnswerAndWaitsForSpeechAndBridge() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val ringing = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        val line = TestLine { ringing.complete(Unit); answer.await() }
+        line.bridge = JSONObject().put("ringOccupancy", 0)
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
+            synthFactory = { TestSynth() }, speech = LiveSpeechSource { flowOf(LiveAsrEvent.Ready("s", "m")) })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100", maxDurationSec = 1)).id
+        try {
+            withTimeout(7000) {
+                val dial = launch { manager.approveCall(id) }
+                ringing.await()
+                delay(1100)
+                assertNull(manager.detail(id).value!!.summary.connectedAt)
+                assertEquals(0L, manager.meters(id).value.durationSec)
+                answer.complete(Unit)
+                dial.join()
+                val session = line.port as VoiceSession
+                val saying = async { manager.scriptSay(id, "Finishing my sentence.") }
+                while (session.sink.stats.bufferedSamples == 0) delay(5)
+                while (!session.expired) delay(5)
+                assertEquals(CallState.ACTIVE, session.summary.state)
+                assertTrue(runCatching { manager.scriptSay(id, "Too late") }.isFailure)
+                val drainedAt = System.nanoTime()
+                session.sink.pull(ShortArray(640))
+                assertTrue(saying.await().ok)
+                val ended = manager.detail(id).filterNotNull().first { it.summary.state == CallState.ENDED }.summary
+                assertTrue(System.nanoTime() - drainedAt >= 100_000_000L)
+                assertEquals("Maximum duration reached", ended.endReason)
+                assertEquals(1L, manager.meters(id).value.durationSec)
+            }
+        } finally { answer.complete(Unit); manager.hangup(id) }
+    }
+
+    @Test fun limitWarnsOnceWithoutInterruptingAndManualHangupStillWins() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val line = TestLine()
+        val peer = VoicePeer()
+        val manager = CallManager(ctx, db, LayerInference(ctx), liveVoice = peer, cellularFactory = { line })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100",
+            driver = DriverConfig.GeminiLive("", ""), maxDurationSec = 30)).id
+        try {
+            manager.approveCall(id)
+            val session = line.port as VoiceSession
+            peer.send(LiveVoiceEvent.Ready("s", "m", "v"))
+            peer.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 1, ByteArray(640)))
+            val note = withTimeout(18000) { peer.control() }
+            assertEquals(LiveVoiceWire.encodeNote("About 15 seconds left. Please wrap up now.", "WHEN_IDLE"), note)
+            assertTrue(session.summary.talkSeconds(System.currentTimeMillis()) in 14L..17L)
+            assertEquals(FRAME, session.sink.stats.bufferedSamples)
+            manager.setPhase(id, CallPhase.HOLD)
+            assertEquals(LiveVoiceWire.encodePhase("HOLD"), withTimeout(1000) { peer.control() })
+            withTimeout(2000) { manager.hangup(id) }
+            assertEquals("Hung up", session.summary.endReason)
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun stalledSpeechCannotExtendDeadlineIndefinitely() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
+            synthFactory = { TestSynth() }, speech = LiveSpeechSource { emptyFlow() })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100", maxDurationSec = 1)).id
+        try {
+            manager.approveCall(id)
+            val session = line.port as VoiceSession
+            session.sink.offer(AudioChunk(0, "stalled", pcm16k = ByteArray(640)))
+            val ended = withTimeout(8000) {
+                manager.detail(id).filterNotNull().first { it.summary.state == CallState.ENDED }.summary
+            }
+            assertTrue(ended.talkSeconds() in 5L..7L)
+            assertEquals("Maximum duration reached", ended.endReason)
+        } finally { manager.hangup(id) }
+    }
+
     @Test fun watchdogEndsUnattendedCall() = runBlocking {
         val manager = newManager()
         val id = manager.requestCall("chat", spec.copy(maxDurationSec = 1)).id
@@ -581,9 +678,9 @@ class CallManagerTest {
         } finally { manager.hangup(id) }
     }
 
-    internal class TestLine(val onOpen: () -> Unit = {}) : CallLine {
+    internal class TestLine(val onFlush: suspend () -> Unit = {}, val onOpen: suspend () -> Unit = {}) : CallLine {
         val flushes = Channel<Long>(Channel.UNLIMITED)
-        override suspend fun flush(epoch: Long) { flushes.send(epoch) }
+        override suspend fun flush(epoch: Long) { flushes.send(epoch); onFlush() }
         override val capabilities = CallCapabilities()
         override val state = MutableStateFlow(CallState.PREPARING)
         lateinit var port: FramePort
@@ -596,6 +693,31 @@ class CallManagerTest {
         override suspend fun hangup() { state.value = CallState.ENDED }
         var bridge: JSONObject? = null
         override suspend fun bridgeState() = bridge?.let { JSONObject(it.toString()) }
+    }
+
+    @Test fun cascadeRecordsStageTimingsWithoutWords() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val line = TestLine()
+        val speech = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
+            modelCallFactory = { CallLlmClient { flowOf("Absolutely confidential answer.") } },
+            synthFactory = { TestSynth() }, speech = LiveSpeechSource { speech.receiveAsFlow() })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100", driver = DriverConfig.Cascade("fast"))).id
+        try {
+            manager.approveCall(id)
+            speech.send(LiveAsrEvent.Speculative(8, 1, "confidential", 100))
+            speech.send(LiveAsrEvent.Final(8, 2, "confidential", 10, 150, 42))
+            withTimeout(3000) { while ((line.port as VoiceSession).sink.stats.bufferedSamples == 0) delay(5) }
+        } finally { manager.hangup(id) }
+        val text = checkNotNull(manager.diagnosticFile(id, audio = false)).readText()
+        assertFalse("confidential" in text)
+        val events = text.lineSequence().filter { it.isNotBlank() }.map { JSONObject(it) }
+            .filter { it.optLong("utteranceId") == 8L }.associateBy { it.getString("type") }
+        for (name in listOf("speculative", "specOutcome", "llmFirstToken", "firstClause", "ttsFirstPcm", "final"))
+            assertTrue(events.getValue(name).getLong("tMs") >= 0)
+        assertEquals("hit", events.getValue("specOutcome").getString("outcome"))
+        assertEquals(42L, events.getValue("final").getLong("decodeMs"))
+        assertFalse(events.getValue("ttsFirstPcm").getBoolean("speculative"))
     }
 
     @Test fun cellularCallRecordsPrivateDiagnostics() = runBlocking {
@@ -611,6 +733,7 @@ class CallManagerTest {
         try {
             manager.approveCall(id)
             withTimeout(5_000) {
+                assertTrue("START_SENSITIVITY_LOW" in peer.request.optionsJson)
                 assertTrue("You are calling: Cedar Street Dental." in peer.request.instructions)
                 peer.send(LiveVoiceEvent.Ready("s", "m", "v"))
                 manager.detail(id).first { it?.summary?.driverState == DriverState.READY }
@@ -976,6 +1099,75 @@ class CallManagerTest {
                 assertEquals(LiveVoiceWire.encodePhase("HOLD"), peer.control())
             }
         } finally { manager.hangup(id) }
+    }
+
+    @Test fun cascadePickupNudgesOnceUnlessRemoteActivityArrives() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        for (activity in listOf("quiet", "partial", "burst")) {
+            val line = TestLine()
+            val requests = Channel<String>(Channel.UNLIMITED)
+            val speech = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+            val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
+                modelCallFactory = { CallLlmClient { flow { requests.send(it.text) } } },
+                pickupGreetingTimeoutMs = 180, synthFactory = { TestSynth() },
+                speech = LiveSpeechSource { speech.receiveAsFlow() })
+            val id = manager.requestCall("chat", spec.copy(number = "+12125550100", driver = DriverConfig.Cascade("fast"))).id
+            try {
+                manager.approveCall(id)
+                speech.send(LiveAsrEvent.Ready("s", "m"))
+                val session = line.port as VoiceSession
+                withTimeout(3000) {
+                    manager.detail(id).first { it?.summary?.driverState == DriverState.READY }
+                    when (activity) {
+                        "quiet" -> assertEquals(PICKUP_GREETING_NUDGE, requests.receive())
+                        "partial" -> speech.send(LiveAsrEvent.Partial(1, 1, "Hello", 10))
+                        "burst" -> repeat(3) { session.sampleLevels(.04f, 0f, System.currentTimeMillis()) }
+                    }
+                    delay(300)
+                    assertTrue(session.pickupClosed)
+                    assertTrue(requests.tryReceive().isFailure)
+                }
+            } finally { manager.hangup(id) }
+        }
+    }
+
+    @Test fun finalDuringTakeoverStartsNoReply() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val requests = Channel<String>(Channel.UNLIMITED)
+        val speech = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val line = TestLine(onFlush = {
+            speech.send(LiveAsrEvent.Final(1, 1, "Are you there?", 0, 500, 1))
+            delay(150)
+        })
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
+            modelCallFactory = { CallLlmClient { flow { requests.send(it.text) } } },
+            synthFactory = { TestSynth() }, speech = LiveSpeechSource { speech.receiveAsFlow() })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100", driver = DriverConfig.Cascade("fast"))).id
+        try {
+            manager.approveCall(id)
+            manager.takeOver(id)
+            withTimeout(3000) {
+                manager.detail(id).first { it?.entries?.any { entry -> entry.text == "Are you there?" } == true }
+            }
+            delay(100)
+            assertTrue(requests.tryReceive().isFailure)
+        } finally { manager.hangup(id) }
+    }
+
+    @Test fun geminiSensitivityOnlyDefaultsForCellularAndPreservesSiblings() {
+        val options = """{"realtimeInputConfig":{"automaticActivityDetection":{"prefixPaddingMs":40}}}"""
+        val gemini = DriverConfig.GeminiLive("", "", options)
+        assertEquals(options, gemini.liveOptions(false))
+        val detection = JSONObject(gemini.liveOptions(true)).getJSONObject("realtimeInputConfig")
+            .getJSONObject("automaticActivityDetection")
+        assertEquals(40, detection.getInt("prefixPaddingMs"))
+        assertEquals("START_SENSITIVITY_LOW", detection.getString("startOfSpeechSensitivity"))
+        val explicit = gemini.liveOptions(true).replace("SENSITIVITY_LOW", "SENSITIVITY_HIGH")
+        assertEquals(explicit, gemini.copy(optionsJson = explicit).liveOptions(true))
+        // Layer ignores malformed or non-object options. They must not stop the call.
+        for (bad in listOf("""{"realtimeInputConfig":null}""", "[]", "null", "not-json")) {
+            assertTrue(bad, "START_SENSITIVITY_LOW" in gemini.copy(optionsJson = bad).liveOptions(true))
+        }
     }
 
     @Test fun quietPickupGreetsOnce() = pickup { _, _, peer ->
@@ -1767,5 +1959,34 @@ class CallManagerTest {
         approveJob.join()
         assertFalse("Forgotten chat must never dial after driver startup resumes", dialedAfterForget)
         withTimeout(2_000) { closed.await() }
+    }
+
+    @Test fun hangupTruncatingQueuedSpeechMarksItInterrupted() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val line = TestLine()
+        val offered = CompletableDeferred<Unit>()
+        val slowSynth = object : SpeechSynthesizer {
+            override suspend fun speakToSink(text: String, generation: Long, itemId: String, sink: InterruptibleAudioSink): Boolean {
+                // Offer 2 seconds of audio that the test line never pulls, so 0 ms is heard before hangup.
+                sink.offer(AudioChunk(generation, itemId, pcm16k = ByteArray(16_000 * 2 * 2), endOfTurn = true))
+                offered.complete(Unit)
+                return true
+            }
+            override fun close() {}
+        }
+        val manager = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { line },
+            speech = LiveSpeechSource { flow { awaitCancellation() } }, synthFactory = { slowSynth })
+        val id = manager.requestCall("chat", spec.copy(number = "+12125550100", driver = DriverConfig.Script())).id
+        manager.approveCall(id)
+        val sayJob = launch { runCatching { manager.scriptSay(id, "Unheard sentence that gets cut off.") } }
+        withTimeout(2_000) { offered.await() }
+        withTimeout(2_000) {
+            manager.detail(id).first { it?.entries?.any { e -> e.speaker == TranscriptSpeaker.AGENT } == true }
+        }
+        manager.hangup(id, "Maximum duration reached")
+        sayJob.join()
+        val agentEntry = manager.detail(id).value!!.entries.single { it.speaker == TranscriptSpeaker.AGENT }
+        assertEquals(TranscriptStatus.INTERRUPTED, agentEntry.status)
+        assertEquals("", agentEntry.text)
     }
 }

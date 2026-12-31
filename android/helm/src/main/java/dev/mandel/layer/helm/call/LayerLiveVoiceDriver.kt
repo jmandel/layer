@@ -52,6 +52,8 @@ internal class LayerLiveVoiceDriver(
     private var channel: LiveVoiceChannel? = null
     private var writer: Job? = null
     @Volatile private var finishingInput = false
+    @Volatile private var stopping = false
+    private var inTurn = false
     @Volatile private var activeEpoch = 0L
     @Volatile private var lastAudioOutMs = 0L
     private val endLock = Any()
@@ -169,6 +171,7 @@ internal class LayerLiveVoiceDriver(
         if (epoch < activeEpoch) return
         when (packet.type) {
             TYPE_FLUSH -> if (epoch > activeEpoch) {
+                inTurn = false
                 activeEpoch = epoch
                 // From the receipt, so a takeover racing this cut can't lend it a later generation.
                 val generation = sink.cut(InterruptReason.BARGE_IN).generation + 1
@@ -176,6 +179,11 @@ internal class LayerLiveVoiceDriver(
                 output.trySend(DriverEvent.SpeechStarted(generation))
             }
             TYPE_AUDIO_OUT, TYPE_TURN_END -> {
+                if (stopping) {
+                    if (sink.stats.bufferedSamples == 0 && audioQuiet()) inTurn = false
+                    if (!inTurn || epoch != activeEpoch) return
+                }
+                inTurn = packet.type != TYPE_TURN_END
                 activeEpoch = epoch
                 // Muting or owner takeover can also cut the sink between provider packets.
                 sinkGen = sink.generation
@@ -205,7 +213,7 @@ internal class LayerLiveVoiceDriver(
                 if (entry.speaker == TranscriptSpeaker.REMOTE && entry.text.isNotBlank()) awaitingAudio = true
                 output.trySend(DriverEvent.TranscriptDelta(entry))
             }
-            is LiveVoiceEvent.DelegationRequested -> delegate(event)
+            is LiveVoiceEvent.DelegationRequested -> if (!stopping) delegate(event)
             is LiveVoiceEvent.ToolCancelled -> {
                 synchronized(endLock) {
                     if (pendingEndId != null && pendingEndId in event.requestIds) {
@@ -358,7 +366,15 @@ internal class LayerLiveVoiceDriver(
     }
 
     @Synchronized override fun onRemoteAudio(pcm16kFrame: ByteArray) {
-        if (!finishingInput) outbound.enqueue(LiveVoicePacket(TYPE_AUDIO_IN, payload = pcm16kFrame.copyOf()))
+        if (!stopping && !finishingInput) outbound.enqueue(LiveVoicePacket(TYPE_AUDIO_IN, payload = pcm16kFrame.copyOf()))
+    }
+
+    override suspend fun stopReplies() {
+        synchronized(this) {
+            stopping = true
+            // GPT-Live sends no turn end, so a drained and quiet turn counts as over.
+            if (sink.stats.bufferedSamples == 0 && audioQuiet()) inTurn = false
+        }
     }
 
     override suspend fun finishRemoteInput(timeoutMs: Long) {
@@ -410,4 +426,14 @@ internal class LayerLiveVoiceDriver(
         }
         if (closeSink) sink.close()
     }
+}
+
+internal fun DriverConfig.GeminiLive.liveOptions(cellular: Boolean): String {
+    if (!cellular) return optionsJson
+    val options = runCatching { JSONObject(optionsJson) }.getOrElse { JSONObject() }
+    fun JSONObject.child(key: String) = optJSONObject(key) ?: JSONObject().also { put(key, it) }
+    val detection = options.child("realtimeInputConfig").child("automaticActivityDetection")
+    if (detection.has("startOfSpeechSensitivity")) return optionsJson
+    detection.put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+    return options.toString()
 }

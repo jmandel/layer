@@ -61,11 +61,28 @@ import kotlinx.coroutines.withContext
 private fun callTime(seconds: Long) =
     "${(seconds / 60).toString().padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}"
 
+/** What the line is doing before anyone answers. */
+private val CallSummary.progress get() = when (state) {
+    CallState.DIALING -> "Dialing"
+    CallState.RINGING -> "Ringing"
+    else -> "Connecting"
+}
+
+/** What the owner is agreeing to. The limit runs from the answer, and a sentence under way gets to finish. */
+internal fun callLimit(seconds: Int?) = when {
+    seconds == null -> "No time limit · Hang up or take over anytime"
+    seconds % 60 == 0 -> "${pluralize(seconds / 60, "minute")} after answer · Allows time to finish speaking"
+    else -> "${pluralize(seconds, "second")} after answer · Allows time to finish speaking"
+}
+
+internal fun callClock(seconds: Long, limit: Int?) =
+    listOfNotNull(callTime(seconds), limit?.let { callTime(it.toLong()) }).joinToString(" of ")
+
 @Composable
 internal fun callSegment(call: CallSummary, selected: Boolean): ActivitySegment {
-    val elapsed by produceState(0L, call.id, call.startedAt, call.ongoing) {
-        while (call.ongoing) {
-            value = ((System.currentTimeMillis() - call.startedAt) / 1000).coerceAtLeast(0)
+    val elapsed by produceState(0L, call.id, call.connectedAt, call.ongoing) {
+        while (call.ongoing && call.connectedAt != null) {
+            value = call.talkSeconds(System.currentTimeMillis())
             delay(1000)
         }
     }
@@ -77,7 +94,7 @@ internal fun callSegment(call: CallSummary, selected: Boolean, elapsed: Long): A
         CallState.AWAITING_OWNER -> "Pending"
         CallState.DRAINING -> "Ending…"
         CallState.ENDED -> "Ended"
-        else -> callTime(elapsed)
+        else -> if (call.connectedAt == null) "${call.progress}…" else callTime(elapsed)
     }
     return ActivitySegment(ActivityKind.Call, "Call, ${call.displayLabel}", "${call.displayLabel} · $status", when (call.state) {
             CallState.AWAITING_OWNER -> Presence.NeedsYou
@@ -203,10 +220,9 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
     var approving by remember(row.id) { mutableStateOf(false) }
     HelmCard(Modifier.padding(horizontal = gutter, vertical = 6.dp), asks = true) {
         Text("Call ${name.ifEmpty { row.normalizedNumber }}?", style = MaterialTheme.typography.titleMedium)
-        Text(listOfNotNull(
-            row.normalizedNumber.takeIf { name.isNotEmpty() }, "test line".takeIf { !row.cellular },
-            "up to " + pluralize((row.maxDurationSec + 59) / 60, "minute"),
-        ).joinToString(" · ").replaceFirstChar(Char::uppercase), style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
+        val line = listOfNotNull(row.normalizedNumber.takeIf { name.isNotEmpty() }, "Test line".takeIf { !row.cellular })
+        Text((listOfNotNull(line.joinToString(" · ").ifEmpty { null }) + callLimit(row.maxDurationSec)).joinToString("\n"),
+            style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(row.goal, style = MaterialTheme.typography.bodyMedium)
             if (row.sharedFacts.isNotEmpty()) {
@@ -408,14 +424,12 @@ internal fun callSubtitle(row: CallSummary, seconds: Long): String {
     val owner = !row.control.agentOutput && !row.control.agentListen
     val state = when (row.state) {
         CallState.AWAITING_OWNER -> return "Waiting for your approval"
-        CallState.PREPARING -> "Connecting"
-        CallState.DIALING -> "Dialing"
-        CallState.RINGING -> "Ringing"
+        CallState.PREPARING, CallState.DIALING, CallState.RINGING -> row.progress
         CallState.ACTIVE -> if (row.driverState == DriverState.RECONNECTING) "Reconnecting" else if (owner) "You're talking" else "Live"
         CallState.DRAINING -> "Ending"
         CallState.ENDED -> "Ended"
     }
-    return "$state · ${callTime(seconds)} · ${row.driver.label}"
+    return listOfNotNull(state, callTime(seconds).takeIf { row.connectedAt != null }, row.driver.label).joinToString(" · ")
 }
 
 @Composable
@@ -511,7 +525,7 @@ private fun CallDetails(manager: CallManager, state: CallDetailState, seconds: L
                 fun words(name: String) = name.lowercase().replace('_', ' ').replaceFirstChar(Char::uppercase)
                 for ((label, value) in listOfNotNull(
                     "Number" to row.normalizedNumber,
-                    "Time" to "${callTime(seconds)} of ${callTime(row.maxDurationSec.toLong())}",
+                    "Time" to callClock(seconds, row.maxDurationSec),
                     "Conversation" to row.driver.label,
                     voice?.let { "Voice" to it },
                     "Engine" to words(row.driverState.name),
@@ -552,7 +566,7 @@ private fun CallTranscript(
                 Text(when (row.state) {
                     CallState.ACTIVE -> "Listening…"
                     CallState.DRAINING -> "Ending…"
-                    else -> "Connecting…"
+                    else -> "${row.progress}…"
                 }, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             }
             itemsIndexed(index.items, key = { _, item -> item.key }) { i, item ->

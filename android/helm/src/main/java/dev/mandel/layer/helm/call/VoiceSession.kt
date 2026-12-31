@@ -8,7 +8,7 @@ import org.json.JSONObject
 data class CallSpec(
     val number: String, val goal: String, val sharedFacts: List<String> = emptyList(),
     val driver: DriverConfig = DriverConfig.Cascade("fast-local"), val displayLabel: String = "",
-    val maxDurationSec: Int = 600, val phase: CallPhase = CallPhase.HUMAN,
+    val maxDurationSec: Int? = null, val phase: CallPhase = CallPhase.HUMAN,
     val control: AudioControl = AudioControl(), val wakeOnRemoteFinal: Boolean? = null,
 )
 
@@ -17,9 +17,12 @@ data class CallSummary(
     val displayLabel: String, val goal: String, val sharedFacts: List<String>,
     val driver: DriverConfig, val state: CallState, val driverState: DriverState,
     val phase: CallPhase, val control: AudioControl, val startedAt: Long,
-    val endedAt: Long?, val endReason: String?, val maxDurationSec: Int,
+    val endedAt: Long?, val endReason: String?, val maxDurationSec: Int? = null,
     val connectedAt: Long? = null, val originEntryId: String? = null,
 )
+
+internal fun CallSummary.talkSeconds(end: Long? = endedAt): Long =
+    if (connectedAt == null || end == null) 0 else (end - connectedAt).coerceAtLeast(0) / 1000
 
 internal val CallSummary.cellular get() = !normalizedNumber.startsWith(TEST_PREFIX)
 
@@ -143,12 +146,12 @@ internal class VoiceSession(
     }
     private val bytes = ByteArray(FRAME * 2)
     val meters = MutableStateFlow(CallMeters())
-    private var start = 0L
+    @Volatile var expired = false
     private var ticks = 0
 
     override fun tick(seq: Long, rx: ShortArray, tx: ShortArray) {
         rx.encode(bytes)
-        if (summary.state == CallState.ACTIVE) driver?.onRemoteAudio(bytes)
+        if (!expired && summary.state == CallState.ACTIVE) driver?.onRemoteAudio(bytes)
         sink.pull(tx)
     }
 
@@ -203,7 +206,7 @@ internal class VoiceSession(
                 maxOf(lastTxMs, lastAgentActivityMs) <= it.endMs &&
                 (activeBurst != null || now - it.endMs < 2_000L)
         }?.startMs
-        meters.value = CallMeters(rx, tx, (System.nanoTime() - start) / 1_000_000_000, liveRemote)
+        meters.value = CallMeters(rx, tx, summary.talkSeconds(now), liveRemote)
     }
 
     internal fun sampleLevels(rx: Float, tx: Float, now: Long) {
@@ -226,14 +229,6 @@ internal class VoiceSession(
             activeBurst = null
             remoteBurstMs = 0L
             if (speech) onRemoteAudioBurstEnded(turn.startMs, burst.endMs)
-        }
-    }
-
-    fun startClock(timeout: suspend () -> Unit) {
-        start = System.nanoTime()
-        scope.launch {
-            delay(summary.maxDurationSec * 1000L)
-            timeout()
         }
     }
 }

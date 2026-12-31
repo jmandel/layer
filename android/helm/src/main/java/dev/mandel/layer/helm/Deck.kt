@@ -258,7 +258,7 @@ internal fun nextBoundaryMs(deck: Deck, now: Long): Long? {
     for (unit in deck.units) {
         fun elapsed(start: Long) = consider(start + ((now - start).coerceAtLeast(0) / 60_000 + 1) * 60_000)
         unit.startedAt?.let(::elapsed)
-        unit.calls.forEach { elapsed(it.startedAt) }
+        unit.calls.forEach { it.connectedAt?.let(::elapsed) }
         unit.tasks.forEach { elapsed(it.started) }
         unit.previews.forEach { consider(it.expiresAt) }
         unit.watches.forEach { it.view.due?.let(::consider) }

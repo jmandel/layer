@@ -420,7 +420,7 @@ class ChatDb(val file: File, private val old: File) {
         execSQL("insert or replace into voice_calls($CALL_COLUMNS) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", with(call) {
             arrayOf<Any?>(id, chatId, number, normalizedNumber, displayLabel, goal, JSONArray(sharedFacts).toString(),
                 driver.kind, driver.json(), state.name, driverState.name, phase.name, control.json(),
-                startedAt, endedAt, endReason, maxDurationSec, connectedAt, originEntryId)
+                startedAt, endedAt, endReason, maxDurationSec ?: 0, connectedAt, originEntryId)
         })
     }
 
@@ -429,7 +429,8 @@ class ChatDb(val file: File, private val old: File) {
         return CallSummary(getString(0), getString(1), getString(2), getString(3), getString(4), getString(5),
             List(facts.length()) { facts.getString(it) }, decodeDriver(getString(7), getString(8)),
             CallState.valueOf(getString(9)), DriverState.valueOf(getString(10)), CallPhase.valueOf(getString(11)),
-            decodeControl(getString(12)), getLong(13), if (isNull(14)) null else getLong(14), getString(15), getInt(16),
+            decodeControl(getString(12)), getLong(13), if (isNull(14)) null else getLong(14), getString(15),
+            getInt(16).takeIf { it > 0 },
             if (isNull(17)) null else getLong(17), getString(18))
     }
 

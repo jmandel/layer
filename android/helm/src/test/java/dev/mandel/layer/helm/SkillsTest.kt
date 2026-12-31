@@ -23,6 +23,15 @@ class SkillsTest {
 
     @After fun done() { dir.deleteRecursively() }
 
+    @Test fun callsOmitLimitsInExamplesAndDrillMatchesPublishedCopy() {
+        val calls = File("src/main/assets/skills/calls.md").readText()
+        val drill = File("src/main/assets/skills/voice-phishing-drill.md").readText()
+        assertTrue("optional `maxDurationSec`" in calls)
+        assertFalse(calls.lineSequence().any { "call.dial(" in it && "maxDurationSec:" in it })
+        assertTrue("call.dial(" in drill && "maxDurationSec" !in drill)
+        assertEquals(File("../../docs/skills/voice-phishing-drill.md").readText(), drill)
+    }
+
     @Test fun watchGuideLoadsAlongsideSchedulingAndApps() {
         val guides = Skills(dir, {
             File("src/main/assets/skills").listFiles()!!.filter { it.extension == "md" }

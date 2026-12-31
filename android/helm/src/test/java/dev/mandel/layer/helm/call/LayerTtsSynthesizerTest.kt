@@ -104,6 +104,16 @@ class LayerTtsSynthesizerTest {
         assertFalse(fallback.isInitialized())
     }
 
+    @Test fun privateFailureNeverDelegatesOrLatchesFallback() = runBlocking {
+        var attempts = 0
+        val engine = synth { attempts++; emit(failure(InferenceErrorCode.MODEL_MISSING)) }
+        assertTrue(runCatching { engine.synthesizePrivate("Hello") { fail() } }.isFailure)
+        assertFalse(fallback.isInitialized())
+        assertTrue(engine.say())
+        assertEquals(2, attempts)
+        assertEquals(1, delegated)
+    }
+
     @Test fun permanentErrorsStickAndWarmUpPrimesFallback() = runBlocking {
         for (code in listOf(InferenceErrorCode.MODEL_MISSING, InferenceErrorCode.ACCESS_REQUIRED,
             InferenceErrorCode.VERSION_UNSUPPORTED, InferenceErrorCode.LAYER_UNAVAILABLE)) {

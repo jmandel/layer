@@ -25,7 +25,7 @@ Present a short, readable **rehearsal plan** in chat so everyone in the room kno
 Ask if they want to tweak anything or go ahead and dial. (If the owner already specified both the recipient and script in full, show the rehearsal plan and propose `call.dial(...)` in the same turn.)
 
 ### Step 3 — Place the approved call
-Read `guide("calls")` if needed. Propose a single `call.dial(...)` using `driver: { kind: "fast-voice", tts: "saved-clone" }` and `maxDurationSec: 75`:
+Read `guide("calls")` if needed. Propose a single `call.dial(...)` using `driver: { kind: "fast-voice", tts: "saved-clone" }`:
 
 ```js
 print(call.dial({
@@ -33,7 +33,6 @@ print(call.dial({
   displayLabel: "Family Demo (Benign Check-In)",
   goal: "Run prepared in-room voice demo dialogue and reveal warmly after 2-3 exchanges",
   sharedFacts: ["Only owner-approved benign details or synthetic props for this demo"],
-  maxDurationSec: 75,
   driver: {
     kind: "fast-voice",
     tts: "saved-clone",

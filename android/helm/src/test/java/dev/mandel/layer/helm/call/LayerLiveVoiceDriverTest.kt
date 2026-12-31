@@ -75,6 +75,38 @@ class LayerLiveVoiceDriverTest {
         }
     }
 
+    @Test fun deadlineAdmitsOnlyTheRemainderOfTheCurrentTurn() = session {
+        driver.stopReplies()
+        incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 2, audio))
+        incoming.send(LiveVoicePacket(TYPE_TURN_END, 1, 3))
+        incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 4, audio))
+        incoming.send(LiveVoiceEvent.Reconnecting("checking"))
+        driver.events.first { it is DriverEvent.DriverStateChanged && it.state == DriverState.RECONNECTING }
+        assertEquals(FRAME, sink.stats.bufferedSamples)
+    }
+
+    /** GPT-Live never marks the end of a turn, so quiet has to. */
+    @Test fun deadlineRefusesANewTurnWhenTheLastOneNeverEnded() = runBlocking {
+        val clock = java.util.concurrent.atomic.AtomicLong(1_000)
+        val gpt = LayerLiveVoiceDriver("gpt_live", "", "", "{}", sink, incoming, nowMs = clock::get)
+        try {
+            withTimeout(5_000) {
+                gpt.start(CallBrief("id", "number", "goal", emptyList()))
+                incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 1, audio))
+                while (sink.stats.bufferedSamples == 0) delay(5)
+                // Deadline arrives while audio is still playing; after it drains and goes quiet,
+                // a subsequent same-epoch packet must still be refused.
+                gpt.stopReplies()
+                sink.pull(ShortArray(FRAME))
+                clock.addAndGet(END_CALL_QUIET_MS)
+                incoming.send(LiveVoicePacket(TYPE_AUDIO_OUT, 1, 2, audio))
+                incoming.send(LiveVoiceEvent.Reconnecting("checking"))
+                gpt.events.first { it is DriverEvent.DriverStateChanged && it.state == DriverState.RECONNECTING }
+                assertEquals(0, sink.stats.bufferedSamples)
+            }
+        } finally { gpt.close() }
+    }
+
     @Test fun gptUsesClientDelegationAndCompletesOnAudio() = runBlocking {
         val gpt = LayerLiveVoiceDriver("gpt_live", "", "", "{}", sink, incoming)
         try {

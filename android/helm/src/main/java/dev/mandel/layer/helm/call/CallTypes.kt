@@ -34,7 +34,7 @@ data class DriverCapabilities(
 )
 data class DialGrant(
     val id: String, val number: String, val normalizedNumber: String, val goal: String,
-    val sharedFacts: List<String>, val driverKind: String, val maxDurationSec: Int = 600,
+    val sharedFacts: List<String>, val driverKind: String, val maxDurationSec: Int? = null,
     val issuedAtMs: Long, val expiresAtMs: Long, val consumed: Boolean = false,
 )
 
@@ -64,7 +64,8 @@ object DialPolicy {
     @Synchronized fun validate(grant: DialGrant, nowMs: Long = System.currentTimeMillis()) {
         require(grant.id.isNotBlank() && !grant.consumed && grant.id !in used)
         require(grant.issuedAtMs >= 0 && nowMs in grant.issuedAtMs until grant.expiresAtMs)
-        require(grant.expiresAtMs - grant.issuedAtMs <= TTL_MS && grant.maxDurationSec > 0)
+        require(grant.expiresAtMs - grant.issuedAtMs <= TTL_MS)
+        grant.maxDurationSec?.let { require(it > 0) }
         require(normalize(grant.number) == grant.normalizedNumber)
     }
 

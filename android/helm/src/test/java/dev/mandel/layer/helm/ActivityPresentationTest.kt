@@ -29,12 +29,19 @@ class ActivityPresentationTest {
         assertNull(listOf(ended.copy(connectedAt = null)).dockCall(ended.id))
         assertEquals(ended, listOf(pending, ended).dockCall(ended.id))
         for (state in listOf(CallState.PREPARING, CallState.DIALING, CallState.RINGING, CallState.ACTIVE, CallState.DRAINING)) {
-            val live = pending.copy(id = "live", state = state)
+            val dialing = pending.copy(id = "live", state = state)
+            val live = dialing.copy(connectedAt = 2)
             assertEquals(live, listOf(pending, ended, live).dockCall(ended.id))
             val segment = callSegment(live, false, 1)
             assertEquals(Presence.Running, segment.presence)
             assertEquals(segment.description, callSegment(live, false, 2).description)
             if (state == CallState.ACTIVE) assertEquals("Clinic · 00:01", segment.full)
+            assertEquals("Clinic · " + when (state) {
+                CallState.DIALING -> "Dialing…"
+                CallState.RINGING -> "Ringing…"
+                CallState.DRAINING -> "Ending…"
+                else -> "Connecting…"
+            }, callSegment(dialing, false, 1).full)
         }
         fun dock(selected: Boolean, held: ActivityKind?) = activitySegments(emptyList(), group(),
             call = callSegment(ended, selected, 0), held = held)
@@ -261,7 +268,7 @@ class ActivityPresentationTest {
 
     @Test fun callsLeaveAReceiptOnceTheyWereAnsweredAndAreOver() {
         fun receipts(vararg calls: CallSummary) = threadReceipts(calls.toList(), GroupSummary(), emptySet())
-        assertEquals(mapOf("dial" to listOf(ThreadReceipt("Call · Cedar Dental · 4m", "c"))), receipts(call))
+        assertEquals(mapOf("dial" to listOf(ThreadReceipt("Call · Cedar Dental · 3m", "c"))), receipts(call))
         assertTrue(receipts(call.copy(state = CallState.ACTIVE, endedAt = null), call.copy(connectedAt = null), call.copy(originEntryId = null)).isEmpty())
         assertEquals("Too short to tell", "Call · Cedar Dental", receipts(call.copy(endedAt = now + 10)).getValue("dial").single().text)
         val again = call.copy(id = "again", startedAt = now + HOUR, endedAt = now + HOUR + 30_000)

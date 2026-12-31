@@ -127,7 +127,7 @@ class CallManager internal constructor(
     fun meters(callId: String): StateFlow<CallMeters> {
         sessions[callId]?.let { return it.meters }
         val row = details[callId]?.value?.summary
-        val duration = row?.let { ((it.endedAt ?: it.startedAt) - it.startedAt).coerceAtLeast(0) / 1000 } ?: 0L
+        val duration = row?.talkSeconds() ?: 0L
         return MutableStateFlow(CallMeters(durationSec = duration))
     }
 
@@ -137,7 +137,7 @@ class CallManager internal constructor(
         // Always commit to the session's private detail flow so a detached/forgotten session
         // immediately observes ENDED and can never dial with a stale summary.
         detail.value = state.copy(summary = row)
-        if (canNudge()) {
+        if (canNudge(pickup = true)) {
             if (!pickupClosed && pickupTimer == null) armPickupGreeting()
         } else {
             pickupTimer?.cancel()
@@ -169,7 +169,7 @@ class CallManager internal constructor(
 
     suspend fun requestCall(chatId: String, spec: CallSpec, originEntryId: String? = null): CallSummary = requestLock.withLock {
         val number = DialPolicy.normalize(spec.number)
-        require(spec.maxDurationSec > 0)
+        spec.maxDurationSec?.let { require(it > 0) }
         val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
         val label = recipientName(spec.displayLabel).ifEmpty {
@@ -373,13 +373,6 @@ class CallManager internal constructor(
                 requestEnd("Provider driver not yet configured", failed = true)
                 return@withContext
             }
-            startClock {
-                if (summary.ownerInControl) {
-                    Log.i("HelmCall", "Duration limit deferred while owner controls call $callId")
-                    detail.filterNotNull().first { !it.summary.ownerInControl }
-                }
-                requestEnd("Maximum duration reached", automatic = true)
-            }
             try {
                 val number = summary.normalizedNumber
                 val route = if (number.startsWith(TEST_PREFIX)) exchange.openLine(number) else cellularFactory()
@@ -419,13 +412,15 @@ class CallManager internal constructor(
                     val engine = when (config) {
                         is DriverConfig.Cascade -> {
                             val client = modelCallFactory(config.modelSelector)
-                            CascadeDriver(fastSpeech, synthesizer(config.voiceRate), output, client, config.fillersEnabled)
+                            CascadeDriver(fastSpeech, synthesizer(config.voiceRate), output, client, config.fillersEnabled,
+                                ownerInControl = { summary.ownerInControl },
+                                timing = { type, fields -> recorder?.event(type, fields) })
                         }
                         is DriverConfig.GptLive -> LayerLiveVoiceDriver(config.kind, config.model,
                             config.voice, config.optionsJson, output, liveVoice,
                             agentOutput = { summary.control.agentOutput && !summary.ownerInControl })
                         is DriverConfig.GeminiLive -> LayerLiveVoiceDriver(config.kind, config.model,
-                            config.voice, config.optionsJson, output, liveVoice,
+                            config.voice, config.liveOptions(summary.cellular), output, liveVoice,
                             agentOutput = { summary.control.agentOutput && !summary.ownerInControl })
                         is DriverConfig.OpenAiRealtime -> error("Unsupported voice driver")
                         is DriverConfig.Script -> ScriptDriver(directSpeech, synthesizer(1f), output, wakeOnRemoteFinal ?: true)
@@ -465,6 +460,7 @@ class CallManager internal constructor(
                         return@withLock
                     }
                     save(summary.copy(connectedAt = System.currentTimeMillis()))
+                    summary.maxDurationSec?.let { startDeadline(it) }
                     route.setControl(summary.control)
                     if (!preconnect) startDriver()
                     save(summary.copy(state = CallState.ACTIVE))
@@ -485,6 +481,46 @@ class CallManager internal constructor(
                 val message = (e as? LocalVoiceModelException)?.message ?: "Call setup failed"
                 withContext(NonCancellable) { requestEnd(message, failed = true) }
                 if (e is CancellationException) throw e
+            }
+        }
+    }
+
+    private fun VoiceSession.startDeadline(seconds: Int) {
+        val deadline = System.nanoTime() + seconds * 1_000_000_000L
+        scope.launch {
+            fun remainingMs() = (deadline - System.nanoTime() + 999_999L) / 1_000_000L
+            if (seconds >= 30) {
+                delay(remainingMs() - 15_000L)
+                if (!summary.ownerInControl && summary.state == CallState.ACTIVE) {
+                    val warning = "About 15 seconds left. Please wrap up now."
+                    // A stalled supervisor or provider must not postpone expiry.
+                    launch {
+                        try {
+                            whisper(summary.id, warning, Urgency.WHEN_IDLE, fromOwner = false)
+                            if (summary.driver is DriverConfig.Script) {
+                                onWakeCoordinator(summary.chatId, "Call ${summary.id} $warning")
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            Log.w("HelmCall", "Could not deliver duration warning")
+                        }
+                    }
+                }
+            }
+            delay(remainingMs())
+            expired = true
+            closePickup()
+            silenceTimer?.cancel()
+            val reason = "Maximum duration reached"
+            withTimeoutOrNull(5_000L) {
+                driver?.stopReplies()
+                hangup(summary.id, reason, automatic = true, force = true)
+            }
+            // The owner can take over at any point, including during the playout fence.
+            while (isActive) {
+                detail.filterNotNull().first { !it.summary.ownerInControl }
+                if (requestEnd(reason, automatic = true) != HangupOutcome.OWNER_IN_CONTROL) break
             }
         }
     }
@@ -560,13 +596,15 @@ class CallManager internal constructor(
         if (ownerInControl) append(" ownerInControl=true")
     }
 
-    private val CallSummary.ownerInControl get() = control.localMic || (!control.agentOutput && !control.agentListen)
+    private val AudioControl.ownerInControl get() = localMic || (!agentOutput && !agentListen)
+    private val CallSummary.ownerInControl get() = control.ownerInControl
 
     private val CallSummary.liveDriver get() = driver is DriverConfig.GeminiLive || driver is DriverConfig.GptLive
 
-    private fun VoiceSession.canNudge() = with(summary) {
+    private fun VoiceSession.canNudge(pickup: Boolean = false) = with(summary) {
         state == CallState.ACTIVE && driverState == DriverState.READY &&
-            liveDriver && control.agentOutput && control.agentListen &&
+            !expired && (liveDriver || (pickup && driver is DriverConfig.Cascade)) &&
+            control.agentOutput && control.agentListen &&
             phase == CallPhase.HUMAN && !ownerInControl && current.delegations.isEmpty()
     }
 
@@ -575,7 +613,7 @@ class CallManager internal constructor(
             while (true) {
                 delay(pickupGreetingTimeoutMs)
                 lock.withLock {
-                    if (!isActive || !canNudge() || pickupClosed ||
+                    if (!isActive || !canNudge(pickup = true) || pickupClosed ||
                         lastAgentActivityMs != 0L || lastRemoteFinalMs != 0L) return@launch
                     if (remoteAudioActive || sink.stats.bufferedSamples > 0) return@withLock
                     driver?.note(PICKUP_GREETING_NUDGE, Urgency.INTERRUPT)
@@ -669,7 +707,7 @@ class CallManager internal constructor(
     private suspend fun VoiceSession.handle(input: DriverEvent) {
         val event = when (input) {
             is DriverEvent.CallEndRequested -> {
-                Log.i("HelmCall", "call[${summary.id.take(8)}] endRequested: ${input.reason}")
+                Log.i("HelmCall", "call[${summary.id.take(8)}] endRequested")
                 if (summary.cellular && !summary.ownerInControl) {
                     awaitCellularPlayoutFence()
                 }
@@ -677,7 +715,7 @@ class CallManager internal constructor(
                 return
             }
             is DriverEvent.Error -> {
-                Log.w("HelmCall", "call[${summary.id.take(8)}] error fatal=${input.fatal}: ${input.message}")
+                Log.w("HelmCall", "call[${summary.id.take(8)}] error fatal=${input.fatal} len=${input.message.length}")
                 if (input.fatal) {
                     requestEnd(input.message, failed = true, automatic = true)
                     return
@@ -701,7 +739,7 @@ class CallManager internal constructor(
                     armWatchdog(restartTimeout = true)
                 }
                 is DriverEvent.DriverStateChanged -> {
-                    Log.i("HelmCall", "call[${summary.id.take(8)}] driverState=${event.state} ${event.detail}")
+                    Log.i("HelmCall", "call[${summary.id.take(8)}] driverState=${event.state} hasDetail=${event.detail.isNotBlank()}")
                     recorder?.event("driver") { put("state", event.state.name) }
                     if (event.state == DriverState.READY) {
                         readyAtMs = System.currentTimeMillis()
@@ -720,6 +758,7 @@ class CallManager internal constructor(
                     val entries = current.entries.toMutableList()
                     val i = entries.indexOfFirst { it.utteranceId == event.entry.utteranceId }
                     val old = entries.getOrNull(i)
+                    if (event.entry.speaker == TranscriptSpeaker.REMOTE) closePickup()
                     if (old != null && old.rev > event.entry.rev) return
                     val now = System.currentTimeMillis()
                     val changed = old?.text != event.entry.text
@@ -744,7 +783,6 @@ class CallManager internal constructor(
                         TranscriptSpeaker.AGENT, TranscriptSpeaker.TOOL -> agentActivity()
                         TranscriptSpeaker.REMOTE -> if (changed && entry.text.isNotBlank() &&
                             entry.status != TranscriptStatus.INTERRUPTED) {
-                            closePickup()
                             // Late text identifies the same turn that may already have been nudged.
                             if (burst != null && nudgedUtteranceId == "rx-${burst.startMs}") {
                                 nudgedUtteranceId = entry.utteranceId
@@ -877,7 +915,7 @@ class CallManager internal constructor(
             // Decide under the same lock as takeover, after any pending line I/O.
             if (automatic && summary.state == CallState.DRAINING) return@withLock HangupOutcome.DRAINING
             if (automatic && summary.ownerInControl) {
-                Log.i("HelmCall", "Keeping owner call ${summary.id} active: $reason")
+                Log.i("HelmCall", "Keeping owner call ${summary.id.take(8)} active")
                 if (failed && driver != null) disconnectAgent()
                 return@withLock HangupOutcome.OWNER_IN_CONTROL
             }
@@ -922,6 +960,9 @@ class CallManager internal constructor(
     }
 
     private suspend fun VoiceSession.finish(reason: String, failed: Boolean) {
+        val cutEntries = runCatching {
+            withTimeoutOrNull(250L) { (driver as? ScriptDriver)?.cutForHangup() }
+        }.getOrNull().orEmpty().associateBy { it.utteranceId }
         scope.cancel()
         voiceOperation?.cancel()
         runCatching { clip?.close() }
@@ -932,6 +973,9 @@ class CallManager internal constructor(
         runCatching { driver?.close() }
         val ended = System.currentTimeMillis()
         val entries = current.entries.map {
+            cutEntries[it.utteranceId]?.let { cut ->
+                return@map cut.timed(ended).also { done -> persist(done) }
+            }
             if (it.status != TranscriptStatus.PARTIAL) it
             else {
                 val end = if (it.speaker == TranscriptSpeaker.REMOTE) it.recordedEnd(ended) else ended
@@ -939,7 +983,7 @@ class CallManager internal constructor(
             }
         }
         detail.value = current.copy(entries = entries, delegations = emptyList())
-        meters.value = CallMeters(durationSec = ((ended - summary.startedAt) / 1000).coerceAtLeast(0))
+        meters.value = CallMeters(durationSec = summary.talkSeconds(ended))
         save(summary.copy(state = CallState.ENDED, endedAt = ended, endReason = reason,
             driverState = if (failed) DriverState.FAILED else DriverState.CLOSED))
         sessions.remove(summary.id)
@@ -1037,7 +1081,10 @@ class CallManager internal constructor(
         sessions.values.filter { it.summary.chatId == chatId }.forEach { it.requestEnd("Chat closed", notify = notify) }
     }
 
-    private fun engine(id: String) = checkNotNull(session(id).driver) { "Driver not started" }
+    private fun engine(id: String) = checkNotNull(session(id).run {
+        check(!expired) { "Call duration reached" }
+        driver
+    }) { "Driver not started" }
     private fun script(id: String): ScriptDriver {
         val driver = engine(id)
         check(driver is ScriptDriver && driver !is CascadeDriver) { "Choose This chat (direct) for this operation" }
@@ -1072,7 +1119,7 @@ class CallManager internal constructor(
     suspend fun scriptDtmf(callId: String, digits: String): PlaybackReceipt {
         val session = session(callId)
         val generation = session.lock.withLock {
-            check(session.summary.state == CallState.ACTIVE && !session.summary.ownerInControl) { "Call is not agent controlled" }
+            check(!session.expired && session.summary.state == CallState.ACTIVE && !session.summary.ownerInControl) { "Call is not agent controlled" }
             check(session.summary.control.agentOutput) { "Agent output is muted" }
             val live = session.driver as? LayerLiveVoiceDriver ?: return@withLock null
             val gen = live.enqueueDtmf(UUID.randomUUID().toString(), digits)
@@ -1144,12 +1191,14 @@ class CallManager internal constructor(
             check(summary.state != CallState.ENDED)
             val next = summary.safe(change(summary.control))
             if (summary.state == CallState.ACTIVE) line?.setControl(next)
-            if (!next.agentOutput && summary.control.agentOutput) {
+            val silence = (!next.agentOutput && summary.control.agentOutput) || (next.ownerInControl && !summary.ownerInControl)
+            // Save first, or the driver could start a new reply between the cut and the save.
+            save(summary.copy(control = next))
+            if (silence) {
                 val active = driver
                 if (active is ScriptDriver) active.takeOver() else sink.cut(InterruptReason.OWNER_TAKEOVER)
                 flushLine(sink.generation, InterruptReason.OWNER_TAKEOVER)
             }
-            save(summary.copy(control = next))
         }
     }
 

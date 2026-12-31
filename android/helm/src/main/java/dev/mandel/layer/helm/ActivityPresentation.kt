@@ -136,7 +136,7 @@ internal fun GroupSummary.receipt(queued: Set<String>): String {
     return if (now.running + now.queued > 0 || now.waiting == 0) agentCount else "$agentCount · ${now.waiting} waiting"
 }
 
-internal val CallSummary.duration get() = endedAt?.let { workDuration(it - startedAt) }
+internal val CallSummary.duration get() = connectedAt?.let { start -> endedAt?.let { workDuration(it - start) } }
 
 /** Receipts by the entry they belong under: agents from when they're spawned, a call once it was answered and is over. */
 internal fun threadReceipts(calls: List<CallSummary>, group: GroupSummary, queued: Set<String>): Map<String, List<ThreadReceipt>> {

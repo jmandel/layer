@@ -55,8 +55,12 @@ The diagram shows the usual path. A setup failure or hangup can also end the cal
 - **Muting only the agent is not a takeover.** It blocks nudges, but the agent or time limit can still end the call.
 - An owner who mutes their own mic after taking over stays in control.
 - If the driver fails, the call continues without an agent and can't be handed back.
-- The time limit is deferred, not cancelled. If it has passed, handing back ends the call.
+- Calls have no default time limit. An optional positive `maxDurationSec` and the elapsed talk time both start at answer. Limits of 30 seconds or more give the agent a 15-second warning. At expiry, current speech has up to five seconds to finish. Owner control defers hangup until handback.
 - An explicit hangup or the remote party hanging up still ends the call.
+
+**Quiet pickup**
+
+Fast Voice, Gemini Live and GPT-Live get one greeting prompt after 1.8 seconds of quiet once the line is active and the driver is ready. It requires the human phase, agent listening and output, no owner takeover and no pending lookup. Remote speech, a partial or final transcript, or agent activity closes this window.
 
 **Mutual-silence watchdog (Gemini Live and GPT-Live only)**
 - A change to remote text, including a partial, restarts the 3 s timer. A speech burst of at least 300 ms can arm it even before a transcript arrives.
@@ -142,12 +146,13 @@ Each barge-in starts a new **epoch**. Helm ignores audio from older epochs.
 | **Phase change** | `realtimeInput.text` | `instructions.append`, plus mute or unmute for `HOLD` | Local; `HOLD` stops replies | Local |
 
 - Gemini gets the same message for `WHEN_IDLE` and `SILENT` notes. GPT-Live gets the same command for `INTERRUPT` and `WHEN_IDLE`.
+- Fast Voice starts predicting after 64 ms of silence. Its fast, ordinary and extended endpoints are 250, 400 and 800 ms. Layer can synthesize the first clause privately. Only a matching final recognition releases audio or permits actions. Resumed speech invalidates the prediction immediately.
 - On cellular, the Gemini and GPT-Live drivers start connecting before the call is dialed.
 
 **Live provider options**
 
 - GPT-Live accepts only `"low"`, `"medium"` or `"high"` for `driver.options.speech_eagerness`. Audio format and voice stay under Layer's control.
-- Gemini Live accepts `generationConfig.thinkingConfig.thinkingLevel` and `realtimeInputConfig.automaticActivityDetection` with `startOfSpeechSensitivity`, `endOfSpeechSensitivity`, `prefixPaddingMs` and `silenceDurationMs` inside `driver.options`. Layer reapplies these on reconnect. It logs ignored option names without values.
+- Gemini Live accepts `generationConfig.thinkingConfig.thinkingLevel` and `realtimeInputConfig.automaticActivityDetection` with `startOfSpeechSensitivity`, `endOfSpeechSensitivity`, `prefixPaddingMs` and `silenceDurationMs` inside `driver.options`. Cellular calls default to `START_SENSITIVITY_LOW` unless the caller sets the start sensitivity. Layer reapplies these on reconnect. It logs ignored option names without values.
 - GPT captions accumulate independently. A timestamped handoff or a gap of at least one second in the same speaker's deltas closes a caption. Audio alone never closes it. Helm finalizes remaining partials at teardown. GPT supplies no equivalent of Gemini's explicit interruption and turn boundary here.
 - A Gemini `goAway` ends the open audio turn without flushing queued speech or tones. Pending lookups stay visible. Late answers and keypad results become notes on the new connection. A pending goodbye is cancelled and Gemini is asked to retry if it finished speaking.
 
@@ -255,6 +260,7 @@ Older entries without timing fields get estimated durations, marked with `~`.
 | `<id>.wav` | 16 kHz stereo. Left is what Helm heard. Right is what Helm sent to the line. Muted or taken-over audio is silent. |
 | `<id>.jsonl` | Timeline: `dial`, `open`, `active`, `driverReady`, `bargeIn`, `cut`, `flush`, `stats`, `bridge`, `end`, and `recorder` if the recorder lost or truncated anything. |
 
+- Fast Voice records `speculative`, `specOutcome`, `llmFirstToken`, `firstClause`, `ttsFirstPcm` and `final` without utterance text. Compare monotonic `tMs` values for the same `utteranceId`. The final event also reports decoder time in `decodeMs` and the speech endpoint relative to the ASR stream in `endMs`.
 - Cellular files are in private storage, `noBackupFilesDir/call-diagnostics`. `+999` files are in `externalCacheDir/call-recordings`. Each keeps the last 10 calls.
 - A cellular WAV stops after 5 minutes of audio; its timeline continues. Deleting a chat deletes its cellular files.
 - `bridge` events are `CallBridge.state()` counters, read when the line opens, every second, after each flush and after the call ends. Nothing reads them before a flush, because that would delay it; `flushedRingFrames` says how much was discarded.
