@@ -4,6 +4,12 @@ import com.google.re2j.Pattern
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal fun webRef(value: Any): String? = when (value) {
+    is Number -> value.toLong().takeIf { it > 0 && it.toDouble() == value.toDouble() }?.let { "@$it" }
+    is String -> value.takeIf { it.matches(Regex("@[0-9]+")) }
+    else -> null
+}
+
 internal fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 internal data class AxFrame(val id: String, val nodes: JSONArray, val owner: Int? = null)
 internal sealed interface WebTarget {
@@ -117,7 +123,7 @@ internal class WebSnapshot(
 
     private fun matches(query: Any): List<Row> {
         val spec = query as? JSONObject
-        val text = spec?.optString("name") ?: query.toString()
+        val text = spec?.optString("name") ?: webRef(query) ?: query.toString()
         if (spec == null && text.matches(Regex("@[0-9]+"))) {
             return listOf(rows.firstOrNull { it.ref == text } ?: stale(text))
         }
@@ -144,7 +150,7 @@ internal class WebSnapshot(
 
     fun describe(target: WebTarget.Node) = rows.first { it.node == target }.line.trim()
     fun resolve(target: Any, currentGeneration: Long = generation): WebTarget {
-        if (currentGeneration != generation && target is String && target.startsWith("@")) stale(target)
+        if (currentGeneration != generation) webRef(target)?.let { stale(it) }
         return findAll(target).firstOrNull() ?: error("No matching element")
     }
 

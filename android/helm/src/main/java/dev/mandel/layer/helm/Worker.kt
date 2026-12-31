@@ -111,6 +111,14 @@ class Worker(
     }
 
     internal fun authority(id: String) = synchronized(lock) { busy[id]?.authority ?: TurnAuthority.Interactive }
+    internal fun markAppPrivate(id: String) {
+        val limits = synchronized(lock) {
+            val run = busy[id] ?: return
+            Restrictions(run.limits?.off.orEmpty(), true).also { run.limits = it }
+        }
+        store.swarm.restrict(id, limits)
+    }
+
     internal fun restrictions(id: String) = synchronized(lock) { busy[id]?.limits }
 
     // The caller pins and loads a cold chat before taking this lock. The durable
@@ -253,7 +261,7 @@ class Worker(
     internal enum class YieldReason { TriggerDisposition, Questions, AgentWait }
 
     private class Busy(
-        val child: AgentLink?, val authority: TurnAuthority, val limits: Restrictions?,
+        val child: AgentLink?, val authority: TurnAuthority, @Volatile var limits: Restrictions?,
         val background: Boolean, val execution: Execution?, val resumable: Boolean,
         val wake: WatchWake?, val budget: ProgramBudget?,
     ) {

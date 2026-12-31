@@ -29,6 +29,14 @@ class JsSessionTest {
 
     private fun run(code: String, ms: Long = 20_000) = runBlocking { withTimeout(30_000) { js.run(code, ms) {} } }
 
+    @Test fun missingTabExplainsKeepReset() {
+        for (value in listOf("undefined", "null")) {
+            val result = run("web.see($value)")
+            assertTrue(result, result.contains("Missing tab (keep resets between turns — call web.tabs() to get open tabs)"))
+        }
+        assertTrue(calls.isEmpty())
+    }
+
     @Test fun uiSeeWithoutOptionsStillUsesTheScreen() {
         assertEquals("ok", run("print(ui.see())"))
         assertEquals(listOf("see"), calls)

@@ -101,15 +101,34 @@ internal class WebPage(private val session: CdpSession) {
         return WebSnapshot(frames, version) { refs.getOrPut(it) { "@${++nextRef}" } }.also { snapshot = it }
     }
 
-    suspend fun see(opts: JSONObject = JSONObject()) = capture().render(opts.optInt("maxChars", 12_000),
+    private suspend fun stableSnapshot(): WebSnapshot {
+        val start = System.nanoTime()
+        var pause = 150L
+        while (true) {
+            try {
+                return capture()
+            } catch (e: Exception) {
+                val transient = when (e) {
+                    is CdpError -> isTransient(e.message.orEmpty())
+                    is IllegalStateException -> e.message.orEmpty().startsWith("Page changed during snapshot")
+                    else -> false
+                }
+                if (!transient || (System.nanoTime() - start) / 1_000_000 + pause > 3000) throw e
+                delay(pause)
+                pause = (pause + 50).coerceAtMost(300)
+            }
+        }
+    }
+
+    suspend fun see(opts: JSONObject = JSONObject()) = stableSnapshot().render(opts.optInt("maxChars", 12_000),
         opts.optString("within").ifEmpty { null }, opts.optString("around").ifEmpty { null })
 
     private suspend fun tree(query: Any): WebSnapshot {
-        if (query is String && query.matches(Regex("@[0-9]+"))) {
-            return snapshot?.takeIf { it.generation == generation } ?: stale(query)
+        webRef(query)?.let { ref ->
+            return snapshot?.takeIf { it.generation == generation } ?: stale(ref)
         }
         if (query is JSONObject && (query.has("css") || query.has("x"))) return WebSnapshot(emptyList(), generation)
-        return capture()
+        return stableSnapshot()
     }
 
     private suspend fun css(selector: String): List<Int> {

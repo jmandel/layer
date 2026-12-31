@@ -49,6 +49,7 @@ class LeafController(val app: Application) {
     private val covers = LruCache<String, Bitmap>(32)
     @Volatile internal var localWriter: String? = null
         private set
+    internal val localReady = io.async(start = CoroutineStart.LAZY) { db.reconcileCopies() }
     val books = MutableStateFlow<List<Book>?>(null)
     val marks = MutableStateFlow<List<Mark>>(emptyList())
     val opened = MutableStateFlow<Open?>(null)
@@ -70,7 +71,7 @@ class LeafController(val app: Application) {
                 books.value = library
                 if (first) {
                     first = false
-                    db.reconcileCopies()
+                    localReady.await()
                 }
             }
         }

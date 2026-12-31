@@ -55,6 +55,7 @@ class Importer(private val app: Context, private val db: LeafDb, private val boo
             }
             val id = digest.digest().hex()
             if (expected != null && expected != id) throw EditionMismatch()
+            if (db.file(id).isFile && db.library().any { it.id == id && it.local }) return id
             val magic = staged.inputStream().use { it.read(buf, 0, 5); String(buf, 0, 5) }
             if (magic.startsWith("PK")) checkArchive(staged) else require(magic == "%PDF-")
             val metadata = books.open(staged).use { book ->

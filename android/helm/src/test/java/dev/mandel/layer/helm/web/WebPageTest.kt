@@ -57,6 +57,29 @@ class WebPageTest {
     private val fake = Fake()
     private val page = WebPage(fake)
 
+    @Test fun numericClickReusesSnapshotAndRejectsStaleRefs() = runBlocking {
+        page.see()
+        val before = fake.methods.size
+        page.click(1)
+        assertFalse("Page.getFrameTree" in fake.methods.drop(before))
+        assertTrue("Input.dispatchMouseEvent" in fake.methods)
+        page.navigationStarted()
+        assertTrue(runCatching { page.find(1.0) }.exceptionOrNull()?.message.orEmpty().contains("stale ref"))
+    }
+
+    @Test fun seeAndNonRefLookupRetryDuringNavigation() = runBlocking {
+        var attempts = 0
+        fake.before = { method ->
+            if (method == "Page.getFrameTree") when (++attempts) {
+                1 -> page.navigationStarted()
+                3 -> throw CdpError("Execution context was destroyed")
+            }
+        }
+        assertTrue(page.see().contains("Go"))
+        assertEquals(1, page.find("Go").length())
+        assertEquals(4, attempts)
+    }
+
     @Test fun historyNavigationAndReloadWaitForCommit() = runBlocking {
         fake.ready = "complete"
         for ((url, entry) in listOf("back" to 7, "forward" to 9, "reload" to null)) {

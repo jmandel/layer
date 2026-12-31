@@ -139,7 +139,7 @@ class SwarmStoreTest {
         assertTrue(restored.pendingDeliveries(child.id).isEmpty())
         assertFalse(restored.hasUnreported(root.id))
         assertEquals(before, restored.readBoard(root.id))
-        assertEquals(Tools.Group.entries.toSet(), restored.limits(root.id).effective)
+        assertEquals(Tools.Group.entries.toSet() - Tools.Group.APPS, restored.limits(root.id).effective)
         val member = restored.groupSummary(root.id).value.members.single()
         assertEquals(MemberState.Stopped, member.state)
         assertEquals("reader", member.name)

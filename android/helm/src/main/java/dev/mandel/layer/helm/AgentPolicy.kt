@@ -30,7 +30,7 @@ internal object AgentPolicy {
     const val MAX_TURNS = 20
     private val rosterName = Regex("^[a-z0-9][a-z0-9_-]{0,23}$")
     private val reserved = setOf("owner", "parent", "all", "coordinator")
-    private val mandatory = setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.CALLS)
+    private val mandatory = setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.CALLS, Tools.Group.APPS)
 
     private enum class Capability(
         val functions: Map<String, String>,

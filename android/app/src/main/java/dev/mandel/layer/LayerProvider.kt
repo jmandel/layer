@@ -1,4 +1,5 @@
 package dev.mandel.layer
+import dev.mandel.layer.appapi.appApiCall
 import dev.mandel.layer.notifications.Broker
 import dev.mandel.layer.notifications.verifyCaller
 
@@ -68,6 +69,7 @@ class LayerProvider : ContentProvider() {
         val out = Bundle()
         // Verified by the platform (AppOps) to belong to the calling uid.
         val who = callingPackage ?: return out.apply { putString("error", "access denied: unknown caller") }
+        if (method.startsWith("app_api_")) return context!!.appApiCall(who, method, extras ?: Bundle.EMPTY)
         if (method == LayerFeedback.PROVIDER_METHOD_FEEDBACK_ENABLED) {
             out.putBoolean(LayerFeedback.BUNDLE_KEY_ENABLED, FeedbackStore.isShakeEnabled(context!!))
             return out

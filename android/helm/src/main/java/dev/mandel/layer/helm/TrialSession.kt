@@ -50,6 +50,7 @@ internal class TrialSession(
     @Volatile var lastActiveAt: Long = System.currentTimeMillis()
     @Volatile var execution: Execution = initialExecution.copy(activePhase = state.plan.activePhase)
     @Volatile var chat: Chat = initialChat
+    @Volatile var appPrivate = false
     @Volatile var inTriageScript: Boolean = false
 
     /** Temporary files created during live trial steps, cleaned up on [close]. */

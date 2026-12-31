@@ -126,7 +126,7 @@ class AgentRuntimeTest : World {
         try {
             val limits = SwarmStore(reopened).limits(root)
             assertTrue(limits.privateData)
-            assertEquals(Tools.Group.entries.toSet(), limits.effective)
+            assertEquals(Tools.Group.entries.toSet() - Tools.Group.APPS, limits.effective)
         } finally { reopened.close() }
     }
 
@@ -368,7 +368,7 @@ class AgentRuntimeTest : World {
         try {
             val parent = reopened.read(root)!!
             assertTrue(parent.off.isEmpty())
-            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.CALLS), reopened.read(member.chatId)!!.off)
+            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.CALLS, Tools.Group.APPS), reopened.read(member.chatId)!!.off)
             for (agent in listOf(limited, inherited))
                 assertEquals(Tools.Group.entries.toSet(), reopened.read(agent.chatId)!!.off)
         } finally { reopened.close() }

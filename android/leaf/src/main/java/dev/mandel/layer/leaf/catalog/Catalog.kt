@@ -91,7 +91,7 @@ class Catalog(private val c: LeafController) {
             if (publicUrl(url) && secure(url).origin == origin) url else "")
     }
 
-    private suspend fun get(url: String, connection: Connection, accept: String, etag: String? = null): Response {
+    internal suspend fun get(url: String, connection: Connection, accept: String, etag: String? = null): Response {
         var target = url
         repeat(6) {
             currentCoroutineContext().ensureActive()

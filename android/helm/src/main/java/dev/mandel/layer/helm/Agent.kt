@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import dev.mandel.layer.helm.web.*
+import dev.mandel.layer.client.appapi.*
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -380,6 +381,10 @@ class Agent(private val app: Context) {
             Attached.deliver(chats, "chart.json", purpose = FilePurpose.CHART_DATA, ref = ref,
                 maxBytes = CHART_DATA_LIMIT.toLong()) { it.write(bytes) }
         }
+
+    private val appClient = LayerAppApiClient(app)
+    private val binaries = ScratchFiles(File(app.noBackupFilesDir, "binary-scratch"))
+    init { scope.launch { binaries.sweep() } }
 
     private val scratch = ScratchStore(File(app.noBackupFilesDir, "scratch.db")) { store.open.value[it] }
     /** Opaque, in-memory KV-cache scopes per chat id. Never persisted; discarded on purge/delete. */
@@ -1016,8 +1021,8 @@ class Agent(private val app: Context) {
     private fun childAccess(id: String) = worker.child(id)?.let { worker.agents.access(chat(id), it, browser.isSupported) }
 
     private fun disabled(id: String): Set<Tools.Group> {
-        trials[id]?.let { return it.execution.off }
-        scripts[id]?.let { return it.first.off }
+        val transient = trials[id]?.execution ?: scripts[id]?.first
+        if (transient != null) return Restrictions(transient.off, hasPrivateAppData(id)).routineOff
         childAccess(id)?.let { return it.off }
         val limits = worker.restrictions(id)
         val scheduled = worker.scheduledSpec(id)
@@ -1276,6 +1281,7 @@ class Agent(private val app: Context) {
             if (linux.used(child)) scope.launch { linux.drop(child) }
         }
         for (chat in children + id) {
+            binaries.delete(chat)
             closeBrowser(chat)
             asides.remove(chat)?.dispose()
         }
@@ -1447,6 +1453,7 @@ class Agent(private val app: Context) {
                 val server = servers.remove(id)
                 store.run(id)?.screen?.let { runCatching { server?.releaseScreen(it) } }
                 store.end(id)
+                binaries.delete(id)
                 scripts.remove(id)
                 scriptJobs.remove(id)
                 if (linux.used(id)) linux.drop(id)
@@ -1706,6 +1713,7 @@ class Agent(private val app: Context) {
 
         override suspend fun cleanup(session: TrialSession) {
             val id = session.id
+            binaries.delete(id)
             scripts.remove(id)
             val server = servers.remove(id) ?: Phone.server.value
             runCatching { server?.stopRun(id) }
@@ -1919,6 +1927,7 @@ class Agent(private val app: Context) {
         val hasWorkspace = !guests.containsKey(id) && job != null && job.recurring
         val system = buildString {
             append(system(id, phone, local))
+            append(Tools.appHint(installedApis(id).map { it.id }))
             if (triggerAgent(id) != null) append("\n" + Tools.triggerPrompt(job!!))
             if (hasWorkspace && run != null) {
                 val trial = trials[id]
@@ -2135,6 +2144,8 @@ class Agent(private val app: Context) {
         var sawAt: Long = 0L
         var sawScreen: Int = -1
         fun clearObservation() { saw = null; sawAt = 0L; sawScreen = -1 }
+        val appChanges = mutableListOf<String>()
+        @Volatile var appPrivate = false
         fun recordObservation(screen: Int, text: String) {
             saw = text
             sawScreen = screen
@@ -2179,6 +2190,7 @@ class Agent(private val app: Context) {
             ?: triggerAgent(id)?.takeIf { it.spec.phased }
         val js = JsSession({
             AgentPolicy.prelude(authority(id), worker.child(id)?.kind) +
+                "const _installedApps = ${JSONArray(installedApis(id).map { it.id })};\n" +
                 "const _trialProgram = ${trials[id]?.inTriageScript == false};\n" +
                 app.assets.open("prelude.js").bufferedReader().use { it.readText() } + "\ndb.chat = ${JSONObject.quote(id)};" +
                 (worker.watchWake(id)?.binding() ?: "") +
@@ -2218,6 +2230,7 @@ class Agent(private val app: Context) {
         val isTrial = trials.containsKey(id)
         val desk = desk(id, server)
         desk.entry = e.id
+        desk.appChanges.clear()
         desk.browserHint = ""
         desk.report = ScreenReport()
         desk.usedScreen = false
@@ -2246,9 +2259,10 @@ class Agent(private val app: Context) {
             execution(id)?.effects?.disposition != null -> "Routine result recorded. Further calls skipped."
             else -> (Told.halted(desk.session.did) + "\n" + ran).trim()
         }
-        val said = if (watchRolledBack) {
+        val output = if (watchRolledBack) {
             ("error: Watch NOT armed — rolled back because this program failed. Re-arm watch(...) as the final call in a new program.\n" + base).trim()
         } else if (desk.browserHint.isEmpty()) base else (base + desk.browserHint).trimStart()
+        val said = (listOf(output) + desk.appChanges).filter { it.isNotEmpty() }.joinToString("\n")
         val screen = runState(id)?.screen?.takeIf { desk.usedScreen && server != null } ?: return said.ifEmpty { PRINTED_NOTHING }
         return withRunHelm(id) { reportScreen(id, e, desk, said, screen, server!!) }
     }
@@ -2386,12 +2400,84 @@ class Agent(private val app: Context) {
         return withRunHelm(id) { dispatch(id, server, what, a) }
     }
 
+    private fun hasPrivateAppData(id: String) = desks[id]?.appPrivate == true || trials[id]?.appPrivate == true
+
+    private fun appPolicy(id: String): AppApiPolicy {
+        val run = execution(id)
+        return AppApiPolicy(authority(id), run != null,
+            worker.restrictions(id)?.privateData == true || run?.hasPrivateTriggerData == true || hasPrivateAppData(id),
+            worker.watchWake(id) != null, trials[id]?.liveExternal == false)
+    }
+
+    private fun installedApis(id: String): List<LayerAppApiClient.App> =
+        if (!appPolicy(id).available || Tools.Group.APPS in disabled(id)) emptyList()
+        else appClient.discover()
+
+    private fun apiNote(api: LayerAppApiClient.App?) =
+        if (api == null) "" else " Prefer ${api.id}.help() and the native ${api.id} API over ui.*."
+
+    private suspend fun appOperation(id: String, desk: Desk, what: String, a: JSONObject): String =
+        withContext(Dispatchers.IO) {
+            val budget = currentCoroutineContext()[ProgramBudget] ?: ProgramBudget(120_000)
+            currentCoroutineContext().ensureActive()
+            check(appPolicy(id).available) { "App APIs unavailable in this run" }
+            val installed = installedApis(id)
+            if (what == "appApiList" && installed.isEmpty()) return@withContext "[]"
+            val grants = appClient.grants()
+            currentCoroutineContext().ensureActive()
+            if (what == "appApiList") return@withContext JSONArray(installed.map {
+                JSONObject().put("id", it.id).put("access", grants.levels[it.id]?.wire ?: "off")
+            }).toString()
+            val api = installed.singleOrNull { it.id == a.getString("id") } ?: error("App API unavailable")
+            val level = grants.levels[api.id] ?: AppApiAccess.OFF
+            if (level == AppApiAccess.OFF) {
+                val policy = appPolicy(id)
+                if (!policy.dryRun && !policy.viewOnly && api.id in grants.requestable) appClient.requestAccess(api)
+                error("${api.id} access is off. The owner must enable it in Layer → Apps with access. Do not use ui.*.")
+            }
+            val description = appClient.describe(api, budget.left())
+            if (what == "appApiDescribe") return@withContext description.put("access", level.wire).toString()
+            val name = a.getString("method")
+            val methods = description.getJSONArray("methods")
+            val method = (0 until methods.length()).map { methods.getJSONObject(it) }
+                .singleOrNull { it.getString("name") == name } ?: error("Unknown method. Call ${api.id}.help()")
+            val mutating = method.getBoolean("mutating")
+            val args = a.getJSONObject("args")
+            operationError(id, what)?.let { error(it) }
+            appPolicy(id).checkMethod(level, mutating, method.getBoolean("network"))
+            val input = if (args.has("file")) {
+                require(method.getBoolean("acceptsInputFd"))
+                binaries.open(id, args.remove("file") as String)
+            } else null
+            val result = try {
+                input.use { appClient.invoke(api, method, args, it, budget.left()) }
+            } catch (e: AppApiError) {
+                return@withContext JSONObject().put("error", e.code).put("message", e.message).toString()
+            }
+            result.output.use { fd ->
+                if (method.getString("sensitivity") == "private") {
+                    desk.appPrivate = true
+                    trials[id]?.appPrivate = true
+                    worker.markAppPrivate(id)
+                }
+                if (mutating) desk.appChanges += "Changed ${api.id} · $name"
+                if (fd != null) {
+                    require(method.getBoolean("returnsOutputFd"))
+                    val job = currentCoroutineContext().job
+                    ParcelFileDescriptor.AutoCloseInputStream(fd).use { stream ->
+                        result.data.put("file", binaries.save(id, stream) { job.ensureActive() })
+                    }
+                }
+                result.data.toString()
+            }
+        }
+
     private fun operationError(id: String, what: String): String? {
         val activeTrial = trials[id]
         if (activeTrial != null) {
             if (activeTrial.closed) throw CancellationException("Trial closed")
             worker.check(activeTrial.parentChatId)
-            if (!activeTrial.liveExternal && what in EXTERNAL_TRIAL_OPS) {
+            if (!activeTrial.liveExternal && what in EXTERNAL_TRIAL_OPS && what != "appApiCall") { // Descriptor decides inside appOperation.
                 return "error: $what is disabled in this isolated test. Pass {live: true} to execute external tools."
             }
         } else {
@@ -2415,7 +2501,7 @@ class Agent(private val app: Context) {
             if (searchProviders.isEmpty()) return "error: Connect a search provider and allow cloud access in Layer."
         }
         if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
-        if (authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true)
+        if ((authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true) || hasPrivateAppData(id))
             check(what !in setOf("sh", "shs", "read", "write", "http", "web", "copy") && what !in Tools.LINUX_COMMANDS)
         if (what in Tools.CALL_CALLS) return calls.dispatchCall(id, authority, without(id), what, a, callTurns[id], desks[id]?.entry)
         if (what in Tools.TASK_CALLS) {
@@ -2491,6 +2577,9 @@ class Agent(private val app: Context) {
             (app as? HelmApp)?.capturesReady?.await()
         }
         if(listOf("path","saveTo","to").any{a.optString(it).trim().startsWith(CACHE,true)}) error("Use ui.open or copy the capture to Linux")
+        if (what == "http" && a.optBoolean("saveFile")) {
+            require(!a.has("saveTo") && appPolicy(id).available && Tools.Group.APPS !in disabled(id))
+        }
         if (what == "http" && a.has("saveTo")) {
             if (Tools.Group.PHONE in disabled(id)) return "error: the owner turned off phone for this chat"
             check(server != null && server.asBinder().isBinderAlive) { "Saving downloads needs phone access via Layer" }
@@ -2572,7 +2661,7 @@ class Agent(private val app: Context) {
             if (Tools.Group.LINUX !in off) linux.refresh()
             return Tools.capabilities(off, server?.asBinder()?.isBinderAlive == true, linux.state.value,
                 scheduled(id), guests.containsKey(id), scripts.containsKey(id), id, models = modelsJson(),
-                modelCatalog = supportsModelCatalog() && !trials.containsKey(id), phase = execution(id)?.activePhase, authority = authority, privateData = worker.restrictions(id)?.privateData == true, child = childAccess(id), browser = browser.isSupported, searchProviders = searchProviders).toString()
+                modelCatalog = supportsModelCatalog() && !trials.containsKey(id), phase = execution(id)?.activePhase, authority = authority, privateData = worker.restrictions(id)?.privateData == true, child = childAccess(id), browser = browser.isSupported, searchProviders = searchProviders, appIds = installedApis(id).map { it.id }).toString()
         }
         if (what == "lookAt") {
             val path = a.getString("path")
@@ -2608,7 +2697,8 @@ class Agent(private val app: Context) {
                 }
             }
         }
-        "http" -> http(a, browserAccessFor(id) != BrowserAccess.NONE)
+        "appApiList", "appApiDescribe", "appApiCall" -> appOperation(id, desk, what, a)
+        "http" -> http(id, a, browserAccessFor(id) != BrowserAccess.NONE)
         "web" -> {
             val owner = BrowserOwner(id, browserKey(id), browserAccessFor(id)) { browserAccessFor(id) }
             val result = WebTools.dispatch(browser, owner, a)
@@ -2618,7 +2708,10 @@ class Agent(private val app: Context) {
                 show(id, desk, forModel(whole)) { whole }
             } else if (result is String) JSONObject.quote(result) else result.toString()
         }
-        "apps" -> Apps.find(app, a.optString("query")).joinToString("\n")
+        "apps" -> {
+            val apis = installedApis(id).associateBy { it.pkg }
+            Apps.find(app, a.optString("query")).joinToString("\n") { it + apiNote(apis[it.substringAfter(" = ")]) }
+        }
         "guide", "guideInfo" -> {
             val name = a.text("name")
             val job = scheduled(id)
@@ -3075,6 +3168,7 @@ class Agent(private val app: Context) {
             browserAccessFor(id) != BrowserAccess.NONE) {
             desk.browserHint = "\nOpened in Chrome Canary. For faster web reading or multi-tab comparisons without using the phone screen, prefer web.open(url)."
         }
+        if (result.isEmpty()) desk.browserHint += apiNote(installedApis(id).find { it.pkg == pkg })
         return result
     }
     private fun launchOnDisplay(id:String,server:IHelmServer,display:Int,args:Array<String>,pkg:String?):String{
@@ -3131,14 +3225,14 @@ class Agent(private val app: Context) {
         ParcelFileDescriptor.AutoCloseInputStream(server.shellStream(id, "cat ${quoted(path)}", 60_000)).use { i -> f.outputStream().use { i.copyTo(it) } }
     }
 
-    private suspend fun http(a: JSONObject, browserEnabled: Boolean): String = coroutineScope {
+    private suspend fun http(id: String, a: JSONObject, browserEnabled: Boolean): String = coroutineScope {
         val c = java.net.URL(a.getString("url")).openConnection() as java.net.HttpURLConnection
         // Closing it is the only way to end a read that's waiting.
         val ends = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { withContext(NonCancellable + Dispatchers.IO) { c.disconnect() } } }
-        try { withContext(Dispatchers.IO) { fetch(c, a, currentCoroutineContext()[ProgramBudget], browserEnabled) } } finally { ends.cancel() }
+        try { withContext(Dispatchers.IO) { fetch(id, c, a, currentCoroutineContext()[ProgramBudget], browserEnabled) } } finally { ends.cancel() }
     }
 
-    private fun fetch(c: java.net.HttpURLConnection, a: JSONObject, budget: ProgramBudget?, browserEnabled: Boolean): String {
+    private suspend fun fetch(id: String, c: java.net.HttpURLConnection, a: JSONObject, budget: ProgramBudget?, browserEnabled: Boolean): String {
         c.connectTimeout = budget?.limit(15_000) ?: 15_000
         c.readTimeout = budget?.limit(30_000) ?: 30_000
         c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Helm")
@@ -3148,6 +3242,13 @@ class Agent(private val app: Context) {
             if (c.requestMethod == "GET") c.requestMethod = "POST"
             c.doOutput = true
             c.outputStream.use { it.write(a.getString("body").toByteArray()) }
+        }
+        if (a.optBoolean("saveFile")) {
+            check(c.responseCode in 200..299) { "HTTP ${c.responseCode}" }
+            val job = currentCoroutineContext().job
+            binaries.sweep()
+            val file = c.inputStream.use { binaries.save(id, it) { job.ensureActive() } }
+            return JSONObject().put("file", file).toString()
         }
         val body = (if (c.responseCode < 400) c.inputStream else c.errorStream)?.use { String(it.readNBytes(HTTP_MAX)) }.orEmpty()
         return httpResult(c.responseCode, c.contentType, body, browserEnabled)
@@ -3281,8 +3382,8 @@ class Agent(private val app: Context) {
         @Volatile private var packageReplaced = false
         internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
-        private val NO_PHONE = setOf("http", "web", "webSearch", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
-        private val EXTERNAL_TRIAL_OPS = setOf("llmAsk", "llmAskAll", "http", "web", "sh", "shs", "read", "write", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS + Tools.LINUX_COMMANDS.keys
+        private val NO_PHONE = Tools.Group.APPS.calls + setOf("http", "web", "webSearch", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
+        private val EXTERNAL_TRIAL_OPS = setOf("appApiCall", "llmAsk", "llmAskAll", "http", "web", "sh", "shs", "read", "write", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS + Tools.LINUX_COMMANDS.keys
         private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)
         private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "

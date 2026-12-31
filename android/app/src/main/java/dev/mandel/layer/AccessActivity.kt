@@ -1,6 +1,11 @@
 package dev.mandel.layer
 
 import dev.mandel.layer.client.feedback.ShakeFeedback
+import dev.mandel.layer.appapi.*
+import dev.mandel.layer.client.appapi.AppApiAccess
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
 import android.app.NotificationChannel
 import android.provider.Settings
 import android.content.ComponentName
@@ -115,7 +120,12 @@ class AccessActivity : ComponentActivity() {
             val result = withContext(io) {
                 runCatching {
                     change?.invoke()
-                    AccessModel.merge(AccessModel.parse(Layer.access.snapshot(), ::appMeta),notifications.call { snapshot() },::appMeta)
+                    val store = AppApiGrantStore(this@AccessActivity)
+                    val grants = targets.keys.associateWith { store.grant(it) }
+                    val base = AccessModel.merge(AccessModel.parse(Layer.access.snapshot(), ::appMeta),notifications.call { snapshot() },::appMeta)
+                    base.copy(helm = grants.mapValues { it.value.level },
+                        pendingApis = grants.filterValues { it.pending }.keys,
+                        recent = (base.recent + store.recent()).sortedByDescending { it.at }.take(AccessScreen.RECENT_LIMIT))
                 }
             }
             loading = false
@@ -196,6 +206,35 @@ class AccessActivity : ComponentActivity() {
                     ) {
                         if (s == null) return@LazyColumn
 
+                        item(key = "helm") {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 8.dp)) {
+                                SectionTitle("Helm can use", Modifier.padding(vertical = 8.dp))
+                                Text("View lets Helm read shows and your library, including book text and notes. Change also lets it subscribe, star, download, import and edit.",
+                                    style = MaterialTheme.typography.bodyMedium)
+                                for ((pkg, label) in targets) {
+                                    val pending = pkg in s.pendingApis
+                                    fun choose(level: AppApiAccess) = act {
+                                        AppApiGrantStore(this@AccessActivity).set(pkg, level)
+                                        getSystemService(NotificationManager::class.java).cancel(("dev.mandel.layer.helm" + label).hashCode())
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(label, Modifier.weight(1f).padding(vertical = 10.dp), style = MaterialTheme.typography.titleMedium)
+                                        if (pending) {
+                                            Text("Access requested", style = MaterialTheme.typography.labelMedium, color = scheme.primary)
+                                            TextButton(onClick = { choose(AppApiAccess.OFF) }) { Text("Deny") }
+                                        }
+                                    }
+                                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                        AppApiAccess.entries.forEachIndexed { i, level ->
+                                            SegmentedButton(selected = s.helm[pkg] == level, onClick = { choose(level) },
+                                                shape = SegmentedButtonDefaults.itemShape(i, 3), enabled = !loading) {
+                                                Text(level.wire.replaceFirstChar { it.uppercase() })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         item(key = "notifications") {
                             Column(Modifier.fillMaxWidth().padding(horizontal = gutter,vertical = 8.dp)) {
                                 Text("Notification access · " + s.notificationSystem.lowercase().replaceFirstChar { it.uppercase() },style = MaterialTheme.typography.titleMedium)

@@ -10,6 +10,7 @@
     <!-- Reading apps' declared namespaces and labels (core/access). Callers of
          the provider become visible anyway; these cover the known apps up front. -->
     <queries>
+        <intent><action android:name="dev.mandel.layer.APP_API" /></intent>
         <package android:name="dev.mandel.layer.totp" />
         <package android:name="dev.mandel.layer.pass" />
         <package android:name="dev.mandel.layer.pods" />

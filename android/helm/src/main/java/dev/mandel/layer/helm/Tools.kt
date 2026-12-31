@@ -35,6 +35,7 @@ object Tools {
 
     /** What the owner can turn off in a chat, and the calls behind each. */
     enum class Group(val label: String, val about: String, val calls: Set<String>, val needsLayer: Boolean = false) {
+        APPS("Apps", "Use app APIs with access granted in Layer", setOf("appApiList", "appApiDescribe", "appApiCall")),
         PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("snapshot", "recent", "sh", "shs", "read", "write") + SCREEN_CALLS, needsLayer = true),
         CALLS("Calls", "Place and supervise voice calls (always asks you before dialing)", CALL_CALLS, needsLayer = true),
         WEB("Web", "Search the web, browse websites and send direct HTTP requests", setOf("http", "web", "webSearch")),
@@ -45,6 +46,7 @@ object Tools {
         companion object {
             /** Parses persisted group names, mapping legacy COMMANDS/SCREENS to PHONE. */
             fun fromName(name: String): Group? = when (name) {
+                "APPS" -> APPS
                 "PHONE", "COMMANDS", "SCREENS" -> PHONE
                 "CALLS" -> CALLS
                 "WEB" -> WEB
@@ -100,9 +102,18 @@ llm.ask(model,prompt,options?).text and llm.askAll(requests,options?) consult mo
 
     private const val NOTICE = " notify(title,body) alerts the owner on success."
 
+    internal fun appHint(ids: List<String>): String {
+        if (ids.isEmpty()) return ""
+        val names = ids.joinToString(" and ")
+        val intro = if (ids.size == 1) "$names controls the owner's app directly. Prefer it"
+            else "$names control the owner's apps directly. Prefer them"
+        return "\n$intro to ui.*. Read " + ids.joinToString(" or ") { "guide('$it')" } +
+            " first, or call " + ids.joinToString(" / ") { "$it.help()" } + "."
+    }
+
     internal fun capabilities(
         off: Set<Group>, phone: Boolean, linux: Linux.State, job: JobSpec? = null, guest: Boolean = false, script: Boolean = false, chatId: String = "",
-        models: JSONArray? = null, modelCatalog: Boolean = false, phase: String? = null, authority: TurnAuthority = when { guest -> TurnAuthority.Guest; script -> TurnAuthority.Restricted; job != null -> TurnAuthority.Routine; else -> TurnAuthority.Interactive }, privateData: Boolean = false, child: AgentPolicy.ChildAccess? = null, browser: Boolean = true, searchProviders: Set<String> = emptySet(),
+        models: JSONArray? = null, modelCatalog: Boolean = false, phase: String? = null, authority: TurnAuthority = when { guest -> TurnAuthority.Guest; script -> TurnAuthority.Restricted; job != null -> TurnAuthority.Routine; else -> TurnAuthority.Interactive }, privateData: Boolean = false, child: AgentPolicy.ChildAccess? = null, browser: Boolean = true, searchProviders: Set<String> = emptySet(), appIds: List<String> = emptyList(),
     ): JSONObject {
         val providers = if (searchAllowed(authority, off, privateData) && child?.web != false) searchProviders else emptySet()
         val caps = JSONObject().put("searchProviders", JSONArray(providers))
@@ -127,6 +138,10 @@ llm.ask(model,prompt,options?).text and llm.askAll(requests,options?) consult mo
                 if (authority != TurnAuthority.Routine) add("watch.stop")
                 addAll(listOf("watch.list", "schedule.list", "schedule.get"))
                 if (phone && Group.PHONE !in off) add("ui.snapshot")
+            }
+            if (appIds.isNotEmpty() && Group.APPS !in off && !guest) {
+                addAll(listOf("layerApps.list", "layerApps.describe", "layerApps.call"))
+                addAll(appIds)
             }
             if (scratch) add("scratch")
             if (routineWs) add("routine")

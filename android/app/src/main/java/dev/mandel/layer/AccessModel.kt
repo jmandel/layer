@@ -20,6 +20,8 @@ data class AccessScreen(
     /** Newest first, at most [RECENT_LIMIT]. */
     val recent: List<AccessLogRow> = emptyList(),
     val notificationSystem: String = "OFF",
+    internal val helm: Map<String, dev.mandel.layer.client.appapi.AppApiAccess> = emptyMap(),
+    val pendingApis: Set<String> = emptySet(),
 ) {
     companion object {
         const val RECENT_LIMIT = 60

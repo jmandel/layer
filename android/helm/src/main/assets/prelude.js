@@ -227,10 +227,30 @@ const read = path => _op('read', { path });
 const write = (path, text) => { _op('write', { path, text: _str(text) }); };
 const http = (url, more = {}) => {
   const r = _op('http', { url, ...more, body: more.body == null ? undefined : _str(more.body) });
-  return more.saveTo === undefined ? r : JSON.parse(r);
+  return more.saveTo === undefined && !more.saveFile ? r : JSON.parse(r);
 };
 const apps = (query = '') => _op('apps', { query });
-const _tabId = t => typeof t === 'string' ? t : t.tab;
+const layerApps = Object.freeze({
+  list: () => JSON.parse(_op('appApiList')),
+  describe: id => JSON.parse(_op('appApiDescribe', {id})),
+  call: (id, method, args = {}) => {
+    const result = JSON.parse(_op('appApiCall', {id, method, args}));
+    if (result.error) throw Object.assign(Error(result.error + ' ' + result.message), {code: result.error});
+    return result;
+  }
+});
+// A proxy carries only a name. Native dispatch rechecks the descriptor and grant on every call.
+for (const id of typeof _installedApps === 'undefined' ? [] : _installedApps) {
+  if (id in globalThis) continue;
+  globalThis[id] = new Proxy(Object.create(null), {
+    get: (_, method) => method === 'help' ? () => layerApps.describe(id)
+      : typeof method === 'string' && method !== 'then' ? args => layerApps.call(id, method, args) : undefined
+  });
+}
+const _tabId = t => {
+  if (t == null) throw Error("Missing tab (keep resets between turns — call web.tabs() to get open tabs)");
+  return typeof t === 'string' ? t : t.tab;
+};
 const _web = args => JSON.parse(_op('web', args));
 const _normTarget = v => {
   if (v instanceof RegExp) return String(v);

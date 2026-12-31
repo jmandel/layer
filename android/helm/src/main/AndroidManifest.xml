@@ -18,6 +18,7 @@
         tools:ignore="QueryAllPackagesPermission" />
 
     <queries>
+        <intent><action android:name="dev.mandel.layer.APP_API" /></intent>
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
