@@ -128,6 +128,8 @@ class InferenceService : Service() {
             unloadAsr = { parakeet.unloadNow() },
             unloadTts = { ttsEngine.unloadNow() },
             canAdmit = ::hasSafeMemoryHeadroom,
+            dwellMs = 20_000L,
+            scope = scope,
         )
         ttsEngine = TtsEngine(
             context = this,
@@ -209,6 +211,7 @@ class InferenceService : Service() {
         activeGemmaJobs.clear()
         gemma.cancelActive()
         runBlocking {
+            localScheduler.close()
             withTimeoutOrNull(3_000L) {
                 runCatching { gemma.unloadNow() }
                 runCatching { transcriptionEngine.unloadNow() }

@@ -6,13 +6,18 @@ import dev.mandel.layer.inference.asr.ActiveTranscriptionHandle
 import dev.mandel.layer.inference.asr.ThermalGovernor
 import dev.mandel.layer.inference.asr.TranscriptionEngine
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -25,6 +30,193 @@ import java.util.concurrent.atomic.AtomicLong
 class LocalInferenceSchedulerTest {
 
     private val interactive = LocalWorkPriority.INTERACTIVE
+
+    private val background = LocalWorkPriority.BACKGROUND
+    private val gemma = LocalModelSlot.GEMMA
+    private val asr = LocalModelSlot.ASR
+
+    private class Timer(val deadline: Long, val job: Job) {
+        val wake = CompletableDeferred<Unit>()
+    }
+
+    private inner class DwellFixture(scope: CoroutineScope) : CoroutineScope by scope {
+        var now = 0L
+        var unloads = 0
+        val timers = mutableListOf<Timer>()
+        var ignoreFirstCancellation = false
+        val scheduler = LocalInferenceScheduler(
+            unloadGemma = { unloads++ },
+            unloadAsr = {},
+            scope = scope,
+            dwellMs = 20_000L,
+            nowMs = { now },
+            sleep = { delay ->
+                val timer = Timer(now + delay, currentCoroutineContext()[Job]!!)
+                timers.add(timer)
+                if (ignoreFirstCancellation && timers.size == 1) {
+                    // Simulate an already dispatched expiry racing cancellation.
+                    withContext(NonCancellable) { timer.wake.await() }
+                } else {
+                    timer.wake.await()
+                }
+            },
+        )
+
+        fun queueAsr() = async(start = CoroutineStart.UNDISPATCHED) { scheduler.acquire(asr, background) }
+
+        suspend fun finishGemma() {
+            scheduler.acquire(gemma, interactive).release()
+            yield()
+        }
+
+        suspend fun fire(timer: Timer) {
+            now = timer.deadline
+            timer.wake.complete(Unit)
+            timer.job.join()
+        }
+    }
+
+    private fun dwellTest(block: suspend DwellFixture.() -> Unit) = runBlocking {
+        withTimeout(2_000L) {
+            val fixture = DwellFixture(this)
+            try {
+                fixture.block()
+            } finally {
+                fixture.timers.forEach { it.wake.complete(Unit) }
+                fixture.scheduler.close()
+            }
+        }
+    }
+
+    @Test
+    fun consecutiveGemmaLeasesKeepResidentWithoutDwell() = runBlocking {
+        var unloads = 0
+        val scheduler = LocalInferenceScheduler({ unloads++ }, {})
+        repeat(2) { scheduler.acquire(gemma, interactive).release() }
+        assertEquals(0, unloads)
+    }
+
+    @Test
+    fun queuedAsrWakesAtExpiryWithoutSchedulerCalls() = dwellTest {
+        val lease = scheduler.acquire(gemma, interactive)
+        val waiting = queueAsr()
+        lease.release()
+        yield()
+        val timer = timers.single()
+        assertEquals(20_000L, timer.deadline)
+        now = 19_999L
+        assertFalse(waiting.isCompleted)
+        assertEquals(0, unloads)
+        fire(timer)
+        waiting.await().release()
+        assertEquals(1, unloads)
+    }
+
+    @Test
+    fun gemmaRenewsAt42msAndStaleExpiryCannotReleaseAsr() = dwellTest {
+        ignoreFirstCancellation = true
+        finishGemma()
+        val waiting = queueAsr()
+        now = 42L
+        finishGemma()
+        assertTrue(timers.first().job.isCancelled)
+        assertEquals(20_042L, timers.last().deadline)
+        fire(timers.first())
+        yield()
+        assertFalse(waiting.isCompleted)
+        finishGemma()
+        assertTrue(timers[1].job.isCancelled)
+        assertEquals(40_000L, timers.last().deadline)
+        assertEquals(0, unloads)
+        fire(timers.last())
+        waiting.await().release()
+        assertEquals(1, unloads)
+    }
+
+    @Test
+    fun interactiveAndLiveSpeechBypassParkedBackgroundAtOneMs() = dwellTest {
+        for (slot in listOf(asr, LocalModelSlot.TTS)) {
+            for (live in listOf(false, true)) {
+                finishGemma()
+                val waiting = queueAsr()
+                now++
+                val priority = if (live) background else interactive
+                val lease = scheduler.acquire(slot, priority, liveSession = live)
+                assertEquals(interactive, lease.priority)
+                assertTrue(timers.last().job.isCancelled)
+                waiting.await().release()
+                lease.release()
+            }
+        }
+        assertEquals(4, unloads)
+    }
+
+    @Test
+    fun pressureDuringDwellUnloadsAndDrains() = dwellTest {
+        finishGemma()
+        val waiting = queueAsr()
+        scheduler.unloadAllNow()
+        assertTrue(timers.single().job.isCancelled)
+        assertEquals(1, unloads)
+        waiting.await().release()
+        assertEquals(1, unloads)
+    }
+
+    @Test
+    fun pressureDuringGemmaSuppressesOnlyCurrentDwell() = dwellTest {
+        val lease = scheduler.acquire(gemma, interactive)
+        val waiting = queueAsr()
+        scheduler.unloadAllNow()
+        assertEquals(0, unloads)
+        lease.release()
+        waiting.await().release()
+        assertTrue(timers.isEmpty())
+        finishGemma()
+        assertTrue(timers.single().job.isActive)
+    }
+
+    @Test
+    fun cancelledWaiterAndPrewarmPreserveDeadlineUntilExplicitUnload() = dwellTest {
+        finishGemma()
+        now = 42L
+        assertFalse(scheduler.tryWithSlotIfIdle(asr) {})
+        assertTrue(scheduler.tryWithSlotIfIdle(gemma) {})
+        assertEquals(1, scheduler.queuedAhead(background))
+        assertEquals(0, scheduler.queuedAhead(interactive))
+        queueAsr().cancelAndJoin()
+        assertFalse(scheduler.hasWaiting())
+        assertEquals(0, unloads)
+        val waiting = queueAsr()
+        scheduler.unloadIfIdle(gemma) { false }
+        assertTrue(timers.single().job.isActive)
+        scheduler.markUnloaded(gemma)
+        assertTrue(timers.single().job.isCancelled)
+        waiting.await().release()
+        assertEquals(0, unloads)
+    }
+
+    @Test
+    fun backgroundGemmaCanPassParkedSpeechWithoutRenewal() = dwellTest {
+        finishGemma()
+        val waiting = queueAsr()
+        assertEquals(0, scheduler.queuedAhead(background, gemma))
+        val lease = scheduler.acquire(gemma, background)
+        assertTrue(timers.single().job.isCancelled)
+        assertEquals(0, unloads)
+        lease.release()
+        waiting.await().release()
+    }
+
+    @Test
+    fun closeCancelsTimerAndParkedWaiter() = dwellTest {
+        finishGemma()
+        val waiting = queueAsr()
+        scheduler.close()
+        waiting.join()
+        assertTrue(waiting.isCancelled)
+        assertTrue(timers.single().job.isCancelled)
+        assertEquals(0, unloads)
+    }
 
     @Test
     fun gemmaWaitsForBothSpeechLeasesAndEvictsBoth() = runBlocking {
@@ -359,10 +551,13 @@ class LocalInferenceSchedulerTest {
         expectRejected(LocalModelSlot.ASR)
         assertEquals(3, admitCalls.get())
 
-        // Gemma is incompatible even with itself, so a second lease requires fresh admission.
+        // Exclusive execution still permits reuse until the resident is unloaded.
         allowAdmit = true
         scheduler.acquire(LocalModelSlot.GEMMA, interactive).release()
         allowAdmit = false
+        scheduler.acquire(LocalModelSlot.GEMMA, interactive).release()
+        assertEquals(4, admitCalls.get())
+        scheduler.markUnloaded(LocalModelSlot.GEMMA)
         expectRejected(LocalModelSlot.GEMMA)
         assertEquals(5, admitCalls.get())
     }

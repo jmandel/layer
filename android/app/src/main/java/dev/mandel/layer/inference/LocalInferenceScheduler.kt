@@ -1,8 +1,13 @@
 package dev.mandel.layer.inference
 
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -41,12 +46,22 @@ class LocalInferenceScheduler(
     private val unloadAsr: suspend () -> Unit,
     private val canAdmit: (LocalModelSlot) -> Boolean = { true },
     private val unloadTts: suspend () -> Unit = {},
+    private val dwellMs: Long = 0L,
+    private val scope: CoroutineScope? = null,
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime,
+    private val sleep: suspend (Long) -> Unit = ::delay,
 ) {
     private val stateLock = Mutex()
     private val seqGen = AtomicLong(0L)
 
     private val activeLeases = mutableSetOf<Lease>()
     private val residents = EnumSet.noneOf(LocalModelSlot::class.java)
+
+    private var dwellUntilMs = 0L
+    private var dwellTimer: Job? = null
+    private var dwellGeneration = 0L
+    private var memoryPressurePending = false
+    private var closed = false
 
     private fun compatible(a: LocalModelSlot, b: LocalModelSlot) =
         a != LocalModelSlot.GEMMA && b != LocalModelSlot.GEMMA
@@ -93,10 +108,17 @@ class LocalInferenceScheduler(
         }
     }
 
-    /** Returns how many requests are currently ahead of a new request with [priority]. */
-    suspend fun queuedAhead(priority: LocalWorkPriority): Int = stateLock.withLock {
-        val waitingAhead = waiters.count { it.priority.rank <= priority.rank }
-        activeLeases.size + waitingAhead
+    /** Count a dwell blocking background speech as one position, even with no active lease. */
+    suspend fun queuedAhead(
+        priority: LocalWorkPriority,
+        slot: LocalModelSlot = LocalModelSlot.ASR,
+    ): Int = stateLock.withLock {
+        val dwelling = dwellingLocked()
+        val blocked = dwelling && blocksDuringDwell(slot, priority)
+        val waitingAhead = waiters.count {
+            it.priority.rank <= priority.rank && (!dwelling || blocked || !blocksDuringDwell(it.slot, it.priority))
+        }
+        activeLeases.size + waitingAhead + if (blocked) 1 else 0
     }
 
     /**
@@ -132,10 +154,12 @@ class LocalInferenceScheduler(
         require(slot != LocalModelSlot.EMPTY) { "Cannot acquire EMPTY slot." }
 
         val waiter = stateLock.withLock {
-            if (priority == LocalWorkPriority.INTERACTIVE) {
+            if (closed) throw CancellationException("Scheduler closed")
+            val effectivePriority = if (liveSession) LocalWorkPriority.INTERACTIVE else priority
+            if (effectivePriority == LocalWorkPriority.INTERACTIVE) {
                 activeLeases.forEach { if (it.priority == LocalWorkPriority.BACKGROUND) it.signalPreempt() }
             }
-            val request = Waiter(slot, priority, liveSession, seqGen.incrementAndGet(), onPreempt)
+            val request = Waiter(slot, effectivePriority, liveSession, seqGen.incrementAndGet(), onPreempt)
             waiters.add(request)
             wakeNextLocked()
             request
@@ -188,7 +212,9 @@ class LocalInferenceScheduler(
         block: suspend (Lease) -> Unit,
     ): Boolean {
         val candidate = stateLock.withLock {
-            if (activeLeases.isNotEmpty() || waiters.isNotEmpty()) return false
+            if (closed || activeLeases.isNotEmpty() || waiters.isNotEmpty()) return false
+            // An idle Gemma prewarm keeps the current deadline and never renews it.
+            if (dwellingLocked() && blocksDuringDwell(slot, LocalWorkPriority.BACKGROUND)) return false
             Lease(slot, LocalWorkPriority.BACKGROUND, false, null, ::releaseLease).also {
                 activeLeases.add(it)
             }
@@ -214,11 +240,25 @@ class LocalInferenceScheduler(
      */
     suspend fun unloadAllNow() {
         stateLock.withLock {
-            if (activeLeases.isNotEmpty()) return
-            for (slot in listOf(LocalModelSlot.GEMMA, LocalModelSlot.ASR, LocalModelSlot.TTS)) {
-                unloadSlotLocked(slot)
-                residents.remove(slot)
+            clearDwellLocked()
+            memoryPressurePending = activeLeases.isNotEmpty()
+            if (memoryPressurePending) return
+            try {
+                for (slot in listOf(LocalModelSlot.GEMMA, LocalModelSlot.ASR, LocalModelSlot.TTS)) {
+                    unloadSlotLocked(slot)
+                    residents.remove(slot)
+                }
+            } finally {
+                wakeNextLocked()
             }
+        }
+    }
+
+    suspend fun close() {
+        stateLock.withLock {
+            closed = true
+            clearDwellLocked()
+            while (waiters.isNotEmpty()) waiters.remove().ready.cancel()
         }
     }
 
@@ -234,12 +274,18 @@ class LocalInferenceScheduler(
     ) {
         stateLock.withLock {
             if (skipDuringLiveAsr && liveAsrLocked()) return
-            if (activeLeases.none { it.slot == slot } && unload()) residents.remove(slot)
+            if (activeLeases.none { it.slot == slot } && unload()) {
+                residents.remove(slot)
+                if (slot == LocalModelSlot.GEMMA) {
+                    clearDwellLocked()
+                    wakeNextLocked()
+                }
+            }
         }
     }
 
     private suspend fun prepareResidentLocked(lease: Lease): Lease {
-        for (slot in residents.filter { !compatible(it, lease.slot) }) {
+        for (slot in residents.filter { it != lease.slot && !compatible(it, lease.slot) }) {
             unloadSlotLocked(slot)
             residents.remove(slot)
         }
@@ -263,15 +309,62 @@ class LocalInferenceScheduler(
 
     private suspend fun releaseLease(lease: Lease) {
         stateLock.withLock {
-            if (activeLeases.remove(lease)) wakeNextLocked()
+            if (!activeLeases.remove(lease)) return
+            if (!closed && !memoryPressurePending && lease.slot == LocalModelSlot.GEMMA &&
+                lease.priority == LocalWorkPriority.INTERACTIVE && lease.slot in residents
+            ) {
+                armDwellLocked()
+            }
+            if (activeLeases.isEmpty()) memoryPressurePending = false
+            wakeNextLocked()
+        }
+    }
+
+    private fun dwellingLocked() =
+        dwellTimer != null && LocalModelSlot.GEMMA in residents && nowMs() < dwellUntilMs
+
+    // Live sessions are normalized to INTERACTIVE before entering the queue.
+    private fun blocksDuringDwell(slot: LocalModelSlot, priority: LocalWorkPriority) =
+        priority == LocalWorkPriority.BACKGROUND && slot != LocalModelSlot.GEMMA
+
+    private fun clearDwellLocked() {
+        dwellGeneration++
+        dwellTimer?.cancel()
+        dwellTimer = null
+        dwellUntilMs = 0L
+    }
+
+    private fun armDwellLocked() {
+        if (dwellMs <= 0L || scope == null) return
+        clearDwellLocked()
+        val generation = dwellGeneration
+        val deadline = nowMs() + dwellMs
+        dwellUntilMs = deadline
+        dwellTimer = scope.launch {
+            while (true) {
+                val remaining = deadline - nowMs()
+                if (remaining <= 0L) break
+                sleep(remaining)
+            }
+            stateLock.withLock {
+                if (generation != dwellGeneration) return@launch
+                dwellTimer = null
+                dwellUntilMs = 0L
+                wakeNextLocked()
+            }
         }
     }
 
     private fun wakeNextLocked() {
         while (true) {
-            val next = waiters.peek() ?: return
+            val head = waiters.peek() ?: return
+            val next = if (dwellingLocked() && blocksDuringDwell(head.slot, head.priority)) {
+                // A background Gemma request can reuse residency past parked speech.
+                waiters.filter { it.slot == LocalModelSlot.GEMMA }.minByOrNull { it.seq } ?: return
+            } else head
             if (activeLeases.any { !compatible(it.slot, next.slot) }) break
-            admitLocked(waiters.remove())
+            waiters.remove(next)
+            admitLocked(next)
         }
         // A live call can need speech output before it will ever release its ASR lease.
         if (waiters.peek()?.slot == LocalModelSlot.GEMMA && liveAsrLocked()) {
@@ -284,6 +377,7 @@ class LocalInferenceScheduler(
     }
 
     private fun admitLocked(next: Waiter) {
+        if (dwellTimer != null) clearDwellLocked()
         val lease = Lease(next.slot, next.priority, next.liveSession, next.onPreempt, ::releaseLease)
         activeLeases.add(lease)
         next.handedLease = lease
