@@ -238,6 +238,8 @@ fun TwoLineRow(
     /** Open in the other half of the unfolded screen: the selected-control colour, so it never reads as multi-select. */
     active: Boolean = false,
     dim: Boolean = false,
+    /** A small star before the subtitle; only a mark, never a target. */
+    starred: Boolean = false,
     description: String? = null,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
@@ -275,13 +277,17 @@ fun TwoLineRow(
                     fontWeight = if (tinted || active) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                if (subtitleStyled != null) Text(
-                    subtitleStyled, style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                ) else if (subtitle.isNotEmpty()) Text(
-                    subtitle, style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
+                val line = subtitleStyled ?: AnnotatedString(subtitle)
+                if (starred || line.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (starred) {
+                        PodsIcon(PodsIcons.StarFilled, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        line, style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             Spacer(Modifier.width(8.dp))
             trailing()

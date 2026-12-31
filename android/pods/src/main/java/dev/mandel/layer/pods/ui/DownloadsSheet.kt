@@ -1,5 +1,6 @@
 package dev.mandel.layer.pods.ui
 
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -55,7 +56,8 @@ private class LastActivity(var state: DownloadsActivityState)
 /**
  * One 48 dp line above the player deck while anything is downloading, queued
  * or failed: what's happening and a way in ([DownloadsSheet]). Its 2 dp top
- * hairline is the only indicator for the whole batch. It has its own
+ * hairline is the only indicator for the whole batch, and moves only while
+ * bytes do: waiting downloads get a still clock and the reason. It has its own
  * subscription, so progress ticks redraw the strip alone, and it keeps its last
  * words while the dock slides it shut. The dock owns the navigation bar inset.
  */
@@ -65,9 +67,14 @@ fun DownloadStatusStrip(a: Actions, modifier: Modifier = Modifier) {
     val last = remember { LastActivity(live) }
     if (live.hasActivity) last.state = live
     val s = last.state
-    val busy = s.activeAndQueuedCount > 0
-    val tone = if (busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-    val words = if (busy) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error
+    val busy = s.activeCount > 0
+    val waiting = !busy && s.queuedCount > 0
+    val tone = when {
+        busy -> MaterialTheme.colorScheme.primary
+        waiting -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.error
+    }
+    val words = if (busy || waiting) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error
     val style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum")
     Column(
         modifier.fillMaxWidth()
@@ -84,7 +91,7 @@ fun DownloadStatusStrip(a: Actions, modifier: Modifier = Modifier) {
             Modifier.widthIn(max = DockMaxWidth).fillMaxWidth().heightIn(min = 46.dp).padding(start = 16.dp, end = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PodsIcon(if (busy) PodsIcons.Downloading else PodsIcons.ErrorOutline, null, Modifier.size(18.dp), tint = tone)
+            PodsIcon(downloadsIcon(s), null, Modifier.size(18.dp), tint = tone)
             Spacer(Modifier.width(10.dp))
             // Two texts, so a long show name gives way and the percent never does.
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
@@ -99,6 +106,14 @@ fun DownloadStatusStrip(a: Actions, modifier: Modifier = Modifier) {
             PodsIcon(PodsIcons.ChevronRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
+}
+
+/** Moving, waiting, or only failures left. */
+@DrawableRes
+internal fun downloadsIcon(s: DownloadsActivityState): Int = when {
+    s.activeCount > 0 -> PodsIcons.Downloading
+    s.queuedCount > 0 -> PodsIcons.Schedule
+    else -> PodsIcons.ErrorOutline
 }
 
 /**
@@ -124,7 +139,7 @@ fun DownloadsSheet(a: Actions) {
                     items(s.active, key = { it.mediaId }, contentType = { "active" }) { ActiveRow(a, it, Modifier.animateItem()) }
                 }
                 if (s.queued.isNotEmpty()) {
-                    item(key = "h-queued", contentType = "header") { SectionHeader("Queued", s.queued.size) }
+                    item(key = "h-queued", contentType = "header") { SectionHeader(Fmt.waitLabel(s), s.queued.size) }
                     items(s.queued, key = { it.mediaId }, contentType = { "queued" }) { QueuedRow(a, it, Modifier.animateItem()) }
                 }
                 if (s.failed.isNotEmpty()) {

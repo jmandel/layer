@@ -135,6 +135,20 @@ class Actions(val act: MainActivity, private val clearFocus: () -> Unit, private
         snack("Removed from queue")
     }
 
+    /** Queues downloads and says so, or that they'll wait for a connection. [count] for a batch; one episode is just "Downloading…". */
+    fun download(episodes: List<Pair<String, String>>, count: Int? = null) {
+        haptic()
+        c.enqueueDownloads(episodes)
+        snack(Fmt.downloadStarted(c.isOnline(), count))
+    }
+
+    /** Online, the ring starting again says it; offline nothing would move, so words do. */
+    fun retryDownload(ep: Episode) {
+        haptic()
+        c.retryDownload(ep.feedId, ep.id)
+        if (!c.isOnline()) snack(Fmt.downloadStarted(online = false))
+    }
+
     /** Immediately cancels an active or queued download (C4). */
     fun cancelDownload(ep: Episode) {
         haptic()

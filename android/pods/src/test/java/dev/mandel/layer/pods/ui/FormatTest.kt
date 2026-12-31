@@ -4,6 +4,7 @@ import dev.mandel.layer.pods.model.Chapter
 import dev.mandel.layer.pods.model.DeleteDownloadsResult
 import dev.mandel.layer.pods.model.DownloadQueueItem
 import dev.mandel.layer.pods.model.DownloadState
+import dev.mandel.layer.pods.model.DownloadWaitReason
 import dev.mandel.layer.pods.model.DownloadsActivityState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
@@ -23,6 +24,9 @@ import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictiveCacheStatus
 import dev.mandel.layer.pods.model.RefreshProgress
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -513,11 +517,54 @@ class FormatTest {
         assertEquals("Downloading 1 of 1 · Ep a · 42%", Fmt.downloadStripText(DownloadsActivityState(active = listOf(active.copy(feedTitle = "")))))
         assertEquals("Downloading 1 of 1 · 42%", Fmt.downloadStripText(DownloadsActivityState(active = listOf(active.copy(feedTitle = "", episodeTitle = "")))))
 
-        assertEquals("Queued 4 downloads", Fmt.downloadStripText(DownloadsActivityState(queued = queued(4))))
-        assertEquals("Queued 1 download", Fmt.downloadStripText(DownloadsActivityState(queued = queued(1), failed = failed(2))))
+        assertEquals("Queued · 4 downloads", Fmt.downloadStripText(DownloadsActivityState(queued = queued(4))))
+        assertEquals("Queued · 1 download", Fmt.downloadStripText(DownloadsActivityState(queued = queued(1), failed = failed(2))))
         assertEquals("2 downloads failed · Review", Fmt.downloadStripText(DownloadsActivityState(failed = failed(2))))
         assertEquals("1 download failed · Review", Fmt.downloadStripText(DownloadsActivityState(failed = failed(1))))
         assertEquals("", Fmt.downloadStripText(DownloadsActivityState()))
+    }
+
+    @Test fun waitingDownloadsSayWhatTheyWaitFor() {
+        val offline = DownloadsActivityState(waitReason = DownloadWaitReason.OFFLINE, queued = queued(3))
+        assertEquals("Waiting for connection · 3 downloads", Fmt.downloadStripText(offline))
+        assertEquals("Waiting for connection", Fmt.waitLabel(offline))
+        assertEquals("Waiting for Wi-Fi · 1 download", Fmt.downloadStripText(DownloadsActivityState(waitReason = DownloadWaitReason.NEEDS_WIFI, queued = queued(1))))
+        assertEquals("Queued", Fmt.waitLabel(DownloadsActivityState(queued = queued(1))))
+
+        assertEquals("Waiting", Fmt.queuedLabel(offline))
+        assertEquals("Queued", Fmt.queuedLabel(DownloadsActivityState(active = listOf(item("a", DownloadState.DOWNLOADING)), queued = queued(1))))
+    }
+
+    @Test fun askingForDownloadsNeverPromisesProgressOffline() {
+        assertEquals("Downloading…", Fmt.downloadStarted(online = true))
+        assertEquals("Downloading 1 episode", Fmt.downloadStarted(online = true, count = 1))
+        assertEquals("Downloading 7 episodes", Fmt.downloadStarted(online = true, count = 7))
+        assertEquals("Will download when you're online", Fmt.downloadStarted(online = false))
+        assertEquals("Will download when you're online", Fmt.downloadStarted(online = false, count = 7))
+    }
+
+    @Test fun speedStepsStayExactAndInRange() {
+        assertEquals(1.25f, Fmt.stepSpeed(1.2f, 1), 0f)
+        assertEquals(1.32f, Fmt.stepSpeed(1.37f, -1), 0f)
+        // Many steps never drift off the hundredths.
+        assertEquals(2f, (1..20).fold(1f) { s, _ -> Fmt.stepSpeed(s, 1) }, 0f)
+        assertEquals(3f, Fmt.stepSpeed(2.98f, 1), 0f)
+        assertEquals(0.5f, Fmt.stepSpeed(0.5f, -1), 0f)
+    }
+
+    @Test fun typedSpeedsAreParsedAndClamped() {
+        assertEquals(1.37f, Fmt.parseSpeed("1.37")!!, 0f)
+        assertEquals(1.35f, Fmt.parseSpeed("1,35")!!, 0f)
+        assertEquals(0.8f, Fmt.parseSpeed(".8")!!, 0f)
+        assertEquals(1f, Fmt.parseSpeed("1.")!!, 0f)
+        assertEquals(3f, Fmt.parseSpeed("9")!!, 0f)
+        assertEquals(0.5f, Fmt.parseSpeed("0.1")!!, 0f)
+        assertNull(Fmt.parseSpeed(""))
+        assertNull(Fmt.parseSpeed("."))
+        assertNull(Fmt.parseSpeed("NaN"))
+
+        for (ok in listOf("", "1", "1.", "1.3", "1.35", "1,35", ".5")) assertTrue(ok, Fmt.isSpeedInput(ok))
+        for (bad in listOf("12", "1.355", "1.3.5", "-1", "1x")) assertFalse(bad, Fmt.isSpeedInput(bad))
     }
 
     @Test fun downloadsSheetHeaderSummarizesTheBatch() {
@@ -731,8 +778,6 @@ class FormatTest {
         assertEquals("78 shows follow · 1 custom", Fmt.defaultsReach(78, 1))
         assertEquals("79 shows follow", Fmt.defaultsReach(79, 0))
         assertEquals("1 show follows", Fmt.defaultsReach(1, 0))
-        assertEquals("Default 1.2× · 2 shows custom", Fmt.speedReach(1.2f, 77, 2))
-        assertEquals("Default 1.2× · 79 shows follow", Fmt.speedReach(1.2f, 79, 0))
 
         assertEquals(
             "Check on · After 24 h · Stream · Ads cut · 1.2×",

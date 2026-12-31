@@ -127,7 +127,7 @@ fun ShowScreen(a: Actions, feedId: String, bottom: PaddingValues, showBack: Bool
     var searchOpen by rememberSaveable(feedId) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(feedId) { mutableStateOf("") }
     var searchFocused by remember(feedId) { mutableStateOf(false) }
-    // Combinable status filters (Unplayed · In progress · Played) narrowed by Downloaded; kept per show.
+    // Combinable status filters (Unplayed · In progress · Played) narrowed by Starred and Downloaded; kept per show.
     var filterNames by rememberSaveable(feedId) { mutableStateOf(listOf<String>()) }
     val filters = remember(filterNames) { filterNames.mapNotNull { n -> EpisodeFilter.entries.firstOrNull { it.name == n } }.toSet() }
     val toggleFilter = { f: EpisodeFilter ->
@@ -397,7 +397,7 @@ private fun ShowSearchBar(
             ),
             keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
         )
-        // Status filters live with search (no permanent row at rest); each chip has a 48 dp target.
+        // Filters live with search (no permanent row at rest); each chip has a 48 dp target.
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -598,7 +598,7 @@ fun SelectionBar(a: Actions, feedId: String) {
             BarAction(PodsIcons.Download, "Download") {
                 val todo = chosen.filter { it.downloadState != DownloadState.DOWNLOADED }.map { it.feedId to it.id }
                 if (todo.size > 5) vm.overlay = Overlay.ConfirmDownload(feedId, todo, all = false)
-                else if (todo.isNotEmpty()) { a.c.enqueueDownloads(todo); a.snack(if (todo.size == 1) "Downloading 1 episode" else "Downloading ${todo.size} episodes") }
+                else if (todo.isNotEmpty()) a.download(todo, count = todo.size)
                 vm.clearSelection()
             }
             BarAction(if (allPlayed) PodsIcons.RemoveDone else PodsIcons.DoneAll, Fmt.markPlayedLabel(allPlayed)) {
@@ -649,10 +649,9 @@ fun ConfirmDownloadDialog(a: Actions, o: Overlay.ConfirmDownload) {
         },
         confirmButton = {
             TextButton(enabled = n > 0, onClick = {
-                a.c.enqueueDownloads(o.episodes)
+                a.download(o.episodes, count = n)
                 a.vm.clearSelection()
                 a.dismiss()
-                a.snack("Downloading $n episodes")
             }) { Text("Download") }
         },
         dismissButton = { TextButton(onClick = { a.dismiss() }) { Text("Cancel") } },

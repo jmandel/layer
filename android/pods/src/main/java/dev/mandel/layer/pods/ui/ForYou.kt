@@ -199,8 +199,8 @@ private fun PredictionRow(
         append(line.rest)
     }
     TwoLineRow(
-        title = ep.title, subtitle = line.plain, subtitleStyled = styled, modifier = modifier, active = active,
-        description = listOf(ep.title, line.plain, show, Fmt.offline(ep)).filter { it.isNotBlank() }.distinct().joinToString(", "),
+        title = ep.title, subtitle = line.plain, subtitleStyled = styled, modifier = modifier, active = active, starred = ep.starred,
+        description = listOf(ep.title, if (ep.starred) "Starred" else "", line.plain, show, Fmt.offline(ep)).filter { it.isNotBlank() }.distinct().joinToString(", "),
         onClick = { a.openEpisode(ep.feedId, ep.id, besideHome = true) },
         onLongClick = { a.episodeSheet(ep, fromShow = false, predicted = true) },
         onClickLabel = "Open episode",
@@ -208,7 +208,7 @@ private fun PredictionRow(
     ) {
         EpisodeDownloadControl(
             ep, interactive = true,
-            onCancel = { a.cancelDownload(ep) }, onRetry = { a.tick(); a.c.retryDownload(ep.feedId, ep.id) },
+            onCancel = { a.cancelDownload(ep) }, onRetry = { a.retryDownload(ep) },
         )
         if (current) LiveRowPlayButton(a, ep, playing, loading)
         else RowPlayButton(0f, false, false, ep.title, played = ep.played) { a.play(ep) }

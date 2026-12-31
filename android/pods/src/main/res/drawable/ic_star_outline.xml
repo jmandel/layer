@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Star, off (24x24 2dp rounded, docs/VISUAL_LANGUAGE.md §7). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12 3.5 L14.59 9.34 L20.94 10 L16.19 14.26 L17.53 20.5 L12 17.3 L6.47 20.5 L7.81 14.26 L3.06 10 L9.41 9.34 Z" />
+</vector>

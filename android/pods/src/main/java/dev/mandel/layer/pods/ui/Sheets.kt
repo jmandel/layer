@@ -114,13 +114,14 @@ import kotlinx.coroutines.withContext
 @Composable
 private fun SheetItem(
     @DrawableRes icon: Int, title: String, detail: String? = null, tint: Color = Color.Unspecified,
+    iconTint: Color = if (tint == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else tint,
     /** It opens another page over this one. */
     chevron: Boolean = false,
     onClick: () -> Unit,
 ) = ListItem(
     headlineContent = { Text(title, color = tint) },
     supportingContent = detail?.let { { Text(it) } },
-    leadingContent = { PodsIcon(icon, null, tint = if (tint == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else tint) },
+    leadingContent = { PodsIcon(icon, null, tint = iconTint) },
     trailingContent = if (chevron) ({ PodsIcon(PodsIcons.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }) else null,
     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
     modifier = Modifier.clickable(onClick = onClick),
@@ -182,6 +183,10 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
                 if (queued) SheetItem(PodsIcons.Remove, "Remove from queue") { done { a.removeFromQueue(ep) } }
                 else SheetItem(PodsIcons.QueueMusic, "Add to queue") { done { a.enqueue(ep) } }
             }
+            SheetItem(
+                if (ep.starred) PodsIcons.StarFilled else PodsIcons.StarOutline, if (ep.starred) "Unstar" else "Star",
+                iconTint = if (ep.starred) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            ) { done { a.tick(); a.c.setStarred(ep.feedId, ep.id, !ep.starred) } }
             if (ep.isAutoCached) SheetItem(PodsIcons.PushPin, "Keep download", "Smart Cache saved this; keep it so it's never removed") {
                 done { a.pin(ep) }
             }
@@ -191,10 +196,10 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
                 }
                 DownloadState.DOWNLOADING, DownloadState.QUEUED -> SheetItem(PodsIcons.Close, "Cancel download") { done { a.cancelDownload(ep) } }
                 DownloadState.FAILED -> SheetItem(PodsIcons.Refresh, "Retry download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
-                    done { a.tick(); a.c.retryDownload(ep.feedId, ep.id) }
+                    done { a.retryDownload(ep) }
                 }
                 else -> SheetItem(PodsIcons.Download, "Download", if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else null) {
-                    done { a.c.enqueueDownloads(pair); a.snack("Downloading…") }
+                    done { a.download(pair) }
                 }
             }
             // Same glyphs and words as the multi-select bar.
@@ -738,11 +743,11 @@ private fun AllShowsDefaultsContent(a: Actions, sample: Episode? = null, feedArt
             hint = Fmt.autoTranscribeHint(defaults.autoTranscribe, blocked),
         )
         SettingHeader(
-            "Playback speed", Fmt.speedReach(defaults.playbackSpeed, reach.playbackSpeedFollowCount, reach.playbackSpeedCustomCount), Scope.PLAIN,
+            "Default speed", "For shows you haven't set", Scope.PLAIN,
             Modifier.clickable(role = Role.Button, onClickLabel = if (speedOpen) "Hide speeds" else "Choose a speed") { speedOpen = !speedOpen },
         ) { SpeedPill(defaults.playbackSpeed) }
         AnimatedVisibility(speedOpen) {
-            SpeedChips(defaults.playbackSpeed, Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 12.dp)) { s ->
+            SpeedChips(DEFAULT_SPEEDS, defaults.playbackSpeed, Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 12.dp)) { s ->
                 a.tick()
                 a.c.setGlobalPlaybackSpeed(s)
             }
@@ -944,8 +949,7 @@ private fun AppSettingsPage(a: Actions, focusSmartCache: Boolean) {
 private fun DownloadsItem(a: Actions) {
     val s by a.c.downloadsState.collectAsState()
     if (!s.hasActivity) return
-    val onlyFailed = s.activeAndQueuedCount == 0
-    SheetItem(if (onlyFailed) PodsIcons.ErrorOutline else PodsIcons.Downloading, "Downloads", Fmt.downloadStripText(s)) {
+    SheetItem(downloadsIcon(s), "Downloads", Fmt.downloadStripText(s)) {
         a.vm.overlay = Overlay.Downloads
     }
 }

@@ -67,7 +67,9 @@ internal object PodsIcons {
     @DrawableRes val Smartphone = R.drawable.ic_pods_smartphone
     @DrawableRes val Sort = R.drawable.ic_pods_sort
     @DrawableRes val Speed = R.drawable.ic_pods_speed
-    @DrawableRes val Sync = LayerIcons.Sync
+    @DrawableRes val StarFilled = R.drawable.ic_star_filled
+    @DrawableRes val StarOutline = R.drawable.ic_star_outline
+    @DrawableRes val Sync =LayerIcons.Sync
     @DrawableRes val SyncProblem = R.drawable.ic_pods_sync_problem
     @DrawableRes val Tune = R.drawable.ic_pods_tune
     @DrawableRes val Unarchive = R.drawable.ic_pods_unarchive

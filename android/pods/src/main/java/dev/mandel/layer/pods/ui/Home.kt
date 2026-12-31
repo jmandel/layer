@@ -14,14 +14,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -42,6 +41,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -240,11 +240,17 @@ private fun ActivityHairline(home: HomeState) {
     else Hairline(false, null)
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+/** One scrolling line, like the chips on a show page, so four of them never push the results down. */
 @Composable
 private fun FilterChips(vm: UiModel) {
-    FlowRow(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        for ((f, label) in listOf(SearchFilter.IN_PROGRESS to "In progress", SearchFilter.PLAYED to "Played", SearchFilter.DOWNLOADED to "Downloaded")) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for ((f, label) in listOf(
+            SearchFilter.STARRED to "Starred", SearchFilter.IN_PROGRESS to "In progress",
+            SearchFilter.PLAYED to "Played", SearchFilter.DOWNLOADED to "Downloaded",
+        )) {
             val on = f in vm.filters
             // 32 dp chip, 48 dp target (§5).
             FilterChip(
@@ -636,12 +642,16 @@ private fun SearchList(a: Actions, r: SearchResults, home: HomeState, now: Long,
     val display by a.c.episodeDisplayPrefs.collectAsState()
     // With a filter on, the show may well be in the library, so there's nothing to offer.
     val canAdd = a.vm.filters.isEmpty()
+    // Results for the filters that are on now; until they arrive nothing is said to be missing (§2).
+    val settled = r.activeFilters == a.vm.filters && (r.query == a.vm.query.trim() || r.query == a.vm.query)
+    val onlyStars = a.vm.query.isBlank() && a.vm.filters == setOf(SearchFilter.STARRED)
     LazyColumn(state = a.vm.searchList, contentPadding = bottom, modifier = Modifier.fillMaxSize()) {
-        if (r.feeds.isEmpty() && r.episodes.isEmpty() && (r.query == a.vm.query.trim() || r.query == a.vm.query)) {
+        if (r.feeds.isEmpty() && r.episodes.isEmpty() && settled) {
             item(key = "empty", contentType = "notice") {
                 PaneState(
-                    title = "No matches",
+                    title = if (onlyStars) "No starred episodes yet" else "No matches",
                     subtitle = when {
+                        onlyStars -> "Star an episode from its page or a long press, and it shows up here."
                         a.vm.query.isBlank() -> "No episodes match these filters"
                         canAdd -> "Nothing in your library matches \"${a.vm.query.trim()}\""
                         else -> "Nothing matches \"${a.vm.query.trim()}\" with these filters"

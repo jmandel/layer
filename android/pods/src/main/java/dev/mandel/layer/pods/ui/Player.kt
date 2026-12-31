@@ -2,6 +2,7 @@ package dev.mandel.layer.pods.ui
 
 import androidx.annotation.DrawableRes
 import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.tween
@@ -18,6 +19,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -42,23 +45,25 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,23 +74,36 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,6 +115,7 @@ import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.PlaybackStateUi
 import dev.mandel.layer.pods.model.SleepTimerKeypad
 import dev.mandel.layer.pods.model.SleepTimerPresets
+import dev.mandel.layer.pods.playback.speedKey
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 
@@ -209,7 +228,7 @@ fun MiniPlayer(a: Actions, p: PlaybackStateUi) {
                         Spacer(Modifier.height(2.dp))
                         Row(Modifier.fillMaxWidth().height(ControlsHeight), verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
-                                SpeedOrAd(a, p.speed, skippedAd, m.adIconFits(fontScale))
+                                SpeedOrAd(a, ep?.feedId, p.speed, skippedAd, m.adIconFits(fontScale))
                             }
                             DeckTransport(a, playing, m)
                             Row(
@@ -290,9 +309,14 @@ private fun DeckTransport(a: Actions, playing: Boolean, m: DeckMetrics) = Row(
     DeckIconButton(PodsIcons.Forward30, "Forward 30 seconds", 30.dp, MaterialTheme.colorScheme.onSurface) { a.tick(); a.c.skipForward(30_000L) }
 }
 
-/** The speed pill, which turns into "↺ Ad" while an ad that was just skipped can still be played. */
+/**
+ * The speed pill, which turns into "↺ Ad" while an ad that was just skipped can still be played.
+ * Holding the speed flips between 1× and the show's own; "↺ Ad" has no hold.
+ */
 @Composable
-private fun SpeedOrAd(a: Actions, speed: Float, skippedAd: Boolean, adIcon: Boolean) {
+private fun SpeedOrAd(a: Actions, feedId: String?, speed: Float, skippedAd: Boolean, adIcon: Boolean) {
+    val haptics = LocalHapticFeedback.current
+    val switchLabel = rememberSwitchLabel(a, feedId, speed)
     AnimatedContent(
         targetState = skippedAd,
         modifier = Modifier.fillMaxHeight(),
@@ -309,7 +333,12 @@ private fun SpeedOrAd(a: Actions, speed: Float, skippedAd: Boolean, adIcon: Bool
         else DeckPill(
             Fmt.speed(speed), "Playback speed, ${Fmt.speed(speed)}",
             MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.colorScheme.onSurfaceVariant,
-            align = Alignment.CenterStart, start = DeckEdge,
+            align = Alignment.CenterStart, start = DeckEdge, onLongClickLabel = switchLabel,
+            // Fading out under "↺ Ad" it no longer takes a hold.
+            onLongClick = if (feedId == null || skippedAd) null else ({
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                a.c.toggleOneXSpeed()
+            }),
         ) { a.tick(); a.vm.overlay = Overlay.SpeedPicker }
     }
 }
@@ -381,15 +410,20 @@ private fun DeckIconButton(
  * and [end] inset what's drawn, not what's tappable, so a pill can line up with
  * the row above while its target runs to the deck's edge. [content] draws the ripple.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DeckTarget(
     description: String, align: Alignment, modifier: Modifier = Modifier, start: Dp = 0.dp, end: Dp = 0.dp,
+    onLongClickLabel: String? = null, onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit, content: @Composable (MutableInteractionSource) -> Unit,
 ) {
     val touch = remember { MutableInteractionSource() }
     Box(
         modifier.fillMaxHeight().widthIn(min = DeckTouch)
-            .clickable(interactionSource = touch, indication = null, role = Role.Button, onClick = onClick)
+            .combinedClickable(
+                interactionSource = touch, indication = null, role = Role.Button, onClick = onClick,
+                onLongClick = onLongClick, onLongClickLabel = onLongClickLabel.takeIf { onLongClick != null },
+            )
             .semantics { contentDescription = description }
             .padding(start = start, end = end),
         contentAlignment = align,
@@ -400,8 +434,9 @@ private fun DeckTarget(
 @Composable
 private fun DeckPill(
     text: String, description: String, container: Color, content: Color, align: Alignment,
-    modifier: Modifier = Modifier, start: Dp = 0.dp, end: Dp = 0.dp, @DrawableRes icon: Int? = null, tight: Boolean = false, onClick: () -> Unit,
-) = DeckTarget(description, align, modifier, start, end, onClick) { touch ->
+    modifier: Modifier = Modifier, start: Dp = 0.dp, end: Dp = 0.dp, @DrawableRes icon: Int? = null, tight: Boolean = false,
+    onLongClickLabel: String? = null, onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
+) = DeckTarget(description, align, modifier, start, end, onLongClickLabel, onLongClick, onClick) { touch ->
     Row(
         Modifier.height(36.dp).widthIn(min = 48.dp).clip(CircleShape).background(container)
             .indication(touch, LocalIndication.current).padding(horizontal = if (tight) 8.dp else 10.dp),
@@ -666,33 +701,37 @@ private fun Transport(a: Actions, p: PlaybackStateUi) {
     }
 }
 
-private val SPEEDS = listOf(0.8f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f)
+/** What the default speed for all shows offers; the player's own chips come from listening ([SpeedSheet]). */
+internal val DEFAULT_SPEEDS = listOf(0.8f, 1.0f, 1.1f, 1.2f, 1.3f, 1.5f, 1.75f, 2.0f)
 
-/** Every speed as a 48 dp chip, the current one filled; shared by [SpeedSheet] and the defaults for all shows. */
-@OptIn(ExperimentalLayoutApi::class)
+/** [speeds] as rows of four equal 48 dp chips, the current one filled. */
 @Composable
-internal fun SpeedChips(speed: Float, modifier: Modifier = Modifier, onPick: (Float) -> Unit) = FlowRow(
-    modifier = modifier.fillMaxWidth().selectableGroup(),
-    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-    verticalArrangement = Arrangement.spacedBy(8.dp),
-) {
-    val shape = RoundedCornerShape(12.dp)
-    for (s in SPEEDS) {
-        val current = abs(s - speed) < 0.01f
-        Box(
-            Modifier.widthIn(min = 64.dp).heightIn(min = 48.dp).clip(shape)
-                .background(if (current) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                .border(1.dp, if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, shape)
-                .selectable(selected = current, role = Role.RadioButton) { onPick(s) }
-                .padding(horizontal = 12.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                Fmt.speed(s), style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), maxLines = 1,
-                fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (current) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+internal fun SpeedChips(speeds: List<Float>, speed: Float, modifier: Modifier = Modifier, onPick: (Float) -> Unit) =
+    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Column(Modifier.widthIn(max = 480.dp).fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (row in speeds.chunked(4)) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (s in row) SpeedChip(s, speedKey(s) == speedKey(speed), Modifier.weight(1f)) { onPick(s) }
+                repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
         }
+    }
+
+@Composable
+private fun SpeedChip(speed: Float, current: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier.heightIn(min = 48.dp).clip(shape)
+            .background(if (current) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+            .border(1.dp, if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, shape)
+            .selectable(selected = current, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            Fmt.speed(speed), style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), maxLines = 1, softWrap = false,
+            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (current) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -705,67 +744,169 @@ internal fun SpeedOverlay(a: Actions) {
     if (!ended) SpeedSheet(a = a, p = p, onDismiss = { a.dismiss() })
 }
 
+/** Two rows of chips; the custom row keeps the same height, so the sheet holds still when they swap. */
+private val SpeedAreaHeight = 104.dp
+
 /**
- * Player picks always customize the current show. Turning the override off restores inheritance.
+ * The current show's speed: the eight you use most, in order, or Custom to step
+ * or type an exact one. Every change applies at once, so it can be tuned by ear.
+ * The chips are fixed when the sheet opens; what's picked here only counts next time.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SpeedSheet(a: Actions, p: PlaybackStateUi, onDismiss: () -> Unit) {
-    val defaults by a.c.showDefaults.collectAsState()
-    val ep = p.episode
-    val onlyThisShow = ep != null && p.isSpeedCustomForShow
+    val speeds = rememberSaveable { a.c.suggestedSpeeds.toFloatArray() }
+    var custom by rememberSaveable { mutableStateOf(false) }
+    val show = (p.feed?.title ?: p.episode?.showTitle).orEmpty()
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        // Back leaves Custom before it closes the sheet.
+        BackHandler(enabled = custom) { custom = false }
         Column(
-            Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 12.dp),
+            Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 20.dp),
         ) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                PodsIcon(PodsIcons.Speed, null, tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    "Playback speed · ${Fmt.speed(p.speed)}", style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                Surface(
-                    shape = CircleShape,
-                    color = if (onlyThisShow) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
-                    contentColor = if (onlyThisShow) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                ) {
-                    Text(
-                        if (onlyThisShow) "This show" else "Default", style = MaterialTheme.typography.labelMedium, maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Playback speed", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+                    if (show.isNotBlank()) Text(
+                        show, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
+                }
+                Spacer(Modifier.width(8.dp))
+                TextButton(onClick = { a.tick(); custom = !custom }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(if (custom) "Presets" else "Custom")
                 }
             }
             Spacer(Modifier.height(16.dp))
-            SpeedChips(p.speed, Modifier.padding(horizontal = 24.dp)) { s ->
-                a.tick()
-                a.c.setPlaybackSpeed(s)
-            }
-            if (ep != null) {
-                val show = (p.feed?.title ?: ep.showTitle).ifBlank { "this show" }
-                HorizontalDivider(Modifier.padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    Modifier.fillMaxWidth()
-                        .toggleable(value = onlyThisShow, role = Role.Switch) { on ->
-                            a.tick()
-                            a.c.setShowPlaybackSpeed(ep.feedId, if (on) p.speed else null)
-                        }
-                        .heightIn(min = 56.dp).padding(horizontal = 24.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            AnimatedContent(
+                targetState = custom,
+                transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(90)) using SizeTransform(clip = false) },
+                label = "speed presets or custom",
+            ) { tuning ->
+                Box(
+                    Modifier.fillMaxWidth().heightIn(min = SpeedAreaHeight).padding(horizontal = 24.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Only for $show", style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            if (onlyThisShow) "Default is ${Fmt.speed(defaults.playbackSpeed)}" else "Using the default speed",
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Switch(checked = onlyThisShow, onCheckedChange = null)
+                    if (tuning) CustomSpeed(a, p.speed)
+                    else SpeedChips(speeds.asList(), p.speed) { s -> a.tick(); a.c.setPlaybackSpeed(s) }
                 }
             }
+        }
+    }
+}
+
+/** "−  1.35×  +": 0.05× a step (hold to keep going), or tap the number to type one. */
+@Composable
+private fun CustomSpeed(a: Actions, speed: Float) {
+    var typing by remember { mutableStateOf(false) }
+    // From the controller's current value, so steps while holding add up.
+    fun step(by: Int) {
+        typing = false
+        a.c.setPlaybackSpeed(Fmt.stepSpeed(a.c.playbackState.value.speed, by))
+    }
+    val shape = RoundedCornerShape(12.dp)
+    val value = Modifier.width(120.dp).heightIn(min = 56.dp).clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+    val style = MaterialTheme.typography.headlineSmall.copy(
+        fontFeatureSettings = "tnum", fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurface,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        SpeedStep(PodsIcons.Remove, "Slower", enabled = Fmt.stepSpeed(speed, -1) < speed, onFirst = { a.tick() }) { step(-1) }
+        if (typing) SpeedField(
+            speed, style, value.border(1.dp, MaterialTheme.colorScheme.primary, shape),
+            onDone = { typed -> typing = false; if (typed != null) { a.tick(); a.c.setPlaybackSpeed(typed) } },
+        ) else Box(
+            value.clickable(role = Role.Button, onClickLabel = "Type an exact speed") { typing = true }
+                .semantics { liveRegion = LiveRegionMode.Polite },
+            contentAlignment = Alignment.Center,
+        ) { Text(Fmt.speed(speed), style = style, maxLines = 1, softWrap = false) }
+        SpeedStep(PodsIcons.Add, "Faster", enabled = Fmt.stepSpeed(speed, 1) > speed, onFirst = { a.tick() }) { step(1) }
+    }
+}
+
+/** A 48 dp tonal circle in a 56 dp target that steps on a tap and, held, keeps stepping until let go or no longer [enabled]. */
+@Composable
+private fun SpeedStep(@DrawableRes icon: Int, description: String, enabled: Boolean, onFirst: () -> Unit, onStep: () -> Unit) {
+    val touch = remember { MutableInteractionSource() }
+    val pressed by touch.collectIsPressedAsState()
+    val step by rememberUpdatedState(onStep)
+    // A hold has already stepped, so letting go of it isn't one more.
+    var held by remember { mutableStateOf(false) }
+    LaunchedEffect(pressed) {
+        held = false
+        if (!pressed) return@LaunchedEffect
+        delay(400)
+        held = true
+        onFirst()
+        while (true) { step(); delay(120) }
+    }
+    Box(
+        Modifier.size(56.dp).clip(CircleShape)
+            .clickable(interactionSource = touch, indication = LocalIndication.current, enabled = enabled, role = Role.Button) {
+                if (!held) { onFirst(); onStep() }
+            }
+            .alpha(if (enabled) 1f else 0.38f),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.size(48.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape), contentAlignment = Alignment.Center) {
+            PodsIcon(icon, description, tint = MaterialTheme.colorScheme.onSurface)
+        }
+    }
+}
+
+/** The number itself as a field, selected and ready to replace. Done applies it; leaving the field doesn't. */
+@Composable
+private fun SpeedField(speed: Float, style: TextStyle, modifier: Modifier, onDone: (Float?) -> Unit) {
+    var text by remember { mutableStateOf(Fmt.speed(speed).removeSuffix("×").let { TextFieldValue(it, TextRange(0, it.length)) }) }
+    val focus = remember { FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    BasicTextField(
+        value = text,
+        onValueChange = { if (Fmt.isSpeedInput(it.text)) text = it },
+        modifier = modifier.focusRequester(focus)
+            .onFocusChanged { if (it.isFocused) focused = true else if (focused) onDone(null) }
+            .semantics { contentDescription = "Playback speed, 0.5 to 3" },
+        textStyle = style,
+        singleLine = true,
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { onDone(Fmt.parseSpeed(text.text)) }),
+        decorationBox = { field -> Box(contentAlignment = Alignment.Center) { field() } },
+    )
+}
+
+/** What a long press on a speed control switches to, for TalkBack: "Switch to 1.5×". */
+@Composable
+private fun rememberSwitchLabel(a: Actions, feedId: String?, speed: Float): String =
+    remember(feedId, speed) { "Switch to ${Fmt.speed(a.c.longPressTargetSpeed(feedId, speed))}" }
+
+/** An AssistChip that also takes a long press: tap opens the speed sheet, holding flips between 1× and the show's speed. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SpeedAssistChip(a: Actions, p: PlaybackStateUi, onOpen: () -> Unit) {
+    val haptics = LocalHapticFeedback.current
+    val shape = AssistChipDefaults.shape
+    Surface(
+        modifier = Modifier.minimumInteractiveComponentSize().clip(shape).combinedClickable(
+            role = Role.Button,
+            onClick = { a.tick(); onOpen() },
+            onLongClickLabel = rememberSwitchLabel(a, p.episode?.feedId, p.speed),
+            onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); a.c.toggleOneXSpeed() },
+        ),
+        shape = shape,
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = AssistChipDefaults.assistChipBorder(enabled = true),
+    ) {
+        // The same insets as AssistChip: 8 dp, an 18 dp icon, 8 dp, the label, 16 dp.
+        Row(
+            Modifier.heightIn(min = AssistChipDefaults.Height).padding(start = 8.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PodsIcon(PodsIcons.Speed, "Playback speed", Modifier.size(AssistChipDefaults.IconSize), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Text(Fmt.speed(p.speed), style = MaterialTheme.typography.labelLarge, maxLines = 1)
         }
     }
 }
@@ -780,11 +921,7 @@ private fun Chips(
     onOpenSpeed: () -> Unit,
 ) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
-        AssistChip(
-            onClick = { a.tick(); onOpenSpeed() },
-            label = { Text(Fmt.speed(p.speed)) },
-            leadingIcon = { PodsIcon(PodsIcons.Speed, "Playback speed", Modifier.size(18.dp)) },
-        )
+        SpeedAssistChip(a, p, onOpenSpeed)
         val sleepLabel = p.sleepTimerRemainingMs?.let(Fmt::clock) ?: "Sleep"
         AssistChip(
             onClick = { a.tick(); onOpenSleep() },

@@ -234,13 +234,13 @@ fun Fmt.tasteUpdated(at: Long, now: Long): String {
     }
 }
 
-/** Episode statuses on a show page; status filters combine as OR, Downloaded narrows (AND). */
+/** Filters on a show page, in chip order; statuses combine as OR, Starred and Downloaded narrow (AND). */
 enum class EpisodeFilter(val label: String) {
+    STARRED("Starred"),
     UNPLAYED("Unplayed"),
     IN_PROGRESS("In progress"),
     PLAYED("Played"),
     DOWNLOADED("Downloaded"),
-    STARRED("Starred"),
 }
 
 /** Never started (or only sampled), started but unfinished (incl. the last 30 s), or played. */
@@ -251,7 +251,7 @@ fun Fmt.statusOf(ep: Episode): EpisodeFilter = when {
 }
 
 /**
- * Status filters (Unplayed / In progress / Played) widen each other; Downloaded narrows
+ * Status filters (Unplayed / In progress / Played) widen each other; Starred and Downloaded narrow
  * whatever they chose, so "Unplayed + Downloaded" means unplayed episodes that are on the phone.
  */
 fun Fmt.filterEpisodes(episodes: List<Episode>, filters: Set<EpisodeFilter>): List<Episode> {
@@ -263,12 +263,12 @@ fun Fmt.filterEpisodes(episodes: List<Episode>, filters: Set<EpisodeFilter>): Li
     }
 }
 
-/** The quiet active-filter pill: "Unplayed · Downloaded · 12 episodes". */
+/** The quiet active-filter pill: "Starred · Unplayed · 12 episodes". */
 fun Fmt.filterSummary(filters: Set<EpisodeFilter>, shown: Int): String =
     (EpisodeFilter.entries.filter { it in filters }.map { it.label } + (if (shown == 1) "1 episode" else "${count(shown)} episodes"))
         .joinToString(" · ")
 
-/** "downloaded unplayed or in progress": the filters as words for an empty state. */
+/** "starred downloaded unplayed or in progress": the filters as words for an empty state. */
 fun Fmt.filterPhrase(filters: Set<EpisodeFilter>): String = listOfNotNull(
     "starred".takeIf { EpisodeFilter.STARRED in filters },
     "downloaded".takeIf { EpisodeFilter.DOWNLOADED in filters },

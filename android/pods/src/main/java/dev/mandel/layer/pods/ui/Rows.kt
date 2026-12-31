@@ -266,8 +266,8 @@ fun EpisodeRow(
     val playedDone = Fmt.playedIdle(ep.played, current, playing, loading)
     TwoLineRow(
         title = ep.title, subtitle = subtitle, modifier = modifier,
-        tinted = selected, active = active, dim = playedDone,
-        description = listOf(ep.title, if (ep.played) "Played" else "", subtitle, Fmt.offline(ep))
+        tinted = selected, active = active, dim = playedDone, starred = ep.starred,
+        description = listOf(ep.title, if (ep.starred) "Starred" else "", if (ep.played) "Played" else "", subtitle, Fmt.offline(ep))
             .filter { it.isNotBlank() }.joinToString(", "),
         onClick = {
             when {
@@ -295,7 +295,7 @@ fun EpisodeRow(
         // Cancel and Retry only: "Keep" and "Delete" are on the episode page and the long-press sheet, away from ▶.
         EpisodeDownloadControl(
             ep, interactive = interactive && !selecting,
-            onCancel = { a.cancelDownload(ep) }, onRetry = { a.tick(); a.c.retryDownload(ep.feedId, ep.id) },
+            onCancel = { a.cancelDownload(ep) }, onRetry = { a.retryDownload(ep) },
         )
         when {
             !interactive -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {

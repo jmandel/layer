@@ -302,6 +302,9 @@ class PhaseTwoFormatTest {
     @Test fun filterWords() {
         assertEquals("Unplayed · Downloaded · 1 episode", Fmt.filterSummary(setOf(EpisodeFilter.DOWNLOADED, EpisodeFilter.UNPLAYED), 1))
         assertEquals("In progress · 12 episodes", Fmt.filterSummary(setOf(EpisodeFilter.IN_PROGRESS), 12))
+        assertEquals("Starred · Unplayed · Downloaded · 3 episodes", Fmt.filterSummary(setOf(EpisodeFilter.DOWNLOADED, EpisodeFilter.UNPLAYED, EpisodeFilter.STARRED), 3))
+        assertEquals("starred", Fmt.filterPhrase(setOf(EpisodeFilter.STARRED)))
+        assertEquals("starred downloaded unplayed", Fmt.filterPhrase(setOf(EpisodeFilter.UNPLAYED, EpisodeFilter.DOWNLOADED, EpisodeFilter.STARRED)))
         assertEquals("downloaded unplayed or played", Fmt.filterPhrase(setOf(EpisodeFilter.PLAYED, EpisodeFilter.DOWNLOADED, EpisodeFilter.UNPLAYED)))
     }
 

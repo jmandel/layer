@@ -135,7 +135,7 @@ fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: Padding
                     action = "Go to show", onAction = { if (beside == null) a.openShowFromEpisode(feedId, episodeId) else a.openShow(feedId) },
                 )
                 is Load.Ready -> key(l.s.episode.mediaId) {
-                    Body(a, l.s, playback, PaddingValues(top = top, bottom = bottom.calculateBottomPadding()), listState)
+                    Body(a, l.s, playback, PaddingValues(top = top, bottom = bottom.calculateBottomPadding()), listState, starInHeader = !showBar)
                 }
             }
         }
@@ -145,8 +145,8 @@ fun EpisodeScreen(a: Actions, feedId: String, episodeId: String, bottom: Padding
 @Composable
 private fun TopBar(a: Actions, feedId: String, episodeId: String, s: EpisodeDetailState?, showBack: Boolean) {
     Row(
-        // Without ←, the show's art (6 dp inside its tap target) lines up with the 16 dp content below.
-        Modifier.fillMaxWidth().padding(start = if (showBack) 4.dp else 10.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+        // Without ←, the show's art (6 dp inside its tap target) lines up with the 16 dp content below; so does the star (12 dp inside its own).
+        Modifier.fillMaxWidth().padding(start = if (showBack) 4.dp else 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (showBack) IconButton(onClick = { a.vm.back() }) { PodsIcon(PodsIcons.ArrowBack, "Back") }
@@ -166,7 +166,20 @@ private fun TopBar(a: Actions, feedId: String, episodeId: String, s: EpisodeDeta
                 fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
+        if (s != null) StarButton(a, s.episode)
     }
+}
+
+/** The episode's star, on or off; the glyph is the state and the description is what a tap does. */
+@Composable
+private fun StarButton(a: Actions, ep: Episode) = IconButton(
+    onClick = { a.tick(); a.c.toggleStar(ep.feedId, ep.id) }, modifier = Modifier.size(48.dp),
+) {
+    PodsIcon(
+        if (ep.starred) PodsIcons.StarFilled else PodsIcons.StarOutline,
+        if (ep.starred) "Unstar episode" else "Star episode",
+        tint = if (ep.starred) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 /**
@@ -175,7 +188,9 @@ private fun TopBar(a: Actions, feedId: String, episodeId: String, s: EpisodeDeta
  * and the chosen tab belong to this episode.
  */
 @Composable
-private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, padding: PaddingValues, listState: LazyListState) {
+private fun Body(
+    a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, padding: PaddingValues, listState: LazyListState, starInHeader: Boolean,
+) {
     val ep = s.episode
     val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
     // ⏸ from the moment Play is tapped (connecting counts), ▶ from the moment Pause is.
@@ -225,7 +240,9 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, p
         // From ~480 dp (open Fold, landscape) timestamps move into a left gutter; one comfortable text column either way.
         val wide = maxWidth >= 480.dp
         LazyColumn(state = listState, contentPadding = padding, modifier = Modifier.fillMaxSize()) {
-            item(key = "head") { Header(s, resumable, playing, onPlayPause) }
+            item(key = "head") {
+                Header(s, resumable, playing, onPlayPause, star = if (starInHeader) ({ StarButton(a, ep) }) else null)
+            }
             item(key = "progress") { Progress(ep, current, playback) }
             item(key = "actions") { ActionRow(a, ep, resumable, playing, onPlayPause) }
             item(key = "tabs") {
@@ -314,7 +331,11 @@ private fun Body(a: Actions, s: EpisodeDetailState, playback: PlaybackStateUi, p
 
 /** Art beside the full title and every fact; tapping the art or title toggles playback. The art grows with the page; on half a Fold it shrinks so the title keeps ~200 dp. */
 @Composable
-private fun Header(s: EpisodeDetailState, current: Boolean, playing: Boolean, onPlayPause: () -> Unit) = BoxWithConstraints(Modifier.fillMaxWidth()) {
+private fun Header(
+    s: EpisodeDetailState, current: Boolean, playing: Boolean, onPlayPause: () -> Unit,
+    /** Beside its own show the page has no top bar, so the star sits on the facts line. */
+    star: (@Composable () -> Unit)? = null,
+) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val ep = s.episode
     val half = Split.isHalfPane(maxWidth.value)
     val art = when {
@@ -353,11 +374,14 @@ private fun Header(s: EpisodeDetailState, current: Boolean, playing: Boolean, on
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                 )
                 Spacer(Modifier.height(2.dp))
-                Text(
-                    Fmt.episodeDetailMeta(ep).joinToString(" · "), style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 6.dp),
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        Fmt.episodeDetailMeta(ep).joinToString(" · "), style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+                    )
+                    star?.invoke()
+                }
             }
         }
     }
@@ -453,13 +477,16 @@ private fun PlayedToggle(played: Boolean, width: Dp, onChange: (Boolean) -> Unit
     }
 }
 
-/** Download → Queued / percent (tap cancels) → Keep (Smart Cache copy) / Delete, or Retry. Same ring and icons as the rows. */
+/** Download → Waiting / Queued / percent (tap cancels) → Keep (Smart Cache copy) / Delete, or Retry. Same ring and icons as the rows. */
 @Composable
 private fun DownloadAction(a: Actions, ep: Episode, pair: List<Pair<String, String>>, tile: Dp) {
+    // Derived, so other downloads' progress never redraws this page.
+    val downloads = a.c.downloadsState.collectAsState()
+    val queuedLabel by remember(downloads) { derivedStateOf { Fmt.queuedLabel(downloads.value) } }
     when {
         ep.downloadState == DownloadState.DOWNLOADING || ep.downloadState == DownloadState.QUEUED ->
             ActionTile(
-                PodsIcons.Close, if (ep.downloadState == DownloadState.QUEUED) "Queued" else Fmt.percent(ep.downloadProgress), tile, "Cancel download",
+                PodsIcons.Close, if (ep.downloadState == DownloadState.QUEUED) queuedLabel else Fmt.percent(ep.downloadProgress), tile, "Cancel download",
                 ring = { DownloadRing(ep.downloadState, ep.downloadProgress, Modifier.size(36.dp)) },
             ) { a.cancelDownload(ep) }
         ep.isAutoCached -> {
@@ -470,10 +497,10 @@ private fun DownloadAction(a: Actions, ep: Episode, pair: List<Pair<String, Stri
             ActionTile(PodsIcons.Delete, "Delete", tile, "Delete download") { a.deleteDownload(ep) }
         ep.downloadState == DownloadState.FAILED ->
             ActionTile(PodsIcons.Refresh, "Retry", tile, "Retry download", tint = MaterialTheme.colorScheme.error) {
-                a.tick(); a.c.retryDownload(ep.feedId, ep.id)
+                a.retryDownload(ep)
             }
         else -> ActionTile(PodsIcons.Download, if (ep.fileSizeBytes > 0) Fmt.bytes(ep.fileSizeBytes) else "Download", tile, "Download") {
-            a.tick(); a.c.enqueueDownloads(pair); a.snack("Downloading…")
+            a.download(pair)
         }
     }
 }

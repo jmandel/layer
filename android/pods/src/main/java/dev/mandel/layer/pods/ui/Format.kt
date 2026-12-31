@@ -6,6 +6,7 @@ import dev.mandel.layer.pods.model.DeleteDownloadsResult
 import dev.mandel.layer.pods.model.DownloadOrigin
 import dev.mandel.layer.pods.model.DownloadQueueItem
 import dev.mandel.layer.pods.model.DownloadState
+import dev.mandel.layer.pods.model.DownloadWaitReason
 import dev.mandel.layer.pods.model.DownloadsActivityState
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeDisplayPrefs
@@ -449,7 +450,7 @@ object Fmt {
                 "Downloading ${count(batchPosition(s))} of ${count(s.batchTotal)}",
                 current.feedTitle.ifBlank { current.episodeTitle }.trim(),
             ).filter { it.isNotEmpty() }.joinToString(" · ")
-            s.queued.isNotEmpty() -> "Queued " + downloads(s.queued.size)
+            s.queued.isNotEmpty() -> waitLabel(s) + " · " + downloads(s.queued.size)
             s.failed.isNotEmpty() -> downloads(s.failed.size) + " failed · Review"
             else -> ""
         }
@@ -459,9 +460,27 @@ object Fmt {
     fun downloadStripPercent(s: DownloadsActivityState): String =
         s.active.firstOrNull()?.progress?.takeIf { it > 0f }?.let { percent(it) }.orEmpty()
 
-    /** "Downloading 3 of 18 · Reading Rainbow · 42%", "Queued 4 downloads", "2 downloads failed · Review", "" when idle. */
+    /** "Downloading 3 of 18 · Reading Rainbow · 42%", "Waiting for Wi-Fi · 4 downloads", "2 downloads failed · Review", "" when idle. */
     fun downloadStripText(s: DownloadsActivityState): String =
         listOf(downloadStripLead(s), downloadStripPercent(s)).filter { it.isNotEmpty() }.joinToString(" · ")
+
+    /** Why queued downloads aren't moving: "Waiting for connection", "Waiting for Wi-Fi", or just "Queued". */
+    fun waitLabel(s: DownloadsActivityState): String = when (s.waitReason) {
+        DownloadWaitReason.OFFLINE -> "Waiting for connection"
+        DownloadWaitReason.NEEDS_WIFI -> "Waiting for Wi-Fi"
+        DownloadWaitReason.NONE -> "Queued"
+    }
+
+    /** A queued episode's own label: "Waiting" while nothing is downloading at all, "Queued" behind another download. */
+    fun queuedLabel(s: DownloadsActivityState): String = if (s.activeCount == 0) "Waiting" else "Queued"
+
+    /** Snackbar after asking for downloads: one episode ([count] null), or a batch. */
+    fun downloadStarted(online: Boolean, count: Int? = null): String = when {
+        !online -> "Will download when you're online"
+        count == null -> "Downloading…"
+        count == 1 -> "Downloading 1 episode"
+        else -> "Downloading ${count(count)} episodes"
+    }
 
     private fun downloads(n: Int): String = if (n == 1) "1 download" else "${count(n)} downloads"
 
@@ -953,6 +972,18 @@ object Fmt {
         return (if (r == r.toInt().toFloat()) r.toInt().toString() else r.toString().trimEnd('0')) + "×"
     }
 
+    /** [speed] moved by [steps] of 0.05×, inside the allowed range. */
+    fun stepSpeed(speed: Float, steps: Int): Float = ShowDefaults.clampSpeed(((speed * 100).roundToInt() + 5 * steps) / 100f)
+
+    private val SPEED_INPUT = Regex("""\d?([.,]\d{0,2})?""")
+
+    /** Whether [text] can be typed on the way to a speed: one digit, then up to two decimals. */
+    fun isSpeedInput(text: String): Boolean = SPEED_INPUT.matches(text)
+
+    /** A typed speed ("1.35", "1,35", ".8"), clamped to the allowed range; null when it isn't a number. */
+    fun parseSpeed(text: String): Float? =
+        text.trim().replace(',', '.').toFloatOrNull()?.takeIf { it.isFinite() }?.let(ShowDefaults::clampSpeed)
+
     /** Full player uses two side-by-side panes on unfolded Fold (~673 dp) or compact landscape. */
     fun playerTwoPane(widthDp: Float, heightDp: Float): Boolean =
         widthDp >= 580f || (widthDp >= 480f && heightDp < 540f)
@@ -993,12 +1024,6 @@ object Fmt {
             shows(followCount) + if (followCount == 1) " follows" else " follow",
             if (customCount > 0) "${count(customCount)} custom" else null,
         ).joinToString(" · ")
-    }
-
-    /** The default speed's reach: "Default 1.2× · 2 shows custom", "Default 1.2× · 79 shows follow". */
-    fun speedReach(speed: Float, followCount: Int, customCount: Int): String {
-        val detail = "Default ${Fmt.speed(speed)}"
-        return if (customCount > 0) "$detail · ${shows(customCount)} custom" else defaultsReach(followCount, 0, detail)
     }
 
     /** "Delete after playing" choices, short enough for three segments. */
