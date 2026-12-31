@@ -25,6 +25,9 @@ enum class PlaybackLoadStage(val statusText: String?) {
     SEEKING("Seeking…"),
 }
 
+/** Where a parked episode waits: its saved position, or the top once played. */
+internal val Episode.parkedStartMs: Long get() = if (played) 0L else positionMs.coerceAtLeast(0L)
+
 /**
  * Pure, thread-safe playback state & request-cancellation coordinator shared between
  * `PodsControllerImpl`, `PodsPlaybackService`, `AdCutPlaybackEngine`, and `PodsForwardingPlayer`.
@@ -356,6 +359,68 @@ class PlaybackSessionCoordinator {
         val speed = _state.value.speed
         _state.value = PlaybackStateUi(speed = speed)
         seq
+    }
+
+    /**
+     * Parks [episode] on the deck in a cleanly paused state (no autoplay, no loading spinner).
+     * Atomically clears [desiredPlaying] and bumps [activeSeq] so stale in-flight callbacks from a
+     * finished or dismissed episode can never overwrite the parked episode.
+     */
+    fun parkEpisodePaused(
+        episode: Episode,
+        feed: Feed?,
+        chapters: List<Chapter> = emptyList(),
+        startPositionOverrideMs: Long? = null,
+    ): Long = synchronized(lock) {
+        val seq = requestSeq.incrementAndGet()
+        activeSeq = seq
+        playerAdoptedPlaySeq = 0L
+        desiredPlaying = false
+        currentStage = PlaybackLoadStage.IDLE
+        val pos = startPositionOverrideMs?.coerceAtLeast(0L) ?: episode.parkedStartMs
+        val dur = episode.effectiveDurationMs
+        val cur = _state.value
+        _state.value = PlaybackStateUi(
+            episode = episode.copy(positionMs = pos, programmeDurationMs = dur),
+            feed = feed,
+            isPlaying = false,
+            isBuffering = false,
+            isLoading = false,
+            statusText = null,
+            positionMs = pos,
+            rawPositionMs = pos,
+            durationMs = dur,
+            speed = cur.speed,
+            isSpeedCustomForShow = cur.isSpeedCustomForShow,
+            sleepTimerRemainingMs = null,
+            chapters = chapters,
+            adCutCount = episode.adCutCount,
+            adCutTotalMs = episode.adCutTotalMs,
+            error = null,
+        )
+        seq
+    }
+
+    /**
+     * Fills in what SQLite knows about an episode just parked by [parkEpisodePaused] as [parked]:
+     * chapters, and newer progress unless the user already moved the playhead. False once anything
+     * else (play, pause, another episode) has superseded [seq].
+     */
+    fun refreshParked(seq: Long, parked: Episode, fresh: Episode, chapters: List<Chapter>): Boolean = synchronized(lock) {
+        val cur = _state.value
+        if (desiredPlaying || seq != activeSeq || cur.episode?.mediaId != fresh.mediaId) return false
+        val pos = if (cur.positionMs == parked.parkedStartMs) fresh.parkedStartMs else cur.positionMs
+        val dur = fresh.effectiveDurationMs
+        _state.value = cur.copy(
+            episode = fresh.copy(positionMs = pos, programmeDurationMs = dur),
+            positionMs = pos,
+            rawPositionMs = pos,
+            durationMs = dur,
+            chapters = chapters,
+            adCutCount = fresh.adCutCount,
+            adCutTotalMs = fresh.adCutTotalMs,
+        )
+        true
     }
 
     /** Optimistically updates playback speed synchronously (works even when service is dead — H10). */

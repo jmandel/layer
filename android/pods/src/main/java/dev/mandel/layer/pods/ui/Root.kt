@@ -121,6 +121,20 @@ class Actions(val act: MainActivity, private val clearFocus: () -> Unit, private
         snack(label, if (snaps.isNotEmpty()) "Undo" else null) { c.restorePlayedStates(snaps) }
     }
 
+    /** Adds to Up Next; with nothing (or a finished episode) on the deck it goes there instead, paused. */
+    fun enqueue(ep: Episode) {
+        haptic()
+        c.enqueueEpisode(ep.feedId, ep.id)
+        val onDeck = c.playbackState.value.episode?.mediaId == ep.mediaId
+        snack(if (onDeck) "Up next · ready to play" else "Added to queue")
+    }
+
+    fun removeFromQueue(ep: Episode) {
+        haptic()
+        c.removeFromQueue(ep.feedId, ep.id)
+        snack("Removed from queue")
+    }
+
     /** Immediately cancels an active or queued download (C4). */
     fun cancelDownload(ep: Episode) {
         haptic()

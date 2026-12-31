@@ -127,6 +127,8 @@ class PodsPlaybackService : MediaLibraryService() {
     private var activePlaySeq: Long = 0L
     private var loadStage: PlaybackLoadStage = PlaybackLoadStage.IDLE
     private var episodeReachedReady: Boolean = false
+    /** [parkEpisodePaused] put [currentEpisode] here and nothing has prepared it since. */
+    private var parkedUnprepared: Boolean = false
     private var undoBypassCut: AdCutSegment? = null
     private var lastSkippedCut: AdCutSegment? = null
     private var lastSkippedAtMs: Long = 0L
@@ -234,9 +236,10 @@ class PodsPlaybackService : MediaLibraryService() {
                 }
             }
             setEditMapChangeListener { editMap ->
+                // The map belongs to what's loaded now, not to whatever is by the time this runs.
+                val ep = currentEpisode ?: return@setEditMapChangeListener
                 main.post {
-                    if (destroyed) return@post
-                    val ep = currentEpisode ?: return@post
+                    if (destroyed || currentEpisode?.mediaId != ep.mediaId) return@post
                     val rawDur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: ep.durationMs
                     applyAdCutPlan(ep, AdCutPlaybackEngine.editMapToPlan(editMap, rawDur))
                 }
@@ -268,6 +271,7 @@ class PodsPlaybackService : MediaLibraryService() {
             onExternalPlay = {
                 handleExternalPlayRequest()
             },
+            onExternalPrepare = { parkedUnprepared },
             onExternalPause = {
                 activeResolveJob?.cancel()
                 activeResolveJob = null
@@ -314,7 +318,8 @@ class PodsPlaybackService : MediaLibraryService() {
                 .filterNot { tables ->
                     tables.size == 1 && (
                         PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables ||
-                            PodsRepository.TABLE_PROGRESS in tables
+                            PodsRepository.TABLE_PROGRESS in tables ||
+                            PodsRepository.TABLE_QUEUE in tables
                         )
                 }
                 .conflate()
@@ -361,9 +366,11 @@ class PodsPlaybackService : MediaLibraryService() {
             return true
         }
         val ep = currentEpisode
-        if (ep != null && exoPlayer.mediaItemCount == 0) {
-            val seq = coordinator.beginPlayRequest(ep, currentFeed, chapters = currentChapters)
-            playTarget(PlayTarget.SpecificEpisode(ep.feedId, ep.id), seq)
+        if (ep != null && (exoPlayer.mediaItemCount == 0 || parkedUnprepared)) {
+            // A parked playhead may have been scrubbed; start where the deck says.
+            val startPos = if (parkedUnprepared) forwardingPlayer.currentPosition.takeIf { it > 0L } else null
+            val seq = coordinator.beginPlayRequest(ep, currentFeed, chapters = currentChapters, startPositionOverrideMs = startPos)
+            playTarget(PlayTarget.SpecificEpisode(ep.feedId, ep.id), seq, startPos)
             return true
         }
         if (!coordinator.isDesiredPlaying()) {
@@ -741,12 +748,30 @@ class PodsPlaybackService : MediaLibraryService() {
     fun seekToProgramme(positionMs: Long) = runOnMainImmediate {
         if (!::forwardingPlayer.isInitialized) return@runOnMainImmediate
         undoBypassCut = null
+        if (parkedUnprepared) {
+            seekParked(positionMs)
+            return@runOnMainImmediate
+        }
         forwardingPlayer.seekTo(positionMs.coerceAtLeast(0L))
         publishUiState()
         val isPlaying = ::exoPlayer.isInitialized && exoPlayer.isPlaying
         if (currentEpisode?.played == false) persistenceTracker.releasePlayedState()
         // Scrubbing while paused only moves the playhead; it never finishes the episode.
         persistCurrentPosition(force = true, pushToLayer = !isPlaying, finishNearEnd = false)
+    }
+
+    /** Nothing is prepared to clamp or save the playhead of a parked episode, so do both here. */
+    private fun seekParked(positionMs: Long) {
+        val ep = currentEpisode ?: return
+        val dur = ep.effectiveDurationMs
+        val pos = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
+        forwardingPlayer.seekTo(pos)
+        currentEpisode = ep.copy(positionMs = pos)
+        publishUiState()
+        runOnIo {
+            app.repo.updateEpisodeProgress(feedId = ep.feedId, episodeId = ep.id, positionMs = pos, programmeDurationMs = dur)
+            app.layerSync.schedulePass(delayMs = 2_000L)
+        }
     }
 
     fun skipForward(deltaMs: Long = 30_000L) = runOnMainImmediate {
@@ -945,6 +970,7 @@ class PodsPlaybackService : MediaLibraryService() {
         currentChapters = emptyList()
         currentPlan = AdCutPlan.EMPTY
         episodeReachedReady = false
+        parkedUnprepared = false
         undoBypassCut = null
         lastSkippedCut = null
         sleepEndAtMs = null
@@ -956,12 +982,79 @@ class PodsPlaybackService : MediaLibraryService() {
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
         }
+        app.localPrefs.parkedEpisodeMediaId = null
         app.adCutEngine.cancelActiveProbe(null)
         updateMediaButtonPreferencesIfChanged()
         exitForeground()
         runCatching {
             sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(packageName))
         }
+    }
+
+    /**
+     * Parks [ep] on the deck in a paused, unprepared (`STATE_IDLE`) state with full MediaSession
+     * metadata — zero network requests, zero audio playback, zero ad-probe until the user hits Play.
+     */
+    fun parkEpisodePaused(
+        ep: Episode,
+        feed: Feed?,
+        chapters: List<Chapter> = emptyList(),
+        seq: Long = coordinator.parkEpisodePaused(ep, feed, chapters),
+    ) = runOnMainImmediate {
+        if (destroyed || seq != coordinator.currentSeq()) return@runOnMainImmediate
+        activeResolveJob?.cancel()
+        activeResolveJob = null
+        activePlaySeq = seq
+        pendingExternalMediaId = null
+        pendingExternalStartPosMs = null
+        pendingExternalWantsPlay = false
+        loadStage = PlaybackLoadStage.IDLE
+        playingMediaIdSnapshot = null
+        activelyPlayingMediaIdSnapshot = null
+        playingLocalPathSnapshot = null
+        // While the previous episode is still current, so its cuts can't project onto (or be saved for) this one.
+        adSkipController?.clear()
+        currentPlan = AdCutPlan.EMPTY
+        episodeReachedReady = false
+        parkedUnprepared = true
+        undoBypassCut = null
+        lastSkippedCut = null
+        sleepEndAtMs = null
+        currentEpisode = ep
+        currentFeed = feed
+        currentChapters = chapters
+        loadedMediaIdSnapshot = ep.mediaId
+        app.localPrefs.parkedEpisodeMediaId = ep.mediaId
+        if (::forwardingPlayer.isInitialized) {
+            forwardingPlayer.probingPreRoll = false
+            forwardingPlayer.adCutPlan = AdCutPlan.EMPTY
+            forwardingPlayer.fallbackDurationMs = if (ep.effectiveDurationMs > 0L) ep.effectiveDurationMs else C.TIME_UNSET
+        }
+        if (::exoPlayer.isInitialized) {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+            exoPlayer.setMediaItem(buildPlayableMediaItem(ep, feed, resolveEpisodeUri(ep)), ep.parkedStartMs)
+        }
+        app.adCutEngine.cancelActiveProbe(null)
+        updateMediaButtonPreferencesIfChanged()
+        exitForeground()
+        scheduleIdleStop()
+        notifyBrowseTreeChanged(feedId = ep.feedId)
+        runCatching {
+            sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(packageName))
+        }
+    }
+
+    /** The service half of [PlaybackSessionCoordinator.refreshParked]. */
+    fun refreshParked(seq: Long, parked: Episode, fresh: Episode, chapters: List<Chapter>) = runOnMainImmediate {
+        if (destroyed || !parkedUnprepared || activePlaySeq != seq || coordinator.isDesiredPlaying()) return@runOnMainImmediate
+        if (currentEpisode?.mediaId != fresh.mediaId) return@runOnMainImmediate
+        currentChapters = chapters
+        val untouched = forwardingPlayer.currentPosition == parked.parkedStartMs
+        currentEpisode = if (untouched) fresh else fresh.copy(positionMs = forwardingPlayer.currentPosition)
+        if (untouched && fresh.parkedStartMs != parked.parkedStartMs) forwardingPlayer.seekTo(fresh.parkedStartMs)
+        if (fresh.effectiveDurationMs > 0L) forwardingPlayer.fallbackDurationMs = fresh.effectiveDurationMs
+        publishUiState()
     }
 
     @Volatile private var playingMediaIdSnapshot: String? = null
@@ -1008,7 +1101,11 @@ class PodsPlaybackService : MediaLibraryService() {
 
         if (autoPlay) {
             activePlaySeq = seq
+            app.controllerImpl.onEpisodeStartedRemoveFromQueue(ep.feedId, ep.id)
         }
+        // Started, or replaced on the deck by a prepare-only selection: either way it no longer waits there.
+        if (autoPlay || app.localPrefs.parkedEpisodeMediaId != ep.mediaId) app.localPrefs.parkedEpisodeMediaId = null
+        parkedUnprepared = false
         episodeReachedReady = false
         currentEpisode = ep
         currentFeed = feed
@@ -1171,6 +1268,7 @@ class PodsPlaybackService : MediaLibraryService() {
             ?: app.repo.getEpisodesForFeed(target.feedId, limit = 1).firstOrNull()
         is PlayTarget.Search -> resolveVoiceSearchEpisode(target.query)
         PlayTarget.Resume -> currentEpisode
+            ?: app.localPrefs.parkedEpisodeMediaId?.let { app.repo.getEpisodeByMediaId(it) }?.takeIf { it.mediaUrl.isNotBlank() }
             ?: app.repo.getInProgressEpisodes(limit = 1).firstOrNull()
             ?: app.repo.computeUnstartedPredictions(maxResults = 1).firstOrNull()?.episode
             ?: app.repo.computePredictions(maxResults = 1).firstOrNull()?.episode
@@ -1281,7 +1379,7 @@ class PodsPlaybackService : MediaLibraryService() {
         val ep = currentEpisode ?: return
         val dur = forwardingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: ep.effectiveDurationMs
         // Keep playWhenReady=false so MediaSession reports STATE_STOPPED with metadata preserved (Nightstand contract!).
-        // Zero autoplay: never advance to any queue or next episode.
+        // Zero autoplay: Up Next only ever moves its next episode onto the deck, paused.
         exoPlayer.playWhenReady = false
         exoPlayer.pause()
         loadStage = PlaybackLoadStage.IDLE
@@ -1319,9 +1417,21 @@ class PodsPlaybackService : MediaLibraryService() {
             notifyBrowseTreeChanged(feedId = ep.feedId, includeDownloads = true)
         }
 
+        if (app.controllerImpl.advanceQueueOntoDeck(leavingMediaId = ep.mediaId)) return
+
         scheduleIdleStop()
         updateMediaButtonPreferencesIfChanged()
         publishUiState()
+
+        // Started headless (Android Auto, a widget) and done before startup got to the queue.
+        if (!app.controllerImpl.isQueueLoaded()) runOnIo {
+            app.controllerImpl.ensureQueueLoaded()
+            main.post {
+                if (!destroyed && !coordinator.isDesiredPlaying() && currentEpisode?.mediaId == ep.mediaId) {
+                    app.controllerImpl.advanceQueueOntoDeck(leavingMediaId = ep.mediaId)
+                }
+            }
+        }
     }
 
     private fun scheduleTick() {
@@ -1430,6 +1540,8 @@ class PodsPlaybackService : MediaLibraryService() {
         ) {
             return
         }
+        // Waiting on the deck isn't listening: don't bump it into Recent. Real scrubs save in [seekParked].
+        if (parkedUnprepared) return
         // Post-STATE_ENDED callbacks (e.g. onIsPlayingChanged(false)) must never overwrite the
         // completed `played = true, positionMs = 0` record with the terminal player position.
         if (exoPlayer.playbackState == Player.STATE_ENDED && ep.played) {
@@ -1645,6 +1757,9 @@ class PodsPlaybackService : MediaLibraryService() {
     private val browseDataSource = object : AndroidAutoLibrary.BrowseDataSource {
         override fun getPredictions(maxResults: Int): List<PredictedEpisode> =
             app.repo.computeUnstartedPredictions(maxResults = maxResults)
+
+        override fun getParkedEpisode(): Episode? =
+            app.localPrefs.parkedEpisodeMediaId?.let { app.repo.getEpisodeByMediaId(it) }?.takeIf { it.mediaUrl.isNotBlank() }
 
         override fun getAllActiveFeeds(): List<Feed> =
             app.repo.getAllFeeds(includeArchived = false)

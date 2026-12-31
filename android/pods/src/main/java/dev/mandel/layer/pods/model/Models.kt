@@ -567,6 +567,11 @@ data class EpisodeDetailState(
     val canAutoRefresh: Boolean = true,
 )
 
+data class QueuedEpisode(
+    val episode: Episode,
+    val feed: Feed,
+)
+
 data class PlayedUndoSnapshot(
     val feedId: String,
     val episodeId: String,
@@ -574,6 +579,7 @@ data class PlayedUndoSnapshot(
     val positionMs: Long,
     val playedAt: Long,
     val completedAt: Long,
+    val queueIndex: Int? = null,
 )
 
 data class DeleteDownloadsResult(

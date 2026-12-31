@@ -441,4 +441,103 @@ class PlaybackSessionCoordinatorTest {
         assertFalse(coord.state.value.episode!!.played)
         assertEquals(45_000L, coord.state.value.positionMs)
     }
+
+    /** A playing [epA] with every piece of per-episode state set, so parking has something to leak. */
+    private fun playingA(coord: PlaybackSessionCoordinator): Long {
+        val seq = coord.beginPlayRequest(epA, feed, chapters = listOf(Chapter("Intro", 0L, 60_000L)))
+        coord.applyOptimisticSleepTimer(20)
+        coord.updateFromService(
+            seq = seq,
+            snapshot = coord.state.value.copy(positionMs = 3_599_000L, canUndoAdSkip = true),
+            playerPlayWhenReady = true, playerIsPlaying = true, playerPlaybackState = Player.STATE_READY,
+            probingPreRoll = false, loadStage = PlaybackLoadStage.IDLE,
+        )
+        return seq
+    }
+
+    @Test
+    fun parkEpisodePausedLeavesNothingPlayingOrLoadingAndNothingOfThePreviousEpisode() {
+        val coord = PlaybackSessionCoordinator()
+        val playSeq = playingA(coord)
+
+        val parkSeq = coord.parkEpisodePaused(epB.copy(positionMs = 120_000L), feed)
+
+        assertTrue(parkSeq > playSeq)
+        assertEquals(parkSeq, coord.currentSeq())
+        assertFalse(coord.isDesiredPlaying())
+        assertFalse(coord.isRequestActive(playSeq))
+        assertFalse(coord.isRequestActive(parkSeq))
+        assertFalse(coord.shouldToggleToPause())
+        val s = coord.state.value
+        assertEquals("epB", s.episode?.id)
+        assertFalse(s.isPlaying || s.isLoading || s.isBuffering)
+        assertNull(s.statusText)
+        assertNull(s.sleepTimerRemainingMs)
+        assertFalse(s.canUndoAdSkip)
+        assertTrue(s.chapters.isEmpty())
+        assertEquals(120_000L, s.positionMs)
+        assertEquals(120_000L, s.rawPositionMs)
+        assertEquals(1_800_000L, s.durationMs)
+    }
+
+    @Test
+    fun parkedPlayedEpisodeWaitsAtTheTop() {
+        val coord = PlaybackSessionCoordinator()
+        coord.parkEpisodePaused(epA.copy(played = true, positionMs = 900_000L), feed)
+        assertEquals(0L, coord.state.value.positionMs)
+    }
+
+    @Test
+    fun lateCallbacksFromTheEndedEpisodeNeverReplaceTheParkedOne() {
+        val coord = PlaybackSessionCoordinator()
+        val oldSeq = playingA(coord)
+        val stale = coord.state.value
+        coord.parkEpisodePaused(epB, feed)
+        val parked = coord.state.value
+
+        for (state in listOf(Player.STATE_READY, Player.STATE_BUFFERING, Player.STATE_ENDED)) {
+            coord.updateFromService(
+                seq = oldSeq, snapshot = stale, playerPlayWhenReady = true, playerIsPlaying = true,
+                playerPlaybackState = state, probingPreRoll = false, loadStage = PlaybackLoadStage.IDLE,
+            )
+        }
+        coord.onLoadStage(oldSeq, PlaybackLoadStage.BUFFERING)
+        coord.onEpisodeResolved(oldSeq, epA, feed, emptyList())
+
+        assertEquals(parked, coord.state.value)
+        assertFalse(coord.isDesiredPlaying())
+    }
+
+    @Test
+    fun refreshParkedTakesNewerProgressButNeverAScrubbedPlayhead() {
+        val chapters = listOf(Chapter("Intro", 0L, 60_000L))
+        val fresh = epB.copy(positionMs = 300_000L)
+
+        val untouched = PlaybackSessionCoordinator()
+        val seq = untouched.parkEpisodePaused(epB, feed)
+        assertTrue(untouched.refreshParked(seq, epB, fresh, chapters))
+        assertEquals(300_000L, untouched.state.value.positionMs)
+        assertEquals(chapters, untouched.state.value.chapters)
+
+        val scrubbed = PlaybackSessionCoordinator()
+        val seq2 = scrubbed.parkEpisodePaused(epB, feed)
+        scrubbed.applyOptimisticPosition(700_000L)
+        assertTrue(scrubbed.refreshParked(seq2, epB, fresh, chapters))
+        assertEquals(700_000L, scrubbed.state.value.positionMs)
+        assertEquals(chapters, scrubbed.state.value.chapters)
+    }
+
+    @Test
+    fun refreshParkedIsDroppedOncePlaybackOrAnotherEpisodeMovedOn() {
+        val coord = PlaybackSessionCoordinator()
+        val seq = coord.parkEpisodePaused(epB, feed)
+        coord.beginPlayRequest(epB, feed)
+        assertFalse(coord.refreshParked(seq, epB, epB.copy(positionMs = 1L), emptyList()))
+        assertTrue(coord.state.value.isPlaying)
+
+        coord.parkEpisodePaused(epA, feed)
+        val parked = coord.state.value
+        assertFalse(coord.refreshParked(seq, epB, epB, emptyList()))
+        assertEquals(parked, coord.state.value)
+    }
 }

@@ -460,7 +460,8 @@ private fun PlayPauseButton(a: Actions, playing: Boolean, width: Dp) {
 /**
  * Full player: art, titles (the episode title opens its page: notes and
  * chapters), live status while loading, programme-time scrubber, transport,
- * speed/sleep/chapters. Nothing plays after this episode ends.
+ * speed/sleep/chapters, and Up Next when something is queued. Nothing plays
+ * after this episode ends: the next queued one only waits on the deck.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -473,6 +474,7 @@ fun PlayerSheet(a: Actions) {
     var chaptersOpen by remember { mutableStateOf(false) }
     var sleepSheetOpen by remember { mutableStateOf(false) }
     var speedSheetOpen by remember { mutableStateOf(false) }
+    val upNext = rememberUpNextState(a.c)
     val listState = rememberLazyListState()
     val loading = Fmt.loading(p)
 
@@ -512,6 +514,7 @@ fun PlayerSheet(a: Actions) {
                                     onOpenSpeed = { speedSheetOpen = true },
                                 )
                             }
+                            if (upNext.visible) item(key = "up-next") { UpNext(a, upNext) }
                             if (chaptersOpen && p.chapters.isNotEmpty()) {
                                 item(key = "chapters") { Chapters(a, p) }
                             }
@@ -541,6 +544,7 @@ fun PlayerSheet(a: Actions) {
                                 onOpenSpeed = { speedSheetOpen = true },
                             )
                         }
+                        if (upNext.visible) item(key = "up-next") { UpNext(a, upNext) }
                         if (chaptersOpen && p.chapters.isNotEmpty()) {
                             item(key = "chapters") { Chapters(a, p) }
                         }
@@ -793,7 +797,7 @@ private fun Chips(
         if (p.chapters.isNotEmpty()) AssistChip(
             onClick = onChapters,
             label = { Text(if (chaptersOpen) "Hide chapters" else "${p.chapters.size} chapters") },
-            leadingIcon = { PodsIcon(PodsIcons.QueueMusic, null, Modifier.size(18.dp)) },
+            leadingIcon = { PodsIcon(PodsIcons.Chapters, null, Modifier.size(18.dp)) },
         )
     }
 }

@@ -201,7 +201,11 @@ features nobody asked for.
 *Lessons:*
 - Episode display settings once existed in two sheets.
 - Pods removed Up Next, the queue and autoplay entirely because they were
-  not wanted. Nightstand's `subscriptions` and `recent` browse nodes stayed,
+  not wanted. A small manual Up Next came back when it was asked for: queue
+  from an episode's long-press sheet, manage it in one row of the full player
+  that exists only while something is queued. Still zero autoplay: when an
+  episode ends or is dismissed, the next one waits on the deck, paused.
+  Nightstand's `subscriptions` and `recent` browse nodes stayed,
   because another app depends on them.
 
 - [ ] Before adding a toggle, find the existing home for it. **Keep scopes

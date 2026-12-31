@@ -921,4 +921,19 @@ class FormatTest {
         assertEquals(false, Fmt.ended(p.copy(positionMs = 0, durationMs = 0)))
         assertEquals(false, Fmt.ended(PlaybackStateUi()))
     }
+
+    @Test fun upNextSummary() {
+        assertEquals("Up next · The Interview · 3", Fmt.upNextSummary("The Interview", 3))
+        assertEquals("Up next · The Interview · 1", Fmt.upNextSummary(" The Interview ", 1))
+        assertEquals("Up next · 2", Fmt.upNextSummary("", 2))
+        assertEquals("", Fmt.upNextSummary("The Interview", 0))
+        assertEquals("Up next · The Interview", Fmt.upNextLead("The Interview"))
+    }
+
+    @Test fun queuedSubtitle() {
+        val ep = Episode(id = "e", feedId = "f", mediaUrl = "u", title = "T", showTitle = "Fallback", durationMs = 60 * min)
+        assertEquals("Hard Fork · 1 h", Fmt.queuedSubtitle(ep, "Hard Fork"))
+        assertEquals("Hard Fork · 40 min left", Fmt.queuedSubtitle(ep.copy(positionMs = 20 * min), "Hard Fork"))
+        assertEquals("Fallback", Fmt.queuedSubtitle(ep.copy(durationMs = 0), ""))
+    }
 }

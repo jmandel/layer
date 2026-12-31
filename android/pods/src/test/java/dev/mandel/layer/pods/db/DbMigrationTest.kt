@@ -735,4 +735,65 @@ class DbMigrationTest {
             db.delete()
         }
     }
+
+    @Test
+    fun migrateV8ToV9ClearsStaleQueueRowsAndNothingElse() {
+        val db = File.createTempFile("pods-v9-", ".db")
+        try {
+            val v8Sql = PodsDbSchema.V8_CREATE_STATEMENTS.joinToString("") { "$it;\n" } +
+                """
+                INSERT INTO feeds(id, url, title) VALUES ('f1', 'https://a/rss', 'Show One');
+                INSERT INTO episodes(feed_id, id, media_url, title, position_ms) VALUES ('f1', 'ep1', 'https://a/1.mp3', 'Episode 1', 42000);
+                INSERT INTO queue_entries(feed_id, ep_id, sort_key) VALUES ('f1', 'ep1', 'a0'), ('gone', 'ep9', 'a1');
+                """.trimIndent()
+            runSqlite(db, v8Sql)
+            assertEquals("2", runSqlite(db, "SELECT COUNT(*) FROM queue_entries;"))
+
+            runSqlite(db, PodsDbSchema.MIGRATE_V8_TO_V9_STATEMENTS.joinToString("") { "$it;\n" })
+
+            assertEquals(9, PodsDbSchema.DB_VERSION)
+            assertEquals("0", runSqlite(db, "SELECT COUNT(*) FROM queue_entries;"))
+            assertEquals("ep1|42000", runSqlite(db, "SELECT id, position_ms FROM episodes;"))
+        } finally {
+            db.delete()
+        }
+    }
+
+    @Test
+    fun queuedEpisodesComeBackInOrderWithoutDeletedFeedsOrUnplayableRows() {
+        val db = File.createTempFile("pods-queue-", ".db")
+        try {
+            val keys = (0..10).map { PodsRepository.formatQueueSortKey(it) }
+            assertEquals("text order is numeric order", keys, keys.sorted())
+            val setup = PodsDbSchema.V9_CREATE_STATEMENTS.joinToString("") { "$it;\n" } +
+                """
+                INSERT INTO feeds(id, url, title, image_url, archived, deleted) VALUES
+                    ('live', 'https://a/rss', 'Live Show', 'https://a/show.jpg', 0, 0),
+                    ('kept', 'https://b/rss', 'Archived Show', '', 1, 0),
+                    ('gone', 'https://c/rss', 'Deleted Show', '', 0, 1);
+                INSERT INTO episodes(feed_id, id, media_url, title, image_url) VALUES
+                    ('live', 'a', 'https://a/a.mp3', 'A', ''),
+                    ('live', 'b', 'https://a/b.mp3', 'B', 'https://a/b.jpg'),
+                    ('live', 'blank', '', 'No audio', ''),
+                    ('live', 'unqueued', 'https://a/u.mp3', 'Unqueued', ''),
+                    ('kept', 'k', 'https://b/k.mp3', 'K', ''),
+                    ('gone', 'g', 'https://c/g.mp3', 'G', '');
+                INSERT INTO queue_entries(feed_id, ep_id, sort_key) VALUES
+                    ('live', 'a', '${keys[10]}'),
+                    ('live', 'b', '${keys[2]}'),
+                    ('kept', 'k', '${keys[3]}'),
+                    ('gone', 'g', '${keys[0]}'),
+                    ('live', 'blank', '${keys[1]}'),
+                    ('live', 'missing', '${keys[4]}');
+                """.trimIndent()
+            runSqlite(db, setup)
+
+            val rows = runSqlite(db, PodsDbSchema.QUEUED_EPISODES_SQL.trimIndent().trim() + ";").lines().map { it.split("|") }
+            assertEquals(listOf("b", "k", "a"), rows.map { it[0] })
+            assertEquals(listOf("Live Show", "Archived Show", "Live Show"), rows.map { it[5] })
+            assertEquals("its own art, else the show's", listOf("https://a/b.jpg", "", "https://a/show.jpg"), rows.map { it[7] })
+        } finally {
+            db.delete()
+        }
+    }
 }

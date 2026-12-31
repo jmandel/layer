@@ -39,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -135,6 +136,8 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
         .collectAsState(initial = remember(opened.mediaId) { a.c.peekEpisode(opened.feedId, opened.id) })
     val ep = live?.episode ?: opened
     val playback by a.c.playbackState.collectAsState()
+    val queue = a.c.queueState.collectAsState()
+    val queued by remember(opened.mediaId) { derivedStateOf { queue.value.any { it.episode.mediaId == opened.mediaId } } }
     val home by a.c.homeState.collectAsState()
     val feed = live?.feed ?: home.feeds.firstOrNull { it.id == ep.feedId } ?: a.c.getFeedSnapshot(ep.feedId)
     val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
@@ -173,6 +176,11 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
                 ep.played && (!current || Fmt.ended(playback)) -> SheetItem(PodsIcons.Replay, "Replay", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
                 ep.isInProgress -> SheetItem(PodsIcons.PlayArrow, "Resume", Fmt.left(ep)) { done { a.play(ep) } }
                 else -> SheetItem(PodsIcons.PlayArrow, "Play", Fmt.words(ep.effectiveDurationMs).ifEmpty { null }) { done { a.play(ep) } }
+            }
+            // What's on the deck is already up; there's nothing to queue.
+            if (!current) {
+                if (queued) SheetItem(PodsIcons.Remove, "Remove from queue") { done { a.removeFromQueue(ep) } }
+                else SheetItem(PodsIcons.QueueMusic, "Add to queue") { done { a.enqueue(ep) } }
             }
             if (ep.isAutoCached) SheetItem(PodsIcons.PushPin, "Keep download", "Smart Cache saved this; keep it so it's never removed") {
                 done { a.pin(ep) }

@@ -23,6 +23,8 @@ class PodsForwardingPlayer(
     private val onExternalMediaItemSelected: ((mediaId: String, startPositionMs: Long, playWhenReady: Boolean) -> Boolean)? = null,
     private val onExternalPlay: (() -> Boolean)? = null,
     private val onExternalPause: (() -> Unit)? = null,
+    /** True to ignore `prepare()`: MediaSession calls it before `play()` on an idle player, and controllers may on their own. */
+    private val onExternalPrepare: (() -> Boolean)? = null,
 ) : ForwardingPlayer(player) {
 
     @Volatile
@@ -66,6 +68,11 @@ class PodsForwardingPlayer(
             return
         }
         super.setMediaItem(mediaItem, startPositionMs)
+    }
+
+    override fun prepare() {
+        if (onExternalPrepare?.invoke() == true) return
+        super.prepare()
     }
 
     override fun play() {

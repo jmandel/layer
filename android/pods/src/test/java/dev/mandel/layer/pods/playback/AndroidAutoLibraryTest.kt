@@ -112,8 +112,10 @@ class AndroidAutoLibraryTest {
         val downloaded: List<Episode> = emptyList(),
         val recent: List<Episode> = emptyList(),
         val byFeed: Map<String, List<Episode>> = emptyMap(),
+        val parked: Episode? = null,
     ) : AndroidAutoLibrary.BrowseDataSource {
         override fun getPredictions(maxResults: Int) = predictions.take(maxResults)
+        override fun getParkedEpisode() = parked
         override fun getAllActiveFeeds() = feeds
         override fun getFeedSortMode() = sortMode
         override fun getInProgressEpisodes(limit: Int) = inProgress.take(limit)
@@ -491,5 +493,58 @@ class AndroidAutoLibraryTest {
         assertEquals(CommandButton.ICON_PLAYBACK_SPEED_1_5, AndroidAutoLibrary.speedIconConstant(1.5f))
         assertEquals(CommandButton.ICON_PLAYBACK_SPEED_2_0, AndroidAutoLibrary.speedIconConstant(2.0f))
         assertEquals(CommandButton.ICON_PLAYBACK_SPEED, AndroidAutoLibrary.speedIconConstant(1.35f))
+    }
+
+    @Test
+    fun resumptionPrefersTheParkedEpisodeOverGuessesButNotOverWhatsLoaded() {
+        val parked = epHardForkUnplayed.copy(positionMs = 90_000L)
+        val source = FakeBrowseSource(
+            feeds = listOf(feedUpFirst, feedHardFork),
+            predictions = listOf(PredictedEpisode(epUpFirstNew, feedUpFirst, 0.95f, "Morning")),
+            inProgress = listOf(epUpFirstInProgress),
+            recent = listOf(epUpFirstNew),
+            parked = parked,
+        )
+        for (isForPlayback in listOf(false, true)) {
+            val plan = AndroidAutoLibrary.resolveResumptionPlan(isForPlayback, currentEpisode = null, currentFeed = null, source = source)!!
+            assertEquals(parked.mediaId, plan.episode.mediaId)
+            assertEquals(feedHardFork.id, plan.feed?.id)
+            assertEquals(90_000L, plan.startPositionMs)
+            assertEquals(isForPlayback, plan.shouldAutoPlay)
+        }
+
+        val loaded = AndroidAutoLibrary.resolveResumptionPlan(true, epUpFirstInProgress, feedUpFirst, source)!!
+        assertEquals(epUpFirstInProgress.mediaId, loaded.episode.mediaId)
+    }
+
+    @Test
+    fun unplayableParkedEpisodeFallsBackToInProgress() {
+        val source = FakeBrowseSource(
+            feeds = listOf(feedUpFirst),
+            inProgress = listOf(epUpFirstInProgress),
+            parked = epHardForkUnplayed.copy(mediaUrl = "", localPath = null),
+        )
+        val plan = AndroidAutoLibrary.resolveResumptionPlan(true, currentEpisode = null, currentFeed = null, source = source)!!
+        assertEquals(epUpFirstInProgress.mediaId, plan.episode.mediaId)
+    }
+
+    @Test
+    fun forwardingPlayerIgnoresPrepareOnlyWhileAnEpisodeIsParked() {
+        var parked = true
+        val calls = mutableListOf<String>()
+        val raw = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, _ ->
+            calls += method.name
+            null
+        } as Player
+        val player = PodsForwardingPlayer(raw, onExternalPlay = { true }, onExternalPrepare = { parked })
+
+        // What MediaSession does for Play on an idle player: prepare() must not open the raw stream.
+        player.prepare()
+        player.play()
+        assertTrue("reached ExoPlayer: $calls", calls.none { it == "prepare" || it == "play" })
+
+        parked = false
+        player.prepare()
+        assertEquals(1, calls.count { it == "prepare" })
     }
 }

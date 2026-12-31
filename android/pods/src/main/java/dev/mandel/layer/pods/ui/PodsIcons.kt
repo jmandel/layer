@@ -23,6 +23,7 @@ internal object PodsIcons {
     @DrawableRes val Backspace = R.drawable.ic_pods_backspace
     @DrawableRes val Bedtime = LayerIcons.SleepMoon
     @DrawableRes val BedtimeActive = LayerIcons.SleepMoonFilled
+    @DrawableRes val Chapters = R.drawable.ic_pods_chapters
     @DrawableRes val Check = LayerIcons.Check
     @DrawableRes val CheckCircle = R.drawable.ic_pods_check_circle
     @DrawableRes val ChevronRight = R.drawable.ic_pods_chevron_right
@@ -35,6 +36,7 @@ internal object PodsIcons {
     @DrawableRes val DoneAll = R.drawable.ic_pods_done_all
     @DrawableRes val Download = LayerIcons.Download
     @DrawableRes val Downloading = R.drawable.ic_pods_downloading
+    @DrawableRes val DragHandle = R.drawable.ic_pods_drag_handle
     @DrawableRes val ErrorOutline = R.drawable.ic_pods_error_outline
     @DrawableRes val ExpandLess = R.drawable.ic_pods_expand_less
     @DrawableRes val ExpandMore = R.drawable.ic_pods_expand_more

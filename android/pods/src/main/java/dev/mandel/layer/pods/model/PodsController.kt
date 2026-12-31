@@ -18,6 +18,7 @@ interface PodsController {
     val recentState: StateFlow<RecentState>
     val predictionsState: StateFlow<PredictionsState>
     val playbackState: StateFlow<PlaybackStateUi>
+    val queueState: StateFlow<List<QueuedEpisode>>
     val downloadsState: StateFlow<DownloadsActivityState>
     val archivedFeeds: StateFlow<List<Feed>>
     val episodeDisplayPrefs: StateFlow<EpisodeDisplayPrefs>
@@ -88,8 +89,15 @@ interface PodsController {
     fun setCustomSleepTimer(minutes: Int)
     /** Removes a remembered preset from [sleepTimerPresets]. */
     fun removeSleepTimerPreset(minutes: Int)
-    /** Dismisses the mini-player when playback is paused/ended (clears current episode from player UI). */
+    /** Dismisses the mini-player when playback is paused/ended (advances to next queued paused, or clears). */
     fun dismissMiniPlayer()
+
+    // Manual Up Next queue (never auto-advances; pops paused when current episode ends or is dismissed)
+    fun enqueueEpisode(feedId: String, episodeId: String)
+    fun removeFromQueue(feedId: String, episodeId: String)
+    fun reorderQueue(orderedMediaIds: List<String>)
+    fun clearQueue(): List<QueuedEpisode>
+    fun restoreQueue(items: List<QueuedEpisode>)
 
     // Episodes & Downloads
     fun markPlayed(episodes: List<Pair<String, String>>, played: Boolean)

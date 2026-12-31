@@ -420,6 +420,19 @@ object Fmt {
         return listOf(show, if (p.adCutCount > 0) adsShort(p.adCutCount) else "").filter { it.isNotBlank() }.joinToString(" · ")
     }
 
+    // ---- Up Next ----
+
+    /** The collapsed queue row without its trailing count, so a long title ellipsizes and the count still shows. */
+    fun upNextLead(nextTitle: String): String = listOf("Up next", nextTitle.trim()).filter { it.isNotEmpty() }.joinToString(" · ")
+
+    /** The collapsed queue row: "Up next · The Interview · 3"; "" when nothing is queued. */
+    fun upNextSummary(nextTitle: String, count: Int): String = if (count <= 0) "" else "${upNextLead(nextTitle)} · ${count(count)}"
+
+    /** A queued episode's second line: its show, then what's left to hear ("Hard Fork · 23 min left"). */
+    fun queuedSubtitle(ep: Episode, show: String): String =
+        listOf(show.ifBlank { ep.showTitle }, if (ep.isInProgress) left(ep) else words(ep.effectiveDurationMs))
+            .filter { it.isNotBlank() }.joinToString(" · ")
+
     // ---- download strip & sheet ----
 
     /** Which download of the batch is running, counting the finished ones: the 3 in "3 of 18". */

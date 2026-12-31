@@ -20,6 +20,7 @@ import dev.mandel.layer.pods.model.LibraryExportStats
 import dev.mandel.layer.pods.model.PlayedDownloadsStats
 import dev.mandel.layer.pods.model.PlayedUndoSnapshot
 import dev.mandel.layer.pods.model.PredictedEpisode
+import dev.mandel.layer.pods.model.QueuedEpisode
 import dev.mandel.layer.pods.model.RecentEpisode
 import dev.mandel.layer.pods.model.RefreshErrorClassifier
 import dev.mandel.layer.pods.model.SearchFilter
@@ -1133,6 +1134,153 @@ class PodsRepository(private val helper: PodsDbHelper) {
         return getRecentlyPlayedEpisodes(limit = limit).mapNotNull { ep ->
             val feed = feedsById[ep.feedId] ?: return@mapNotNull null
             RecentEpisode(episode = ep, feed = feed)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Manual Up Next Queue (local SQLite only; never auto-advances)
+    // -------------------------------------------------------------------------
+
+    fun getQueuedEpisodes(preloadedFeeds: List<Feed>? = null): List<QueuedEpisode> {
+        val episodes = mutableListOf<Episode>()
+        rdb().rawQuery(PodsDbSchema.QUEUED_EPISODES_SQL, null).use { c ->
+            while (c.moveToNext()) {
+                episodes += cursorToEpisode(c)
+            }
+        }
+        if (episodes.isEmpty()) return emptyList()
+        val feedsById = (preloadedFeeds ?: getAllFeeds(includeArchived = true)).associateBy { it.id }.toMutableMap()
+        return episodes.mapNotNull { ep ->
+            val feed = feedsById[ep.feedId] ?: getFeed(ep.feedId)?.also { feedsById[it.id] = it } ?: return@mapNotNull null
+            QueuedEpisode(episode = ep, feed = feed)
+        }
+    }
+
+    fun getQueuedMediaIds(): Set<String> {
+        val out = LinkedHashSet<String>()
+        rdb().rawQuery("SELECT feed_id, ep_id FROM queue_entries ORDER BY sort_key ASC, feed_id ASC, ep_id ASC", null).use { c ->
+            while (c.moveToNext()) {
+                out += Keys.queueId(c.getString(0), c.getString(1))
+            }
+        }
+        return out
+    }
+
+    fun enqueueEpisode(feedId: String, episodeId: String): Boolean {
+        val inserted = synchronized(writeLock) {
+            val d = db()
+            val exists = d.rawQuery(
+                "SELECT 1 FROM queue_entries WHERE feed_id = ? AND ep_id = ? LIMIT 1",
+                arrayOf(feedId, episodeId),
+            ).use { it.moveToFirst() }
+            if (exists) return@synchronized false
+
+            val currentOrdered = readQueueKeysLocked(d)
+            val nextSortKey = formatQueueSortKey(currentOrdered.size)
+            val cv = ContentValues().apply {
+                put("feed_id", feedId)
+                put("ep_id", episodeId)
+                put("sort_key", nextSortKey)
+                put("title", "")
+                put("podcast", "")
+            }
+            d.insertWithOnConflict("queue_entries", null, cv, SQLiteDatabase.CONFLICT_IGNORE) >= 0L
+        }
+        if (inserted) notifyTables(TABLE_QUEUE)
+        return inserted
+    }
+
+    fun removeFromQueue(targets: List<Pair<String, String>>): Int {
+        if (targets.isEmpty()) return 0
+        val removed = synchronized(writeLock) {
+            val d = db()
+            var count = 0
+            d.beginTransactionNonExclusive()
+            try {
+                for ((feedId, epId) in targets) {
+                    count += d.delete("queue_entries", "feed_id = ? AND ep_id = ?", arrayOf(feedId, epId))
+                }
+                if (count > 0) {
+                    rewriteQueueSortKeysLocked(d, readQueueKeysLocked(d))
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+            count
+        }
+        if (removed > 0) notifyTables(TABLE_QUEUE)
+        return removed
+    }
+
+    fun reorderQueue(orderedTargets: List<Pair<String, String>>) {
+        synchronized(writeLock) {
+            val d = db()
+            val existing = readQueueKeysLocked(d)
+            if (existing.isEmpty()) return@synchronized
+            val existingSet = existing.toHashSet()
+            val seen = HashSet<Pair<String, String>>(existing.size)
+            val merged = ArrayList<Pair<String, String>>(existing.size)
+            for (pair in orderedTargets) {
+                if (pair in existingSet && seen.add(pair)) {
+                    merged += pair
+                }
+            }
+            for (pair in existing) {
+                if (seen.add(pair)) {
+                    merged += pair
+                }
+            }
+            d.beginTransactionNonExclusive()
+            try {
+                rewriteQueueSortKeysLocked(d, merged)
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+        }
+        notifyTables(TABLE_QUEUE)
+    }
+
+    fun replaceQueue(orderedTargets: List<Pair<String, String>>) {
+        synchronized(writeLock) {
+            val d = db()
+            val deduped = LinkedHashSet<Pair<String, String>>(orderedTargets).toList()
+            d.beginTransactionNonExclusive()
+            try {
+                d.delete("queue_entries", null, null)
+                for ((idx, pair) in deduped.withIndex()) {
+                    val cv = ContentValues().apply {
+                        put("feed_id", pair.first)
+                        put("ep_id", pair.second)
+                        put("sort_key", formatQueueSortKey(idx))
+                        put("title", "")
+                        put("podcast", "")
+                    }
+                    d.insert("queue_entries", null, cv)
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
+            }
+        }
+        notifyTables(TABLE_QUEUE)
+    }
+
+    private fun readQueueKeysLocked(d: SQLiteDatabase): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        d.rawQuery("SELECT feed_id, ep_id FROM queue_entries ORDER BY sort_key ASC, feed_id ASC, ep_id ASC", null).use { c ->
+            while (c.moveToNext()) {
+                out += c.getString(0) to c.getString(1)
+            }
+        }
+        return out
+    }
+
+    private fun rewriteQueueSortKeysLocked(d: SQLiteDatabase, ordered: List<Pair<String, String>>) {
+        for ((idx, pair) in ordered.withIndex()) {
+            val cv = ContentValues().apply { put("sort_key", formatQueueSortKey(idx)) }
+            d.update("queue_entries", cv, "feed_id = ? AND ep_id = ?", arrayOf(pair.first, pair.second))
         }
     }
 
@@ -2791,6 +2939,10 @@ class PodsRepository(private val helper: PodsDbHelper) {
         const val TABLE_USAGE = "usage"
         const val TABLE_PREDICTOR = "predictor"
         const val TABLE_DOWNLOAD_PROGRESS = "download_progress"
+        const val TABLE_QUEUE = "queue_entries"
+
+        internal fun formatQueueSortKey(index: Int): String =
+            String.format(Locale.US, "%012d", index.coerceAtLeast(0))
         private const val SEARCH_EPISODE_LIMIT = 300
         private val SE_COMBINED = Regex("^s(\\d{1,3})e(\\d{1,4})$", RegexOption.IGNORE_CASE)
         private val SE_SEASON = Regex("^(?:s|season)(\\d{1,3})$", RegexOption.IGNORE_CASE)

@@ -10,7 +10,7 @@ import android.database.sqlite.SQLiteOpenHelper
  */
 object PodsDbSchema {
     const val DB_NAME = "pods.db"
-    const val DB_VERSION = 8
+    const val DB_VERSION = 9
 
     val V1_STATEMENTS: List<String> = listOf(
         """
@@ -394,6 +394,34 @@ object PodsDbSchema {
     val V8_CREATE_STATEMENTS: List<String> = V7_CREATE_STATEMENTS + MIGRATE_V7_TO_V8_STATEMENTS
 
     /**
+     * Clean v8 -> v9 schema migration:
+     * - Clears any stale legacy rows from `queue_entries` (the table existed since v1 but nothing
+     *   in Pods read or cleared it) so the manual Up Next queue starts clean on upgrade.
+     */
+    val MIGRATE_V8_TO_V9_STATEMENTS: List<String> = listOf(
+        "DELETE FROM queue_entries",
+    )
+
+    val V9_CREATE_STATEMENTS: List<String> = V8_CREATE_STATEMENTS
+
+    /** Ordered manual Up Next queue joined with playable episodes from non-deleted feeds. */
+    const val QUEUED_EPISODES_SQL = """
+        SELECT
+            e.id, e.feed_id, e.guid, e.media_url, e.title, COALESCE(f.title, ''),
+            e.summary, CASE WHEN e.image_url != '' THEN e.image_url ELSE COALESCE(f.image_url, '') END,
+            e.published_at, e.duration_ms, e.programme_duration_ms,
+            e.position_ms, e.played, e.played_at, e.file_size_bytes,
+            e.download_state, e.local_path, e.download_progress,
+            e.ad_cut_count, e.ad_cut_total_ms, e.download_origin,
+            e.season, e.episode_number, e.completed_at
+        FROM queue_entries q
+        INNER JOIN episodes e ON e.feed_id = q.feed_id AND e.id = q.ep_id
+        INNER JOIN feeds f ON f.id = q.feed_id AND f.deleted = 0
+        WHERE e.media_url != ''
+        ORDER BY q.sort_key ASC, q.feed_id ASC, q.ep_id ASC
+    """
+
+    /**
      * Single-row primary-key episode detail lookup (episode + raw HTML show notes + chapters +
      * feed header + effective autoRefresh) in ONE indexed query (~0.3 ms even on 30k+ episode DBs),
      * avoiding the 7-subquery feed summary scan when opening EpisodePage.
@@ -522,7 +550,7 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        for (sql in PodsDbSchema.V8_CREATE_STATEMENTS) {
+        for (sql in PodsDbSchema.V9_CREATE_STATEMENTS) {
             db.execSQL(sql)
         }
     }
@@ -560,6 +588,11 @@ class PodsDbHelper(context: Context, name: String? = DB_NAME) :
         }
         if (oldVersion < 8) {
             for (sql in PodsDbSchema.MIGRATE_V7_TO_V8_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+        if (oldVersion < 9) {
+            for (sql in PodsDbSchema.MIGRATE_V8_TO_V9_STATEMENTS) {
                 db.execSQL(sql)
             }
         }

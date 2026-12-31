@@ -142,6 +142,17 @@ class PodsLocalPrefs(context: Context) {
             else sp.edit().putString(KEY_AUTO_TRANSCRIBE_BLOCKED, value).apply()
         }
 
+    /**
+     * Media id (`feedId.episodeId`) of the episode parked paused on the deck (e.g. popped from Up Next
+     * after an episode ended or was dismissed), preserved across idle service stop and process death.
+     */
+    var parkedEpisodeMediaId: String?
+        get() = sp.getString(KEY_PARKED_EPISODE_MEDIA_ID, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) sp.edit().remove(KEY_PARKED_EPISODE_MEDIA_ID).apply()
+            else sp.edit().putString(KEY_PARKED_EPISODE_MEDIA_ID, value).apply()
+        }
+
     companion object {
         private const val PREFS_NAME = "pods_local_prefs"
         private const val KEY_FEED_SORT = "feed_sort_mode"
@@ -156,6 +167,7 @@ class PodsLocalPrefs(context: Context) {
         private const val KEY_SLEEP_TIMER_PRESETS = "sleep_timer_presets"
         private const val KEY_LAST_SLEEP_TIMER_MINUTES = "last_sleep_timer_minutes"
         private const val KEY_EP_SHOW_DATE = "ep_display_show_date"
+        private const val KEY_PARKED_EPISODE_MEDIA_ID = "parked_episode_media_id"
         private const val KEY_EP_SHOW_DURATION = "ep_display_show_duration"
         private const val KEY_EP_DESC_LINES = "ep_display_desc_lines"
         private const val KEY_EP_SHOW_ART = "ep_display_show_art"

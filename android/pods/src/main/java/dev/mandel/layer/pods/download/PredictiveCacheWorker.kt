@@ -189,11 +189,15 @@ class PredictiveCacheManager(
             val predictions = repo.computePredictions(maxResults = 120, dayAheadTimeSlot = true)
             val existingAuto = repo.getAutoCachedEntries()
             val usage = repo.getCacheUsageSummary()
+            // Never evict what's queued or waiting on the deck. Only copies that exist are protected: the
+            // planner skips protected ids as downloads too, and a queued pick is still worth caching.
+            val upNextIds = repo.getQueuedMediaIds() + setOfNotNull(prefs.parkedEpisodeMediaId)
+            val protectedIds = usage.manualMediaIds + existingAuto.map { it.mediaId }.filter { it in upNextIds }
 
             val plan = CachePlanner.plan(
                 predictions = predictions,
                 existingAutoCached = existingAuto,
-                manualMediaIds = usage.manualMediaIds,
+                manualMediaIds = protectedIds,
                 budgetBytes = budgetBytes,
             )
 

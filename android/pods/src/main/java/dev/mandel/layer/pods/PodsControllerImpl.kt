@@ -54,6 +54,8 @@ import dev.mandel.layer.pods.model.PodsController
 import dev.mandel.layer.pods.model.PodsStateCache
 import dev.mandel.layer.pods.model.PredictedEpisode
 import dev.mandel.layer.pods.model.PredictionsState
+import dev.mandel.layer.pods.model.QueueOrder
+import dev.mandel.layer.pods.model.QueuedEpisode
 import dev.mandel.layer.pods.model.RecentEpisode
 import dev.mandel.layer.pods.model.RecentState
 import dev.mandel.layer.pods.model.RefreshErrorClassifier
@@ -243,6 +245,15 @@ class PodsControllerImpl(
     internal val playbackCoordinator = PlaybackSessionCoordinator()
     override val playbackState: StateFlow<PlaybackStateUi> = playbackCoordinator.state
 
+    private val _queueState = MutableStateFlow<List<QueuedEpisode>>(emptyList())
+    override val queueState: StateFlow<List<QueuedEpisode>> = _queueState.asStateFlow()
+    @Volatile private var queueLoaded = false
+    /** Guards queue state changes, so DB writes are issued in the order the UI saw them. */
+    private val queueLock = Any()
+    private val queueWriter = Dispatchers.IO.limitedParallelism(1)
+    private var queueRevision = 0L
+    private var queueWritesPending = 0
+
     internal val downloadTracker = DownloadQueueTracker()
     override val downloadsState: StateFlow<DownloadsActivityState> = downloadTracker.state
 
@@ -316,6 +327,8 @@ class PodsControllerImpl(
             bootstrapShowDefaultsFromDb()
             val activeFeeds = reloadHomeFeedsFast()
             reloadRecentFast(preloadedFeeds = activeFeeds)
+            reloadQueueFast(preloadedFeeds = activeFeeds)
+            hydrateParkedEpisodeOnStartup(activeFeeds)
             reloadShowDefaultsSummaryFast()
             hydrateDownloadsFromDb()
             layerSync.start(initialPassDelayMs = if (activeFeeds.isEmpty()) 0L else 300L)
@@ -341,9 +354,12 @@ class PodsControllerImpl(
         scope.launch {
             repo.changes
                 .filterNot { tables ->
+                    // Queue-only changes reload themselves (updateQueue). Letting them through would also
+                    // let conflate() drop an episodes/feeds change they arrived right behind.
                     tables.size == 1 && (
                         PodsRepository.TABLE_DOWNLOAD_PROGRESS in tables ||
-                            PodsRepository.TABLE_PROGRESS in tables
+                            PodsRepository.TABLE_PROGRESS in tables ||
+                            PodsRepository.TABLE_QUEUE in tables
                         )
                 }
                 .conflate()
@@ -359,6 +375,7 @@ class PodsControllerImpl(
                     }
                     val activeFeeds = reloadHomeFeedsFast()
                     reloadRecentFast(preloadedFeeds = activeFeeds)
+                    reloadQueueFast(preloadedFeeds = activeFeeds)
                     schedulePredictionsRefresh(activeFeeds)
                 }
         }
@@ -410,6 +427,7 @@ class PodsControllerImpl(
                 stateCache.patchDownload(patch)
                 patchRecentDownload(patch)
                 patchPredictionsDownload(patch)
+                patchQueueDownload(patch)
                 downloadTracker.onPatch(patch, ::resolveDownloadQueueMetaIo)
                 if (patch.state == DownloadState.FAILED || patch.state == DownloadState.NONE) {
                     transcriptionCoordinator.onDownloadAborted(patch.feedId, patch.episodeId, patch.error)
@@ -543,6 +561,101 @@ class PodsControllerImpl(
             updated[idx] = item.copy(episode = patchedEp)
             cur.copy(episodes = updated)
         }
+    }
+
+    /** Reads the queue from SQLite, unless an optimistic change is (or gets) ahead of what's stored. */
+    private fun reloadQueueFast(preloadedFeeds: List<Feed>? = null) {
+        val revision = synchronized(queueLock) {
+            if (queueWritesPending > 0) return
+            queueRevision
+        }
+        val allFeeds = if (preloadedFeeds != null && _archivedFeeds.value.isNotEmpty()) {
+            preloadedFeeds + _archivedFeeds.value
+        } else {
+            preloadedFeeds
+        }
+        val items = runCatching { repo.getQueuedEpisodes(preloadedFeeds = allFeeds) }.getOrNull() ?: return
+        stateCache.putEpisodes(items.map { it.episode })
+        synchronized(queueLock) {
+            if (revision != queueRevision) return
+            _queueState.value = items
+            queueLoaded = true
+        }
+    }
+
+    /**
+     * The one way the queue changes: state now, SQLite in the same order behind it. Once the last
+     * write lands the queue is re-read, so memory and disk always agree again.
+     */
+    private fun updateQueue(change: (List<QueuedEpisode>) -> List<QueuedEpisode>, persist: () -> Unit) {
+        synchronized(queueLock) {
+            _queueState.value = change(_queueState.value)
+            queueRevision++
+            queueWritesPending++
+            scope.launch(queueWriter) {
+                runCatching(persist).onFailure { android.util.Log.w("PodsController", "Queue write failed", it) }
+                val settled = synchronized(queueLock) { --queueWritesPending == 0 }
+                if (settled) reloadQueueFast(preloadedFeeds = _homeState.value.feeds.takeIf { it.isNotEmpty() })
+            }
+        }
+    }
+
+    private fun hydrateParkedEpisodeOnStartup(activeFeeds: List<Feed>) {
+        if (playbackState.value.episode != null || playbackCoordinator.isDesiredPlaying()) return
+        val parkedId = localPrefs.parkedEpisodeMediaId ?: return
+        val ep = runCatching { repo.getEpisodeByMediaId(parkedId) }.getOrNull()
+        if (ep == null || ep.mediaUrl.isBlank()) {
+            localPrefs.parkedEpisodeMediaId = null
+            return
+        }
+        val feed = activeFeeds.firstOrNull { it.id == ep.feedId }
+            ?: runCatching { repo.getFeed(ep.feedId) }.getOrNull()
+        if (feed == null) {
+            localPrefs.parkedEpisodeMediaId = null
+            return
+        }
+        val chapters = runCatching { repo.getChapters(ep.feedId, ep.id) }.getOrDefault(emptyList())
+        if (playbackState.value.episode == null && !playbackCoordinator.isDesiredPlaying()) {
+            playbackCoordinator.parkEpisodePaused(ep, feed, chapters)
+            applyEffectiveSpeedForCurrentPlayback()
+        }
+    }
+
+    private fun patchQueueDownload(patch: EpisodeDownloadPatch) = synchronized(queueLock) {
+        val mediaId = Keys.queueId(patch.feedId, patch.episodeId)
+        if (_queueState.value.none { it.episode.mediaId == mediaId }) return@synchronized
+        val patched = stateCache.getEpisode(patch.feedId, patch.episodeId) ?: return@synchronized
+        _queueState.value = _queueState.value.map { if (it.episode.mediaId == mediaId) it.copy(episode = patched) else it }
+    }
+
+    internal fun isQueueLoaded(): Boolean = queueLoaded
+
+    /** For a service started without UI, whose episode can end before startup got to the queue. Not on main. */
+    internal fun ensureQueueLoaded() {
+        if (!queueLoaded) reloadQueueFast()
+    }
+
+    /**
+     * Moves the first queued episode onto the deck, paused; false when nothing is queued.
+     * [leavingMediaId] just ended or was dismissed, so it's dropped from the queue rather than parked again.
+     */
+    internal fun advanceQueueOntoDeck(leavingMediaId: String? = null): Boolean {
+        val next = synchronized(queueLock) {
+            val queue = _queueState.value
+            val next = queue.firstOrNull { it.episode.mediaId != leavingMediaId }
+            val gone = queue.filter { it === next || it.episode.mediaId == leavingMediaId }
+            if (gone.isNotEmpty()) {
+                updateQueue({ it - gone.toSet() }) { repo.removeFromQueue(gone.map { it.episode.feedId to it.episode.id }) }
+            }
+            next
+        } ?: return false
+        parkEpisodeOnDeckPaused(next.episode, next.feed)
+        return true
+    }
+
+    internal fun onEpisodeStartedRemoveFromQueue(feedId: String, episodeId: String) {
+        val mediaId = Keys.queueId(feedId, episodeId)
+        if (!queueLoaded || _queueState.value.any { it.episode.mediaId == mediaId }) removeFromQueue(feedId, episodeId)
     }
 
     private fun patchPredictionsDownload(patch: EpisodeDownloadPatch) {
@@ -737,7 +850,7 @@ class PodsControllerImpl(
         return v
     }
 
-    /** Media IDs currently protected from auto-delete sweeps (in 6 s Undo window OR actively playing local file). */
+    /** Media IDs currently protected from auto-delete sweeps (6 s Undo window, playing local file, parked or queued). */
     internal fun protectedAutoDeleteMediaIds(): Set<String> {
         val out = HashSet<String>(pendingAutoDeleteSweeps.keys)
         PodsPlaybackService.instance?.currentLoadedMediaId()?.let { mediaId ->
@@ -745,6 +858,11 @@ class PodsControllerImpl(
                 out.add(mediaId)
             }
         }
+        localPrefs.parkedEpisodeMediaId?.let(out::add)
+        for (item in _queueState.value) {
+            out.add(item.episode.mediaId)
+        }
+        runCatching { out.addAll(repo.getQueuedMediaIds()) }
         return out
     }
 
@@ -1239,6 +1357,7 @@ class PodsControllerImpl(
         startPositionOverrideMs: Long? = null,
         preferForegroundService: Boolean = defaultPreferForegroundForPlayback(),
     ) {
+        if (target is PlayTarget.SpecificEpisode) onEpisodeStartedRemoveFromQueue(target.feedId, target.episodeId)
         val (optEp, optFeed) = resolveOptimisticTarget(target)
         val optChapters = optEp?.let { stateCache.getChapters(it.feedId, it.id) }?.takeIf { it.isNotEmpty() }
         val initialStage = if (shouldOptimisticallyCheckFeed(target, optFeed)) {
@@ -1560,6 +1679,8 @@ class PodsControllerImpl(
 
     override fun dismissMiniPlayer() {
         pendingSleepTimerMinutes = null
+        if (advanceQueueOntoDeck(leavingMediaId = playbackState.value.episode?.mediaId)) return
+        localPrefs.parkedEpisodeMediaId = null
         val seq = playbackCoordinator.clearSession()
         val svc = PodsPlaybackService.instance
         if (svc != null) {
@@ -1569,6 +1690,105 @@ class PodsControllerImpl(
                 context.sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(context.packageName))
             }
         }
+    }
+
+    override fun enqueueEpisode(feedId: String, episodeId: String) {
+        val resolved = resolveEpisodeAndFeedFast(feedId, episodeId)
+        if (resolved != null) {
+            enqueueResolved(resolved.first, resolved.second)
+        } else {
+            scope.launch {
+                val ep = repo.getEpisode(feedId, episodeId) ?: return@launch
+                val feed = repo.getFeed(feedId) ?: return@launch
+                enqueueResolved(ep, feed)
+            }
+        }
+    }
+
+    /** Appends [ep]. With nothing on the deck, or only a finished episode, the head of the queue goes straight onto it. */
+    private fun enqueueResolved(ep: Episode, feed: Feed) {
+        val cur = playbackState.value
+        // A play still connecting (even a show without an episode yet) owns the deck.
+        val deckIdle = !playbackCoordinator.shouldToggleToPause() &&
+            (cur.episode == null || (cur.durationMs > 0L && cur.positionMs >= cur.durationMs))
+        if (!deckIdle && cur.episode?.mediaId == ep.mediaId) return
+        updateQueue({ list -> if (list.any { it.episode.mediaId == ep.mediaId }) list else list + QueuedEpisode(ep, feed) }) {
+            repo.enqueueEpisode(ep.feedId, ep.id)
+        }
+        if (deckIdle) advanceQueueOntoDeck()
+    }
+
+    override fun removeFromQueue(feedId: String, episodeId: String) {
+        val mediaId = Keys.queueId(feedId, episodeId)
+        updateQueue({ list -> list.filterNot { it.episode.mediaId == mediaId } }) {
+            repo.removeFromQueue(listOf(feedId to episodeId))
+        }
+    }
+
+    override fun reorderQueue(orderedMediaIds: List<String>) {
+        if (orderedMediaIds.isEmpty()) return
+        updateQueue({ list -> QueueOrder.reorder(list, orderedMediaIds) { it.episode.mediaId } }) {
+            repo.reorderQueue(orderedMediaIds.mapNotNull(Keys::parseQueueId))
+        }
+    }
+
+    override fun clearQueue(): List<QueuedEpisode> = synchronized(queueLock) {
+        val snapshot = _queueState.value
+        if (snapshot.isNotEmpty()) updateQueue({ emptyList() }) { repo.replaceQueue(emptyList()) }
+        snapshot
+    }
+
+    override fun restoreQueue(items: List<QueuedEpisode>) {
+        val loadedId = playbackState.value.episode?.mediaId
+        synchronized(queueLock) {
+            // Anything queued since the clear stays, after what comes back.
+            val restored = (items + _queueState.value).distinctBy { it.episode.mediaId }.filter { it.episode.mediaId != loadedId }
+            if (restored.isEmpty()) return
+            updateQueue({ restored }) { repo.replaceQueue(restored.map { it.episode.feedId to it.episode.id }) }
+        }
+    }
+
+    private fun parkEpisodeOnDeckPaused(ep: Episode, feed: Feed) {
+        localPrefs.parkedEpisodeMediaId = ep.mediaId
+        val cachedChapters = stateCache.getChapters(ep.feedId, ep.id)
+        val seq = playbackCoordinator.parkEpisodePaused(ep, feed, cachedChapters)
+        val svc = PodsPlaybackService.instance
+        if (svc != null) {
+            svc.parkEpisodePaused(ep, feed, cachedChapters, seq)
+        } else {
+            runCatching {
+                context.sendBroadcast(Intent(PlayTarget.ACTION_WIDGETS_CHANGED).setPackage(context.packageName))
+            }
+        }
+        // Speed belongs to the show: never leave the previous one's (or its "only this show" flag) on the deck.
+        val speedCached = stateCache.getFeedPrefs(ep.feedId) != null
+        if (speedCached) applyEffectiveSpeedForCurrentPlayback()
+        scope.launch {
+            if (!speedCached) applyEffectiveSpeedForCurrentPlayback()
+            // Queue rows can lag behind progress saved here or synced from another device.
+            val fresh = repo.getEpisode(ep.feedId, ep.id) ?: return@launch
+            val chapters = repo.getChapters(ep.feedId, ep.id)
+            if (playbackCoordinator.refreshParked(seq, ep, fresh, chapters)) {
+                PodsPlaybackService.instance?.refreshParked(seq, ep, fresh, chapters)
+            }
+        }
+    }
+
+    private fun resolveEpisodeAndFeedFast(feedId: String, episodeId: String): Pair<Episode, Feed>? {
+        val mediaId = Keys.queueId(feedId, episodeId)
+        val ep = stateCache.getEpisode(feedId, episodeId)
+            ?: _recentState.value.episodes.firstOrNull { it.episode.mediaId == mediaId }?.episode
+            ?: _predictionsState.value.predictions.firstOrNull { it.episode.mediaId == mediaId }?.episode
+            ?: _queueState.value.firstOrNull { it.episode.mediaId == mediaId }?.episode
+            ?: playbackState.value.episode?.takeIf { it.mediaId == mediaId }
+            ?: return null
+        val feed = stateCache.getFeed(feedId)
+            ?: _homeState.value.feeds.firstOrNull { it.id == feedId }
+            ?: _archivedFeeds.value.firstOrNull { it.id == feedId }
+            ?: _recentState.value.episodes.firstOrNull { it.feed.id == feedId }?.feed
+            ?: _predictionsState.value.predictions.firstOrNull { it.feed.id == feedId }?.feed
+            ?: Feed(id = feedId, url = "", title = ep.showTitle, imageUrl = ep.imageUrl)
+        return ep to feed
     }
 
     // -------------------------------------------------------------------------
@@ -1593,6 +1813,11 @@ class PodsControllerImpl(
         if (episodes.isEmpty()) return emptyList()
         val now = System.currentTimeMillis()
         // Lock-free synchronous snapshot from memory cache (<1 ms, zero main-thread DB I/O!)
+        val queueIndexByMediaId = if (played) {
+            _queueState.value.withIndex().associate { (idx, item) -> item.episode.mediaId to idx }
+        } else {
+            emptyMap()
+        }
         val snapshots = episodes.map { (feedId, epId) ->
             val cached = stateCache.getEpisode(feedId, epId)
                 ?: playbackState.value.episode?.takeIf { it.feedId == feedId && it.id == epId }
@@ -1603,12 +1828,22 @@ class PodsControllerImpl(
                 positionMs = cached?.positionMs ?: 0L,
                 playedAt = cached?.playedAt ?: 0L,
                 completedAt = cached?.completedAt ?: 0L,
+                queueIndex = queueIndexByMediaId[Keys.queueId(feedId, epId)],
             )
         }
 
         // Optimistically patch in-memory caches immediately on Frame 0
         stateCache.patchPlayed(episodes, played, now)
         patchRecentPlayed(episodes, played, now)
+        val queuedToRemove = if (played) {
+            episodes.filter { (fid, eid) -> Keys.queueId(fid, eid) in queueIndexByMediaId }
+        } else {
+            emptyList()
+        }
+        if (queuedToRemove.isNotEmpty()) {
+            val removeIds = queuedToRemove.mapTo(HashSet()) { (fid, eid) -> Keys.queueId(fid, eid) }
+            updateQueue({ list -> list.filterNot { it.episode.mediaId in removeIds } }) { repo.removeFromQueue(queuedToRemove) }
+        }
         val loadedMediaId = PodsPlaybackService.instance?.currentLoadedMediaId()
             ?: playbackState.value.episode?.mediaId
         if (loadedMediaId != null && episodes.any { (fid, eid) -> Keys.queueId(fid, eid) == loadedMediaId }) {
@@ -1662,6 +1897,18 @@ class PodsControllerImpl(
         // Optimistically restore exact played/position state in memory on Frame 0
         stateCache.restorePlayed(snapshots)
         restoreRecentPlayed(snapshots)
+        val queueToRestore = snapshots.mapNotNull { snap ->
+            snap.queueIndex?.let { IndexedValue(it, snap.feedId to snap.episodeId) }
+        }.filter { (_, pair) -> Keys.queueId(pair.first, pair.second) != playbackState.value.episode?.mediaId }
+        if (queueToRestore.isNotEmpty()) synchronized(queueLock) {
+            val byKey = _queueState.value.associateBy { it.episode.feedId to it.episode.id }
+            val keys = QueueOrder.restoreAt(byKey.keys.toList(), queueToRestore) { (fid, eid) -> Keys.queueId(fid, eid) }
+            // Anything no longer in memory comes back when updateQueue re-reads the stored order.
+            val restored = keys.mapNotNull { key ->
+                byKey[key] ?: resolveEpisodeAndFeedFast(key.first, key.second)?.let { (ep, feed) -> QueuedEpisode(ep, feed) }
+            }
+            updateQueue({ restored }) { repo.replaceQueue(keys) }
+        }
         val loadedMediaId = PodsPlaybackService.instance?.currentLoadedMediaId()
             ?: playbackState.value.episode?.mediaId
         val restoredCurrent = loadedMediaId?.let { mid ->

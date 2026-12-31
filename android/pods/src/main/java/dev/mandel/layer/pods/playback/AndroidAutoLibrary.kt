@@ -188,6 +188,7 @@ object AndroidAutoLibrary {
     /** Data-source abstraction for browse tree & resumption resolution (backed by `PodsRepository`). */
     interface BrowseDataSource {
         fun getPredictions(maxResults: Int): List<PredictedEpisode>
+        fun getParkedEpisode(): Episode? = null
         fun getAllActiveFeeds(): List<Feed>
         fun getFeedSortMode(): FeedSortMode
         fun getInProgressEpisodes(limit: Int): List<Episode>
@@ -334,6 +335,7 @@ object AndroidAutoLibrary {
         source: BrowseDataSource,
     ): ResumptionPlan? {
         val ep = currentEpisode
+            ?: source.getParkedEpisode()?.takeIf(::isPlayable)
             ?: source.getInProgressEpisodes(limit = 1).firstOrNull { isPlayable(it) }
             ?: source.getPredictions(maxResults = 1).firstOrNull { isPlayable(it.episode) }?.episode
             ?: source.getRecentEpisodes(limit = 1, offset = 0).firstOrNull { isPlayable(it) }
