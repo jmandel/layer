@@ -4,37 +4,85 @@ A screensaver for sleepless nights. With the phone on its stand showing
 Nightstand, turning on the Bose headphones starts a podcast through them at a
 very low volume. No buttons to press, nothing out loud, no vibration.
 
-- **Turn on the Bose:** plays the newest unfinished *Spilled Milk* episode
-  with at least 15 minutes left (an in-progress one resumes), at volume 2/25.
-- **Tap** to pause or resume the same episode, including one already playing when Nightstand opens.
-- **Double-tap:** forward 30 s. **Triple-tap:** back 10 s.
-- **Hold one finger still anywhere for half a second, then slide.**
-  The volume bar appears once you've held long enough. From there the finger can go any way:
-  only how far it moves sideways counts. Right is louder and left is quieter. The default cap is 20%.
-  You can adjust the volume while a show name is being read. Spoken names use the same media volume and cap.
-- **While spelling, hold still and lift without sliding to cancel.** Once you've held long enough,
-  "Lift to cancel · slide for volume" takes the place of the letters. Lifting brings back the clock,
-  and the podcast too if a stroke is what paused it (on the speaker, only within a minute).
-  Once the volume has changed, lifting keeps the letters, even if you slid back to where you began.
-- **Write a few letters of a title anywhere on the clock with one finger.** The first stroke pauses the podcast.
-  Write side by side,
-  or pause about half a second between letters to reuse the same spot. The
-  clock shows the letters and close alternatives in large type. To erase the
-  last character, flick left wherever you’re writing. A swipe inward from the
-  far right edge is Back. Repeat the flick to erase more. After a longer pause the clock displays
-  the matching show name and reads likely subscriptions through the configured headphones. Tap
-  during a name or within **one second** after it ends to select it, even with
-  only one match. More handwriting refines the search. After five idle seconds
-  with the list finished, writing starts a new search. The choice lasts for the
-  current session.
+- **Turn on the Bose:** plays the newest unfinished episode of the auto-start
+  show (*Spilled Milk* unless you choose another) with at least 15 minutes left,
+  resuming it if it's partly played, at volume 2/25. With **Last played**
+  chosen instead of a show, it resumes whatever was playing last.
+- **Turn off the Bose:** pauses.
+
+## Gestures
+
+All of them work anywhere on the screen without looking. A finger can roll or
+wobble up to 40 dp and still be tapping or holding still.
+
+| | Clock | Shelf | Spell |
+|---|---|---|---|
+| **Tap** | pause or resume | play what you just heard; at the start, close | choose the show being read; otherwise leave |
+| **Double-tap / triple-tap** | forward 30 s / back 10 s | same as a tap | same as a tap |
+| **Drag up / down** | volume | volume | writing |
+| **Flick sideways** | nothing | one step along the Shelf | left erases a letter |
+| **Hold still** | 0.65 s: open the Shelf | 0.65 s: close it | 0.5 s: lift to leave, or slide sideways for volume |
+| **Swipe in from a side edge, or Back** | leave Nightstand | back to the clock | back to the clock |
+| **Left alone** | – | closes after 8 s | closes after 30 s |
+
+Only Spell treats strokes as letters. A stray stroke on the clock does nothing.
+Volume follows the finger from where the drag began, and never passes the cap
+(20% by default).
+
+### The Shelf
+
+```text
+  [ Spell ]  [ Shelf: start here ]  [ Next episode ]  [ Auto-start show ]  [ Other shows … ]
+```
+
+Opening it pauses the podcast and says "Shelf". Flick toward what you want and
+each step says its name, cutting off the one before. It never wraps around: the
+far right end is a soft low tone, and one flick left of the start is Spell.
+
+- **Next episode** is the next older unfinished episode of the current show. After the
+  oldest, it goes back to the newest.
+- **The auto-start show** is always the first show, wherever it ranks. With **Last played**
+  chosen, that slot goes to the top of the ranking.
+- **Other shows** follow, up to five shows in all. They're ranked by time
+  listened, which counts for half as much every 30 days. Shows you picked in the last
+  12 hours come first. The current show keeps its place in the ranking. Shows
+  never listened to fill any slots left over.
+
+Picking a show plays its newest unfinished episode. If it's the show the Shelf just
+paused, that episode carries on. Without the headphones, a pick waits until
+they connect. Leaving without a pick resumes the podcast only if opening the
+Shelf is what paused it (on the speaker, only within a minute).
+
+### Spell
+
+Write a few letters of a title with one finger. Write side by side, or pause
+about half a second between letters to reuse the same spot. The clock shows the
+letters and close alternatives in large type. Flick left to erase the last
+character, and again to erase more. After a longer pause it reads
+likely subscriptions through the headphones. Tap during a name or within **one
+second** after it ends to select it, even with only one match. More handwriting
+refines the search. After five idle seconds with the list finished, writing
+starts a new search.
+
+To leave, hold still and lift without sliding. Once the volume has changed,
+lifting keeps the letters, even if you slid back to where you began.
+
+A pick from the Shelf or Spell lasts until the headphones are next turned on,
+which starts the auto-start show again.
+
+### Sound cues
+
+Soft tones in the headphones mark a pause, the Shelf opening or closing, its far
+end, and the volume limits. Turn them off with **Sound cues** in settings.
+
+## Screen
 
 Android's own screensaver layer (SystemUI's dream overlay) is turned away, so
 its gestures are gone: a tap low on the screen that rolls slightly upward used
 to count as "swipe up to unlock" and light the phone to the lock screen, and
 swipes down (shade) and in from the edges (switch screensaver) are gone too.
 To leave Nightstand, swipe inward from either side edge or use the power button.
-While you're spelling, the first swipe or Back only cancels that.
-- **Turn off the Bose:** pauses.
+On the Shelf or in Spell, the first swipe or Back only returns to the clock.
 
 If a podcast is already playing on the speaker when the screensaver starts,
 it keeps playing and the gestures control it too. A tap pauses it; tapping
@@ -48,9 +96,29 @@ By default the screen is held at its lowest backlight while Nightstand shows,
 so it looks the same in any room and the full-screen preview is exact. (Apps
 can't start the real screensaver while the phone is unplugged.)
 
-Open **Nightstand → Try Nightstand now** to use the same clock, handwriting,
-playback and headphone controls while unplugged. Use Android Back to leave
-the preview. The English handwriting model downloads on first use and is then
+## Try it unplugged
+
+Open **Nightstand → Try Nightstand (Simulation)** for the same clock, Shelf and
+Spell without the dock or the headphones. While the headphones aren't
+connected, it acts as if they were:
+
+- A dim strip along the bottom shows what you'd hear: `♪ Shelf`,
+  `♪ Next episode, …`, `♪ Vol 3/5`, `♪ +30s`.
+- **Simulate BT connect** in the top right corner acts as if the headphones had just been
+  switched on: `♪ BT connected → <show>`, then the show starts.
+- **Simulation on/off** next to it switches to the real rules, where nothing
+  starts without the headphones. **Simulate headphones in Try Nightstand** in settings
+  sets how it begins.
+
+Episodes and shows come from your real podcast player, but playing them is only
+pretend. The simulation never starts real playback, changes the phone's volume or saves
+listening history. A pause does reach a podcast that's really playing on the
+speaker. When the real headphones connect, everything becomes real, and the strip stays.
+The screensaver itself never simulates.
+
+## Handwriting practice
+
+The English handwriting model downloads on first use and is then
 available offline. Open **Practice handwriting** in Nightstand settings. **Test**
 shows up to 16 distinct readings for the whole entry after each pause. Each
 percentage is an estimated share among the readings shown. Nightstand combines
@@ -111,7 +179,9 @@ output is connected. If headphone playback loses that route (headphones off,
 route change) it pauses at once; a guard re-checks every 2 s as well.
 Spoken choices are synthesized to a private audio file. The prompt player
 requests the configured headphones and starts muted. It checks its actual output
-before raising the volume and stops on route loss. Nothing vibrates.
+before raising the volume and stops on route loss. Sound cues work the same way:
+the tone isn't handed to Android until its silent track is known to be going to
+the headphones. Nothing vibrates.
 
 ## How it works
 
@@ -126,10 +196,16 @@ before raising the volume and stops on route loss. Nothing vibrates.
   (100 per page), newest first, and plays the first one that isn't played and
   has enough left. It also records positions and finished episodes from its own
   playback.
-- Taps are counted by hand (GestureDetector has no triple tap). Once a stroke
-  starts as handwriting, it stays handwriting through pauses and crossbars.
-  A stationary hold switches the touch to volume until the finger lifts, and
-  the volume changes as its sideways distance crosses each step.
+- `NightSession` is always on the clock, on the Shelf or in Spell.
+  `CompassGestures` reads touches on the first two: each touch is a tap, a volume
+  drag, a flick or a hold, and never changes its mind. `ClockGestures` reads
+  touches in Spell. Once a stroke starts as handwriting there, it stays handwriting
+  through pauses and crossbars.
+- `ShelfState` is the row of choices, `ShowHistory` ranks the shows,
+  `NextEpisode` picks the episode, and `SpellingPause` remembers whether opening
+  the Shelf or Spell is what paused playback.
+- `Deck` is the player as the session sees it. `Deck.Real` wraps the media
+  session. `Deck.Simulated` only remembers what it was told, so it can't make a sound.
 
 Settings live in `Settings` (SharedPreferences) and are re-read each time the
 screensaver starts.

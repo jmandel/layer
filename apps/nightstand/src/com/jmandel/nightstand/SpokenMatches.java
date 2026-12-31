@@ -3,6 +3,7 @@ package com.jmandel.nightstand;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
+import android.media.AudioRouting;
 import android.media.MediaPlayer;
 import android.media.browse.MediaBrowser.MediaItem;
 import android.os.Build;
@@ -15,11 +16,15 @@ import java.io.File;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.function.Consumer;
 import java.util.function.ToDoubleFunction;
 
-/** Synthesizes to a private file. Only our headphone-routed player can make it audible. */
+/**
+ * Synthesizes to a private file. Only our headphone-routed player can make it audible.
+ * In simulation without headphones, each prompt is only captioned, for about as long as it would take to say.
+ */
 final class SpokenMatches {
     static final AudioAttributes AUDIO = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -28,10 +33,11 @@ final class SpokenMatches {
     private final Handler handler;
     private final Supplier<AudioDeviceInfo> headphones;
     private final ToDoubleFunction<AudioDeviceInfo> gain;
-    private final Consumer<String> offeredTitle;
+    private final Consumer<String> offeredTitle, caption;
+    private final BooleanSupplier captionsOnly;
     private final File cache;
     private final TextToSpeech speech;
-    private boolean ready, closed, started, audible;
+    private boolean ready, closed, started, audible, captioning;
     private float appliedGain;
     private List<MediaItem> choices = Collections.emptyList();
     private String message;
@@ -45,11 +51,14 @@ final class SpokenMatches {
     private final Runnable guard = this::checkRoute;
 
     SpokenMatches(Context ctx, Handler handler, Supplier<AudioDeviceInfo> headphones,
-                  ToDoubleFunction<AudioDeviceInfo> gain, Consumer<String> offeredTitle) {
+                  ToDoubleFunction<AudioDeviceInfo> gain, Consumer<String> offeredTitle,
+                  BooleanSupplier captionsOnly, Consumer<String> caption) {
         this.handler = handler;
         this.headphones = headphones;
         this.gain = gain;
         this.offeredTitle = offeredTitle;
+        this.captionsOnly = captionsOnly;
+        this.caption = caption;
         cache = ctx.getCacheDir();
         speech = new TextToSpeech(ctx, status -> handler.post(() -> initialized(status)));
     }
@@ -82,7 +91,7 @@ final class SpokenMatches {
     }
 
     MediaItem offered() { return offered; }
-    boolean active() { return target != null; }
+    boolean active() { return target != null || captioning; }
 
     private void sayNext() {
         clearOffer();
@@ -91,12 +100,13 @@ final class SpokenMatches {
             return;
         }
         target = headphones.get();
-        if (target == null) {
+        captioning = target == null && captionsOnly.getAsBoolean();
+        if (target == null && !captioning) {
             Log.i(Podcasts.TAG, "speech suppressed: no exclusive headphone route");
             stop();
             return;
         }
-        if (!ready) return;
+        if (!ready && !captioning) return;
         String text = message;
         speaking = null;
         if (text == null) {
@@ -104,6 +114,14 @@ final class SpokenMatches {
             text = speaking.getDescription().getTitle().toString();
         }
         message = null;
+        caption.accept(text);
+        if (captioning) {
+            // Stops here: no speech engine, no player.
+            offered = speaking;
+            if (offered != null) offeredTitle.accept(text);
+            handler.postDelayed(advance, 600 + 60L * text.length() + 1000);
+            return;
+        }
         utterance = Integer.toString(++serial);
         try {
             clip = File.createTempFile("spoken-", ".wav", cache);
@@ -156,16 +174,17 @@ final class SpokenMatches {
         }
     }
 
+    /** Every output a player or track is really going to; empty until Android knows. */
+    static List<AudioDeviceInfo> routes(AudioRouting output) {
+        if (Build.VERSION.SDK_INT >= 36) return output.getRoutedDevices();
+        AudioDeviceInfo route = output.getRoutedDevice();
+        return route == null ? Collections.emptyList() : Collections.singletonList(route);
+    }
+
     private void verifyPlayerRoute() {
         if (!stillRouted()) { stop(); return; }
         if (!player.isPlaying()) return;
-        List<AudioDeviceInfo> routes;
-        if (Build.VERSION.SDK_INT >= 36) {
-            routes = player.getRoutedDevices();
-        } else {
-            AudioDeviceInfo route = player.getRoutedDevice();
-            routes = route == null ? Collections.emptyList() : Collections.singletonList(route);
-        }
+        List<AudioDeviceInfo> routes = routes(player);
         if (routes.isEmpty() && !audible) return;  // still muted while Android sets up the track
         if (routes.size() != 1 || routes.get(0).getId() != target.getId()) {
             stop();
@@ -221,6 +240,7 @@ final class SpokenMatches {
         next = 0;
         choices = Collections.emptyList();
         target = null;
+        captioning = false;
     }
 
     void close() {

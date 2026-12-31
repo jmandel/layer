@@ -32,7 +32,7 @@ class NightView extends View {
     private SimpleDateFormat fmt;
     private float sizeFraction;
     private boolean drift, showStatus, cancelHint;
-    private String status, reading, alternative, title;
+    private String status, reading, alternative, title, mode, caption;
     private int volume, volumeMax;
     private long volumeShownAt;
 
@@ -62,6 +62,18 @@ class NightView extends View {
 
     void setStatus(String s) {
         status = s;
+        invalidate();
+    }
+
+    /** Where you are when that isn't the bare clock, and the way out; null on the clock. */
+    void setMode(String s) {
+        mode = s;
+        invalidate();
+    }
+
+    /** Simulation only: the strip along the bottom with what the headphones would be playing. */
+    void setCaption(String s) {
+        caption = s;
         invalidate();
     }
 
@@ -143,7 +155,6 @@ class NightView extends View {
         }
 
         if (SystemClock.uptimeMillis() - volumeShownAt < VOLUME_SHOWN_MS && volumeMax > 0) {
-            // Horizontal, matching the sideways drag that sets it.
             float barW = w * 0.5f, left = (w - barW) / 2f, y = h * 0.85f, bh = h * 0.012f;
             float filled = barW * Math.min(volume, volumeMax) / volumeMax;
             bar.setStyle(Paint.Style.STROKE);
@@ -151,6 +162,9 @@ class NightView extends View {
             bar.setStyle(Paint.Style.FILL);
             c.drawRect(left, y, left + filled, y + bh, bar);
         }
+
+        if (mode != null) drawBlock(c, mode, h * .875f, h * .05f, side * .04f, false);
+        if (caption != null) drawBlock(c, caption, h * .925f, h * .06f, side * .05f, false);
 
         // Redraw at the next minute boundary.
         long now = System.currentTimeMillis();

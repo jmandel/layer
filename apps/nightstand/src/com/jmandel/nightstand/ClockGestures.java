@@ -5,7 +5,7 @@ import android.view.MotionEvent;
 
 import com.google.mlkit.vision.digitalink.recognition.Ink;
 
-/** Keeps handwriting and taps separate from live volume drags. */
+/** Touches while spelling. Keeps handwriting and taps separate from live volume drags. */
 final class ClockGestures {
     private static final long VOLUME_HOLD_MS = 500;
     private static final long QUICK_TAP_MS = 220;

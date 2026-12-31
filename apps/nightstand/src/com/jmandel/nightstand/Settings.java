@@ -72,7 +72,7 @@ class Settings {
                 return error("should be one of " + String.join(", ", choices));
             }
             if (key.equals("clockColor") && !s.matches("#[0-9a-fA-F]{6}")) return error("should look like #8B0000");
-            if (s.trim().isEmpty()) return error("shouldn't be empty");
+            if (s.trim().isEmpty()) return key.equals("podcast") ? "" : error("shouldn't be empty");
             return s;
         }
 
@@ -104,8 +104,9 @@ class Settings {
                     "while the screensaver shows, start the podcast when the headphones connect"),
             Field.text("headphones", "Headphones", "Bose QC35 II",
                     "Bluetooth name of the headphones; only plays when these are the media output"),
-            Field.text("podcast", "Podcast", "Spilled Milk",
-                    "exact AntennaPod subscription title to play from"),
+            Field.text("podcast", "Auto-start show", "Spilled Milk",
+                    "exact podcast subscription title to start when the headphones connect, also always the first "
+                            + "show on the Shelf; \"\" for whatever was playing last"),
             Field.num("startVolume", "Starting volume", 2, 1, 10,
                     "media volume step to start at (the phone has 25 steps)"),
             Field.num("maxVolumePct", "Never louder than", 20, 5, 50,
@@ -116,6 +117,12 @@ class Settings {
                     "seconds forward on double-tap"),
             Field.num("skipBackSeconds", "Triple-tap skips back", 10, 5, 60,
                     "seconds back on triple-tap (shorter than forward so you can step back after an overshoot)"),
+            Field.bool("soundCues", "Sound cues", true,
+                    "soft tones in the headphones for pausing, the Shelf opening or closing, its far end, "
+                            + "and the volume limits"),
+            Field.bool("simulate", "Simulate headphones in Try Nightstand", true,
+                    "when trying Nightstand without the headphones, act as if they're connected and show captions "
+                            + "instead of playing anything; never affects the real screensaver"),
             Field.text("clockColor", "Clock color", "#8B0000",
                     "clock color as #RRGGBB at full brightness; dark reds are easiest on night vision"),
             Field.num("clockBrightness", "Clock brightness", 80, 5, 100,
@@ -176,6 +183,7 @@ class Settings {
     boolean autoStart() { return policy.optBoolean("autoStart"); }
     /** Bluetooth device name; matches outputs whose name contains it. */
     String headphones() { return policy.optString("headphones"); }
+    /** The show to start when the headphones connect, or empty for whatever was playing last. */
     String podcast() { return policy.optString("podcast"); }
     /** Volume steps (of the stream's max, 25 on this phone). */
     int startVolume() { return policy.optInt("startVolume"); }
@@ -183,6 +191,8 @@ class Settings {
     int minMinutesLeft() { return policy.optInt("minMinutesLeft"); }
     int skipSeconds() { return policy.optInt("skipSeconds"); }
     int skipBackSeconds() { return policy.optInt("skipBackSeconds"); }
+    boolean soundCues() { return policy.optBoolean("soundCues"); }
+    boolean simulate() { return policy.optBoolean("simulate"); }
     int clockColor() { return android.graphics.Color.parseColor(policy.optString("clockColor")); }
     int clockBrightness() { return policy.optInt("clockBrightness"); }
     int clockWeight() { return policy.optInt("clockWeight"); }
@@ -255,7 +265,8 @@ class Settings {
     }
 
     private static String show(Object v) {
-        return v instanceof Boolean ? ((Boolean) v ? "on" : "off") : String.valueOf(v);
+        if (v instanceof Boolean) return (Boolean) v ? "on" : "off";
+        return "".equals(v) ? "last played" : String.valueOf(v);
     }
 
     static Field field(String key) {

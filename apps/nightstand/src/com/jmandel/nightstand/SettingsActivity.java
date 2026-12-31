@@ -49,6 +49,9 @@ public class SettingsActivity extends Activity {
     private static final String PIXEL_CLOCK =
             "com.google.assistant.hubui/com.google.assistant.hubui.dream.EverydayClockDreamService";
 
+    /** Shown for an empty auto-start show. */
+    private static final String LAST_PLAYED = "Last played";
+
     private Settings settings;
     private SettingsStyle style;
     /** The whole page, and the rounded group of rows being filled. */
@@ -70,14 +73,18 @@ public class SettingsActivity extends Activity {
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-        action(actions, pill("Try Nightstand now", true, () -> startActivity(new Intent(this, PreviewActivity.class)
+        action(actions, pill("Try Nightstand (Simulation)", true, () -> startActivity(new Intent(this, PreviewActivity.class)
                 .putExtra(PreviewActivity.INTERACTIVE, true))));
         action(actions, pill("Practice handwriting", false,
                 () -> startActivity(new Intent(this, LetterTrainingActivity.class))));
         root.addView(actions);
-        text("Turn on your headphones and a podcast starts "
-                + "quietly through them. Tap to pause, double-tap to skip ahead, triple-tap to go "
-                + "back. Write anywhere on the screen with one finger to pause the podcast and search. Flick left to erase one letter. Swipe inward from either side edge to exit. For volume, hold still for half a second, then slide right for louder or left for quieter. Tap during a show’s name or within one second after it ends to select it through your headphones. Never plays out loud, never vibrates.",
+        text("Try it right here: no dock or headphones needed. Captions show what you'd hear.\n\n"
+                + "Turn on your headphones and a podcast starts quietly through them. Tap to pause, double-tap to skip "
+                + "ahead, triple-tap to go back. Drag up or down for volume.\n\n"
+                + "Hold still to open the Shelf, then flick right for the next episode and your shows, and tap the one "
+                + "you want. Flick left from the start to spell a show's name instead. Hold again to close. "
+                + "Swipe inward from either side edge to go back or exit.\n\n"
+                + "Never starts anything out loud, never vibrates.",
                 14, style.onSurfaceVariant, root).setPadding(0, pad, 0, 0);
 
         heading("Behavior");
@@ -87,11 +94,16 @@ public class SettingsActivity extends Activity {
         autoPlay = toggle("Auto-play",
                 "While the screensaver is showing, start the podcast when your headphones connect.",
                 settings.autoStart(), on -> settings.set("autoStart", on));
+        toggle("Sound cues", "Soft tones in the headphones for pausing, the Shelf, and the volume limits.",
+                settings.soundCues(), on -> settings.set("soundCues", on));
+        toggle("Simulate headphones in Try Nightstand",
+                "Without your headphones, act as if they're connected and show captions. Nothing plays out loud.",
+                settings.simulate(), on -> settings.set("simulate", on));
 
         heading("Headphones");
         headphonePicker();
 
-        heading("Podcast");
+        heading("Show to start when headphones connect");
         podcastPicker();
 
         int maxSteps = getSystemService(AudioManager.class).getStreamMaxVolume(AudioManager.STREAM_MUSIC);
@@ -399,7 +411,9 @@ public class SettingsActivity extends Activity {
         List<String> names = new ArrayList<>();
         Podcasts podcasts = new Podcasts(this);
         String player = podcasts.playerName();
-        LinearLayout row = picker(names, settings.podcast(), v -> settings.set("podcast", v),
+        names.add(LAST_PLAYED);
+        LinearLayout row = picker(names, autoStartShow(),
+                v -> settings.set("podcast", v.equals(LAST_PLAYED) ? "" : v),
                 "Loading your " + player + " subscriptions…");
         Spinner spinner = (Spinner) row.getChildAt(0);
         TextView note = (TextView) row.getChildAt(1);
@@ -407,8 +421,10 @@ public class SettingsActivity extends Activity {
             List<String> titles = new ArrayList<>();
             for (MediaBrowser.MediaItem f : feeds) titles.add(String.valueOf(f.getDescription().getTitle()));
             titles.sort(String.CASE_INSENSITIVE_ORDER);
-            fill(spinner, titles, settings.podcast());
-            note.setText("Plays the newest unfinished episode from " + player + " with enough time left.");
+            titles.add(0, LAST_PLAYED);
+            fill(spinner, titles, autoStartShow());
+            note.setText("Plays its newest unfinished episode from " + player + " with enough time left. "
+                    + "It's also always the first show on the Shelf.");
             podcasts.disconnect();
         }).exceptionally(error -> {
             note.setText("Couldn’t load " + player + " subscriptions.");
@@ -416,6 +432,8 @@ public class SettingsActivity extends Activity {
             return null;
         });
     }
+
+    private String autoStartShow() { return settings.podcast().isEmpty() ? LAST_PLAYED : settings.podcast(); }
 
     /** A dropdown with a note under it; returns the row holding exactly those two views. */
     private LinearLayout picker(List<String> options, String current, java.util.function.Consumer<String> onPick,
