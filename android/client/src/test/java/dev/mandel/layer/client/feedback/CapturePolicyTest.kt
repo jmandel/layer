@@ -23,8 +23,8 @@ class CapturePolicyTest {
     }
 
     @Test
-    fun strictAllowlistPermitsOnlyLayerPodsAndReed() {
-        for (pkg in listOf("dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.reed")) {
+    fun strictAllowlistPermitsOnlyLayerPodsAndScroll() {
+        for (pkg in listOf("dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.scroll")) {
             assertFalse("Should not be treated as vault: $pkg", CapturePolicy.isVault(pkg))
             assertTrue("Expected allowlisted package: $pkg", CapturePolicy.isCaptureAllowed(pkg))
             val normal = CapturePolicy.decide(pkg, anyWindowSecure = false)
@@ -37,7 +37,7 @@ class CapturePolicyTest {
 
     @Test
     fun unlistedPackagesFailClosedBeforeCapture() {
-        for (pkg in listOf("dev.mandel.layer.passport", "dev.mandel.layer.newvault", "dev.mandel.layer.pods.debug", "com.example.other", "")) {
+        for (pkg in listOf("dev.mandel.layer.passport", "dev.mandel.layer.newvault", "dev.mandel.layer.pods.debug", "dev.mandel.layer.reed", "dev.mandel.layer.scroll.debug", "com.example.other", "")) {
             assertFalse("Should not be treated as vault: $pkg", CapturePolicy.isVault(pkg))
             assertFalse("Unlisted package must not be allowed: $pkg", CapturePolicy.isCaptureAllowed(pkg))
             for (secure in listOf(false, true)) {

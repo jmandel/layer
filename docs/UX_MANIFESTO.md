@@ -425,7 +425,7 @@ thumb.
 *Lessons:*
 - Stacked top app bars, filter-pill rows, search fields, and bottom navigation
   bars ate ~160–220 dp of vertical viewport on folded screens while scrolling
-  through Reed and Pods, turning reading into peeking through a mail slot.
+  through Scroll (formerly Reed) and Pods, turning reading into peeking through a mail slot.
 
 - [ ] Choose one pattern from [Top Chrome & Header Grammar](VISUAL_LANGUAGE.md#top-chrome--header-grammar).
       Searchable homes open into search. Streams put their filters on the

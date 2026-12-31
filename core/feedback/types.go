@@ -37,9 +37,9 @@ func ValidStatus(status string) bool {
 // permitted to carry debug attachments (screenshots, state, logcat).
 // Vault packages (e.g. .pass, .totp, and any debug/test variants) are never permitted.
 var AllowedAttachmentPackages = map[string]bool{
-	"dev.mandel.layer":      true,
-	"dev.mandel.layer.pods": true,
-	"dev.mandel.layer.reed": true,
+	"dev.mandel.layer":        true,
+	"dev.mandel.layer.pods":   true,
+	"dev.mandel.layer.scroll": true,
 }
 
 // IsAttachmentAllowed reports whether appPackage is on the strict Wall 5 allowlist.

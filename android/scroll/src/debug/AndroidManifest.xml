@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation android:name=".XRouteCheck" android:targetPackage="dev.mandel.layer.scroll" />
+    <instrumentation android:name=".ReaderCheck" android:targetPackage="dev.mandel.layer.scroll" />
+    <application>
+        <activity android:name=".RouteTestActivity" android:exported="false" android:theme="@style/Scroll" />
+    </application>
+</manifest>

@@ -1,0 +1,21 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<body>
+<script>
+function post(id, text) {
+  document.body.insertAdjacentHTML("beforeend",
+    '<div data-testid="cellInnerDiv"><article data-testid="tweet">' +
+    '<div data-testid="User-Name"><span>Ink Studio</span><span>@ink</span></div>' +
+    '<a href="/ink/status/' + id + '"><time datetime="' + new Date().toISOString() + '">now</time></a>' +
+    '<div data-testid="tweetText">' + text + '</div></article></div>');
+}
+post(101, 'A field guide to color. Part one.');
+setTimeout(() => {
+  document.body.insertAdjacentHTML("beforeend", '<div data-testid="cellInnerDiv"><h2>Most relevant replies</h2></div>');
+  post(102, 'Start with a single drop of blue.');
+  post(103, 'Print a second layer in yellow.');
+  document.body.insertAdjacentHTML("beforeend", '<div data-testid="cellInnerDiv"><h2>Discover more</h2></div>');
+  post(999, 'Recommendation');
+}, 1450);
+setTimeout(() => fetch(new URL('/graphql/test/TweetDetail', location.href)), 2550);
+</script>

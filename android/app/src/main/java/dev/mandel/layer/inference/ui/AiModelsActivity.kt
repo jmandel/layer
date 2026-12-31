@@ -191,7 +191,7 @@ internal enum class SearchAction(private val idle: String, private val underWay:
 /** Calm plain-English feedback, scoped to the card it concerns when [accountId] is set (§4, §6). */
 private data class Notice(val text: String, val isError: Boolean, val accountId: String? = null)
 
-/** An app sent the user here to approve AI access (deep link from Reed, Pods, …). */
+/** An app sent the user here to approve AI access (deep link from Scroll, Pods, …). */
 private data class AccessRequest(
     val pkg: String,
     val label: String,
@@ -954,6 +954,7 @@ class AiModelsActivity : ComponentActivity() {
         private const val PENDING_FALLBACK_MS = 4_000L
 
         private val SUITE_LABELS = linkedMapOf(
+            "dev.mandel.layer.scroll" to "Scroll",
             "dev.mandel.layer.reed" to "Reed",
             "dev.mandel.layer.helm" to "Helm",
             "dev.mandel.layer.pods" to "Pods",
@@ -1039,7 +1040,7 @@ private fun AiModelsScreen(
 
     fun isReady(spec: LocalModelSpec) = downloads[spec.id]?.status == ModelDownloader.STATUS_READY
     // "Recommended" stays about general-purpose language & vision: installing transcription alone
-    // must not hide the E2B hint, because Reed and other text/image apps still can't run anything.
+    // must not hide the E2B hint, because Scroll and other text/image apps still can't run anything.
     val anyGenerationReady = ModelCatalog.LOCAL_MODELS.any(::isReady)
     // Any installed on-device capability (Gemma or ASR) means an approved app can do *something* locally.
     val anyOnDeviceReady = ModelCatalog.ALL_MODELS.any(::isReady)

@@ -164,7 +164,7 @@ object FeedbackAttachments {
      * Validates incoming capture URIs against [appPackage] and [token].
      *
      * Wall 4 defense: refuses immediately for any package outside the strict 3-package allowlist
-     * (`Layer`, `Pods`, `Reed`), invalid token, wrong authority, or mismatched path.
+     * (`Layer`, `Pods`, `Scroll`), invalid token, wrong authority, or mismatched path.
      */
     fun validateCaptureUris(
         appPackage: String,

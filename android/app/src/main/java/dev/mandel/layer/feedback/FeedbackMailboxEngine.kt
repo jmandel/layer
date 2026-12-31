@@ -1461,7 +1461,7 @@ internal class FeedbackMailboxEngine(
         val ALLOWED_ATTACHMENT_PACKAGES: Set<String> = setOf(
             "dev.mandel.layer",
             "dev.mandel.layer.pods",
-            "dev.mandel.layer.reed",
+            "dev.mandel.layer.scroll",
         )
 
         private val ID_TIMESTAMP_REGEX = Regex("^(\\d{13})-[0-9a-f]{8}$")
@@ -1580,6 +1580,7 @@ internal class FeedbackMailboxEngine(
         private fun fallbackAppName(appPackage: String): String = when (appPackage) {
             "dev.mandel.layer" -> "Layer"
             "dev.mandel.layer.pods" -> "Pods"
+            "dev.mandel.layer.scroll" -> "Scroll"
             "dev.mandel.layer.reed" -> "Reed"
             "dev.mandel.layer.pass" -> "Pass"
             "dev.mandel.layer.totp" -> "Codes"

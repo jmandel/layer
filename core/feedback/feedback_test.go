@@ -122,7 +122,7 @@ func TestValidIDAndWall5Allowlist(t *testing.T) {
 		}
 	}
 
-	for _, pkg := range []string{"dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.reed"} {
+	for _, pkg := range []string{"dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.scroll"} {
 		if !IsAttachmentAllowed(pkg) {
 			t.Errorf("IsAttachmentAllowed(%q) = false, want true", pkg)
 		}
@@ -130,7 +130,7 @@ func TestValidIDAndWall5Allowlist(t *testing.T) {
 	for _, pkg := range []string{
 		"", "dev.mandel.layer.pass", "dev.mandel.layer.totp",
 		"dev.mandel.layer.pass.debug", "dev.mandel.layer.totp.staging",
-		"dev.mandel.layer.pods.debug", "com.example.other",
+		"dev.mandel.layer.pods.debug", "dev.mandel.layer.reed", "dev.mandel.layer.scroll.debug", "com.example.other",
 	} {
 		if IsAttachmentAllowed(pkg) {
 			t.Errorf("IsAttachmentAllowed(%q) = true, want false", pkg)
@@ -292,7 +292,7 @@ func TestStoreQuotaEvictionOrderAndNeverEvictsReportText(t *testing.T) {
 
 	// Submit a 3rd report with 4000B attachment -> must evict RESOLVED report's attachment FIRST (even though it's newer than openOld!).
 	idOpenNew := "1734800003000-00000003"
-	if _, err := st.Submit("dev1", makeSubmitBody(t, idOpenNew, "dev.mandel.layer.reed", 1734800003000, rep, att4k)); err != nil {
+	if _, err := st.Submit("dev1", makeSubmitBody(t, idOpenNew, "dev.mandel.layer.scroll", 1734800003000, rep, att4k)); err != nil {
 		t.Fatalf("submit open new: %v", err)
 	}
 

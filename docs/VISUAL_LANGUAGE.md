@@ -330,10 +330,11 @@ All foreground geometry fits comfortably inside the `108 × 108` adaptive canvas
 | **Codes** | Six rounded digit cells (`3 × 2`) | `#396B63` | Eucalyptus | `6.07 : 1` |
 | **Pass** | Diagonal key with circular bow & stepped teeth | `#536438` | Moss | `6.47 : 1` |
 | **Pods** | Rounded play triangle + paired broadcast arcs | `#57568C` | Muted indigo | `6.74 : 1` |
+| **Scroll** | Vellum with two rolled ends | `#97492F` | Terracotta | `6.34 : 1` |
 | **Nightstand** | Crescent moon + four-point star | `#484F70` | Twilight | `7.99 : 1` |
 | **DingDong** | Solid bell with crown & detached clapper | `#934F44` | Fired clay | `6.10 : 1` |
 
-### Adaptive XML wrapper (all 6 apps)
+### Adaptive XML wrapper
 
 One file in `res/mipmap-anydpi-v26/ic_launcher.xml` (plus `ic_launcher_round.xml`) covers API 26–32 and API 33+ — older Android versions cleanly ignore `<monochrome>` (matching Pods' existing setup). Each app references its own `pl_launcher_bg_<app>` color and `pl_launcher_<app>` foreground/monochrome mark:
 
@@ -384,6 +385,13 @@ Each foreground vector uses this exact wrapper (`108 × 108 dp`, `fillColor="#FF
   M38.4 42.3 A19.5 19.5 0 0 0 38.4 65.7 A2.75 2.75 0 0 0 42.8 62.4 A14 14 0 0 1 42.8 45.6 A2.75 2.75 0 0 0 38.4 42.3 Z
   M69.6 42.3 A19.5 19.5 0 0 1 69.6 65.7 A2.75 2.75 0 0 1 65.2 62.4 A14 14 0 0 0 65.2 45.6 A2.75 2.75 0 0 1 69.6 42.3 Z
   ```
+- **Scroll (`android/scroll/src/main/res/`).** Vellum uses one opaque white
+  `evenOdd` path in `drawable/pl_launcher_scroll.xml` for both layers. Its
+  maximum radius is 29.61 dp. Pair it with app-local `pl_launcher_bg_scroll`
+  (`#97492F`). Keep terracotta on the launcher. Use `LayerTheme`, `pl_window_bg`
+  and 2 dp `ic_scroll_*` outlines in the reader. The feed splits at 664 dp
+  with 16 dp list gutters and 24 dp detail gutters. The reader splits at 600 dp.
+  See the [launcher comparison](proposals/scroll-icon-sheet.png).
 - **Nightstand (`pl_launcher_nightstand.xml`, bg `#484F70`):**
   ```text
   M54 26 A28 28 0 1 0 82 54 A20 20 0 1 1 54 26 Z
