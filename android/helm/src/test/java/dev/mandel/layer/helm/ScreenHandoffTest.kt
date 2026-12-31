@@ -143,4 +143,42 @@ class ScreenHandoffTest {
         assertTrue(list[1].field && list[1].focused)
         assertTrue(list[2].checked == true && !list[2].enabled)
     }
+
+    @Test fun nonSensitiveEditFieldsKeepLabelsAndChildButtonsInJsonWhileRedactingTypedText() {
+        val searchField = El(
+            box, type = "EditText", edit = true, focused = true,
+            text = "Marc", desc = "Search", hint = "Search",
+            kids = listOf(
+                El(box, type = "ImageButton", can = true, desc = "Close search"),
+                El(box, type = "ImageButton", can = true, desc = "Clear search"),
+                El(box, type = "TextView", text = "Marc"), // passive echo of typed value
+            ),
+        )
+        val composeField = El(
+            box, type = "EditText", edit = true,
+            text = "a@b.c",
+            kids = listOf(El(box, type = "TextView", text = "Email")),
+        )
+        var ref = 0
+        val json = Reading(listOf(searchField, composeField)).json { ++ref }
+        assertFalse("typed value must not leak into JSON", json.contains("Marc"))
+        assertFalse("typed value must not leak into JSON", json.contains("a@b.c"))
+        val controls = semanticControls(json)
+        assertEquals(listOf("Search", "Close search", "Clear search", "Email"), controls.map { it.label })
+
+        // Typing a short letter ("a") or the word "search" still preserves Search / Close search buttons.
+        val shortTyped = semanticControls(Reading(listOf(searchField.copy(text = "a"))).json { ++ref })
+        assertEquals(listOf("Search", "Close search", "Clear search"), shortTyped.map { it.label })
+        val wordTyped = semanticControls(Reading(listOf(searchField.copy(text = "search"))).json { ++ref })
+        assertTrue("Close search" in wordTyped.map { it.label } && "Clear search" in wordTyped.map { it.label })
+
+        // Password and sensitive fields still wipe every label and child button.
+        val secretWithBtn = searchField.copy(
+            password = true,
+            kids = listOf(El(box, type = "ImageButton", can = true, desc = "Reveal secret")),
+        )
+        val secretJson = Reading(listOf(secretWithBtn)).json { ++ref }
+        assertFalse(secretJson.contains("Search"))
+        assertFalse(secretJson.contains("Reveal secret"))
+    }
 }

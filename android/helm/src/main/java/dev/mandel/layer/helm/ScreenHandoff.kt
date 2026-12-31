@@ -91,7 +91,7 @@ internal fun semanticControls(json: String): List<SemanticControl> = buildList {
         if (!field && checked == null && !node.optBoolean("can")) continue
         val label = when {
             node.optBoolean("password") -> "Password"
-            field -> node.optString("hint").ifBlank { "Text field" }
+            field -> node.optString("hint").ifBlank { node.optString("name") }.ifBlank { "Text field" }
             else -> node.optString("name").trim().takeIf { it.isNotBlank() } ?: continue
         }
         add(SemanticControl(node.getInt("ref"), label, field, checked, !node.optBoolean("off"),

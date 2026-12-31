@@ -55,13 +55,55 @@ data class El(
     /** From Java, which has no copy(kids = …). */
     fun copyWith(kids: List<El>) = copy(kids = kids)
 
-    /** Never fold an editable value or a descendant echo into a private control label. */
+    /** Never fold a password/sensitive value, or an editable value echo in JSON, into a control label. */
     fun redacted(json: Boolean): El = when {
-        password || sensitive || json && edit -> copy(text = null, desc = null, more = null, state = null,
-            hint = if (password || sensitive || hint == text && !hinting) null else hint,
-            role = null, kids = emptyList())
+        password || sensitive -> copy(text = null, desc = null, more = null, state = null,
+            hint = null, role = null, kids = emptyList())
+        json && edit -> {
+            val typed = if (!hinting) text?.takeUnless(::blank) else null
+            copy(
+                text = null,
+                desc = desc?.takeUnless { leaks(it, typed) },
+                more = more?.takeUnless { leaks(it, typed) },
+                state = state?.takeUnless { leaks(it, typed) },
+                hint = hint?.takeUnless { leaks(it, typed) },
+                role = role?.takeUnless { leaks(it, typed) },
+                kids = kids.mapNotNull { it.scrubTyped(typed) },
+            )
+        }
         kids.isEmpty() -> this
         else -> copy(kids = kids.map { it.redacted(json) })
+    }
+
+    private fun scrubTyped(typed: String?): El? {
+        val base = redacted(json = true)
+        if (typed == null) return base
+        val check: (String?) -> Boolean = if (base.control || base.scrolls) {
+            { v -> !blank(v) && v!!.trim().equals(typed.trim(), ignoreCase = true) }
+        } else {
+            { v -> leaks(v, typed) }
+        }
+        val scrubbed = base.copy(
+            text = base.text?.takeUnless(check),
+            desc = base.desc?.takeUnless(check),
+            more = base.more?.takeUnless(check),
+            state = base.state?.takeUnless(check),
+            hint = base.hint?.takeUnless(check),
+            role = base.role?.takeUnless(check),
+            kids = base.kids.mapNotNull { it.scrubTyped(typed) },
+        )
+        return if (!scrubbed.control && !scrubbed.scrolls && scrubbed.label == null && scrubbed.hint == null && scrubbed.kids.isEmpty()) {
+            null
+        } else {
+            scrubbed
+        }
+    }
+
+    private fun leaks(value: String?, typed: String?): Boolean {
+        if (blank(value) || blank(typed)) return false
+        val v = value!!.trim()
+        val t = typed!!.trim()
+        return v.equals(t, ignoreCase = true) || (t.length >= 4 && v.contains(t, ignoreCase = true))
     }
 
     val control get() = can || edit || checkable || holds
