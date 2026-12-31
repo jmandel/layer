@@ -40,6 +40,8 @@ var AllowedAttachmentPackages = map[string]bool{
 	"dev.mandel.layer":        true,
 	"dev.mandel.layer.pods":   true,
 	"dev.mandel.layer.scroll": true,
+	"dev.mandel.layer.helm":   true,
+	"dev.mandel.layer.leaf":   true,
 }
 
 // IsAttachmentAllowed reports whether appPackage is on the strict Wall 5 allowlist.

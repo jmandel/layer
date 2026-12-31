@@ -1,5 +1,6 @@
 package dev.mandel.layer
 
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import android.app.NotificationChannel
 import android.provider.Settings
 import android.content.ComponentName
@@ -85,6 +86,7 @@ class AccessActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        ShakeFeedback.attach(this, "Layer") { "Access" }
         Layer.init(this)
         setContent { LayerTheme { Screen() } }
     }

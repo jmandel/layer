@@ -16,6 +16,7 @@
         <package android:name="dev.mandel.layer.scroll" />
         <package android:name="dev.mandel.layer.reed" />
         <package android:name="dev.mandel.layer.helm" />
+        <package android:name="dev.mandel.layer.leaf" />
         <package android:name="dev.mandel.antennapod" />
         <package android:name="dev.mandel.voice" />
         <package android:name="com.tailscale.ipn" />

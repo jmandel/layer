@@ -1,10 +1,11 @@
 package dev.mandel.layer.feedback
 
 import android.content.Context
+import android.content.Intent
 import android.util.Log
 import dev.mandel.layer.FlushUrgency
 import dev.mandel.layer.Layer
-import dev.mandel.layer.client.feedback.ShakeFeedback
+import dev.mandel.layer.client.feedback.LayerFeedback
 import dev.mandel.layer.core.mobile.Mobile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -159,14 +160,17 @@ object FeedbackStore {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_SHAKE_ENABLED, true)
 
-    /** Persists the local `shake_feedback_enabled` preference and updates the in-process cache. */
+    /** Persists the local `shake_feedback_enabled` preference and invalidates listening processes. */
     fun setShakeEnabled(context: Context, enabled: Boolean) {
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_SHAKE_ENABLED, enabled)
             .apply()
-        ShakeFeedback.setCachedEnabled(enabled)
+        context.applicationContext.sendBroadcast(
+            Intent(LayerFeedback.ACTION_FEEDBACK_SETTING_CHANGED),
+            LayerFeedback.ACCESS_PERMISSION,
+        )
     }
 
     // ---- Mailbox status helpers ----

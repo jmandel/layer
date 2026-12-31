@@ -121,7 +121,7 @@ object FeedbackUiModel {
 
     /** Vault packages count as withheld even if the launch extra is missing (wall 4). */
     fun withheldReason(extra: String?, appPackage: String): CaptureWithheld = when {
-        extra == CapturePolicy.WITHHELD_VAULT || CapturePolicy.isVault(appPackage.trim()) -> CaptureWithheld.VAULT
+        extra == CapturePolicy.WITHHELD_VAULT || CapturePolicy.isVault(appPackage) -> CaptureWithheld.VAULT
         extra == CapturePolicy.WITHHELD_SECURE -> CaptureWithheld.SECURE
         else -> CaptureWithheld.NONE
     }
@@ -343,7 +343,7 @@ object FeedbackUiModel {
     ): FeedbackItem = FeedbackItem(
         id = id,
         appName = if (includeContext) ctx.appName.trim() else "",
-        appPackage = if (includeContext) ctx.appPackage.trim() else "",
+        appPackage = if (includeContext) ctx.appPackage else "",
         appVersion = if (includeContext) ctx.appVersion.trim() else "",
         screen = if (includeContext) ctx.screen.trim() else "",
         folded = includeContext && ctx.folded,

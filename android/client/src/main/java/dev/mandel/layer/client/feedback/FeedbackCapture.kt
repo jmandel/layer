@@ -30,7 +30,7 @@ import kotlin.math.roundToInt
 /**
  * Wall 1 of 5-wall vault isolation: pure policy deciding which debug attachments may be captured.
  *
- * Uses a strict 3-package allowlist (`Layer`, `Pods`, `Scroll`): vault apps (`Pass`, `Codes`) return
+ * Uses a strict allowlist: vault apps (`Pass`, `Codes`) return
  * [WITHHELD_VAULT] for honest UI copy, and any other unlisted package is refused fail-closed
  * before capture ever touches client RAM. An allowlisted app with a visible `FLAG_SECURE` window
  * suppresses screenshots and logs while keeping safe structured app state.
@@ -44,6 +44,8 @@ object CapturePolicy {
         "dev.mandel.layer",
         "dev.mandel.layer.pods",
         "dev.mandel.layer.scroll",
+        "dev.mandel.layer.helm",
+        "dev.mandel.layer.leaf",
     )
 
     private val VAULT_PACKAGES = setOf(
@@ -62,15 +64,15 @@ object CapturePolicy {
     fun isVault(pkg: String): Boolean =
         VAULT_PACKAGES.any { pkg == it || pkg.startsWith("$it.") }
 
-    /** True only for packages on the strict 3-package allowlist. */
+    /** True only for packages on the strict allowlist. */
     fun isCaptureAllowed(pkg: String): Boolean =
-        pkg.trim() in ALLOWED_CAPTURE_PACKAGES
+        pkg in ALLOWED_CAPTURE_PACKAGES
 
-    fun decide(pkg: String, anyWindowSecure: Boolean): Allowed = when {
+    fun decide(pkg: String, anyWindowSecure: Boolean, includeLogs: Boolean = true): Allowed = when {
         isVault(pkg) -> Allowed(shot = false, log = false, state = false, withheld = WITHHELD_VAULT)
         !isCaptureAllowed(pkg) -> Allowed(shot = false, log = false, state = false, withheld = null)
         anyWindowSecure -> Allowed(shot = false, log = false, state = true, withheld = WITHHELD_SECURE)
-        else -> Allowed(shot = true, log = true, state = true, withheld = null)
+        else -> Allowed(shot = true, log = includeLogs, state = true, withheld = null)
     }
 
     /**
@@ -91,8 +93,8 @@ object CapturePolicy {
     }
 
     /** Convenience check combining package policy and live window inspection. */
-    fun decide(activity: Activity): Allowed =
-        decide(activity.applicationContext.packageName, isAnyWindowSecure(activity))
+    fun decide(activity: Activity, includeLogs: Boolean = true): Allowed =
+        decide(activity.applicationContext.packageName, isAnyWindowSecure(activity), includeLogs)
 }
 
 /**
@@ -152,8 +154,9 @@ object FeedbackCapture {
     fun startOnShake(
         activity: Activity,
         stateProvider: () -> Map<String, String>,
+        includeLogs: Boolean = true,
     ): StartedCapture {
-        val allowed = CapturePolicy.decide(activity)
+        val allowed = CapturePolicy.decide(activity, includeLogs)
         if (!allowed.shot && !allowed.state && !allowed.log) {
             FeedbackCaptureProvider.clear()
             return StartedCapture(token = null, allowed = allowed, parts = emptyList())

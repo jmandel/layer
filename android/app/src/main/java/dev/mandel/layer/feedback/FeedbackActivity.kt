@@ -177,8 +177,8 @@ private val ChipShape = RoundedCornerShape(12.dp)
 /**
  * Layer's Shake-to-Feedback / Send feedback screen.
  *
- * Opens dictation-ready (field focused, keyboard up), saves to the encrypted `layer.feedback`
- * collection via [FeedbackStore], and lists recent feedback with replies from the user's agent.
+ * Opens dictation-ready (field focused, keyboard up), saves to the age-sealed `/v1/feedback`
+ * mailbox via [FeedbackStore], and lists recent feedback with replies from the user's agent.
  * When another Layer app opened it, Send returns straight to that app.
  *
  * Exported, so it never reads a mailbox key from its intent: here a key can only be pasted by the

@@ -50,7 +50,7 @@ class MainActivity : ComponentActivity() {
                     else -> "Feed"
                 }
             },
-            stateProvider = { debugState(controller) },
+            stateProvider = { scrollDebugState(controller, actions.bridge) },
         )
 
         setContent {
@@ -162,41 +162,39 @@ class MainActivity : ComponentActivity() {
         }
         runCatching { startActivity(Intent.createChooser(intent, "Share post")) }
     }
+}
 
-    private fun debugState(controller: ScrollController): Map<String, String> {
-        val out = LinkedHashMap<String, String>()
-        out["tab"] = controller.debugTab
-        out["filter"] = controller.debugFilter
-        val bridge = actions.bridge
-        out["x_state"] = controller.x.xState.value.name.lowercase()
-        out["xState"] = controller.x.xState.value.name
-        out["routeActive"] = (bridge?.routeActive == true).toString()
-        out["routeGen"] = (bridge?.routeGen ?: 0).toString()
-        out["routeBatches"] = controller.x.routeBatches.toString()
-        out["routePosts"] = controller.x.routePosts.toString()
-        out["routeSize"] = bridge?.routeSize ?: "0x0"
-        out["bsky_signed_in"] = (controller.feed.bskySession.value != null).toString()
-        out["posts"] = controller.posts.value.size.toString()
-        out["gaps"] = controller.feedGaps.value.size.toString()
-        controller.thread.value?.let { t ->
-            out["thread"] = when {
-                t.error != null -> "error"
-                t.loading -> "loading"
-                else -> "open"
-            }
+internal fun scrollDebugState(controller: ScrollController, bridge: XWebViewBridge?): Map<String, String> {
+    val out = LinkedHashMap<String, String>()
+    out["tab"] = controller.debugTab
+    out["filter"] = controller.debugFilter
+    out["x_state"] = controller.x.xState.value.name.lowercase()
+    out["route_active"] = (bridge?.routeActive == true).toString()
+    out["route_gen"] = (bridge?.routeGen ?: 0).toString()
+    out["route_batches"] = controller.x.routeBatches.toString()
+    out["route_posts"] = controller.x.routePosts.toString()
+    out["route_size"] = bridge?.routeSize ?: "0x0"
+    out["bsky_signed_in"] = (controller.feed.bskySession.value != null).toString()
+    out["posts"] = controller.posts.value.size.toString()
+    out["gaps"] = controller.feedGaps.value.size.toString()
+    controller.thread.value?.let { t ->
+        out["thread"] = when {
+            t.error != null -> "error"
+            t.loading -> "loading"
+            else -> "open"
         }
-        controller.profile.value?.let { p ->
-            out["profile"] = when {
-                p.error != null -> "error"
-                p.loading -> "loading"
-                else -> "open"
-            }
-        }
-        out["layer_mode"] = controller.layerMode.value.name.lowercase()
-        controller.reader.layerAiCaps.value?.let { caps ->
-            out["ai_local"] = caps.localGranted.toString()
-            out["ai_cloud"] = caps.cloudGranted.toString()
-        }
-        return out
     }
+    controller.profile.value?.let { p ->
+        out["profile"] = when {
+            p.error != null -> "error"
+            p.loading -> "loading"
+            else -> "open"
+        }
+    }
+    out["layer_mode"] = controller.layerMode.value.name.lowercase()
+    controller.reader.layerAiCaps.value?.let { caps ->
+        out["ai_local"] = caps.localGranted.toString()
+        out["ai_cloud"] = caps.cloudGranted.toString()
+    }
+    return out
 }

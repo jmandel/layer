@@ -1,6 +1,7 @@
 package dev.mandel.layer.feedback
 
 import androidx.compose.runtime.Immutable
+import dev.mandel.layer.client.feedback.CapturePolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -1458,17 +1459,13 @@ internal class FeedbackMailboxEngine(
         const val MAX_LOCAL_ATTACHMENTS_BYTES = 2L * 1024L * 1024L
 
         /** Wall 4/5 strict allowlist matching Wave 1 Go `feedback.AllowedAttachmentPackages`. */
-        val ALLOWED_ATTACHMENT_PACKAGES: Set<String> = setOf(
-            "dev.mandel.layer",
-            "dev.mandel.layer.pods",
-            "dev.mandel.layer.scroll",
-        )
+        val ALLOWED_ATTACHMENT_PACKAGES: Set<String> = CapturePolicy.ALLOWED_CAPTURE_PACKAGES
 
         private val ID_TIMESTAMP_REGEX = Regex("^(\\d{13})-[0-9a-f]{8}$")
         private val SAFE_ID_REGEX = Regex("^[0-9]{13}-[0-9a-f]{8}$")
 
         fun isAttachmentAllowed(appPackage: String): Boolean =
-            appPackage.trim() in ALLOWED_ATTACHMENT_PACKAGES
+            appPackage in ALLOWED_ATTACHMENT_PACKAGES
 
         fun isSafeId(id: String): Boolean =
             SAFE_ID_REGEX.matches(id)
@@ -1581,6 +1578,8 @@ internal class FeedbackMailboxEngine(
             "dev.mandel.layer" -> "Layer"
             "dev.mandel.layer.pods" -> "Pods"
             "dev.mandel.layer.scroll" -> "Scroll"
+            "dev.mandel.layer.helm" -> "Helm"
+            "dev.mandel.layer.leaf" -> "Leaf"
             "dev.mandel.layer.reed" -> "Reed"
             "dev.mandel.layer.pass" -> "Pass"
             "dev.mandel.layer.totp" -> "Codes"

@@ -23,8 +23,10 @@ class CapturePolicyTest {
     }
 
     @Test
-    fun strictAllowlistPermitsOnlyLayerPodsAndScroll() {
-        for (pkg in listOf("dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.scroll")) {
+    fun strictAllowlistMatchesMailbox() {
+        val expected = setOf("dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.scroll", "dev.mandel.layer.helm", "dev.mandel.layer.leaf")
+        assertEquals(expected, CapturePolicy.ALLOWED_CAPTURE_PACKAGES)
+        for (pkg in expected) {
             assertFalse("Should not be treated as vault: $pkg", CapturePolicy.isVault(pkg))
             assertTrue("Expected allowlisted package: $pkg", CapturePolicy.isCaptureAllowed(pkg))
             val normal = CapturePolicy.decide(pkg, anyWindowSecure = false)
@@ -37,7 +39,8 @@ class CapturePolicyTest {
 
     @Test
     fun unlistedPackagesFailClosedBeforeCapture() {
-        for (pkg in listOf("dev.mandel.layer.passport", "dev.mandel.layer.newvault", "dev.mandel.layer.pods.debug", "dev.mandel.layer.reed", "dev.mandel.layer.scroll.debug", "com.example.other", "")) {
+        for (pkg in listOf("dev.mandel.layer.passport", "dev.mandel.layer.newvault", "dev.mandel.layer.pods.debug", "dev.mandel.layer.reed", "dev.mandel.layer.scroll.debug", "com.example.other", "",
+            "dev.mandel.layer.debug", "dev.mandel.layer.helm.debug", "dev.mandel.layer.leaf.debug", " dev.mandel.layer", "dev.mandel.layer.leaf ")) {
             assertFalse("Should not be treated as vault: $pkg", CapturePolicy.isVault(pkg))
             assertFalse("Unlisted package must not be allowed: $pkg", CapturePolicy.isCaptureAllowed(pkg))
             for (secure in listOf(false, true)) {
@@ -47,6 +50,16 @@ class CapturePolicyTest {
                 assertFalse(allowed.state)
                 assertNull(allowed.withheld)
             }
+        }
+    }
+
+    @Test
+    fun optingOutOfLogsKeepsOnlyScreenshotAndState() {
+        for (pkg in listOf("dev.mandel.layer.helm", "dev.mandel.layer.leaf")) {
+            val allowed = CapturePolicy.decide(pkg, anyWindowSecure = false, includeLogs = false)
+            assertTrue(allowed.shot)
+            assertTrue(allowed.state)
+            assertFalse(allowed.log)
         }
     }
 

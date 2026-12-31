@@ -47,6 +47,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -56,6 +57,9 @@ import java.io.File
 
 /** Shared by the app and the power-button sheet: permissions, dictation, phone control. */
 abstract class HelmActivity : ComponentActivity() {
+    protected abstract fun feedbackScreen(): String
+    protected abstract fun feedbackModel(): ModelChoice
+
     private var afterMic: (() -> Unit)? = null
     private val askMic = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) afterMic?.invoke()
@@ -100,6 +104,25 @@ abstract class HelmActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ShakeFeedback.attach(
+            activity = this,
+            appName = "Helm",
+            screenProvider = ::feedbackScreen,
+            stateProvider = {
+                // Never serialize a destination, run, draft or user-defined model label.
+                val model = feedbackModel()
+                mapOf(
+                    "screen" to feedbackScreen(),
+                    "run_active" to agent.runs.value.isNotEmpty().toString(),
+                    "model" to when {
+                        model.onPhone -> "local"
+                        model.modelId == null -> "auto"
+                        else -> "remote"
+                    },
+                )
+            },
+            includeLogs = false,
+        )
         photo = savedInstanceState?.getString("photo")?.let(Uri::parse)
         pickingFor = savedInstanceState?.getString("pickingFor")
     }
@@ -160,6 +183,16 @@ abstract class HelmActivity : ComponentActivity() {
 }
 
 class MainActivity : HelmActivity() {
+    override fun feedbackScreen() = when (navigation.nav.open?.active) {
+        is ActiveDest.Chat -> "chat"
+        is ActiveDest.Routine -> "routine"
+        is ActiveDest.Skill, is ActiveDest.NewSkill -> "skill"
+        ActiveDest.Settings -> "settings"
+        null -> "workspace"
+    }
+
+    override fun feedbackModel() = agent.open.value[chat]?.model ?: agent.model.value
+
     private val boardDrafts by lazy { androidx.lifecycle.ViewModelProvider(this)[BoardDrafts::class.java] }
     private lateinit var navigation: OwnerNavigation
     private val chat get() = (navigation.nav.open?.active as? ActiveDest.Chat)?.rootId
@@ -351,6 +384,11 @@ class MainActivity : HelmActivity() {
 
 /** The sheet the power button opens over any app. It has already read what's on screen. */
 class AssistActivity : HelmActivity() {
+    private var pickedModel by mutableStateOf<ModelChoice?>(null)
+    override fun feedbackScreen() = "assist"
+    override fun feedbackModel() = pickedModel ?: agent.effectiveAssistModel()
+
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -366,7 +404,6 @@ class AssistActivity : HelmActivity() {
                 var app by remember { mutableStateOf<String?>(null) }
                 val defaultChatModel by agent.model.collectAsState()
                 val defaultAssistModel by agent.assistModel.collectAsState()
-                var pickedModel by remember { mutableStateOf<ModelChoice?>(null) }
                 var pickingModel by remember { mutableStateOf(false) }
                 val activeModel = pickedModel ?: defaultAssistModel ?: defaultChatModel
                 androidx.compose.runtime.LaunchedEffect(Unit) {

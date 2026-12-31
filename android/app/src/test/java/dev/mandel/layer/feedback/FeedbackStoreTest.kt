@@ -225,6 +225,7 @@ class FeedbackStoreTest {
 
         val disallowed = listOf(
             "dev.mandel.layer.reed",
+            "dev.mandel.layer.debug", "dev.mandel.layer.helm.debug", "dev.mandel.layer.leaf.debug", " dev.mandel.layer", "dev.mandel.layer.leaf ",
             "dev.mandel.layer.scroll.debug",
             "dev.mandel.layer.pass",
             "dev.mandel.layer.totp",
@@ -259,7 +260,8 @@ class FeedbackStoreTest {
         }
 
         // Allowed packages MUST succeed with attachments and wire DecryptedAttachments schema.
-        val allowed = listOf("dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.scroll")
+        val allowed = listOf("dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.scroll", "dev.mandel.layer.helm", "dev.mandel.layer.leaf")
+        assertEquals(allowed.toSet(), FeedbackStore.ALLOWED_ATTACHMENT_PACKAGES)
         for ((idx, pkg) in allowed.withIndex()) {
             val ts = 1797861912400L + idx * 10L
             val item = sampleItem(id = FeedbackStore.newId(ts), pkg = pkg, createdAtMs = ts)

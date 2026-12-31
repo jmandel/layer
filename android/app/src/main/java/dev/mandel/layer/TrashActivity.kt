@@ -1,5 +1,6 @@
 package dev.mandel.layer
 
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -93,6 +94,7 @@ class TrashActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        ShakeFeedback.attach(this, "Layer") { "Trash" }
         Layer.init(this)
         setContent { LayerTheme { Screen() } }
     }

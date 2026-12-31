@@ -1,5 +1,6 @@
 package dev.mandel.layer.inference.ui
 
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -273,6 +274,7 @@ class AiModelsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        ShakeFeedback.attach(this, "Layer") { "AiModels" }
         // Both constructors are allocation-only (SQLiteOpenHelper opens lazily on first query).
         store = InferenceStore.shared(this)
         chatGptAuth = ChatGptAuth(store)
@@ -957,6 +959,7 @@ class AiModelsActivity : ComponentActivity() {
             "dev.mandel.layer.scroll" to "Scroll",
             "dev.mandel.layer.reed" to "Reed",
             "dev.mandel.layer.helm" to "Helm",
+            "dev.mandel.layer.leaf" to "Leaf",
             "dev.mandel.layer.pods" to "Pods",
             "dev.mandel.layer.totp" to "Codes",
             "dev.mandel.layer.pass" to "Pass",

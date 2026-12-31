@@ -1,11 +1,13 @@
 package dev.mandel.layer.leaf
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
 import dev.mandel.layer.client.LayerSession
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import dev.mandel.layer.leaf.sync.Mode
 import dev.mandel.layer.leaf.db.collections
 import androidx.activity.compose.setContent
@@ -30,6 +32,13 @@ class MainActivity : FragmentActivity() {
         // Publication-backed fragments cannot be restored before asynchronous file opening.
         super.onCreate(null)
         enableEdgeToEdge()
+        ShakeFeedback.attach(
+            activity = this,
+            appName = "Leaf",
+            screenProvider = ::feedbackScreen,
+            stateProvider = ::feedbackState,
+            includeLogs = false,
+        )
         if (savedInstanceState == null) receive(intent)
         setContent {
             val mode by controller.sync.mode.collectAsState()
@@ -50,6 +59,27 @@ class MainActivity : FragmentActivity() {
                     it.occlusionType == FoldingFeature.OcclusionType.FULL
             }
             LayerTheme { Root(this, controller, fold, savedInstanceState?.getString("book")) }
+        }
+    }
+
+    private fun feedbackScreen(): String = when {
+        controller.opened.value?.parked == false -> "reading"
+        // Catalogs owns the non-reader back handler except while opening a book.
+        controller.opening.value == null && onBackPressedDispatcher.hasEnabledCallbacks() -> "catalog"
+        else -> "library"
+    }
+
+    private fun feedbackState(): Map<String, String> = buildMap {
+        put("screen", feedbackScreen())
+        val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        put("theme", if (dark) "dark" else "light")
+        controller.opened.value?.takeUnless { it.parked }?.let { open ->
+            when (open.item.format) {
+                "EPUB" -> put("format", "epub")
+                "PDF" -> put("format", "pdf")
+            }
+            val palette = controller.readingPreferences.getInt("palette", if (dark) 2 else 0)
+            listOf("paper", "sepia", "dark", "amoled").getOrNull(palette)?.let { put("palette", it) }
         }
     }
 

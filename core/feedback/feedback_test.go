@@ -122,7 +122,11 @@ func TestValidIDAndWall5Allowlist(t *testing.T) {
 		}
 	}
 
-	for _, pkg := range []string{"dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.scroll"} {
+	allowed := []string{"dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.scroll", "dev.mandel.layer.helm", "dev.mandel.layer.leaf"}
+	if len(AllowedAttachmentPackages) != len(allowed) {
+		t.Fatalf("unexpected attachment packages: %v", AllowedAttachmentPackages)
+	}
+	for _, pkg := range allowed {
 		if !IsAttachmentAllowed(pkg) {
 			t.Errorf("IsAttachmentAllowed(%q) = false, want true", pkg)
 		}
@@ -131,6 +135,7 @@ func TestValidIDAndWall5Allowlist(t *testing.T) {
 		"", "dev.mandel.layer.pass", "dev.mandel.layer.totp",
 		"dev.mandel.layer.pass.debug", "dev.mandel.layer.totp.staging",
 		"dev.mandel.layer.pods.debug", "dev.mandel.layer.reed", "dev.mandel.layer.scroll.debug", "com.example.other",
+		"dev.mandel.layer.debug", "dev.mandel.layer.helm.debug", "dev.mandel.layer.leaf.debug", " dev.mandel.layer", "dev.mandel.layer.leaf ",
 	} {
 		if IsAttachmentAllowed(pkg) {
 			t.Errorf("IsAttachmentAllowed(%q) = true, want false", pkg)

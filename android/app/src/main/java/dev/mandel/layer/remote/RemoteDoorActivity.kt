@@ -1,5 +1,6 @@
 package dev.mandel.layer.remote
 
+import dev.mandel.layer.client.feedback.ShakeFeedback
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -47,6 +48,7 @@ class RemoteDoorActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        ShakeFeedback.attach(this, "Layer") { "RemoteDoor" }
         RemoteDoorController.init(this)
         runClock()
         watchLiveMdnsWhileNeeded()

@@ -35,9 +35,15 @@ class FeedbackAttachmentsTest {
         val totpUris = listOf("content://dev.mandel.layer.totp.layerfeedback/$token/log")
         assertTrue(FeedbackAttachments.validateCaptureUriStrings("dev.mandel.layer.totp", token, totpUris).isEmpty())
 
-        for (unlisted in listOf("dev.mandel.layer.passport", "dev.mandel.layer.newvault", "dev.mandel.layer.pods.debug", "com.example.other")) {
-            val unlistedUris = listOf("content://$unlisted.layerfeedback/$token/shot")
+        for (unlisted in listOf("dev.mandel.layer.passport", "dev.mandel.layer.newvault", "dev.mandel.layer.pods.debug", "com.example.other",
+            "dev.mandel.layer.reed", "dev.mandel.layer.debug", "dev.mandel.layer.helm.debug", "dev.mandel.layer.leaf.debug", " dev.mandel.layer", "dev.mandel.layer.leaf ")) {
+            val unlistedUris = listOf("content://${unlisted.trim()}.layerfeedback/$token/shot")
             assertTrue("Unlisted package $unlisted must be rejected", FeedbackAttachments.validateCaptureUriStrings(unlisted, token, unlistedUris).isEmpty())
+        }
+
+        for (pkg in listOf("dev.mandel.layer", "dev.mandel.layer.pods", "dev.mandel.layer.scroll", "dev.mandel.layer.helm", "dev.mandel.layer.leaf")) {
+            val uri = "content://$pkg.layerfeedback/$token/shot"
+            assertEquals(uri, FeedbackAttachments.validateCaptureUriStrings(pkg, token, listOf(uri))["shot"])
         }
 
         val validPods = listOf(

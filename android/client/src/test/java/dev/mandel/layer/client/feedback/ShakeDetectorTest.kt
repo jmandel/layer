@@ -20,6 +20,28 @@ class ShakeDetectorTest {
     }
 
     @Test
+    fun briskReversalsAt50HzTriggerOnlyOnThirdPeak() {
+        val detector = ShakeDetector()
+        for (i in 0..20) {
+            val x = if (i / 4 % 2 == 0) 3f else -3f
+            val triggered = detector.onSample(x * g, 0f, 0f, i * 20L)
+            if (i == 8) assertTrue(triggered) else assertFalse(triggered)
+        }
+    }
+
+    @Test
+    fun separatedPeaksAtWindowBoundaryTriggerButWalkingImpulsesExpire() {
+        for (stride in listOf(20, 21, 25)) {
+            val detector = ShakeDetector()
+            for (i in 0..100) {
+                val z = if (i % stride == 0) 2.8f else 1f
+                val triggered = detector.onSample(0f, 0f, z * g, i * 20L)
+                if (stride == 20 && i == 40) assertTrue(triggered) else assertFalse(triggered)
+            }
+        }
+    }
+
+    @Test
     fun twoPeakFirmShakeWithinWindowTriggers() {
         val d = ShakeDetector(thresholdG = 2.5f, requiredPeaks = 2, windowMs = 650L, cooldownMs = 3_000L)
         assertFalse(d.onSample(0f, 0f, g, 0L))
@@ -32,7 +54,7 @@ class ShakeDetectorTest {
     fun twoPeakDirectionReversalWithoutRestSampleTriggers() {
         val d = ShakeDetector(thresholdG = 2.5f, requiredPeaks = 2, windowMs = 650L, cooldownMs = 3_000L)
         assertFalse(d.onSample(3.0f * g, 0f, 0f, 100L))
-        // Opposite direction reversal 180 ms later (common at SENSOR_DELAY_UI).
+        // Opposite direction reversal 180 ms later.
         assertTrue(d.onSample(-3.0f * g, 0f, 0f, 280L))
     }
 

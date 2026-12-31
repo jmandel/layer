@@ -163,18 +163,16 @@ object FeedbackAttachments {
     /**
      * Validates incoming capture URIs against [appPackage] and [token].
      *
-     * Wall 4 defense: refuses immediately for any package outside the strict 3-package allowlist
-     * (`Layer`, `Pods`, `Scroll`), invalid token, wrong authority, or mismatched path.
+     * Wall 4 rejects unlisted packages, invalid tokens, wrong authorities and mismatched paths.
      */
     fun validateCaptureUris(
         appPackage: String,
         token: String?,
         clipUris: List<Uri>,
     ): ValidatedCaptureUris? {
-        val pkg = appPackage.trim()
-        if (pkg.isEmpty() || !CapturePolicy.isCaptureAllowed(pkg)) return null
+        if (!CapturePolicy.isCaptureAllowed(appPackage)) return null
         if (!isValidToken(token) || token == null) return null
-        val expectedAuthority = FeedbackCaptureProvider.authorityFor(pkg)
+        val expectedAuthority = FeedbackCaptureProvider.authorityFor(appPackage)
 
         var shot: Uri? = null
         var state: Uri? = null
@@ -193,7 +191,7 @@ object FeedbackAttachments {
         }
         val validated = ValidatedCaptureUris(
             token = token,
-            appPackage = pkg,
+            appPackage = appPackage,
             shot = shot,
             state = state,
             log = log,
@@ -207,10 +205,9 @@ object FeedbackAttachments {
         token: String?,
         uriStrings: List<String>,
     ): Map<String, String> {
-        val pkg = appPackage.trim()
-        if (pkg.isEmpty() || !CapturePolicy.isCaptureAllowed(pkg)) return emptyMap()
+        if (!CapturePolicy.isCaptureAllowed(appPackage)) return emptyMap()
         if (!isValidToken(token) || token == null) return emptyMap()
-        val expectedPrefix = "content://${FeedbackCaptureProvider.authorityFor(pkg)}/$token/"
+        val expectedPrefix = "content://${FeedbackCaptureProvider.authorityFor(appPackage)}/$token/"
         val out = LinkedHashMap<String, String>()
         for (raw in uriStrings) {
             if (!raw.startsWith(expectedPrefix)) continue
