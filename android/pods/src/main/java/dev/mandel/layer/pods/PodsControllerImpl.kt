@@ -99,12 +99,18 @@ import dev.mandel.layer.pods.transcript.AutoTranscribeScheduler
 import dev.mandel.layer.pods.transcript.TranscriptResolver
 import dev.mandel.layer.pods.transcript.TranscriptTimeline
 import dev.mandel.layer.pods.transcript.TranscriptionCoordinator
+import dev.mandel.layer.pods.widget.PodsWidgets
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -324,16 +330,20 @@ class PodsControllerImpl(
     @Volatile
     private var pendingSleepTimerMinutes: Int? = null
 
+    internal val localReady: Deferred<Unit>
+    private val background = CompletableDeferred<Unit>()
+    internal fun startBackground() { background.complete(Unit) }
+    internal suspend fun shutdown() = scope.coroutineContext.job.cancelAndJoin()
+
     init {
         refreshEngine.onNetworkChanged = ::refreshDownloadNetwork
         refreshDownloadNetwork()
         playbackCoordinator.applyOptimisticSpeed(localPrefs.playbackSpeed)
 
         // Two-phase cold startup:
-        // Phase 1 (immediate): indexed feeds query only -> paints Home in <30 ms.
-        // Phase 2 (deferred): Layer sync, ML predictions, cache stats, and WorkManager schedules.
-        scope.launch {
-            runCatching { repo.clearTransientFeedErrors() }
+        // Local reads can bind without an Activity. Only a normal controller consumer
+        // enables widgets, Layer reconciliation, predictions and refresh scheduling.
+        localReady = scope.async {
             bootstrapShowDefaultsFromDb()
             val activeFeeds = reloadHomeFeedsFast()
             reloadRecentFast(preloadedFeeds = activeFeeds)
@@ -341,6 +351,13 @@ class PodsControllerImpl(
             hydrateParkedEpisodeOnStartup(activeFeeds)
             reloadShowDefaultsSummaryFast()
             hydrateDownloadsFromDb()
+        }
+        scope.launch {
+            background.await()
+            PodsWidgets.install(context.applicationContext as PodsApp)
+            localReady.await()
+            val activeFeeds = homeState.value.feeds
+            runCatching { repo.clearTransientFeedErrors() }
             layerSync.start(initialPassDelayMs = if (activeFeeds.isEmpty()) 0L else 300L)
 
             delay(PHASE2_STARTUP_DELAY_MS)
@@ -546,6 +563,7 @@ class PodsControllerImpl(
     private fun schedulePredictionsRefresh(preloadedFeeds: List<Feed>) {
         predictionsRefreshJob?.cancel()
         predictionsRefreshJob = scope.launch {
+            background.await()
             delay(PREDICTIONS_DEBOUNCE_MS)
             reloadPredictions(preloadedFeeds = preloadedFeeds)
             runCatching { predictiveCache.refreshStatus() }
@@ -1349,12 +1367,19 @@ class PodsControllerImpl(
     override fun setStarred(feedId: String, episodeId: String, starred: Boolean) =
         changeStar(feedId, episodeId, starred)
 
+    internal suspend fun setStarred(episodes: List<Episode>, starred: Boolean) {
+        for (ep in episodes) setStarred(ep.feedId, ep.id, starred)
+        // Wait for optimistic writes before acknowledging a batch to an external caller.
+        withContext(starWrites) {
+            check(episodes.all { repo.getEpisode(it.feedId, it.id)?.starred == starred })
+        }
+    }
+
     private fun changeStar(feedId: String, episodeId: String, desired: Boolean?) {
         val cached = stateCache.getEpisode(feedId, episodeId)
             ?: playbackState.value.episode?.takeIf { it.mediaId == Keys.queueId(feedId, episodeId) }
         val at = maxOf(System.currentTimeMillis(), (cached?.starredAt ?: 0L) + 1)
-        if (cached != null) {
-            if (desired == cached.starred) return
+        if (cached != null && desired != cached.starred) {
             val updated = cached.copy(starred = desired ?: !cached.starred, starredAt = at)
             stateCache.putEpisode(updated)
             stateCache.patchStar(feedId, episodeId, updated.starred, at)
@@ -1655,8 +1680,8 @@ class PodsControllerImpl(
         val cur = playbackState.value
         val feedId = cur.episode?.feedId ?: return
         val clamped = speedKey(speed) / 100f
-        if (clamped == 1f && cur.speed != 1f) localPrefs.recordSpeed(cur.speed, feedId = feedId)
-        localPrefs.recordSpeed(clamped, feedId = feedId)
+        if (clamped == 1f && cur.speed != 1f) localPrefs.rememberSpeed(cur.speed, feedId)
+        localPrefs.rememberSpeed(clamped, feedId)
         setShowPlaybackSpeed(feedId, clamped)
     }
 
@@ -1691,14 +1716,26 @@ class PodsControllerImpl(
             PodsPlaybackService.instance?.setPlaybackSpeed(effective, isCustomForShow = isCustom)
         }
         scope.launch(speedWrites) {
-            val dbPrev = repo.getFeedPrefs(feedId)
-            val dbNext = dbPrev.copy(playbackSpeed = clamped)
-            stateCache.putFeedPrefs(dbNext)
-            val now = System.currentTimeMillis()
-            repo.upsertFeedPrefs(dbNext, now = now)
-            layerSync.pushFeedPrefs(dbPrev, dbNext, updatedAt = now)
-            reloadShowDefaultsSummaryFast()
+            persistShowPrefs(feedId) { it.copy(playbackSpeed = clamped) }
         }
+    }
+
+    internal suspend fun configureShow(feedId: String, change: (FeedPrefs) -> FeedPrefs): FeedPrefs =
+        withContext(speedWrites) {
+            persistShowPrefs(feedId, change).also {
+                if (playbackState.value.episode?.feedId == feedId) applyEffectiveSpeedForCurrentPlayback()
+            }
+        }
+
+    private fun persistShowPrefs(feedId: String, change: (FeedPrefs) -> FeedPrefs): FeedPrefs {
+        val previous = repo.getFeedPrefs(feedId)
+        val next = change(previous)
+        stateCache.putFeedPrefs(next)
+        val now = System.currentTimeMillis()
+        repo.upsertFeedPrefs(next, now = now)
+        layerSync.pushFeedPrefs(previous, next, updatedAt = now)
+        reloadShowDefaultsSummaryFast()
+        return next
     }
 
     override fun setSleepTimer(minutes: Int?) {
@@ -1760,6 +1797,14 @@ class PodsControllerImpl(
                 enqueueResolved(ep, feed)
             }
         }
+    }
+
+    internal suspend fun editQueue(episodes: List<QueuedEpisode>, add: Boolean) {
+        for ((episode, feed) in episodes) {
+            if (add) enqueueResolved(episode, feed) else removeFromQueue(episode.feedId, episode.id)
+        }
+        // Drain the same serial writer used by UI edits, including promotion to the deck.
+        withContext(queueWriter) { }
     }
 
     /** Appends [ep]. With nothing on the deck, or only a finished episode, the head of the queue goes straight onto it. */
@@ -2443,10 +2488,13 @@ class PodsControllerImpl(
     }
 
     override suspend fun searchPodcasts(query: String): Result<List<PodcastSearchResult>> =
+        searchPodcasts(query, PodcastSearchClient.DEFAULT_LIMIT)
+
+    internal suspend fun searchPodcasts(query: String, limit: Int): Result<List<PodcastSearchResult>> =
         withContext(Dispatchers.IO) {
             val job = currentCoroutineContext()[Job]
             val client = PodcastSearchClient { req -> executeCancellable(job, req) }
-            client.search(query)
+            client.search(query, limit)
         }
 
     override suspend fun addShowByUrl(

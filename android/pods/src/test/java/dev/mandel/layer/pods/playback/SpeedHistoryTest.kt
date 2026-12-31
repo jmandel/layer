@@ -53,6 +53,21 @@ class SpeedHistoryTest {
         assertEquals(listOf(2f to .5, 1f to 2.0, 1.25f to 1.0), credits)
     }
 
+    @Test fun rapidStepperBoundariesDoNotCrowdOutListeningHistory() {
+        history.record(1.33f, 30.0, 0)
+        var now = 0L
+        val clock = ListeningClock({ now }) { speed, seconds -> history.record(speed, seconds, now) }
+        for (key in 205..285 step 5) {
+            clock.boundary(true, key / 100f)
+            now += 100
+        }
+        now += 2000
+        clock.boundary(false, 2.85f)
+        val chips = history.topSpeeds(1f, null, nowMs = now)
+        assertTrue(1.33f in chips && 2.85f in chips)
+        assertFalse(chips.any { it > 2f && it < 2.85f })
+    }
+
     @Test fun togglePrefersShowThenGlobalThenDefaultThenFallback() {
         assertEquals(1f, toggleTarget(1.4f, 150, 175, 2f))
         assertEquals(1.5f, toggleTarget(1f, 150, 175, 2f))

@@ -27,9 +27,11 @@ class SpeedHistory(nowMs: Long, saved: Collection<Entry> = emptyList()) {
     fun snapshot() = entries.values.toList()
 
     fun record(speed: Float, seconds: Double, nowMs: Long) {
+        // A step closes a short listening interval. Credit it without a recency bonus.
         val key = speedKey(speed)
         val prior = entries[key]?.weight(nowMs) ?: 0.0
-        entries[key] = Entry(key, prior + seconds.coerceAtLeast(0.0), nowMs, nowMs)
+        val recent = if (seconds > 0 && seconds < 1) entries[key]?.lastUsedAtMs ?: -1 else nowMs
+        entries[key] = Entry(key, prior + seconds.coerceAtLeast(0.0), nowMs, recent)
         prune(nowMs)
     }
 

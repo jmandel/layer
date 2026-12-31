@@ -25,7 +25,6 @@ import dev.mandel.layer.pods.sync.PodsLayerSync
 import dev.mandel.layer.pods.taste.TasteInference
 import dev.mandel.layer.pods.transcript.TranscriptResolver
 import dev.mandel.layer.pods.transcript.TranscriptionCoordinator
-import dev.mandel.layer.pods.widget.PodsWidgets
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -73,8 +72,13 @@ class PodsApp : Application(), PodsController.Provider {
     lateinit var predictiveCache: PredictiveCacheManager
         private set
 
-    lateinit var controllerImpl: PodsControllerImpl
+    internal lateinit var localController: PodsControllerImpl
         private set
+
+    // API-only binds use localController. The first normal consumer enables background work.
+    val controllerImpl: PodsControllerImpl by lazy {
+        localController.also { it.startBackground() }
+    }
 
     override val controller: PodsController
         get() = controllerImpl
@@ -127,15 +131,15 @@ class PodsApp : Application(), PodsController.Provider {
                 if (::transcriptionCoordinator.isInitialized) {
                     transcriptionCoordinator.onDownloadCompleted(feedId, epId, file)
                 }
-                if (::controllerImpl.isInitialized) {
-                    controllerImpl.scheduleAutoTranscribeIfNeeded()
+                if (::localController.isInitialized) {
+                    localController.scheduleAutoTranscribeIfNeeded()
                 }
             },
             protectedMediaIds = {
                 buildSet {
                     PodsPlaybackService.instance?.currentLoadedMediaId()?.let(::add)
-                    if (::controllerImpl.isInitialized) {
-                        controllerImpl.playbackState.value.episode?.mediaId?.let(::add)
+                    if (::localController.isInitialized) {
+                        localController.playbackState.value.episode?.mediaId?.let(::add)
                     }
                 }
             },
@@ -172,9 +176,9 @@ class PodsApp : Application(), PodsController.Provider {
                 val svc = PodsPlaybackService.instance
                 if (svc != null) {
                     svc.currentActivelyPlayingMediaId()
-                } else if (::controllerImpl.isInitialized) {
-                    val st = controllerImpl.playbackState.value
-                    if (st.isPlaying || controllerImpl.playbackCoordinator.isDesiredPlaying()) {
+                } else if (::localController.isInitialized) {
+                    val st = localController.playbackState.value
+                    if (st.isPlaying || localController.playbackCoordinator.isDesiredPlaying()) {
                         st.episode?.mediaId
                     } else {
                         null
@@ -184,17 +188,17 @@ class PodsApp : Application(), PodsController.Provider {
                 }
             },
             onNewSubscriptionsFromLayer = { newFeedIds ->
-                controllerImpl.refreshFeedIds(newFeedIds)
+                localController.refreshFeedIds(newFeedIds)
             },
             tasteRepo = tasteRepo,
             onRemoteEpisodeProgressApplied = { feedId, updates ->
-                if (::controllerImpl.isInitialized) {
-                    controllerImpl.onRemoteEpisodeProgressApplied(feedId, updates)
+                if (::localController.isInitialized) {
+                    localController.onRemoteEpisodeProgressApplied(feedId, updates)
                 }
             },
         )
 
-        controllerImpl = PodsControllerImpl(
+        localController = PodsControllerImpl(
             context = this,
             repo = repo,
             localPrefs = localPrefs,
@@ -210,10 +214,9 @@ class PodsApp : Application(), PodsController.Provider {
             layerInference = layerInference,
         )
 
-        // All SQLite, WorkManager, and Layer Binder startup runs off-main inside controllerImpl's
+        // All SQLite, WorkManager, and Layer Binder startup runs off-main inside localController's
         // two-phase startup so Application.onCreate() completes in a few milliseconds.
         registerLayerPackageWatcher()
-        PodsWidgets.install(this)
     }
 
     /**

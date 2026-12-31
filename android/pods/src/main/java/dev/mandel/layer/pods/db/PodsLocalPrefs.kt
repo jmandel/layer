@@ -26,17 +26,17 @@ class PodsLocalPrefs(context: Context) {
         SpeedHistory(System.currentTimeMillis(), saved)
     }
 
-    @Synchronized fun recordSpeed(speed: Float, seconds: Double = 0.0, feedId: String? = null) {
+    fun rememberSpeed(speed: Float, feedId: String) {
+        val key = speedKey(speed)
+        if (key != 100) sp.edit().putInt("lastNonOne:$feedId", key).putInt("lastNonOneGlobal", key).apply()
+    }
+
+    @Synchronized fun recordSpeed(speed: Float, seconds: Double) {
         history.record(speed, seconds, System.currentTimeMillis())
         val rows = history.snapshot().mapTo(mutableSetOf()) {
             "${it.hundredths},${it.decayedSeconds},${it.updatedAtMs},${it.lastUsedAtMs}"
         }
-        val editor = sp.edit().putStringSet("speedHistory", rows)
-        val key = speedKey(speed)
-        if (feedId != null && key != 100) {
-            editor.putInt("lastNonOne:$feedId", key).putInt("lastNonOneGlobal", key)
-        }
-        editor.apply()
+        sp.edit().putStringSet("speedHistory", rows).apply()
     }
 
     fun targetSpeed(feedId: String?, current: Float, default: Float) = toggleTarget(

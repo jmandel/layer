@@ -1087,6 +1087,35 @@ class PodsRepository(private val helper: PodsDbHelper) {
         )
     }
 
+    /** Page after filtering, with a stable tie-breaker for releases sharing a timestamp. */
+    internal fun listEpisodes(
+        show: String?, query: String?, starred: Boolean?, unplayed: Boolean?, downloaded: Boolean?,
+        since: Long?, limit: Int, offset: Int,
+    ): List<Episode> {
+        val clauses = mutableListOf("f.deleted = 0", "e.media_url != ''")
+        val args = mutableListOf<String>()
+        if (show != null) {
+            clauses += "e.feed_id = ?"
+            args += show
+        }
+        if (!query.isNullOrBlank()) {
+            clauses += "(instr(lower(e.title), lower(?)) OR instr(lower(e.summary), lower(?)) OR instr(lower(f.title), lower(?)))"
+            args.addAll(listOf(query, query, query))
+        }
+        if (starred != null) clauses += if (starred) "e.starred = 1" else "e.starred = 0"
+        if (unplayed != null) clauses += if (unplayed) "e.played = 0" else "e.played = 1"
+        if (downloaded != null) {
+            val op = if (downloaded) "=" else "!="
+            clauses += "e.download_state $op ${DownloadState.DOWNLOADED.code}"
+        }
+        if (since != null) {
+            clauses += "e.published_at >= ?"
+            args += since.toString()
+        }
+        return queryEpisodesLocked(clauses.joinToString(" AND "), args.toTypedArray(),
+            "e.published_at DESC, e.feed_id, e.id", limit, offset)
+    }
+
     fun getRecentEpisodes(limit: Int = 100, offset: Int = 0): List<Episode> =
         queryEpisodesLocked(
             where = "f.deleted = 0 AND f.archived = 0 AND e.media_url != ''",

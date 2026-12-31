@@ -190,13 +190,30 @@ class TranscriptRepository(private val helper: PodsDbHelper) {
         return out
     }
 
+    internal fun hasTranscript(feedId: String, epId: String): Boolean = rdb().rawQuery(
+        """SELECT 1 FROM episode_transcripts t JOIN transcript_segments s
+           USING (feed_id, ep_id, generation) WHERE t.feed_id = ? AND t.ep_id = ? LIMIT 1""",
+        arrayOf(feedId, epId),
+    ).use { it.moveToFirst() }
+
     fun getTranscriptSegments(
         feedId: String,
         epId: String,
         generation: Int? = null,
     ): List<TranscriptCue> {
-        val gen = generation ?: getTranscriptMeta(feedId, epId)?.generation ?: return emptyList()
         val out = mutableListOf<TranscriptCue>()
+        visitSegments(feedId, epId, generation) { out.add(it) }
+        return out
+    }
+
+    /** Stop when the visitor returns false. Returns whether any local cues exist. */
+    internal fun visitSegments(
+        feedId: String,
+        epId: String,
+        generation: Int? = null,
+        visit: (TranscriptCue) -> Boolean,
+    ): Boolean {
+        val gen = generation ?: getTranscriptMeta(feedId, epId)?.generation ?: return false
         rdb().rawQuery(
             """
             SELECT sort_ms, ordinal, start_ms, end_ms, speaker, text
@@ -206,8 +223,9 @@ class TranscriptRepository(private val helper: PodsDbHelper) {
             """.trimIndent(),
             arrayOf(feedId, epId, gen.toString()),
         ).use { c ->
-            while (c.moveToNext()) {
-                out += TranscriptCue(
+            if (!c.moveToFirst()) return false
+            do {
+                val cue = TranscriptCue(
                     sortMs = c.getLong(0),
                     ordinal = c.getInt(1),
                     startMs = if (c.isNull(2)) null else c.getLong(2),
@@ -215,9 +233,9 @@ class TranscriptRepository(private val helper: PodsDbHelper) {
                     speaker = c.getString(4),
                     text = c.getString(5),
                 )
-            }
+            } while (visit(cue) && c.moveToNext())
+            return true
         }
-        return out
     }
 
     fun getTranscriptSnapshot(feedId: String, epId: String): Pair<EpisodeTranscriptMeta?, List<TranscriptCue>> {

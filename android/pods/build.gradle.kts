@@ -68,6 +68,7 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16")
     testImplementation("org.json:json:20240303")
     testImplementation("net.sf.kxml:kxml2:2.3.0")
 }
