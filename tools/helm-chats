@@ -7,6 +7,7 @@
   helm-chats ask <text> [id] starts a chat, or goes on with one, and waits for the end
   helm-chats picture <id>    writes a picture it took to <id>.webp
   helm-chats jobs            lists routines, triggers, issues, and recent execution logs
+  helm-chats skills [name]   lists installed/learned skills, or prints one skill's markdown
   helm-chats purge <id>      permanently purges a chat and its linked routine triggers/runs
   helm-chats dismiss <id>    dismisses an open or attention trigger
   helm-chats clear-history [jobId] clears completed runs/triggers for deleted routines
@@ -185,6 +186,13 @@ elif a[0] == "ask":
     print([e["text"] for e in c["entries"] if not e.get("tool") and e["text"]][-1])
 elif a[0] == "picture":
     open(a[1] + ".webp", "wb").write(read("pictures/" + a[1]))
+elif a[0] == "skills":
+    if len(a) > 1:
+        data = json.loads(read("skills/" + a[1]).decode())
+        print(data["text"], end="")
+    else:
+        for s in json.loads(read("skills").decode()):
+            print(f"  {s['source']:10}  {s['name']:28}  {s['about']}")
 elif a[0] == "jobs":
     data = json.loads(read("jobs").decode())
     if "--json" in a[1:]:

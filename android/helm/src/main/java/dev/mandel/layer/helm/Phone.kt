@@ -223,6 +223,12 @@ class ServerProvider : ContentProvider() {
                 return ParcelFileDescriptor.open(agent.calls.diagnosticFile(id, audio = path.size == 3)
                     ?: throw FileNotFoundException(uri.toString()), ParcelFileDescriptor.MODE_READ_ONLY)
             path == listOf("jobs") -> context!!.jobs.inspectJson()
+            path == listOf("skills") -> org.json.JSONArray(agent.skills.all().map { s ->
+                org.json.JSONObject().put("name", s.name).put("source", s.source.name).put("about", s.about)
+            }).toString()
+            path.size == 2 && path[0] == "skills" && id != null -> agent.skills.detail(id)?.let { d ->
+                org.json.JSONObject().put("name", d.name).put("source", d.source.name).put("text", d.text).toString()
+            }
             path.size == 2 && path[0] == "chats" && id != null -> agent.chats.db.readWithTraces(id)?.let { (chat, traces) ->
                 Chats.encode(chat).apply { if (traces.isNotEmpty()) put("traces", TurnTrace.encodeAll(traces)) }.toString()
             }
