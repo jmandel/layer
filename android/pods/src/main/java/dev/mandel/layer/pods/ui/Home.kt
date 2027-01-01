@@ -483,9 +483,10 @@ private fun FeedsPane(a: Actions, home: HomeState, now: Long, bottom: PaddingVal
 
 /**
  * A show in Tiles mode: big rounded art with a small unplayed count in the
- * corner, the title underneath (two lines at most). Presses sink slightly.
- * The show open in the right half ([active]) wears a ring, set off from its
- * art by a hairline of background so it reads on any cover.
+ * corner, and a single-line title underneath so every grid row shares the same
+ * vertical pitch. Presses sink slightly. The show open in the right half
+ * ([active]) wears a ring, set off from its art by a hairline of background so
+ * it reads on any cover.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -519,7 +520,7 @@ private fun FeedTile(a: Actions, f: Feed, modifier: Modifier = Modifier, active:
         Text(
             f.title, style = MaterialTheme.typography.bodyMedium,
             color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            maxLines = 2, overflow = TextOverflow.Ellipsis,
+            minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(start = 2.dp, end = 2.dp, top = 6.dp, bottom = 2.dp),
         )
     }
