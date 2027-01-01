@@ -131,6 +131,17 @@ class BrokerTest {
     }
 
     @Test
+    fun replaceAllowsUpdatingSubscriptionExpiryInPlace() {
+        allow()
+        sub.put("expiresAt", at + 1_000)
+        assertTrue(replace(1).getBoolean("ok"))
+        sub.put("expiresAt", at + 301_000)
+        assertTrue(replace(2).getBoolean("ok"))
+        at += 2_000
+        assertTrue(store.post(post.safe()!!))
+    }
+
+    @Test
     fun expiryAndQueueBounds() {
         allow()
         sub.put("expiresAt", at + 500)

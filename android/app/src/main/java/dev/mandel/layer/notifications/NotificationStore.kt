@@ -143,8 +143,6 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
         val last = rows("SELECT generation,digest FROM snapshots WHERE client=?", CLIENT) { getLong(0) to getString(1) }.singleOrNull()
         if (last != null && (generation < last.first || generation == last.first && digest != last.second))
             return errorReply("STALE").put("generation", last.first)
-        val current = index.values.flatten().associateBy { it.id }
-        require(desired.all { current[it.id]?.canonical?.equals(it.canonical) != false })
         val blocked = JSONArray()
         val keep =
             desired.filter { sub ->

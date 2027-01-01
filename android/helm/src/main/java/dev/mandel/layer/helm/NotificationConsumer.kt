@@ -187,7 +187,7 @@ internal class NotificationConsumer(
                 floor = result.getLong("generation")
                 return@repeat
             }
-            check(result.optBoolean("ok")) { "Layer registration failed. Retry." }
+            check(result.optBoolean("ok")) { "Layer registration failed (${result.optString("error", "unknown")}). Retry." }
             val blocked = result.getJSONArray("blocked")
             for (i in 0 until blocked.length()) {
                 val row = blocked.getJSONObject(i)

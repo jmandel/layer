@@ -395,7 +395,8 @@ class NotificationBrokerService : Service() {
                 return try {
                     val raw = Broker.of(this@NotificationBrokerService).call(action).toString()
                     if (raw.toByteArray().size <= MAX) raw else errorReply("TOO_LARGE").toString()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    android.util.Log.w("NotificationBroker", "Notification broker request failed", e)
                     errorReply("INVALID").toString()
                 } finally {
                     Binder.restoreCallingIdentity(token)
