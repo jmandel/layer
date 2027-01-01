@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import dev.mandel.layer.helm.call.CallSummary
+import dev.mandel.layer.helm.call.listenOnly
 import dev.mandel.layer.helm.call.ongoing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
@@ -57,11 +58,14 @@ class RunService : Service() {
         } finally {
             JobReceiver.release(intent?.getStringExtra(HANDOFF))
         }
-        if (intent?.action == HANGUP_CALL || intent?.action == TAKEOVER_CALL) {
+        if (intent?.action == HANGUP_CALL || intent?.action == TAKEOVER_CALL || intent?.action == DETACH_CALL) {
             val id = intent.identifier
             if (id != null && agent.calls.allCalls.value.any { it.id == id && it.ongoing }) {
-                if (intent.action == HANGUP_CALL) agent.callAction { hangup(id) }
-                else agent.callAction { takeOver(id) }
+                when (intent.action) {
+                    HANGUP_CALL -> agent.callAction { hangup(id) }
+                    DETACH_CALL -> agent.callAction { detach(id) }
+                    else -> agent.callAction { takeOver(id) }
+                }
             }
         }
         if (intent?.action == STOP_TASK) {
@@ -303,6 +307,7 @@ class RunService : Service() {
             private set
         private const val HANGUP_CALL = "hangup_call"
         private const val TAKEOVER_CALL = "takeover_call"
+        private const val DETACH_CALL = "detach_call"
         private const val STOP_TASK = "stop_task"
         private const val STOP_WATCH = "stop_watch"
         private const val WATCH_TOKEN = "watch_token"
@@ -414,12 +419,13 @@ class RunService : Service() {
             return Notification.Builder(ctx, WORKING)
                 .setSmallIcon(R.drawable.ic_helm_status).setOnlyAlertOnce(true).setOngoing(true)
                 .setVisibility(Notification.VISIBILITY_PRIVATE).setCategory(Notification.CATEGORY_CALL)
-                .setContentTitle(call.displayLabel).setContentText("Voice call · ${call.state.name.lowercase()}")
+                .setContentTitle(call.displayLabel)
+                .setContentText((if (call.listenOnly) "Listening on call · " else "Voice call · ") + call.state.name.lowercase())
                 .setUsesChronometer(call.connectedAt != null).setShowWhen(call.connectedAt != null)
                 .setWhen(call.connectedAt ?: 0).setContentIntent(live)
                 .addAction(Notification.Action.Builder(null, "Live transcript", live).build())
                 .addAction(action(HANGUP_CALL, "Hang up"))
-                .addAction(action(TAKEOVER_CALL, "Take over")).build()
+                .addAction(if (call.listenOnly) action(DETACH_CALL, "Detach") else action(TAKEOVER_CALL, "Take over")).build()
         }
 
         private fun NotificationManager.acceptsNotices() = areNotificationsEnabled() &&

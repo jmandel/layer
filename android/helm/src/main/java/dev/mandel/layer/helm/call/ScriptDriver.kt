@@ -34,7 +34,9 @@ open class ScriptDriver(
     }
     private val frames = Channel<ByteArray>(50, BufferOverflow.DROP_OLDEST)
     // A rendezvous makes the decision at ASR arrival, even if persistence lags.
-    private val results = Channel<Pair<Long, String>>(if (wakeOnRemoteFinal) Channel.RENDEZVOUS else Channel.UNLIMITED)
+    // When remote wakes are off, keep a bounded buffer so passive listen-only sessions never grow unboundedly.
+    private val results = if (wakeOnRemoteFinal) Channel<Pair<Long, String>>(Channel.RENDEZVOUS)
+        else Channel(64, BufferOverflow.DROP_OLDEST)
     private val playback = Mutex()
     private var pipe: Array<ParcelFileDescriptor>? = null
     protected lateinit var brief: CallBrief

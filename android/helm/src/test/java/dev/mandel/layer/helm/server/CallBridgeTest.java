@@ -19,6 +19,60 @@ public class CallBridgeTest {
         assertTrue(bridge.state("cancelled").contains("Unknown call"));
     }
 
+    @Test public void detachBeforeAttachSkipsRegistration() {
+        CallBridge bridge = new CallBridge(null, () -> {
+            throw new AssertionError("Cancelled attach was registered");
+        });
+        bridge.detach("cancelled");
+        assertNull(bridge.attach("cancelled", false));
+        assertTrue(bridge.state("cancelled").contains("Unknown call"));
+    }
+
+    @Test public void parseTelecomCallsHandlesAospFormatsAndIgnoresDuplicatesAndHistory() {
+        String aosp = "CallsManager:\n" +
+                "  mCalls:\n" +
+                "    [TC@8, ACTIVE, com.android.phone/TelephonyConnectionService, tel:************, 0, childs(0), has_parent(false), [sup_hld mut sep_cnf dis_cnf], [HD]]\n" +
+                "  mCallAudioManager:\n" +
+                "    All calls:\n" +
+                "      [TC@8, ACTIVE, com.android.phone/TelephonyConnectionService, tel:************]\n" +
+                "    Foreground call:\n" +
+                "      [TC@8, ACTIVE, com.android.phone/TelephonyConnectionService, tel:************]\n" +
+                "Historical Calls:\n" +
+                "  CallTC@7 [TC@7, DISCONNECTED]\n";
+        java.util.List<CallBridge.TelecomCall> parsed = CallBridge.parseTelecomCalls(aosp);
+        assertEquals(1, parsed.size());
+        assertEquals("TC@8", parsed.get(0).id);
+        assertEquals("ACTIVE", parsed.get(0).state);
+        assertFalse(parsed.get(0).conference);
+        assertFalse(parsed.get(0).selfManaged);
+        assertTrue(parsed.get(0).isLive());
+
+        String multiAndFlags = "CallsManager:\n" +
+                "  mCalls:\n" +
+                "    [TC@9, ACTIVE, com.android.phone/Telephony, tel:************, 0, childs(2), has_parent(false), [], []]\n" +
+                "    [TC@10, RINGING, com.whatsapp/Voip, tel:************, 0, childs(0), has_parent(false), [], [self_mgd]]\n" +
+                "    [TC@11, DISCONNECTED, com.android.phone/Telephony, tel:************, 0, childs(0), has_parent(false), [], []]\n" +
+                "  mCallAudioManager:\n";
+        java.util.List<CallBridge.TelecomCall> flags = CallBridge.parseTelecomCalls(multiAndFlags);
+        assertEquals(3, flags.size());
+        assertTrue(flags.get(0).conference);
+        assertFalse(flags.get(0).selfManaged);
+        assertTrue(flags.get(1).selfManaged);
+        assertFalse(flags.get(2).isLive());
+
+        String keyValue = "Call TC@12 state=DIALING\n" +
+                "Call TC@13\n" +
+                "  state=ACTIVE\n" +
+                "Event Log:\n" +
+                "Call TC@14 state=ACTIVE\n";
+        java.util.List<CallBridge.TelecomCall> kv = CallBridge.parseTelecomCalls(keyValue);
+        assertEquals(2, kv.size());
+        assertEquals("TC@12", kv.get(0).id);
+        assertEquals("DIALING", kv.get(0).state);
+        assertEquals("TC@13", kv.get(1).id);
+        assertEquals("ACTIVE", kv.get(1).state);
+    }
+
     @Test public void stateReportsEveryCounter() throws Exception {
         org.json.JSONObject state = new org.json.JSONObject(new CallBridge(null, () -> null).state("none"));
         for (String key : new String[]{

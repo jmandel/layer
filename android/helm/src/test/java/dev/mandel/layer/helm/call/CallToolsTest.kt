@@ -164,7 +164,7 @@ class CallToolsTest {
 
     @Test fun callsRequireAnEnabledCoordinator() = runBlocking {
         assertEquals(Tools.Group.CALLS, Tools.Group.fromName("CALLS"))
-        assertEquals(15, Tools.Group.CALLS.calls.size)
+        assertEquals(17, Tools.Group.CALLS.calls.size)
         assertEquals("undefined", runJs("print(typeof call)", TurnAuthority.Guest))
         for (role in TurnAuthority.entries) for (off in listOf(emptySet(), setOf(Tools.Group.CALLS))) {
             val enabled = role.coordinator && Tools.Group.CALLS !in off
@@ -216,5 +216,40 @@ class CallToolsTest {
         withTimeout(5000) { manager.detail(id).first { it?.entries?.isNotEmpty() == true } }
         assertEquals("Buffered", manager.scriptListen(id, 1000))
         assertTrue(wakes.tryReceive().isFailure)
+    }
+
+    @Test fun attachAndDetachWorkThroughPreludeAndCallTurn() = runBlocking {
+        val listen = JSONObject(runJs("""print(call.attach({goal:"Take notes on this call"}))"""))
+        assertEquals("AWAITING_OWNER", listen.getString("state"))
+        val listenStatus = JSONObject(runJs("""print(call.status("${listen.getString("id")}"))"""))
+        assertTrue(listenStatus.getBoolean("attached"))
+        assertEquals("listen", listenStatus.getString("mode"))
+        assertEquals("Current call", listenStatus.getString("displayLabel"))
+        assertTrue(listenStatus.getJSONObject("control").getBoolean("localMic"))
+        assertFalse(listenStatus.getJSONObject("control").getBoolean("agentOutput"))
+        assertTrue(listenStatus.getJSONObject("control").getBoolean("agentListen"))
+        assertTrue(JSONObject(runJs("""print(call.detach("${listen.getString("id")}"))""")).getBoolean("ok"))
+
+        val speak = JSONObject(runJs("""print(call.attach({goal:"Finish scheduling", mode:"speak", displayLabel:"Dental office"}))"""))
+        val speakStatus = JSONObject(runJs("""print(call.status("${speak.getString("id")}"))"""))
+        assertTrue(speakStatus.getBoolean("attached"))
+        assertEquals("speak", speakStatus.getString("mode"))
+        assertEquals("Dental office", speakStatus.getString("displayLabel"))
+        assertEquals("fast-voice", speakStatus.getJSONObject("driver").getString("kind"))
+
+        assertTrue(runCatching {
+            manager.dispatchCall("chat", TurnAuthority.Interactive, emptySet(), "callAttach",
+                JSONObject().put("goal", "Bad").put("mode", "bogus"))
+        }.isFailure)
+        assertTrue(runCatching {
+            manager.dispatchCall("chat", TurnAuthority.Interactive, emptySet(), "callAttach",
+                JSONObject().put("goal", "Bad").put("mode", "listen").put("driver", JSONObject().put("kind", "fast-voice")))
+        }.isFailure)
+
+        // Detach is never blocked by an interrupted callSay on the same call.
+        val turn = CallTurn(emptyMap())
+        val a = JSONObject().put("id", "A")
+        turn.record("1", "callSay", a) { """{"ok":true,"interrupted":true}""" }
+        assertEquals("""{"ok":true}""", turn.record("2", "callDetach", a) { """{"ok":true}""" })
     }
 }

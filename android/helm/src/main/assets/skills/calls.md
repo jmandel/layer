@@ -61,6 +61,19 @@ For authorized voicemail, wait for recording to start, deliver the complete mess
 
 Use `call.list()`, `call.status(id)` and `call.transcript(id, {sinceRev})` to check progress. Omit the revision filter for all utterances. Send `call.note(id, text, {urgency})` only when guidance is needed. Urgency can be INTERRUPT, WHEN_IDLE or SILENT. Use `call.setPhase(id, phase)` for HUMAN, IVR or HOLD. Fast voice skips speech wakes during IVR. End quietly after intervening. Use `call.hangup(id)` when appropriate and summarize once ended.
 
+## Attach and detach
+
+Use `call.attach({goal, mode?, displayLabel?, driver?, phase?, wakeOnRemoteFinal?, maxDurationSec?})` to join an active, dialing, or ringing cellular call on this phone — whether Helm or the owner placed it — then end the turn for approval. No phone number is needed.
+
+```js
+print(call.attach({goal:"Stay on hold and notify me when a human answers", phase:"HOLD", mode:"listen", wakeOnRemoteFinal:true}))
+```
+
+- `mode:"listen"` (default) keeps the owner's mic on and transcribes only the other party (say so when giving notes). `call.say`, `call.dtmf`, and `call.testTone` are disabled. Leave `wakeOnRemoteFinal` false (default) for passive note-taking, or set `wakeOnRemoteFinal:true` to monitor hold and `notify(title, body)` when a person picks up.
+- `mode:"speak"` lets a voice driver (`fast-voice`, `direct`, `gpt-live`, `gemini-live`) speak on the call while the owner's mic is muted until takeover or detach.
+- `call.detach(id)` releases Helm from any cellular call (dialed or attached) while keeping the phone call connected in Phone — use it when the owner takes over permanently ("I'll take it from here"). `call.hangup(id)` ends the call for everyone; never detach to finish a call nobody is on.
+- Timeout, driver failure, or closing the chat detaches an attached call instead of hanging it up. To rejoin later, call `call.attach(...)` again for a new session ID.
+
 ## Audio test
 
 Use only an approved echo line or the owner's voicemail. Dial once with `driver:{kind:"direct"}` and leave `wakeOnRemoteFinal` at its default of true. End the turn for approval. The remote greeting wakes this chat. ACTIVE alone never wakes a direct call. For a silent line arrange an owner nudge.

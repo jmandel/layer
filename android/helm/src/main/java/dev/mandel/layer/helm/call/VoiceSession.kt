@@ -10,6 +10,7 @@ data class CallSpec(
     val driver: DriverConfig = DriverConfig.Cascade("fast-local"), val displayLabel: String = "",
     val maxDurationSec: Int? = null, val phase: CallPhase = CallPhase.HUMAN,
     val control: AudioControl = AudioControl(), val wakeOnRemoteFinal: Boolean? = null,
+    val attached: Boolean = false,
 )
 
 data class CallSummary(
@@ -19,18 +20,23 @@ data class CallSummary(
     val phase: CallPhase, val control: AudioControl, val startedAt: Long,
     val endedAt: Long?, val endReason: String?, val maxDurationSec: Int? = null,
     val connectedAt: Long? = null, val originEntryId: String? = null,
+    val attached: Boolean = false,
 )
 
 internal fun CallSummary.talkSeconds(end: Long? = endedAt): Long =
     if (connectedAt == null || end == null) 0 else (end - connectedAt).coerceAtLeast(0) / 1000
 
-internal val CallSummary.cellular get() = !normalizedNumber.startsWith(TEST_PREFIX)
+internal val CallSummary.cellular get() = attached || !normalizedNumber.startsWith(TEST_PREFIX)
+internal val CallSummary.listenOnly get() = control.localMic && !control.agentOutput && control.agentListen
 
 internal const val UNKNOWN_RECIPIENT = "Phone call"
+internal const val CURRENT_CALL_LABEL = "Current call"
 
 /** A name worth showing or saying. A label that only repeats the number is not one. */
 internal fun recipientName(label: String): String =
-    label.replace(Regex("\\s+"), " ").trim().takeIf { name -> name != UNKNOWN_RECIPIENT && name.any(Char::isLetter) }.orEmpty()
+    label.replace(Regex("\\s+"), " ").trim().takeIf { name ->
+        name != UNKNOWN_RECIPIENT && name != CURRENT_CALL_LABEL && name.any(Char::isLetter)
+    }.orEmpty()
 
 internal val CallSummary.ongoing get() = state != CallState.ENDED && state != CallState.AWAITING_OWNER
 

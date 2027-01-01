@@ -69,7 +69,7 @@ class ChatDbTest {
         }
         old.close()
         val db = db(dir)
-        assertEquals(18, db.db { version })
+        assertEquals(19, db.db { version })
         assertEquals(root, db.read(root.id)!!.copy(seenAt = 0))
         assertEquals("artifact_comments_target", one(db, "select name from sqlite_master where type='index' and tbl_name='artifact_comments' and name='artifact_comments_target'"))
         db.write(null, Chat("child", "Reader", agent = AgentLink("root", "root", "reader", AgentKind.DIRECT, "read")))
@@ -134,6 +134,7 @@ class ChatDbTest {
         old.upsertCallEntry("active", remote)
         old.upsertCallEntry("silent", remote.copy(speaker = TranscriptSpeaker.AGENT))
         old.db {
+            execSQL("alter table voice_calls drop column attached")
             execSQL("alter table voice_calls drop column origin_entry_id")
             execSQL("alter table voice_calls drop column connected_at")
             execSQL("alter table agent_members drop column origin_entry_id")
@@ -141,12 +142,13 @@ class ChatDbTest {
         }
         old.close()
         val upgraded = db(root)
-        assertEquals(18, upgraded.db { version })
+        assertEquals(19, upgraded.db { version })
         assertEquals(call.copy(connectedAt = 10), upgraded.getCall(call.id))
         assertEquals("Cut off by the update, and ended by recovery next", 10L, upgraded.getCall("active")!!.connectedAt)
         for (id in listOf("denied", "silent")) assertNull(upgraded.getCall(id)!!.connectedAt)
-        val saved = call.copy(connectedAt = 15, originEntryId = "step")
+        val saved = call.copy(connectedAt = 15, originEntryId = "step", attached = true)
         upgraded.upsertCall(saved)
+        assertTrue(upgraded.getCall(saved.id)!!.attached)
         val swarm = SwarmStore(upgraded)
         val parent = Chat("root", "Research")
         upgraded.write(null, parent)
@@ -188,7 +190,7 @@ class ChatDbTest {
         val before = System.currentTimeMillis()
         val db = db(root)
         val heads = db.heads()
-        assertEquals(18, db.db { version })
+        assertEquals(19, db.db { version })
         assertEquals(listOf("b", "a"), heads.map { it.id })
         for (head in heads) {
             assertFalse(head.unread)
@@ -272,7 +274,7 @@ class ChatDbTest {
         }
         old.close()
         db(root).db {
-            assertEquals(18, version)
+            assertEquals(19, version)
             val plan = all("EXPLAIN QUERY PLAN $ACTIVITY_SQL", "1", "2") { getString(3) }
             assertTrue(plan.toString(), plan.any { "SEARCH" in it && "turn_traces_started" in it })
         }
@@ -328,7 +330,7 @@ class ChatDbTest {
         original.close()
         val upgraded = db(root)
         val swarm = SwarmStore(upgraded)
-        assertEquals(18, upgraded.db { version })
+        assertEquals(19, upgraded.db { version })
         assertTrue(swarm.assignments().isEmpty())
         swarm.beginAssignment("root", "claim")
         assertEquals(listOf("root" to "claim"), swarm.assignments())
@@ -429,7 +431,7 @@ class ChatDbTest {
         val copy = File(root, "only.db")
         opened.only("test", copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(18, it.version)
+            assertEquals(19, it.version)
             assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'agent_%'"))
             assertEquals(back.copy(seenAt = 0), it.chat("test", true))
         }

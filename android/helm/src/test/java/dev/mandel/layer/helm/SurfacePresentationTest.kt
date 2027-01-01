@@ -26,12 +26,18 @@ class SurfacePresentationTest {
             callSubtitle(call.copy(control = AudioControl(localMic = true, agentOutput = false, agentListen = false)), 5))
         assertEquals("Ringing · Gemini Live", callSubtitle(call.copy(state = CallState.RINGING, connectedAt = null), 0))
         assertEquals("Ended · Gemini Live", callSubtitle(call.copy(state = CallState.ENDED, connectedAt = null), 0))
+        val listening = call.copy(attached = true, driver = DriverConfig.Script(),
+            control = AudioControl(monitor = false, localMic = true, agentOutput = false, agentListen = true))
+        assertEquals("Listening · 02:00", callSubtitle(listening, 120))
+        assertEquals("Detached · 02:00", callSubtitle(listening.copy(state = CallState.ENDED, endReason = dev.mandel.layer.helm.call.DETACHED), 120))
     }
 
     @Test fun aCallSaysItsLimitOnlyWhenItHasOne() {
         assertEquals("No time limit · Hang up or take over anytime", callLimit(null))
+        assertEquals("No time limit · Detach or hang up anytime", callLimit(null, attached = true))
         for ((seconds, words) in listOf(1 to "1 second", 60 to "1 minute", 75 to "75 seconds", 120 to "2 minutes"))
             assertEquals("$words after answer · Allows time to finish speaking", callLimit(seconds))
+        assertEquals("2 minutes after attach · Detaches automatically", callLimit(120, attached = true))
         assertEquals("01:05", callClock(65, null))
         assertEquals("01:05 of 01:15", callClock(65, 75))
     }

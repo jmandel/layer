@@ -128,7 +128,7 @@ class BrowserTabStoreTest {
         }
         db.close()
         db = ChatDb(file, dir)
-        assertEquals(18, db.db { version })
+        assertEquals(19, db.db { version })
         val first = tab.copy(id = "b", chatId = "other", position = 0, ownerControl = false, handoffReason = null, handoffAt = 0)
         db.browserTabs.write(listOf(tab, first))
         db.browserTabs.add(card)

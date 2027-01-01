@@ -34,7 +34,7 @@ class SideChatDbTest {
         }
         db.close()
         db = ChatDb(file, dir)
-        assertEquals(18, db.db { version })
+        assertEquals(19, db.db { version })
         db.saveSide(thread)
         db.saveSide(thread.copy(sideId = "two", archivedAt = 100, updatedAt = thread.updatedAt + 1))
         db.close()
@@ -66,7 +66,7 @@ class SideChatDbTest {
         }
         db.only(root.id, copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
-            assertEquals(18, it.version)
+            assertEquals(19, it.version)
             assertEquals(1L, it.count("select count(*) from side_threads where chat_id='root'"))
         }
     }

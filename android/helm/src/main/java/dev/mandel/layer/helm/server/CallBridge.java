@@ -23,8 +23,11 @@ import java.io.BufferedReader;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -37,6 +40,31 @@ final class CallBridge {
     private static final int[] RATES = {16000, 8000, 48000};
     private static final Pattern STATE = Pattern.compile(
             "\\bstate=([A-Z_]+)\\b");
+    private static final Pattern TC_ID = Pattern.compile("\\b(TC@\\d+)\\b");
+    private static final Pattern BRACKET_CALL = Pattern.compile("\\[(TC@\\d+),\\s*([A-Z_]+)\\b");
+    private static final Pattern CHILDS_NONZERO = Pattern.compile("\\bchilds\\(([1-9]\\d*)\\)");
+    private static final Pattern CONFERENCE_FLAG = Pattern.compile(
+            "has_parent\\(true\\)|\\bisConference=true\\b|\\bIS_CONFERENCE\\b");
+    private static final Pattern SELF_MANAGED_FLAG = Pattern.compile(
+            "\\bself_mgd\\b|\\bselfMgd[:=]true\\b|\\bisSelfManaged=true\\b|\\bSELF_MANAGED\\b");
+
+    static final class TelecomCall {
+        final String id;
+        final String state;
+        final boolean conference;
+        final boolean selfManaged;
+
+        TelecomCall(String id, String state, boolean conference, boolean selfManaged) {
+            this.id = id;
+            this.state = state;
+            this.conference = conference;
+            this.selfManaged = selfManaged;
+        }
+
+        boolean isLive() {
+            return !"DISCONNECTED".equals(state) && !"DISCONNECTING".equals(state);
+        }
+    }
     private final Context context;
     private final Supplier<IHelmListener> listener;
     private final LinkedHashSet<String> cancelledIds = new LinkedHashSet<>();
@@ -52,8 +80,8 @@ final class CallBridge {
 
     private static final class Session {
         final String id;
-        String state = "Preparing", detail = "";
-        boolean placed, mic;
+        String state = "Preparing", detail = "", telecomId;
+        boolean placed, attached, mic;
         volatile boolean ended, finished, listen = true, output = true;
         int rxRate, txRate;
         final Telemetry stats = new Telemetry();
@@ -198,7 +226,9 @@ final class CallBridge {
 
     ParcelFileDescriptor[] open(String id, String number) {
         Session s = new Session(id);
-        ParcelFileDescriptor read = null, write = null;
+        s.output = true;
+        s.mic = false;
+        s.listen = true;
         synchronized (this) {
             if (id == null || id.isEmpty() || cancelledIds.remove(id) || (current != null && !current.finished)) return null;
             completedSnapshots.remove(id);
@@ -219,7 +249,59 @@ final class CallBridge {
                 s.placed = true;
                 update(s, "Dialing", "");
             }
-            awaitActive(s, manager);
+            awaitActive(s, manager, false);
+            return connectAudio(s, manager);
+        } catch (Exception e) {
+            boolean shouldHangup;
+            synchronized (this) { shouldHangup = s.placed && !s.mic; }
+            finish(s, shouldHangup, message(e));
+            return null;
+        }
+    }
+
+    ParcelFileDescriptor[] attach(String id, boolean agentOutput) {
+        Session s = new Session(id);
+        s.placed = false;
+        s.attached = true;
+        s.output = agentOutput;
+        s.mic = !agentOutput;
+        s.listen = true;
+        synchronized (this) {
+            if (id == null || id.isEmpty() || cancelledIds.remove(id) || (current != null && !current.finished)) return null;
+            completedSnapshots.remove(id);
+            current = s;
+        }
+        try {
+            AudioManager manager = context.getSystemService(AudioManager.class);
+            TelecomCall target;
+            synchronized (this) {
+                if (s.ended || listener.get() == null) throw new IOException("Helm disconnected");
+            }
+            List<TelecomCall> live = liveTelecomCalls();
+            if (live.isEmpty()) throw new IOException("No active cellular call");
+            if (live.size() > 1) throw new IOException("Multiple calls in progress");
+            target = live.get(0);
+            if (target.selfManaged) throw new IOException("Only cellular calls are supported");
+            if (target.conference) throw new IOException("Conference calls are not supported");
+            if ("HOLDING".equals(target.state)) throw new IOException("Call is on hold");
+            synchronized (this) {
+                if (s.ended) throw new IOException("Call ended");
+                s.telecomId = target.id;
+                if ("RINGING".equals(target.state) || "ALERTING".equals(target.state)) update(s, "Ringing", "");
+                else if ("DIALING".equals(target.state) || "CONNECTING".equals(target.state)) update(s, "Dialing", "");
+            }
+            awaitActive(s, manager, true);
+            return connectAudio(s, manager);
+        } catch (Exception e) {
+            // Never hang up a cellular call on attach failure.
+            finish(s, false, message(e));
+            return null;
+        }
+    }
+
+    private ParcelFileDescriptor[] connectAudio(Session s, AudioManager manager) throws Exception {
+        ParcelFileDescriptor read = null, write = null;
+        try {
             if (s.ended) throw new IOException("Call ended");
             openAudio(s, manager, true);
             s.trackLock.lock();
@@ -227,7 +309,7 @@ final class CallBridge {
                 boolean needOut;
                 synchronized (this) {
                     if (s.ended) throw new IOException("Call ended");
-                    needOut = s.output;
+                    needOut = s.output && !s.mic;
                 }
                 if (needOut) openAudio(s, manager, false);
             } finally {
@@ -256,10 +338,7 @@ final class CallBridge {
         } catch (Exception e) {
             close(read);
             close(write);
-            boolean shouldHangup;
-            synchronized (this) { shouldHangup = !s.mic; }
-            finish(s, shouldHangup, message(e));
-            return null;
+            throw e;
         }
     }
 
@@ -267,38 +346,128 @@ final class CallBridge {
         return (e.getCause() == null ? e : e.getCause()).toString();
     }
 
-    // Only inspect current calls. Telecom also dumps historical states in its event log.
-    private static String telecomState() throws IOException {
+    // Only inspect current calls. Telecom also dumps historical states in its event log,
+    // and mCallAudioManager repeats active calls under All/Foreground/Active lists.
+    static List<TelecomCall> parseTelecomCalls(String dump) {
+        LinkedHashMap<String, TelecomCall> found = new LinkedHashMap<>();
+        boolean inMCalls = false;
+        boolean sawMCalls = false;
+        String pendingId = null;
+        boolean pendingConf = false;
+        boolean pendingSelf = false;
+        for (String line : dump.split("\\r?\\n")) {
+            if (line.contains("Historical Calls") || (line.contains("Call TC@") && line.contains("Events"))
+                    || line.contains("Event Log") || line.contains("Historical Events")) break;
+            String trimmed = line.trim();
+            if (trimmed.equals("mCalls:") || trimmed.startsWith("mCalls:")) {
+                inMCalls = true;
+                sawMCalls = true;
+                pendingId = null;
+                continue;
+            }
+            if (inMCalls && (trimmed.startsWith("mCallAudioManager:") || trimmed.startsWith("mTtyManager:")
+                    || trimmed.startsWith("mInCallController:") || trimmed.startsWith("mCallDiagnosticService"))) {
+                break;
+            }
+            if (sawMCalls && !inMCalls) continue;
+            boolean conf = CHILDS_NONZERO.matcher(line).find() || CONFERENCE_FLAG.matcher(line).find();
+            boolean self = SELF_MANAGED_FLAG.matcher(line).find();
+            Matcher bracket = BRACKET_CALL.matcher(line);
+            if (bracket.find()) {
+                String tcId = bracket.group(1);
+                String st = bracket.group(2);
+                found.putIfAbsent(tcId, new TelecomCall(tcId, st, conf, self));
+                pendingId = null;
+                continue;
+            }
+            Matcher idMatch = TC_ID.matcher(line);
+            Matcher stateMatch = STATE.matcher(line);
+            boolean hasId = idMatch.find();
+            boolean hasState = stateMatch.find();
+            if (hasId && hasState) {
+                String tcId = idMatch.group(1);
+                found.putIfAbsent(tcId, new TelecomCall(tcId, stateMatch.group(1), conf, self));
+                pendingId = null;
+            } else if (hasId) {
+                pendingId = idMatch.group(1);
+                pendingConf = conf;
+                pendingSelf = self;
+            } else if (hasState && trimmed.startsWith("state=")) {
+                String tcId = pendingId != null ? pendingId : "TC@0";
+                found.putIfAbsent(tcId, new TelecomCall(tcId, stateMatch.group(1), pendingConf || conf, pendingSelf || self));
+                pendingId = null;
+            }
+        }
+        return new ArrayList<>(found.values());
+    }
+
+    private static List<TelecomCall> telecomCalls() throws IOException {
         Process process = new ProcessBuilder("/system/bin/dumpsys", "-t", "2", "telecom").start();
+        StringBuilder out = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (line.contains("Historical Calls") || (line.contains("Call TC@") && line.contains("Events"))
                         || line.contains("Event Log") || line.contains("Historical Events")) break;
-                Matcher match = STATE.matcher(line);
-                if (match.find() && (line.contains("TC@") || line.trim().startsWith("state="))) {
-                    return match.group(1);
-                }
+                out.append(line).append('\n');
+                if (line.trim().startsWith("mCallAudioManager:")) break;
             }
-            return "";
+            return parseTelecomCalls(out.toString());
         } finally { process.destroy(); }
     }
 
-    private void awaitActive(Session s, AudioManager manager) throws Exception {
-        long deadline = SystemClock.elapsedRealtime() + 15000;
-        boolean inCall = false;
+    private static List<TelecomCall> liveTelecomCalls() throws IOException {
+        List<TelecomCall> live = new ArrayList<>();
+        for (TelecomCall c : telecomCalls()) if (c.isLive()) live.add(c);
+        return live;
+    }
+
+    private static TelecomCall findCall(List<TelecomCall> calls, String telecomId) {
+        if (telecomId == null) return calls.isEmpty() ? null : calls.get(0);
+        for (TelecomCall c : calls) if (telecomId.equals(c.id)) return c;
+        return null;
+    }
+
+    private void awaitActive(Session s, AudioManager manager, boolean attach) throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + (attach ? 120_000 : 15_000);
+        boolean inCall = manager.getMode() == AudioManager.MODE_IN_CALL;
         while (!s.ended) {
             if (!inCall && manager.getMode() == AudioManager.MODE_IN_CALL) {
                 inCall = true;
-                // PSTN and voicemail lines routinely ring 25-45s before answering.
-                deadline = SystemClock.elapsedRealtime() + 60000;
+                if (!attach) {
+                    // PSTN and voicemail lines routinely ring 25-45s before answering.
+                    deadline = SystemClock.elapsedRealtime() + 60_000;
+                }
             }
-            String state = telecomState();
+            List<TelecomCall> calls = telecomCalls();
+            int liveCount = 0;
+            for (TelecomCall c : calls) if (c.isLive()) liveCount++;
+            if (attach && liveCount > 1) {
+                throw new IOException("Another call started");
+            }
+            if (s.telecomId == null && !calls.isEmpty()) {
+                for (TelecomCall c : calls) {
+                    if (c.isLive()) {
+                        s.telecomId = c.id;
+                        break;
+                    }
+                }
+            }
+            TelecomCall bound = findCall(calls, s.telecomId);
+            if (attach && bound == null) {
+                finish(s, false, "Disconnected");
+                break;
+            }
+            String state = bound == null ? "" : bound.state;
             if ("DISCONNECTED".equals(state) || "DISCONNECTING".equals(state)) {
                 finish(s, false, "Disconnected");
                 break;
             }
+            if ("HOLDING".equals(state) && attach) {
+                throw new IOException("Call is on hold");
+            }
             if ("RINGING".equals(state) || "ALERTING".equals(state)) update(s, "Ringing", "");
+            else if ("DIALING".equals(state) || "CONNECTING".equals(state)) update(s, "Dialing", "");
             if (inCall && "ACTIVE".equals(state)) return;
             if (SystemClock.elapsedRealtime() >= deadline) {
                 throw new IOException(inCall ? "Timed out waiting for ACTIVE" : "Timed out waiting for call mode");
@@ -311,7 +480,19 @@ final class CallBridge {
     private void monitor(Session s, AudioManager manager) throws Exception {
         while (!s.ended) {
             Thread.sleep(500);
-            if (manager.getMode() != AudioManager.MODE_IN_CALL || "DISCONNECTED".equals(telecomState())) {
+            if (manager.getMode() != AudioManager.MODE_IN_CALL) {
+                finish(s, false, "Disconnected");
+                return;
+            }
+            List<TelecomCall> calls = telecomCalls();
+            int liveCount = 0;
+            for (TelecomCall c : calls) if (c.isLive()) liveCount++;
+            if (!s.placed && liveCount > 1) {
+                finish(s, false, "Another call started");
+                return;
+            }
+            TelecomCall bound = findCall(calls, s.telecomId);
+            if (bound == null || !bound.isLive()) {
                 finish(s, false, "Disconnected");
                 return;
             }
@@ -467,7 +648,7 @@ final class CallBridge {
             if (!keepPaused) s.pausing = false;
             if (locked) s.trackLock.unlock();
         }
-        if (failure != null) finish(s, !mic, failure);
+        if (failure != null) finish(s, s.placed && !mic, failure);
         return snapshot(id);
     }
 
@@ -519,7 +700,7 @@ final class CallBridge {
             if (!keepPaused) s.pausing = false;
             if (locked) s.trackLock.unlock();
         }
-        if (failure != null) finish(s, !micSnapshot, failure);
+        if (failure != null) finish(s, s.placed && !micSnapshot, failure);
         return snapshot(id);
     }
 
@@ -530,7 +711,7 @@ final class CallBridge {
             try { work.run(); }
             catch (Exception e) {
                 boolean shouldHangup;
-                synchronized (this) { shouldHangup = !s.mic; }
+                synchronized (this) { shouldHangup = s.placed && !s.mic; }
                 finish(s, shouldHangup, message(e));
             }
         }, "call-" + name).start();
@@ -792,14 +973,38 @@ final class CallBridge {
         return snapshot(id);
     }
 
+    String detach(String id) {
+        Session target = null;
+        synchronized (this) {
+            if (matches(id)) {
+                target = current;
+            } else if (id != null && !id.isEmpty()) {
+                cancelledIds.add(id);
+                if (cancelledIds.size() > 32) cancelledIds.remove(cancelledIds.iterator().next());
+            }
+        }
+        if (target != null) finish(target, false, "Detached");
+        return snapshot(id);
+    }
+
     void onHelmDied() {
         Session target;
         boolean shouldHangup;
         synchronized (this) {
             target = current;
-            shouldHangup = target != null && !target.mic;
+            shouldHangup = target != null && target.placed && !target.mic;
         }
         if (target != null) finish(target, shouldHangup, "Helm disconnected");
+    }
+
+    private static boolean canEndAttachedCall(Session s) {
+        try {
+            List<TelecomCall> live = liveTelecomCalls();
+            if (live.size() != 1) return false;
+            return s.telecomId == null || s.telecomId.equals(live.get(0).id);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private static void close(ParcelFileDescriptor fd) {
@@ -809,6 +1014,7 @@ final class CallBridge {
     private synchronized void finalizeSession(Session s, String detail) {
         if (s.finished) return;
         if (s.record != null) {
+            try { s.record.stop(); } catch (RuntimeException ignored) {}
             s.record.release();
             s.record = null;
         }
@@ -818,11 +1024,19 @@ final class CallBridge {
     }
 
     private void finish(Session s, boolean hangup, String detail) {
-        boolean shouldEndCall;
+        boolean endPlaced;
+        boolean checkAttached;
+        AudioRecord recordToStop;
         synchronized (this) {
             if (s.ended) return;
             s.ended = true;
-            shouldEndCall = hangup && s.placed;
+            recordToStop = s.record;
+            endPlaced = hangup && s.placed;
+            checkAttached = hangup && !s.placed && s.attached && s.telecomId != null;
+        }
+        boolean shouldEndCall = endPlaced || (checkAttached && canEndAttachedCall(s));
+        if (recordToStop != null) {
+            try { recordToStop.stop(); } catch (RuntimeException ignored) {}
         }
         // Terminate cellular call first (before any native AudioTrack pause/release) so a stalled
         // track.pause() can never delay hanging up the cellular call or the finalizer timeout.

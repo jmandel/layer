@@ -32,12 +32,15 @@ interface CallLine {
     val capabilities: CallCapabilities
     val state: StateFlow<CallState>
     suspend fun open(callId: String, number: String, port: FramePort)
+    suspend fun attach(callId: String, agentOutput: Boolean, port: FramePort): Unit =
+        throw UnsupportedOperationException("Attach requires a cellular call")
     suspend fun setControl(control: AudioControl)
     suspend fun flush(epoch: Long) {}
     /** Serializes after any in-flight uplink tick write so the last frame has entered the pipe. */
     suspend fun awaitUplinkWritten() {}
     /** Counters from the phone's audio path, if the line has one. Also valid just after the call. */
     suspend fun bridgeState(): JSONObject? = null
+    suspend fun detach() { hangup() }
     suspend fun hangup()
 }
 
@@ -148,6 +151,7 @@ class CellularCallTransport : CallLine {
     private lateinit var id: String
     private var observer: Job? = null
     @Volatile private var control: AudioControl? = null
+    @Volatile private var attached = false
     private val uplink = Mutex()
     private var rxIn: DataInputStream? = null
     private var txOut: ParcelFileDescriptor.AutoCloseOutputStream? = null
@@ -161,14 +165,33 @@ class CellularCallTransport : CallLine {
     override suspend fun open(callId: String, number: String, port: FramePort) {
         val normalized = DialPolicy.normalize(number)
         require(!normalized.startsWith(TEST_PREFIX)) { "Virtual lines require the test exchange" }
+        connect(callId, port, initialState = CallState.DIALING, attachMode = false) { srv ->
+            srv.callOpen(callId, normalized)
+        }
+    }
+
+    override suspend fun attach(callId: String, agentOutput: Boolean, port: FramePort) {
+        connect(callId, port, initialState = CallState.PREPARING, attachMode = true) { srv ->
+            srv.callAttach(callId, agentOutput)
+        }
+    }
+
+    private suspend fun connect(
+        callId: String,
+        port: FramePort,
+        initialState: CallState,
+        attachMode: Boolean,
+        openPipes: (IHelmServer) -> Array<ParcelFileDescriptor>?,
+    ) {
         val srv = checkNotNull(Phone.server.value) { "HelmServer unavailable" }
-        // Atomically bind identity and transition PREPARING -> DIALING under the same monitor as hangup()
-        // so a concurrent hangup can never be overwritten back to DIALING.
+        // Atomically bind identity and initial state under the same monitor as hangup()/detach()
+        // so a concurrent teardown can never be overwritten.
         synchronized(this) {
             check(status.value == CallState.PREPARING) { "Call already ${status.value.name.lowercase()}" }
             server = srv
             id = callId
-            status.value = CallState.DIALING
+            attached = attachMode
+            if (initialState != CallState.PREPARING) status.value = initialState
         }
         observer = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.UNDISPATCHED) {
             launch(start = CoroutineStart.UNDISPATCHED) {
@@ -178,7 +201,7 @@ class CellularCallTransport : CallLine {
         }
         try {
             withContext(Dispatchers.IO) {
-                val pair = checkNotNull(server.callOpen(id, normalized)) {
+                val pair = checkNotNull(openPipes(server)) {
                     JSONObject(server.callState(id)).getString("detail")
                 }
                 val input = DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(pair[0]))
@@ -274,15 +297,15 @@ class CellularCallTransport : CallLine {
                             }
                         }
                     } catch (_: IOException) {
-                        // EOF or local hangup.
+                        // EOF, local detach, or local hangup.
                     } finally {
-                        hangup()
+                        if (attached) detach() else hangup()
                     }
                 }
             }
         } catch (e: Exception) {
             if (rxIn == null) update("Ended")
-            else withContext(NonCancellable) { runCatching { hangup() } }
+            else withContext(NonCancellable) { runCatching { if (attached) detach() else hangup() } }
             throw e
         }
     }
@@ -310,6 +333,20 @@ class CellularCallTransport : CallLine {
     // Never waits for the uplink, so polling cannot delay a frame or a flush.
     override suspend fun bridgeState(): JSONObject? = withContext(Dispatchers.IO) {
         if (::server.isInitialized) JSONObject(server.callState(id)) else null
+    }
+
+    override suspend fun detach() = withContext(Dispatchers.IO) {
+        val target: Pair<IHelmServer, String>? = synchronized(this@CellularCallTransport) {
+            val wasEnded = status.value == CallState.ENDED
+            update("Ended")
+            if (!wasEnded && ::server.isInitialized) server to id else null
+        }
+        try {
+            target?.let { (srv, callId) -> srv.callDetach(callId) }
+        } finally {
+            try { rxIn?.close() } finally { txOut?.close() }
+        }
+        Unit
     }
 
     override suspend fun hangup() = withContext(Dispatchers.IO) {

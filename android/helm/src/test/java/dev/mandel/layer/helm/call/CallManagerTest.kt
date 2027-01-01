@@ -684,13 +684,33 @@ class CallManagerTest {
         override val capabilities = CallCapabilities()
         override val state = MutableStateFlow(CallState.PREPARING)
         lateinit var port: FramePort
+        var openCount = 0
+        var attachCount = 0
+        var lastAttachOutput: Boolean? = null
+        var detachCount = 0
+        var hangupCount = 0
         override suspend fun open(callId: String, number: String, port: FramePort) {
+            openCount++
+            onOpen()
+            this.port = port
+            state.value = CallState.ACTIVE
+        }
+        override suspend fun attach(callId: String, agentOutput: Boolean, port: FramePort) {
+            attachCount++
+            lastAttachOutput = agentOutput
             onOpen()
             this.port = port
             state.value = CallState.ACTIVE
         }
         override suspend fun setControl(control: AudioControl) {}
-        override suspend fun hangup() { state.value = CallState.ENDED }
+        override suspend fun detach() {
+            detachCount++
+            state.value = CallState.ENDED
+        }
+        override suspend fun hangup() {
+            hangupCount++
+            state.value = CallState.ENDED
+        }
         var bridge: JSONObject? = null
         override suspend fun bridgeState() = bridge?.let { JSONObject(it.toString()) }
     }
@@ -1656,7 +1676,7 @@ class CallManagerTest {
         }
         db.close()
         db = openDb()
-        assertEquals(18, db.db { version })
+        assertEquals(19, db.db { version })
         val manager = newManager()
         val call = manager.requestCall("chat", spec.copy(driver = DriverConfig.Cascade("fast")))
         val partial = TranscriptEntry("turn", 1, TranscriptSpeaker.REMOTE, "te", TranscriptStatus.PARTIAL, 1)
@@ -1988,5 +2008,113 @@ class CallManagerTest {
         val agentEntry = manager.detail(id).value!!.entries.single { it.speaker == TranscriptSpeaker.AGENT }
         assertEquals(TranscriptStatus.INTERRUPTED, agentEntry.status)
         assertEquals("", agentEntry.text)
+    }
+
+    @Test fun attachedListenOnlyCallBlocksSpeechDetachesCleanlyAndNeverHangsUpOnAutoTeardown() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val wakes = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val speech = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val line = TestLine()
+        val manager = CallManager(ctx, db, LayerInference(ctx),
+            cellularFactory = { line },
+            onWakeCoordinator = { _, text -> wakes.add(text) },
+            speech = LiveSpeechSource { speech.receiveAsFlow() })
+        val attachSpec = CallSpec("", "Hold and alert me when a human answers",
+            driver = DriverConfig.Script(), phase = CallPhase.HOLD,
+            control = AudioControl(monitor = false, localMic = true, agentOutput = false, agentListen = true),
+            wakeOnRemoteFinal = true, attached = true)
+        val row = manager.requestAttach("chat", attachSpec)
+        assertTrue(row.attached)
+        assertTrue(row.listenOnly)
+        manager.approveCall(row.id)
+        assertEquals(0, line.openCount)
+        assertEquals(1, line.attachCount)
+        assertEquals(false, line.lastAttachOutput)
+        assertNull(manager.peekDetail(row.id)!!.value!!.grant)
+
+        // Listen-only refuses say/testTone/dtmf and keeps listen-only intact across mute/takeOver toggles.
+        val say = manager.scriptSay(row.id, "Hello")
+        assertFalse(say.ok)
+        assertEquals("listen_only", say.reason)
+        assertEquals("listen_only", manager.testTone(row.id).reason)
+        assertTrue(runCatching { manager.scriptDtmf(row.id, "1") }.isFailure)
+        manager.toggleMute(row.id)
+        manager.toggleTakeOver(row.id)
+        assertTrue(manager.detail(row.id).value!!.summary.listenOnly)
+
+        // Remote speech still transcribes and wakes when wakeOnRemoteFinal=true.
+        speech.send(LiveAsrEvent.Final(1, 1, "Thanks for holding, this is Maya.", 0, 500, 10))
+        withTimeout(3_000) {
+            while (wakes.none { "Maya" in it }) delay(20)
+        }
+        assertTrue(wakes.first { "Maya" in it }.contains("mode=listen"))
+
+        // Explicit detach releases Helm without calling hangup().
+        assertEquals(HangupOutcome.ENDED, manager.detach(row.id))
+        assertEquals(1, line.detachCount)
+        assertEquals(0, line.hangupCount)
+        assertEquals(DETACHED, manager.detail(row.id).value!!.summary.endReason)
+        assertTrue(wakes.any { "detached (call continues on phone" in it })
+    }
+
+    @Test fun attachedTimeoutErrorChatCloseAndRequestAgainNeverHangUpOrDial() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        // 1. maxDurationSec on an attached listen-only call detaches immediately instead of waiting on ownerInControl or hanging up.
+        val timeoutLine = TestLine()
+        val m1 = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { timeoutLine },
+            speech = LiveSpeechSource { flow { awaitCancellation() } })
+        val listenSpec = CallSpec("", "Notes", driver = DriverConfig.Script(), maxDurationSec = 1,
+            control = AudioControl(monitor = false, localMic = true, agentOutput = false, agentListen = true), attached = true)
+        val id1 = m1.requestAttach("chat", listenSpec).id
+        m1.approveCall(id1)
+        withTimeout(3_000) { m1.detail(id1).first { it?.summary?.state == CallState.ENDED } }
+        assertEquals(1, timeoutLine.detachCount)
+        assertEquals(0, timeoutLine.hangupCount)
+
+        // 2. Fatal driver error and hangupAllForChat on attached calls detach instead of hanging up.
+        val errLine = TestLine()
+        val errSpeech = Channel<LiveAsrEvent>(Channel.UNLIMITED)
+        val m2 = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { errLine },
+            speech = LiveSpeechSource { errSpeech.receiveAsFlow() })
+        val id2 = m2.requestAttach("chat", listenSpec.copy(maxDurationSec = null)).id
+        m2.approveCall(id2)
+        errSpeech.send(LiveAsrEvent.Cancelled)
+        withTimeout(3_000) { m2.detail(id2).first { it?.summary?.state == CallState.ENDED } }
+        assertEquals(1, errLine.detachCount)
+        assertEquals(0, errLine.hangupCount)
+
+        val closeLine = TestLine()
+        val m3 = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { closeLine },
+            speech = LiveSpeechSource { flow { awaitCancellation() } })
+        val id3 = m3.requestAttach("chat", listenSpec.copy(maxDurationSec = null)).id
+        m3.approveCall(id3)
+        m3.hangupAllForChat("chat", notify = false)
+        assertEquals(1, closeLine.detachCount)
+        assertEquals(0, closeLine.hangupCount)
+
+        // 3. Dialed call detach() calls line.detach(), not line.hangup().
+        val dialedLine = TestLine()
+        val m4 = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { dialedLine },
+            speech = LiveSpeechSource { flow { awaitCancellation() } }, synthFactory = { TestSynth() })
+        val id4 = m4.requestCall("chat", spec.copy(number = "+12125550100")).id
+        m4.approveCall(id4)
+        assertEquals(1, dialedLine.openCount)
+        m4.detach(id4)
+        assertEquals(1, dialedLine.detachCount)
+        assertEquals(0, dialedLine.hangupCount)
+
+        // 4. requestAgain on an expired attach creates a new attach (never a dial!).
+        val expiredRow = CallSummary("exp-att", "chat2", "", "", "Current call", "Notes", emptyList(),
+            DriverConfig.Script(), CallState.ENDED, DriverState.CLOSED, CallPhase.HUMAN,
+            AudioControl(monitor = false, localMic = true, agentOutput = false, agentListen = true),
+            10, 20, APPROVAL_EXPIRED, attached = true)
+        db.upsertCall(expiredRow)
+        val m5 = CallManager(ctx, db, LayerInference(ctx), cellularFactory = { TestLine() })
+        withTimeout(3_000) { m5.allCalls.first { list -> list.any { it.id == "exp-att" } } }
+        m5.requestAgain("exp-att")
+        val retried = m5.allCalls.value.first { it.chatId == "chat2" && it.state == CallState.AWAITING_OWNER }
+        assertTrue(retried.attached)
+        assertTrue(retried.listenOnly)
+        assertEquals("", retried.normalizedNumber)
     }
 }

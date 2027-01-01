@@ -69,10 +69,10 @@ private val CallSummary.progress get() = when (state) {
 }
 
 /** What the owner is agreeing to. The limit runs from the answer, and a sentence under way gets to finish. */
-internal fun callLimit(seconds: Int?) = when {
-    seconds == null -> "No time limit · Hang up or take over anytime"
-    seconds % 60 == 0 -> "${pluralize(seconds / 60, "minute")} after answer · Allows time to finish speaking"
-    else -> "${pluralize(seconds, "second")} after answer · Allows time to finish speaking"
+internal fun callLimit(seconds: Int?, attached: Boolean = false) = when {
+    seconds == null -> if (attached) "No time limit · Detach or hang up anytime" else "No time limit · Hang up or take over anytime"
+    seconds % 60 == 0 -> "${pluralize(seconds / 60, "minute")} after ${if (attached) "attach · Detaches automatically" else "answer · Allows time to finish speaking"}"
+    else -> "${pluralize(seconds, "second")} after ${if (attached) "attach · Detaches automatically" else "answer · Allows time to finish speaking"}"
 }
 
 internal fun callClock(seconds: Long, limit: Int?) =
@@ -93,7 +93,7 @@ internal fun callSegment(call: CallSummary, selected: Boolean, elapsed: Long): A
     val status = when (call.state) {
         CallState.AWAITING_OWNER -> "Pending"
         CallState.DRAINING -> "Ending…"
-        CallState.ENDED -> "Ended"
+        CallState.ENDED -> if (call.endReason == DETACHED) "Detached" else "Ended"
         else -> if (call.connectedAt == null) "${call.progress}…" else callTime(elapsed)
     }
     return ActivitySegment(ActivityKind.Call, "Call, ${call.displayLabel}", "${call.displayLabel} · $status", when (call.state) {
@@ -220,13 +220,22 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
     val fast = (selected as? DriverConfig.Cascade)?.let { fastModel(it.modelSelector, chatModel, models, fastTier) }
     val scheme = MaterialTheme.colorScheme
     val name = recipientName(row.displayLabel)
+    val attached = row.attached
+    val listenOnly = row.listenOnly
     var choosing by rememberSaveable(row.id) { mutableStateOf<CallChoice?>(null) }
     var instructions by rememberSaveable(row.id) { mutableStateOf(false) }
     var approving by remember(row.id) { mutableStateOf(false) }
     HelmCard(Modifier.padding(horizontal = gutter, vertical = 6.dp), asks = true) {
-        Text("Call ${name.ifEmpty { row.normalizedNumber }}?", style = MaterialTheme.typography.titleMedium)
-        val line = listOfNotNull(row.normalizedNumber.takeIf { name.isNotEmpty() }, "Test line".takeIf { !row.cellular })
-        Text((listOfNotNull(line.joinToString(" · ").ifEmpty { null }) + callLimit(row.maxDurationSec)).joinToString("\n"),
+        Text(when {
+            attached && name.isNotEmpty() -> "Attach to $name?"
+            attached -> "Attach to your current call?"
+            else -> "Call ${name.ifEmpty { row.normalizedNumber }}?"
+        }, style = MaterialTheme.typography.titleMedium)
+        val line = if (attached) listOf(
+            if (listenOnly) "Listen only · Your mic stays on. Helm hears only the other person."
+            else "Helm speaks · Your mic is off until you take over or detach."
+        ) else listOfNotNull(row.normalizedNumber.takeIf { name.isNotEmpty() }, "Test line".takeIf { !row.cellular })
+        Text((listOfNotNull(line.joinToString(" · ").ifEmpty { null }) + callLimit(row.maxDurationSec, attached)).joinToString("\n"),
             style = MaterialTheme.typography.bodySmall.tabular, color = scheme.onSurfaceVariant)
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(row.goal, style = MaterialTheme.typography.bodyMedium)
@@ -237,26 +246,28 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
                     Text(fact, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            if (selected.systemPrompt.isNotBlank()) {
+            if (!listenOnly && selected.systemPrompt.isNotBlank()) {
                 DisclosureRow("Instructions for the voice", instructions, { instructions = !instructions })
                 if (instructions) Text(selected.systemPrompt, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             }
         }
-        Column(Modifier.fillMaxWidth()) {
-            ChoiceRow("Conversation", selected.label) { choosing = CallChoice.CONVERSATION }
-            if (fast != null) ChoiceRow("Model", fast.label) { choosing = CallChoice.MODEL }
-            if (voice != null) ChoiceRow("Voice", options.name(voice, detail.clipDurationMs)) { choosing = CallChoice.VOICE }
+        if (!listenOnly) {
+            Column(Modifier.fillMaxWidth()) {
+                ChoiceRow("Conversation", selected.label) { choosing = CallChoice.CONVERSATION }
+                if (fast != null) ChoiceRow("Model", fast.label) { choosing = CallChoice.MODEL }
+                if (voice != null) ChoiceRow("Voice", options.name(voice, detail.clipDurationMs)) { choosing = CallChoice.VOICE }
+            }
+            if (voice != null && options.outdated) Text("Layer needs an update to choose a voice. " +
+                if (voice == TtsVoice.DEFAULT) "This call will use the $SYSTEM_VOICE." else "Choose Default to use the $SYSTEM_VOICE.",
+                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
         }
-        if (voice != null && options.outdated) Text("Layer needs an update to choose a voice. " +
-            if (voice == TtsVoice.DEFAULT) "This call will use the $SYSTEM_VOICE." else "Choose Default to use the $SYSTEM_VOICE.",
-            style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-        val problem = when {
+        val problem = if (listenOnly) null else when {
             !available(selected) -> "${selected.label} isn't set up. Choose another conversation."
             fast?.problem != null -> fast.problem
             else -> voice?.let(options::problem)
         }
         if (problem != null) Text(problem, style = MaterialTheme.typography.bodySmall, color = scheme.error)
-        if (voice?.cloned == true) ClonedVoiceCallout(if (voice == TtsVoice.SAVED_CLONE) options.savedName else "This call only")
+        if (!listenOnly && voice?.cloned == true) ClonedVoiceCallout(if (voice == TtsVoice.SAVED_CLONE) options.savedName else "This call only")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button({
                 approving = true
@@ -271,7 +282,9 @@ internal fun CallConsentCard(agent: Agent, row: CallSummary, gutter: Dp) {
                         approving = false
                     }
                 }
-            }, Modifier.heightIn(min = TouchMin), enabled = problem == null && !approving) { Text("Approve & dial") }
+            }, Modifier.heightIn(min = TouchMin), enabled = problem == null && !approving) {
+                Text(if (attached) "Approve & attach" else "Approve & dial")
+            }
             TextButton({ agent.callAction { denyCall(row.id) } }, Modifier.heightIn(min = TouchMin)) { Text("Deny", color = scheme.onSurface) }
         }
     }
@@ -417,6 +430,8 @@ internal fun CallPane(agent: Agent, detail: ChatDetail.Call, gutter: Dp, spineLe
                     if (row.ongoing) CallControls(agent, row, gutter)
                     else if (pending) CallConsentCard(agent, row, gutter)
                     else if (row.endReason == APPROVAL_EXPIRED) ExpiredApproval(agent, row, gutter)
+                    else if (row.endReason == DETACHED) Text("Detached. The call continues in Phone.", Modifier.padding(gutter),
+                        style = MaterialTheme.typography.bodyMedium)
                     else Text(row.endReason ?: "Call ended", Modifier.padding(gutter),
                         style = MaterialTheme.typography.bodyMedium)
                 }
@@ -431,11 +446,17 @@ internal fun callSubtitle(row: CallSummary, seconds: Long): String {
     val state = when (row.state) {
         CallState.AWAITING_OWNER -> return "Waiting for your approval"
         CallState.PREPARING, CallState.DIALING, CallState.RINGING -> row.progress
-        CallState.ACTIVE -> if (row.driverState == DriverState.RECONNECTING) "Reconnecting" else if (owner) "You're talking" else "Live"
+        CallState.ACTIVE -> when {
+            row.driverState == DriverState.RECONNECTING -> "Reconnecting"
+            row.listenOnly -> "Listening"
+            owner -> "You're talking"
+            else -> "Live"
+        }
         CallState.DRAINING -> "Ending"
-        CallState.ENDED -> "Ended"
+        CallState.ENDED -> if (row.endReason == DETACHED) "Detached" else "Ended"
     }
-    return listOfNotNull(state, callTime(seconds).takeIf { row.connectedAt != null }, row.driver.label).joinToString(" · ")
+    return listOfNotNull(state, callTime(seconds).takeIf { row.connectedAt != null },
+        row.driver.label.takeUnless { row.listenOnly }).joinToString(" · ")
 }
 
 @Composable
@@ -449,6 +470,9 @@ private fun CallStatusRow(manager: CallManager, state: CallDetailState, gutter: 
         // Only a test line has something to listen to here. A real call is on the phone's own speaker.
         if (row.ongoing && !row.cellular) add((if (row.control.monitor) "Stop listening in" else "Listen in") to {
             scope.launch { runCatching { manager.toggleMonitor(row.id) } }; Unit
+        })
+        if (row.ongoing && row.cellular && !row.listenOnly) add("Detach Helm · keep call" to {
+            scope.launch { runCatching { manager.detach(row.id) } }; Unit
         })
         add("Call details" to { details = true })
     })
@@ -530,9 +554,10 @@ private fun CallDetails(manager: CallManager, state: CallDetailState, seconds: L
                 }
                 fun words(name: String) = name.lowercase().replace('_', ' ').replaceFirstChar(Char::uppercase)
                 for ((label, value) in listOfNotNull(
-                    "Number" to row.normalizedNumber,
+                    row.normalizedNumber.takeIf { it.isNotEmpty() }?.let { "Number" to it },
+                    if (row.attached) "Mode" to (if (row.listenOnly) "Attached · listen only" else "Attached · speaking") else null,
                     "Time" to callClock(seconds, row.maxDurationSec),
-                    "Conversation" to row.driver.label,
+                    if (!row.listenOnly) "Conversation" to row.driver.label else null,
                     voice?.let { "Voice" to it },
                     "Engine" to words(row.driverState.name),
                     "Line" to words(row.state.name),
@@ -665,11 +690,12 @@ private fun CallControls(agent: Agent, row: CallSummary, gutter: Dp) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
     val owner = !row.control.agentOutput && !row.control.agentListen
+    val listenOnly = row.listenOnly
     val muted = if (owner) !row.control.localMic else !row.control.agentOutput
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) agent.callAction { takeOver(id) }
     }
-    if (row.state == CallState.ACTIVE) {
+    if (row.state == CallState.ACTIVE && !listenOnly) {
         var note by rememberSaveable(id, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
         CompactComposer(note, { note = it }, "Tell the agent…", Modifier.padding(horizontal = gutter).padding(top = 8.dp)) {
             val text = note.text.trim()
@@ -682,19 +708,26 @@ private fun CallControls(agent: Agent, row: CallSummary, gutter: Dp) {
         val pad = PaddingValues(horizontal = 12.dp)
         Button({ agent.callAction { hangup(id) } }, Modifier.weight(1f).heightIn(min = TouchMin), contentPadding = pad,
             colors = ButtonDefaults.buttonColors(scheme.error, scheme.onError)) { Text("Hang up", maxLines = 1) }
-        Button({
-            if (!owner && !row.cellular && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-                permission.launch(Manifest.permission.RECORD_AUDIO)
-            else agent.callAction { toggleTakeOver(id) }
-        }, Modifier.weight(1f).heightIn(min = TouchMin), contentPadding = pad,
-            colors = ButtonDefaults.buttonColors(scheme.inverseSurface, scheme.inverseOnSurface)) {
-            Text(if (owner) "Hand back" else "Take over", maxLines = 1)
-        }
-        FilledIconToggleButton(muted, { agent.callAction { toggleMute(id) } }, Modifier.size(TouchMin),
-            colors = IconButtonDefaults.filledIconToggleButtonColors(scheme.surfaceContainerHigh, scheme.onSurface,
-                checkedContainerColor = scheme.secondaryContainer, checkedContentColor = scheme.onSecondaryContainer)) {
-            Icon(painterResource(if (muted) R.drawable.ic_helm_mic_off else R.drawable.ic_helm_mic),
-                if (owner) "Mute yourself" else "Mute the agent", Modifier.size(24.dp))
+        if (listenOnly) {
+            Button({ agent.callAction { detach(id) } }, Modifier.weight(1f).heightIn(min = TouchMin), contentPadding = pad,
+                colors = ButtonDefaults.buttonColors(scheme.inverseSurface, scheme.inverseOnSurface)) {
+                Text("Detach", maxLines = 1)
+            }
+        } else {
+            Button({
+                if (!owner && !row.cellular && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                    permission.launch(Manifest.permission.RECORD_AUDIO)
+                else agent.callAction { toggleTakeOver(id) }
+            }, Modifier.weight(1f).heightIn(min = TouchMin), contentPadding = pad,
+                colors = ButtonDefaults.buttonColors(scheme.inverseSurface, scheme.inverseOnSurface)) {
+                Text(if (owner) "Hand back" else "Take over", maxLines = 1)
+            }
+            FilledIconToggleButton(muted, { agent.callAction { toggleMute(id) } }, Modifier.size(TouchMin),
+                colors = IconButtonDefaults.filledIconToggleButtonColors(scheme.surfaceContainerHigh, scheme.onSurface,
+                    checkedContainerColor = scheme.secondaryContainer, checkedContentColor = scheme.onSecondaryContainer)) {
+                Icon(painterResource(if (muted) R.drawable.ic_helm_mic_off else R.drawable.ic_helm_mic),
+                    if (owner) "Mute yourself" else "Mute the agent", Modifier.size(24.dp))
+            }
         }
     }
 }

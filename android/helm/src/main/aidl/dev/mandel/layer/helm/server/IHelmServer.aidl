@@ -100,4 +100,8 @@ interface IHelmServer {
     boolean unparkScreen(int id);
     /** Structured ContentProvider query/insert/update/delete under shell identity. */
     ParcelFileDescriptor contentOp(String op, String requestJson);
+    /** Attach to an already-active or dialing/ringing cellular call without placing one. */
+    @nullable ParcelFileDescriptor[] callAttach(String callId, boolean agentOutput);
+    /** Release Helm's audio bridge without ending the underlying cellular call. */
+    String callDetach(String callId);
 }

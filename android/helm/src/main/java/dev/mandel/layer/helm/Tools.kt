@@ -23,11 +23,11 @@ object Tools {
     internal val SCREEN_CALLS = setOf("capture", "open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "setText", "paste", "report", "back", "look", "ocr")
 
     internal val CALL_CALLS = setOf(
-        "callDial", "callStatus", "callList", "callTranscript", "callNote", "callAnswer", "callSetPhase",
+        "callDial", "callAttach", "callDetach", "callStatus", "callList", "callTranscript", "callNote", "callAnswer", "callSetPhase",
         "callHangup", "callListen", "callSay", "callDtmf", "callTestTone", "callTestDirectory", "callAllocateTestLine", "callReleaseTestLine",
     )
     private val callTools = CALL_CALLS.map { "call." + it.removePrefix("call").replaceFirstChar(Char::lowercaseChar) } + "call.start"
-    private const val CALL_GUIDE = """ call.dial(spec) requests owner approval. For call.* controls and test lines see guide("calls")."""
+    private const val CALL_GUIDE = """ call.dial(spec) and call.attach(spec) request owner approval; call.detach(id) leaves the phone call connected. For call.* controls and test lines see guide("calls")."""
     internal val TASK_CALLS = setOf("linuxStart", "linuxTasks", "linuxStop")
     internal val LINUX_COMMANDS = mapOf(
         "linux" to "linux", "linuxWrite" to "linux.write", "linuxRead" to "linux.read", "linuxEdit" to "linux.edit",
@@ -37,7 +37,7 @@ object Tools {
     enum class Group(val label: String, val about: String, val calls: Set<String>, val needsLayer: Boolean = false) {
         APPS("Apps", "Use app APIs and Layer synced collections with access granted in Layer", setOf("appApiList", "appApiDescribe", "appApiCall", "layerCollections", "layerSchema", "layerList", "layerGet", "layerSearch")),
         PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("snapshot", "waitScreen", "recent", "notifReply", "notifAct", "notifDismiss", "sh", "shs", "shRun", "contentQuery", "contentInsert", "contentUpdate", "contentDelete", "read", "write") + SCREEN_CALLS, needsLayer = true),
-        CALLS("Calls", "Place and supervise voice calls (always asks you before dialing)", CALL_CALLS, needsLayer = true),
+        CALLS("Calls", "Place, attach to, and supervise voice calls (always asks you before dialing or attaching)", CALL_CALLS, needsLayer = true),
         WEB("Web", "Search the web, browse websites and send direct HTTP requests", setOf("http", "web", "webSearch")),
         LINUX("Linux", "Run commands in Layer's shared Debian container, isolated from Android", LINUX_COMMANDS.keys + TASK_CALLS + setOf("exposePort", "ports", "closePort", "copy", "routineLinux", "routineImport"), needsLayer = true),
         MEMORY("Memory", "Read other chats and save notes or skills to Helm's memory", setOf("learn", "note")),

@@ -47,6 +47,34 @@ private fun JSONObject.spec() = CallSpec(
     wakeOnRemoteFinal = flag("wakeOnRemoteFinal") ?: optJSONObject("driver")?.flag("wakeOnRemoteFinal"),
 )
 
+private fun JSONObject.attachSpec(): CallSpec {
+    val mode = optString("mode", "listen").lowercase().replace('_', '-')
+    require(mode == "listen" || mode == "speak") { "Expected mode listen or speak" }
+    val listenOnly = mode == "listen"
+    val driverConfig = if (listenOnly) {
+        if (has("driver")) {
+            val d = getJSONObject("driver")
+            val kind = d.optString("kind", "direct").replace('_', '-')
+            require(kind in setOf("direct", "this-chat", "script")) { "Listen mode does not use a speaking driver" }
+        }
+        DriverConfig.Script()
+    } else driver()
+    val control = if (listenOnly) AudioControl(monitor = false, localMic = true, agentOutput = false, agentListen = true)
+        else AudioControl(monitor = false, localMic = false, agentOutput = true, agentListen = true)
+    return CallSpec(
+        number = "",
+        goal = text("goal"),
+        sharedFacts = strings("sharedFacts"),
+        driver = driverConfig,
+        displayLabel = optString("displayLabel"),
+        maxDurationSec = if (has("maxDurationSec")) number("maxDurationSec", 1, Int.MAX_VALUE.toLong()).toInt() else null,
+        phase = CallPhase.valueOf(optString("phase", "HUMAN").uppercase()),
+        control = control,
+        wakeOnRemoteFinal = flag("wakeOnRemoteFinal") ?: optJSONObject("driver")?.flag("wakeOnRemoteFinal"),
+        attached = true,
+    )
+}
+
 private fun JSONObject.peer(): VirtualPeerSpec = when (optString("kind", "scripted")) {
     "echo" -> VirtualPeerSpec.Echo
     "scripted" -> {
@@ -68,6 +96,7 @@ internal val DriverConfig.publicKind get() = when (this) {
 }
 
 private fun CallSummary.info() = JSONObject().put("id", id).put("state", state.name)
+    .put("attached", attached).put("mode", if (listenOnly) "listen" else "speak")
     .put("number", normalizedNumber).put("displayLabel", displayLabel).put("goal", goal)
     .put("driver", JSONObject().put("kind", driver.publicKind).put("tts", driver.tts?.wire))
     .put("driverState", driverState.name)
@@ -79,7 +108,7 @@ internal class CallTurn(sequences: Map<String, Long>) {
     private val expected = sequences.toMutableMap()
     private data class RecordedCallOp(val op: String, val callId: String, val ok: Boolean, val interrupted: Boolean)
     private val operations = mutableMapOf<String, MutableList<RecordedCallOp>>()
-    private val allowed = setOf("callSay", "callDtmf", "callSetPhase", "callHangup")
+    private val allowed = setOf("callSay", "callDtmf", "callSetPhase", "callHangup", "callDetach")
     private val blocked = mutableSetOf<String>()
     private var eligible = true
 
@@ -142,6 +171,10 @@ internal suspend fun CallManager.dispatchCall(
             val row = requestCall(chatId, a.spec(), originEntryId)
             return JSONObject().put("id", row.id).put("state", row.state.name).toString()
         }
+        "callAttach" -> {
+            val row = requestAttach(chatId, a.attachSpec(), originEntryId)
+            return JSONObject().put("id", row.id).put("state", row.state.name).toString()
+        }
         "callList" -> return JSONArray(mine.map { it.info() }).toString()
         "callTestDirectory" -> return JSONArray(exchange.directory().map { it.info() }).toString()
         "callAllocateTestLine" -> return exchange.allocate(a.optString("label", "Test line"), a.peer(),
@@ -175,6 +208,10 @@ internal suspend fun CallManager.dispatchCall(
             HangupOutcome.CALLER_SPEAKING -> """{"ok":false,"reason":"caller_speaking","hint":"If a delegation is pending, resolve it with a SILENT call.answer and let the live voice continue. For continuous hold music or line noise only, use call.hangup(id, {force:true})."}"""
             HangupOutcome.PLAYBACK_PENDING -> """{"ok":false,"reason":"playback_pending"}"""
             HangupOutcome.OWNER_IN_CONTROL -> """{"ok":false,"reason":"owner_in_control"}"""
+        }
+        "callDetach" -> {
+            detach(id)
+            return """{"ok":true}"""
         }
         "callListen" -> {
             val timeout = if (a.has("timeoutMs")) a.number("timeoutMs", 1, 3_600_000) else 15_000L

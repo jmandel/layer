@@ -141,8 +141,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..18) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 18 }
+            check(d.version in 0..19) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 19 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -268,6 +268,13 @@ class ChatDb(val file: File, private val old: File) {
             if (d.version < 18) d.transact {
                 if (tables !== TABLES) TAB_SCHEMA.forEach(::execSQL)
                 version = 18
+            }
+            if (d.version < 19) d.transact {
+                val calls = all("pragma table_info(voice_calls)") { getString(1) }
+                if (calls.isNotEmpty() && "attached" !in calls) {
+                    execSQL("alter table voice_calls add column attached integer not null default 0")
+                }
+                version = 19
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -424,10 +431,10 @@ class ChatDb(val file: File, private val old: File) {
         all("select id from chats where agent_root_id = ?", root) { getString(0) }
 
     fun upsertCall(call: CallSummary) = db {
-        execSQL("insert or replace into voice_calls($CALL_COLUMNS) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", with(call) {
+        execSQL("insert or replace into voice_calls($CALL_COLUMNS) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", with(call) {
             arrayOf<Any?>(id, chatId, number, normalizedNumber, displayLabel, goal, JSONArray(sharedFacts).toString(),
                 driver.kind, driver.json(), state.name, driverState.name, phase.name, control.json(),
-                startedAt, endedAt, endReason, maxDurationSec ?: 0, connectedAt, originEntryId)
+                startedAt, endedAt, endReason, maxDurationSec ?: 0, connectedAt, originEntryId, if (attached) 1 else 0)
         })
     }
 
@@ -438,7 +445,7 @@ class ChatDb(val file: File, private val old: File) {
             CallState.valueOf(getString(9)), DriverState.valueOf(getString(10)), CallPhase.valueOf(getString(11)),
             decodeControl(getString(12)), getLong(13), if (isNull(14)) null else getLong(14), getString(15),
             getInt(16).takeIf { it > 0 },
-            if (isNull(17)) null else getLong(17), getString(18))
+            if (isNull(17)) null else getLong(17), getString(18), getInt(19) != 0)
     }
 
     fun listCalls(chatId: String? = null) = db {
@@ -713,13 +720,14 @@ class ChatDb(val file: File, private val old: File) {
         // A partially upgraded database may have the last two columns in either order.
         private const val CALL_COLUMNS = """id,chat_id,number,normalized_number,display_label,goal,shared_facts,
             driver_kind,driver_config,state,driver_state,phase,control_json,started_at,ended_at,end_reason,
-            max_duration_sec,connected_at,origin_entry_id"""
+            max_duration_sec,connected_at,origin_entry_id,attached"""
         private val VOICE_SCHEMA = listOf(
             """create table if not exists voice_calls(id text primary key, chat_id text not null, number text not null,
                 normalized_number text not null, display_label text not null, goal text not null, shared_facts text not null,
                 driver_kind text not null, driver_config text not null, state text not null, driver_state text not null,
                 phase text not null, control_json text not null, started_at integer not null, ended_at integer,
-                end_reason text, max_duration_sec integer not null, connected_at integer, origin_entry_id text)""",
+                end_reason text, max_duration_sec integer not null, connected_at integer, origin_entry_id text,
+                attached integer not null default 0)""",
             "create index if not exists voice_calls_chat on voice_calls(chat_id, started_at desc)",
             """create table if not exists voice_call_entries(call_id text not null, utterance_id text not null,
                 rev integer not null, speaker text not null, text text not null, status text not null, at_ms integer not null,

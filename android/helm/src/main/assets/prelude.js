@@ -53,6 +53,8 @@ const _coordinator = _interactive || _role === 'resumption';
 const _dial = spec => JSON.parse(_op('callDial', spec));
 const call = !_coordinator ? undefined : Object.freeze({
   dial: _dial, start: _dial,
+  attach: (spec = {}) => JSON.parse(_op('callAttach', spec)),
+  detach: id => JSON.parse(_op('callDetach', {id})),
   list: () => JSON.parse(_op('callList')),
   status: id => JSON.parse(_op('callStatus', {id})),
   transcript: (id, {sinceRev} = {}) => JSON.parse(_op('callTranscript', {id, sinceRev})),
