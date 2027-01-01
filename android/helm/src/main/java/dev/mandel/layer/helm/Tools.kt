@@ -35,7 +35,7 @@ object Tools {
 
     /** What the owner can turn off in a chat, and the calls behind each. */
     enum class Group(val label: String, val about: String, val calls: Set<String>, val needsLayer: Boolean = false) {
-        APPS("Apps", "Use app APIs with access granted in Layer", setOf("appApiList", "appApiDescribe", "appApiCall")),
+        APPS("Apps", "Use app APIs and Layer synced collections with access granted in Layer", setOf("appApiList", "appApiDescribe", "appApiCall", "layerCollections", "layerSchema", "layerList", "layerGet", "layerSearch")),
         PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("snapshot", "recent", "notifReply", "notifAct", "notifDismiss", "sh", "shs", "read", "write") + SCREEN_CALLS, needsLayer = true),
         CALLS("Calls", "Place and supervise voice calls (always asks you before dialing)", CALL_CALLS, needsLayer = true),
         WEB("Web", "Search the web, browse websites and send direct HTTP requests", setOf("http", "web", "webSearch")),
@@ -79,7 +79,7 @@ Children start blank unless fork:true shares completed history. They get js, pri
         append("\nGuides: " + access.guideNames.joinToString())
     }
 
-    private const val LINUX_FILES = "Share the project folder with the coordinator and Linux-enabled children. Use relative paths with linux.write(path,text), linux.read(path,{maxBytes}?) and linux.edit(path,oldText,newText) for one exact match."
+    private const val LINUX_FILES = "Share the project folder with the coordinator and Linux-enabled children. Use relative paths with linux.write(path,text), linux.read(path,{maxBytes}?) and linux.edit(path,oldText,newText,{replaceAll}?)."
 
     private fun childDescription(access: AgentPolicy.ChildAccess, web: Boolean, browser: Boolean, search: Boolean) = buildString {
         append("""Run synchronous QuickJS. Use print(...) for results. Bare expressions produce no output. Errors throw. Output clips at 14,000 characters. Never evaluate code from history.
@@ -89,6 +89,7 @@ llm.ask(model,prompt,options?).text and llm.askAll(requests,options?) consult mo
         if (search && access.web) append(SEARCH)
         if (web && access.browser && browser) append(browserDescription(BrowserAccess.EPHEMERAL))
         if (web && access.web) append("\nhttp(url,options?) returns text. Use JSON.parse for JSON. No saveTo.")
+        if (access.apps) append("\nlayer.collections(), layer.schema(c), layer.list(c,{afterId,limit}), layer.get(c,id), layer.search(q,{collection,limit}) read the owner's ordinary synced Layer collections (Pass/TOTP/vaults excluded). layerApps.* calls installed Layer app APIs.")
         if (access.linux) append("\nlinux(command,seconds?) returns combined output text. Nonzero exit throws. Default 60s. $LINUX_FILES")
         when (access.kind) {
             AgentKind.DIRECT -> append("\nagents.send(\"parent\",text) sends progress. Your final reply is delivered automatically.")
@@ -138,9 +139,12 @@ llm.ask(model,prompt,options?).text and llm.askAll(requests,options?) consult mo
                 addAll(listOf("watch.list", "schedule.list", "schedule.get"))
                 if (phone && Group.PHONE !in off) add("ui.snapshot")
             }
-            if (appIds.isNotEmpty() && Group.APPS !in off && !guest) {
-                addAll(listOf("layerApps.list", "layerApps.describe", "layerApps.call"))
-                addAll(appIds)
+            if (Group.APPS !in off && !guest) {
+                addAll(listOf("layer.collections", "layer.schema", "layer.list", "layer.get", "layer.search"))
+                if (appIds.isNotEmpty()) {
+                    addAll(listOf("layerApps.list", "layerApps.describe", "layerApps.call"))
+                    addAll(appIds)
+                }
             }
             if (scratch) add("scratch")
             if (routineWs) add("routine")
@@ -275,6 +279,9 @@ routine.dir is this routine's persistent Linux folder (/work/routine-<id>/; mana
         val routineDoc = if (!routineWorkspace) "" else (if (phased) ROUTINE.replace("Resolved(data),", """Resolved(data), Resolved(data,{phase:"next"}),""") else ROUTINE) + if (Group.LINUX in off) "" else ROUTINE_LINUX
         val about = if (child != null) childDescription(child, Group.WEB !in off && !privateData, browser, search) else buildString {
             append(JS)
+            if (Group.APPS !in off && authority != TurnAuthority.Guest) {
+                append("\nLayer personal data (read-only across ordinary synced collections; Pass/TOTP/vaults excluded): layer.collections(), layer.schema(c), layer.list(c,{afterId,limit}), layer.get(c,id), layer.search(q,{collection,limit}).")
+            }
             append(if (Group.MEMORY in off) THIS_CHAT else EVERY_CHAT)
             if (authority == TurnAuthority.Interactive || authority == TurnAuthority.Resumption)
                 append("""

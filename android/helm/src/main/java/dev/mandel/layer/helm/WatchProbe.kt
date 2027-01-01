@@ -198,6 +198,18 @@ internal object WatchProbe {
             !(b[0] == 203 && b[1] == 0 && b[2] == 113)
     }
 
+    /** Allows public addresses plus owner LAN (RFC1918) and Tailscale (100.64.0.0/10), still blocking loopback/link-local/metadata. */
+    internal fun allowedAddress(ip: InetAddress): Boolean {
+        if (publicAddress(ip)) return true
+        if (ip.isAnyLocalAddress || ip.isLinkLocalAddress || ip.isLoopbackAddress || ip.isMulticastAddress) return false
+        val b = ip.address.map { it.toInt() and 255 }
+        if (b.size != 4) return false
+        return b[0] == 10 ||
+            (b[0] == 172 && b[1] in 16..31) ||
+            (b[0] == 192 && b[1] == 168) ||
+            (b[0] == 100 && b[1] in 64..127)
+    }
+
     internal suspend fun get(url: String): JSONObject = get(url, Dns.SYSTEM)
 
     internal suspend fun get(url: String, dns: Dns): JSONObject = try {
@@ -224,15 +236,15 @@ internal object WatchProbe {
                 .dns(
                     object : Dns {
                         override fun lookup(hostname: String) = dns.lookup(hostname).also {
-                            if (!it.all(::publicAddress)) throw PrivateAddress()
+                            if (!it.all(::allowedAddress)) throw PrivateAddress()
                         }
                     })
                 .build()
         val request = Request.Builder().url(url).get().build()
         // OkHttp may bypass DNS for literal addresses.
         val host = request.url.host
-        if (':' in host || host.all { it.isDigit() || it == '.' }) require(publicAddress(InetAddress.getByName(host))) {
-            "HTTP requires a public address"
+        if (':' in host || host.all { it.isDigit() || it == '.' }) require(allowedAddress(InetAddress.getByName(host))) {
+            "HTTP blocked loopback or link-local address"
         }
         return suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)

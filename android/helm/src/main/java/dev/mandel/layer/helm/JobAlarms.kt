@@ -734,12 +734,6 @@ internal class JobAlarms(private val app: Context) {
                 }
             }
         if (old != null && next == null) offer(Undo("Routine deleted", listOf(old), true))
-        if (old != null && next != null && request.action == "add" && old.spec.resetScratch(next.spec)) {
-            if (app is HelmApp) app.agent.clearRoutine(old.id)
-            if (db.disableWorkspaceTriage(old.id, "Disabled after routine instructions changed", "System")) {
-                workspaceRevision.value++
-            }
-        }
         if (request.action in setOf("pause", "end", "remove")) stopRoutine(request.plan.id)
         try {
             if (request.action == "runNow") {

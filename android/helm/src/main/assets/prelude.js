@@ -311,6 +311,13 @@ const guide = (name, {section} = {}) => _op('guide', { name, section });
 const guideInfo = name => JSON.parse(_op('guideInfo', { name }));
 const sideChat = id => JSON.parse(_op('sideChat', { id }));
 const sideChats = (opts = {}) => JSON.parse(_op('sideChats', opts));
+const layer = Object.freeze({
+  collections: () => JSON.parse(_op('layerCollections', {})),
+  schema: collection => JSON.parse(_op('layerSchema', { collection: String(collection) })),
+  list: (collection, opts = {}) => JSON.parse(_op('layerList', { collection: String(collection), ...opts })),
+  get: (collection, id) => JSON.parse(_op('layerGet', { collection: String(collection), id: String(id) })),
+  search: (query, opts = {}) => JSON.parse(_op('layerSearch', { query: String(query), ...opts })),
+});
 
 // Inspect data descriptors first. JSON.stringify alone invokes getters and silently loses values.
 const _encode = (() => {
@@ -386,7 +393,7 @@ const llm = (() => {
       return result;
     },
     askAll: (requests, options = {}) => {
-      if (!Array.isArray(requests) || requests.length > 8) throw new Error('Expected an array of up to 8 requests');
+      if (!Array.isArray(requests) || requests.length > 64) throw new Error('Expected an array of up to 64 requests');
       validate(options);
       for (const item of requests) validate(item, true);
       return JSON.parse(_op('llmAskAll', {requests, ...options}));
@@ -437,7 +444,7 @@ const note = !_canWriteMemory ? undefined : text => { _op('note', { text }); };
 const linux = (command, seconds = 60) => _op('linux', { command, seconds });
 linux.write = (path, text) => JSON.parse(_op('linuxWrite', {path, text}));
 linux.read = (path, {maxBytes} = {}) => JSON.parse(_op('linuxRead', {path, maxBytes}));
-linux.edit = (path, oldText, newText) => JSON.parse(_op('linuxEdit', {path, oldText, newText}));
+linux.edit = (path, oldText, newText, opts = {}) => JSON.parse(_op('linuxEdit', {path, oldText, newText, replaceAll: !!opts?.replaceAll}));
 if (_interactive) {
   linux.start = (command, {title, seconds = 3600} = {}) => JSON.parse(_op('linuxStart', {command, title, seconds}));
   linux.tasks = () => JSON.parse(_op('linuxTasks', {}));

@@ -185,7 +185,7 @@ internal class ModelCalls(
     }
 
     suspend fun askAll(ctx: Context, requests: List<ModelRequest>): List<ModelResult> = coroutineScope {
-        require(requests.size <= 8) { "llm.askAll accepts at most 8 requests" }
+        require(requests.size <= 64) { "llm.askAll accepts at most 64 requests" }
         requests.map { async { ask(ctx, it) } }.awaitAll()
     }
 
@@ -193,7 +193,7 @@ internal class ModelCalls(
         if (op == "llmAsk") return ask(ctx, request(args)).json().toString()
         validateKeys(args, setOf("requests", "system", "maxTokens", "timeoutMs"))
         val items = args.optJSONArray("requests") ?: error("requests must be an array")
-        require(items.length() <= 8) { "llm.askAll accepts at most 8 requests" }
+        require(items.length() <= 64) { "llm.askAll accepts at most 64 requests" }
         val requests = List(items.length()) { i ->
             request(items.optJSONObject(i) ?: error("requests[$i] must be an object"), args)
         }

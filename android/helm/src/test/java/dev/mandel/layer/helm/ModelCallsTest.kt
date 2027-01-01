@@ -215,7 +215,9 @@ class ModelCallsTest {
         val bad = listOf(ModelRequest(" ", "prompt"), ModelRequest("one", "\n"), ModelRequest("unknown", "test"),
             ModelRequest("one", "é".repeat(102401)), ModelRequest("one", "a", timeoutMs = 0))
         assertTrue(calls.askAll(ctx, bad).none { it.ok })
-        assertTrue(runCatching { calls.askAll(ctx, bad + bad) }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(calls.askAll(ctx, bad + bad).none { it.ok })
+        val tooMany = List(65) { ModelRequest("one", "a") }
+        assertTrue(runCatching { calls.askAll(ctx, tooMany) }.exceptionOrNull() is IllegalArgumentException)
         val args = JSONObject("""{"model":"one","prompt":"a","temperature":0}""")
         assertTrue(runCatching { calls.call(ctx, "llmAsk", args) }.exceptionOrNull()!!.message!!.contains("temperature"))
     }

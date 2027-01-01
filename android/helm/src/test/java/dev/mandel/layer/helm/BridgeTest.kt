@@ -357,6 +357,10 @@ class BridgeTest {
         for (address in
             listOf("127.0.0.1", "192.168.1.1", "10.2.3.4", "169.254.169.254", "100.64.0.1", "::1", "fe80::1", "fc00::a")) assertFalse(
             WatchProbe.publicAddress(java.net.InetAddress.getByName(address)))
+        for (lanOrTailscale in listOf("192.168.1.1", "10.2.3.4", "172.16.0.5", "100.64.0.1")) assertTrue(
+            WatchProbe.allowedAddress(java.net.InetAddress.getByName(lanOrTailscale)))
+        for (blocked in listOf("127.0.0.1", "169.254.169.254", "::1", "fe80::1")) assertFalse(
+            WatchProbe.allowedAddress(java.net.InetAddress.getByName(blocked)))
         for (url in listOf("http://example.org", "https://user@example.org"))
             assertTrue(runCatching { WatchRuntime.publicHost(url) }.isFailure)
     }

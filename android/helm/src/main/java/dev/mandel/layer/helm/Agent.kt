@@ -86,7 +86,7 @@ private fun JSONObject.childTools(): ChildTools {
         require(key == "web" || key == "linux") { "Unknown tools option '$key'. Expected web or linux" }
         require(tools.get(key) is Boolean) { "tools.$key must be a boolean" }
     }
-    return ChildTools(web = tools.optBoolean("web", true), linux = tools.optBoolean("linux", false))
+    return ChildTools(web = tools.optBoolean("web", true), linux = tools.optBoolean("linux", true))
 }
 
 internal fun JSONObject.chatNotice(): Pair<String, String> {
@@ -118,7 +118,7 @@ internal fun JSONObject.swarmSpec(model: ModelChoice?, many: Boolean = false): S
 }
 
 internal fun Skills.childGuide(access: AgentPolicy.ChildAccess, name: String, info: Boolean, section: String? = null) =
-    guide(name, privateMemory = true, info = info, section = section, only = access.guideNames)
+    guide(name, privateMemory = false, info = info, section = section)
 
 /** A chat being worked on. */
 data class Run(
@@ -410,6 +410,7 @@ class Agent(private val app: Context) {
         }
 
     private val appClient = LayerAppApiClient(app)
+    private val personalData = dev.mandel.layer.client.LayerPersonalData(app)
     private val binaries = ScratchFiles(File(app.noBackupFilesDir, "binary-scratch"))
     init { scope.launch { binaries.sweep() } }
 
@@ -1998,9 +1999,8 @@ class Agent(private val app: Context) {
     private fun compacts(id: String) = contextPolicy(id).canCompact
 
     private fun canAskUser(id: String): Boolean {
-        val model = chat(id)?.model ?: return false
-        return (authority(id) == TurnAuthority.Interactive || authority(id) == TurnAuthority.Resumption) &&
-            hasContextForQuestions(model, limits)
+        chat(id) ?: return false
+        return authority(id) == TurnAuthority.Interactive || authority(id) == TurnAuthority.Resumption
     }
 
     private data class WorkspacePromptKey(val jobId: String, val revision: Long, val keys: List<String>, val explicitJs: Boolean, val local: Boolean)
@@ -2799,6 +2799,23 @@ class Agent(private val app: Context) {
             }
         }
         "appApiList", "appApiDescribe", "appApiCall" -> appOperation(id, desk, what, a)
+        "layerCollections" -> withContext(Dispatchers.IO) { personalData.collections().toString() }
+        "layerSchema" -> withContext(Dispatchers.IO) { personalData.schema(a.text("collection")).toString() }
+        "layerList" -> withContext(Dispatchers.IO) {
+            personalData.list(
+                a.text("collection"),
+                a.optString("afterId").takeIf { it.isNotBlank() },
+                a.optInt("limit", 50).coerceIn(1, 200),
+            ).toString()
+        }
+        "layerGet" -> withContext(Dispatchers.IO) { personalData.get(a.text("collection"), a.text("id")).toString() }
+        "layerSearch" -> withContext(Dispatchers.IO) {
+            personalData.search(
+                a.text("query"),
+                a.optString("collection").takeIf { it.isNotBlank() },
+                a.optInt("limit", 50).coerceIn(1, 200),
+            ).toString()
+        }
         "http" -> http(id, a, browserAccessFor(id) != BrowserAccess.NONE)
         "web" -> {
             val owner = browserOwner(id)
@@ -2950,12 +2967,11 @@ class Agent(private val app: Context) {
             chats.addNote(a.optString("text")); ""
         }
         "db" -> {
-            if (trials.containsKey(id)) return "error: db is disabled during a trial"
             if (!scripts.containsKey(id) && chat(id) == null) return "error: this chat was deleted"
             if (scripts.containsKey(id) && privateMemory(id)) return "error: this script has no chat history"
             val file = withContext(Dispatchers.IO) {
                 chats.db.on { /* what was just said and done is on its way there */ }
-                if (worker.child(id) != null || Tools.Group.MEMORY in disabled(id)) desk.one.fresh() else chats.db.file
+                if (Tools.Group.MEMORY in disabled(id)) desk.one.fresh() else chats.db.file
             }
             lookup.ask(file, a.optString("sql"), a.optJSONArray("params") ?: JSONArray())
         }
@@ -2963,7 +2979,7 @@ class Agent(private val app: Context) {
             if (scripts.containsKey(id)) return "error: this script has no side chats"
             if (chat(id) == null) return "error: this chat was deleted"
             val sideId = a.text("id")
-            val allowAll = worker.child(id) == null && Tools.Group.MEMORY !in disabled(id)
+            val allowAll = Tools.Group.MEMORY !in disabled(id)
             val thread = withContext(Dispatchers.IO) {
                 chats.db.on { /* flush pending side chat writes */ }
                 chats.db.sideThread(id, sideId) ?: if (allowAll) chats.db.sideThreadById(sideId) else null
@@ -2973,7 +2989,7 @@ class Agent(private val app: Context) {
         "sideChats" -> {
             if (scripts.containsKey(id)) return "error: this script has no side chats"
             if (chat(id) == null) return "error: this chat was deleted"
-            val all = a.optBoolean("all", false) && worker.child(id) == null && Tools.Group.MEMORY !in disabled(id)
+            val all = a.optBoolean("all", false) && Tools.Group.MEMORY !in disabled(id)
             val limit = a.optInt("limit", 50).coerceIn(1, 200)
             val rows = withContext(Dispatchers.IO) {
                 chats.db.on { /* flush pending side chat writes */ }

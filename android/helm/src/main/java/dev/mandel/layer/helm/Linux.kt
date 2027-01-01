@@ -43,10 +43,11 @@ internal fun linuxPath(raw: String): String {
     return parts.joinToString("/")
 }
 
-internal fun linuxEdit(text: String, old: String, replacement: String): String {
+internal fun linuxEdit(text: String, old: String, replacement: String, replaceAll: Boolean = false): String {
     require(old.isNotEmpty()) { "oldText must be non-empty" }
     val start = text.indexOf(old)
     require(start >= 0) { "oldText was not found" }
+    if (replaceAll) return text.replace(old, replacement)
     require(text.indexOf(old, start + 1) < 0) { "oldText matches more than once" }
     return text.replaceRange(start, start + old.length, replacement)
 }
@@ -249,7 +250,7 @@ class Linux(ctx: Context) {
         val limit = 2 * 1024 * 1024
         val text = when (op) {
             "linuxWrite" -> string("text")
-            "linuxEdit" -> linuxEdit(readText(folder, path, limit), string("oldText"), string("newText"))
+            "linuxEdit" -> linuxEdit(readText(folder, path, limit), string("oldText"), string("newText"), args.optBoolean("replaceAll", false))
             else -> error("Unknown Linux file operation")
         }
         val bytes = text.toByteArray()

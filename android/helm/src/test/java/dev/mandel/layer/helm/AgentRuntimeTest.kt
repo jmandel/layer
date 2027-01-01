@@ -113,7 +113,7 @@ class AgentRuntimeTest : World {
         assertEquals(listOf("delegate", spec.brief), chat.path.map { it.text })
         assertFalse(agents.describe(role).getJSONObject("tools").getBoolean("web"))
         assertTrue(runCatching { agents.swarmSpawn(root, spec) }.isFailure)
-        repeat(7) { agents.swarmSpawn(root, spec.copy(name = "role$it")) }
+        repeat(31) { agents.swarmSpawn(root, spec.copy(name = "role$it")) }
         assertTrue(runCatching { agents.swarmSpawn(root, spec.copy(name = "extra")) }.isFailure)
         assertTrue(asks.isEmpty() && attached.isEmpty() && ended.isEmpty())
         assertTrue(store.runs.value.isEmpty())
@@ -301,17 +301,18 @@ class AgentRuntimeTest : World {
         assertTrue(access.permits("guide") && access.permits("guideInfo"))
         for (op in listOf("sh", "shs", "read", "write", "copy", "lookAt", "recent", "watch", "watchStop", "watchList", "schedule",
             "notify", "ask", "trial", "testTriage", "modelSearch", "modelAdd", "modelRemove", "learn",
-            "note", "ask_user", "agentSpawn", "agentStopAll", "swarmSpawn", "sleep", "unknown", "linux") + Tools.SCREEN_CALLS)
+            "note", "ask_user", "agentSpawn", "agentStopAll", "swarmSpawn", "sleep", "unknown") + Tools.SCREEN_CALLS)
             assertFalse(op, access.permits(op))
+        assertTrue(access.permits("linux") && access.permits("layerCollections") && access.permits("sideChat"))
         val restricted = AgentPolicy.disabled(parent.copy(off = setOf(Tools.Group.LINUX, Tools.Group.WEB)), ChildTools(linux = true))
-        assertEquals(Tools.Group.entries.toSet(), restricted)
+        assertEquals(setOf(Tools.Group.PHONE, Tools.Group.CALLS, Tools.Group.LINUX, Tools.Group.WEB), restricted)
         for (name in listOf("owner", "parent", "all", "coordinator", "Bad!", "x".repeat(25)))
             assertTrue(runCatching { AgentPolicy.validateName(name) }.isFailure)
-        assertTrue(runCatching { AgentPolicy.validateBody("é".repeat(4097)) }.isFailure)
+        assertTrue(runCatching { AgentPolicy.validateBody("é".repeat(16385)) }.isFailure)
         val caps = Tools.capabilities(off, true, Linux.State.READY, child = access).getJSONArray("tools")
         val tools = List(caps.length()) { caps.getString(it) }
         assertEquals(listOf("agents.send"), tools.filter { it.startsWith("agents.") })
-        assertTrue("db" in tools && "http" in tools && "ui" !in tools)
+        assertTrue("db" in tools && "http" in tools && "linux" in tools && "layer.collections" in tools && "ui" !in tools)
     }
 
     @Test fun spawnOptionsAreStrictAndSharedBeforeRegistration() {
@@ -322,7 +323,7 @@ class AgentRuntimeTest : World {
             "" to defaults, "null" to defaults, "{}" to defaults,
             """{"linux":true}""" to withLinux,
             """{"web":false}""" to ChildTools(web = false),
-            """{"web":true,"linux":false}""" to defaults,
+            """{"web":true,"linux":false}""" to ChildTools(web = true, linux = false),
             """{"web":false,"linux":true}""" to ChildTools(web = false, linux = true),
         )) {
             val spec = args(if (value.isEmpty()) "" else ""","tools":$value""")
@@ -368,9 +369,9 @@ class AgentRuntimeTest : World {
         try {
             val parent = reopened.read(root)!!
             assertTrue(parent.off.isEmpty())
-            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.CALLS, Tools.Group.APPS), reopened.read(member.chatId)!!.off)
-            for (agent in listOf(limited, inherited))
-                assertEquals(Tools.Group.entries.toSet(), reopened.read(agent.chatId)!!.off)
+            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.CALLS), reopened.read(member.chatId)!!.off)
+            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.CALLS, Tools.Group.WEB), reopened.read(limited.chatId)!!.off)
+            assertEquals(setOf(Tools.Group.PHONE, Tools.Group.CALLS, Tools.Group.WEB, Tools.Group.LINUX), reopened.read(inherited.chatId)!!.off)
         } finally { reopened.close() }
     }
 

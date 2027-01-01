@@ -2,7 +2,7 @@ package dev.mandel.layer.helm
 
 import dev.mandel.layer.helm.web.WebTools
 
-internal data class ChildTools(val web: Boolean = true, val linux: Boolean = false)
+internal data class ChildTools(val web: Boolean = true, val linux: Boolean = true)
 
 internal object AgentPolicy {
     fun prelude(authority: TurnAuthority, child: AgentKind?): String {
@@ -24,21 +24,31 @@ internal object AgentPolicy {
         }
     }
 
-    const val MAX_ALLOCATED = 8
+    const val MAX_ALLOCATED = 32
     const val MAX_RUNNING = 4
-    const val MAX_BYTES = 8192
-    const val MAX_TURNS = 20
+    const val MAX_BYTES = 32768
+    const val MAX_TURNS = 60
     private val rosterName = Regex("^[a-z0-9][a-z0-9_-]{0,23}$")
     private val reserved = setOf("owner", "parent", "all", "coordinator")
-    private val mandatory = setOf(Tools.Group.PHONE, Tools.Group.MEMORY, Tools.Group.CALLS, Tools.Group.APPS)
+    private val mandatory = setOf(Tools.Group.PHONE, Tools.Group.CALLS)
 
     private enum class Capability(
         val functions: Map<String, String>,
         val guide: String? = null,
     ) {
         CORE(listOf("print", "timeLeft", "capabilities", "scratch", "guide", "guideInfo").associateWith { it }),
-        HISTORY(mapOf("db" to "db"), "chat-history"),
+        HISTORY(mapOf("db" to "db", "sideChat" to "sideChat", "sideChats" to "sideChats"), "chat-history"),
         MODELS(mapOf("llmAsk" to "llm.ask", "llmAskAll" to "llm.askAll"), "models"),
+        APPS(mapOf(
+            "appApiList" to "layerApps.list",
+            "appApiDescribe" to "layerApps.describe",
+            "appApiCall" to "layerApps.call",
+            "layerCollections" to "layer.collections",
+            "layerSchema" to "layer.schema",
+            "layerList" to "layer.list",
+            "layerGet" to "layer.get",
+            "layerSearch" to "layer.search",
+        )),
         WEB(mapOf("http" to "http", "web" to "web", "webSearch" to "web.search"), "web"),
         LINUX(Tools.LINUX_COMMANDS, "linux"),
         DIRECT(mapOf("agentSend" to "agents.send"), "subagent-worker"),
@@ -53,12 +63,14 @@ internal object AgentPolicy {
         val off = stored + parent + mandatory
         val linuxState = if (Tools.Group.LINUX in off) "DISABLED" else state.name
         val web = Tools.Group.WEB !in off
+        val apps = Tools.Group.APPS !in off
         val browser = web && browser
         val linux = Tools.Group.LINUX !in off && state == Linux.State.READY
         private val enabled = buildList {
             add(Capability.CORE)
             add(Capability.HISTORY)
             add(Capability.MODELS)
+            if (apps) add(Capability.APPS)
             if (web) add(Capability.WEB)
             if (linux) add(Capability.LINUX)
             add(when (kind) {
@@ -84,7 +96,7 @@ internal object AgentPolicy {
     }
 
     fun validateBody(body: String) {
-        require(body.isNotBlank() && body.toByteArray().size <= MAX_BYTES) { "Expected a nonblank message up to 8 KiB" }
+        require(body.isNotBlank() && body.toByteArray().size <= MAX_BYTES) { "Expected a nonblank message up to 32 KiB" }
     }
 
     /** Store the parent restrictions at spawn, independent of transient Linux availability. */

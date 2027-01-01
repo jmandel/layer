@@ -22,6 +22,7 @@ class LinuxTest {
         for (bad in listOf("", ".", "/etc/passwd", "../x", "a/../../x", "a/..", "a/"))
             assertThrows(IllegalArgumentException::class.java) { linuxPath(bad) }
         assertEquals("aβc", linuxEdit("abc", "b", "β"))
+        assertEquals("xaxax", linuxEdit("babab", "b", "x", replaceAll = true))
         for (old in listOf("", "missing", "aa"))
             assertThrows(IllegalArgumentException::class.java) { linuxEdit("aaa", old, "") }
     }
