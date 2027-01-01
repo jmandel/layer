@@ -120,8 +120,21 @@ internal class WebPage(private val session: CdpSession) {
         }
     }
 
-    suspend fun see(opts: JSONObject = JSONObject()) = stableSnapshot().render(opts.optInt("maxChars", 12_000),
-        opts.optString("within").ifEmpty { null }, opts.optString("around").ifEmpty { null })
+    suspend fun see(opts: JSONObject = JSONObject(), emptySettleMs: Long = 1_500L): String {
+        val maxChars = opts.optInt("maxChars", 12_000)
+        val within = opts.optString("within").ifEmpty { null }
+        val around = opts.optString("around").ifEmpty { null }
+        var rendered = stableSnapshot().render(maxChars, within, around)
+        // Freshly opened SPAs often reach readyState="interactive"/"complete" before mounting any AX nodes.
+        if (rendered.isBlank() && within == null && around == null && maxChars > 0 && emptySettleMs > 0) {
+            val start = System.nanoTime()
+            while (rendered.isBlank() && (System.nanoTime() - start) / 1_000_000 < emptySettleMs) {
+                delay(150)
+                rendered = stableSnapshot().render(maxChars, null, null)
+            }
+        }
+        return rendered
+    }
 
     private suspend fun tree(query: Any): WebSnapshot {
         webRef(query)?.let { ref ->

@@ -25,6 +25,15 @@ class AgentTest {
         assertEquals(emptyList<String>(), defaultBrowserArgs("geo:0,0", null, ""))
     }
 
+    @Test fun defaultMapAndNavigationLinksRouteToMapsUnlessOverridden() {
+        val maps = listOf("-p", "com.google.android.apps.maps")
+        assertEquals(maps, defaultMapsArgs("geo:0,0?q=Metcalfe%27s", null, ""))
+        assertEquals(maps, defaultMapsArgs("google.navigation:q=726+N+Midvale+Blvd", null, ""))
+        assertEquals(emptyList<String>(), defaultMapsArgs("geo:0,0?q=test", "com.uber/.Main", ""))
+        assertEquals(emptyList<String>(), defaultMapsArgs("geo:0,0?q=test", null, "android.intent.action.SEND"))
+        assertEquals(emptyList<String>(), defaultMapsArgs("https://maps.google.com/", null, ""))
+    }
+
     @Test fun questionsDependOnWindowIndependentOfAccount() {
         for (account in listOf(ModelChoice.ON_PHONE, "cloud", null)) {
             val model = ModelChoice("model", account, if (account == null) null else "test")

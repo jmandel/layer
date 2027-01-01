@@ -220,9 +220,9 @@ Screen actions automatically return the settled screen when the program ends. Us
 ui.capture(target?, options?) makes a private temporary image. Use an element or integer screen-pixel rectangle. Share shot.path with ui.open and an exact app, or copy to Linux. No image paste. Verify import visually.
 ui.open(target): an app's name or package, a link (a web link opens in Chrome Canary; for the site's own app name it: {app: "YouTube"}), a file's path, a settings page such as "android.settings.BLUETOOTH_SETTINGS", or "package/.Activity". ui.open(target, {app, action, type, extras: {name: value}}) to choose the app or send an exact intent.
 ui.see() returns the screen as text, with a [number] for each control, when your program itself needs to inspect the text. ui.report("auto") shortens repeats except after navigation. "full" keeps all controls, "summary" highlights changes, "none" skips the automatic view for this program. Errors, popups and confirmation prompts still show. Long field values are clipped in all automatic views. Print ui.see() for details.
-In what follows x is words on the control, "id:foo", a number from the last ui.see(), or an element. Words are waited for, up to 6 s. Numbers are only for the screen you last saw.
+In what follows x is words on the control (not role words like "button" or "field"), "id:foo", a number from the last ui.see(), or an element. Words are waited for, up to 6 s. Numbers are only for the screen you last saw.
 ui.tap(x), ui.hold(x), ui.set(x, true) for a box or switch. ui.tap(px, py) taps a spot in your last picture.
-ui.type(x, "text", enter) replaces what's in a field, and throws if it didn't take it.
+ui.type(x, "text", enter) replaces what's in a field (or use ui.keys("text") when a field is already focused), and throws if it didn't take it.
 ui.setText(x, text, {mode:"selection",verify:"exact"}) splices a known plain selection. Default mode "replace" sets the whole field. Unicode, no clipboard. Returns verified, unsupported or uncertain. Check before retrying.
 ui.paste(options) with {text,html?} pastes into the focused field. Shared clipboard, best-effort restore of simple text only. Use only when needed and verify the result.
 For ordinary keyboard characters ui.keys("text") types at the cursor. ui.key("enter") presses a key: tab, escape, backspace, page_down, "ctrl+a", "shift+tab".

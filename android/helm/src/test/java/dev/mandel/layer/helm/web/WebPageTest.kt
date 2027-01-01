@@ -18,6 +18,7 @@ class WebPageTest {
         var box = false
         var before: (String) -> Unit = {}
         var role = "button"
+        var emptyAxCalls = 0
         var evaluate: suspend () -> JSONObject = { json("result" to json("value" to "42")) }
         override suspend fun call(method: String, params: JSONObject, timeoutMs: Long): JSONObject {
             currentCoroutineContext().ensureActive()
@@ -30,7 +31,10 @@ class WebPageTest {
                 "Page.getFrameTree" -> json("frameTree" to json("frame" to json("id" to "main"),
                     "childFrames" to JSONArray().put(json("frame" to json("id" to "sub")))))
                 "DOM.getFrameOwner" -> json("backendNodeId" to 2)
-                "Accessibility.getFullAXTree" -> json("nodes" to if (params.getString("frameId") == "main")
+                "Accessibility.getFullAXTree" -> json("nodes" to if (emptyAxCalls > 0) {
+                    emptyAxCalls--
+                    JSONArray()
+                } else if (params.getString("frameId") == "main")
                     nodes(ax(1, role, "Go"), ax(2, "Iframe")) else nodes(ax(3, "textbox", "Search")))
                 "Runtime.evaluate" -> json("result" to when (params.getString("expression")) {
                     "(''+document.readyState).slice(0,32)" -> json("value" to ready)
@@ -332,5 +336,17 @@ class WebPageTest {
         val err = runCatching { page.click("Go") }.exceptionOrNull()
         assertTrue(err is IllegalStateException)
         assertTrue("Element detached" in err!!.message!!)
+    }
+
+    @Test fun seeSettlesBrieflyWhenFreshSpaAxTreeIsInitiallyEmpty() = runBlocking {
+        // Two frames per snapshot: 2 empty snapshots = 4 empty getFullAXTree calls, then hydrated content appears.
+        fake.emptyAxCalls = 4
+        val text = page.see(emptySettleMs = 800)
+        assertTrue("Expected hydrated AX content after settle: $text", text.contains("Go"))
+        assertEquals(6, fake.methods.count { it == "Accessibility.getFullAXTree" })
+
+        // Truly empty page returns "" after the short settle deadline instead of hanging.
+        fake.emptyAxCalls = 100
+        assertEquals("", page.see(emptySettleMs = 200))
     }
 }

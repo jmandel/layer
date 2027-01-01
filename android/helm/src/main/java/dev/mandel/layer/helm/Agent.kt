@@ -265,11 +265,18 @@ private fun IHelmServer.availability(screen: Int) =
 internal fun printed(said: String, saw: String?, now: String) = saw != null && saw.trim() == now.trim() && saw.trim() in said
 
 private const val BROWSER = "com.chrome.canary" // signed in only where the owner chose to
+private const val MAPS = "com.google.android.apps.maps"
 
 /** Leave explicit app and action routing intact. */
 internal fun defaultBrowserArgs(target: String, named: String?, action: String): List<String> =
     if (named == null && action.isEmpty() && (target.startsWith("https:", true) || target.startsWith("http:", true)))
         listOf("-p", BROWSER, "-c", Intent.CATEGORY_BROWSABLE)
+    else emptyList()
+
+/** Route map/navigation URIs straight to Google Maps when installed instead of popping the Android chooser. */
+internal fun defaultMapsArgs(target: String, named: String?, action: String): List<String> =
+    if (named == null && action.isEmpty() && (target.startsWith("google.navigation:", true) || target.startsWith("geo:", true)))
+        listOf("-p", MAPS)
     else emptyList()
 
 internal const val MIN_ASK_USER_CONTEXT_TOKENS = MIN_FULL_CONTEXT_TOKENS
@@ -3318,11 +3325,15 @@ class Agent(private val app: Context) {
                 args += listOf("-d", uri, "-t", a.optString("type").ifEmpty { mime }, "--grant-read-uri-permission")
             }
             Regex("^[a-z][a-z0-9+.-]*:.*", RegexOption.DOT_MATCHES_ALL).matches(target) -> {
-                // Default phone links go to Canary, separate from the built-in browser.
+                // Default phone links go to Canary; map/navigation links go straight to Maps when installed.
                 val browser = defaultBrowserArgs(target, named, action)
+                val maps = if (browser.isEmpty()) defaultMapsArgs(target, named, action) else emptyList()
                 if (browser.isNotEmpty() && Apps.has(app, BROWSER)) {
                     pkg = BROWSER
                     args += browser
+                } else if (maps.isNotEmpty() && Apps.has(app, MAPS)) {
+                    pkg = MAPS
+                    args += maps
                 }
                 if (action.isEmpty()) action = Intent.ACTION_VIEW
                 args += listOf("-d", target)
