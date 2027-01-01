@@ -13,6 +13,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal const val HOUR = 3600000L
+/** Grace past a watch's cutoff so Layer keeps last-second notifications long enough for Helm to drain them. */
+internal const val WATCH_DRAIN_GRACE = 5 * 60_000L
 internal val Plan.notification
     get() = if (spec.phased) phaseSpec?.notification else (spec.trigger as? Trigger.Notification)?.filter
 internal val Plan.packages
@@ -173,8 +175,12 @@ internal class NotificationConsumer(
                             .put("id", p.subscription)
                             .put("epoch", requireNotNull(p.epoch))
                     })
-            for (watch in watches) subscriptions.put(requireNotNull(watch.spec.on.notification).json()
-                .put("id", watch.subscription).put("epoch", requireNotNull(watch.epoch)).put("expiresAt", watch.expiresAt))
+            for (watch in watches) {
+                val layerExpires = if (watch.expiresAt > Long.MAX_VALUE - WATCH_DRAIN_GRACE) Long.MAX_VALUE
+                else watch.expiresAt + WATCH_DRAIN_GRACE
+                subscriptions.put(requireNotNull(watch.spec.on.notification).json()
+                    .put("id", watch.subscription).put("epoch", requireNotNull(watch.epoch)).put("expiresAt", layerExpires))
+            }
             val generation = db.generation(floor)
             val result = runBlocking { replace(generation, subscriptions) }
             if (result.optString("error") == "STALE") {
@@ -187,8 +193,12 @@ internal class NotificationConsumer(
                 val row = blocked.getJSONObject(i)
                 val watch = watches.find { it.subscription == row.getString("id") }
                 if (watch != null) {
-                    db.watches.stop(watch.id)
-                    check(watch.status != WatchStatus.Installing) { "Grant Helm MATCH access in Layer and retry" }
+                    if (watch.status == WatchStatus.Installing) {
+                        db.watches.stop(watch.id)
+                        error("Grant Helm MATCH access in Layer and retry")
+                    }
+                    // Natural subscription expiry (STALE) settles via WatchStore.expire() so already-queued events survive.
+                    if (row.optString("error") != "STALE") db.watches.stop(watch.id)
                     continue
                 }
                 val p = plans.single { it.subscription == row.getString("id") }

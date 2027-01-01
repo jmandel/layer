@@ -376,4 +376,124 @@ class WatchStoreTest {
         store.deleteChat("chat")
         assertNull(store.get(id))
     }
+
+    @Test fun notificationWindowEnforcesHalfOpenBoundsWithoutPoisoningSeen() {
+        val filter = NotificationFilter.parse(JSONObject("""{"packageName":"org.example.shop"}"""))
+        val start = now + 2 * HOUR
+        val end = now + 6 * HOUR
+        val r = install("shop", WatchSpec("Shopper", WatchTrigger.Notification(filter), repeat = true, from = start, until = end), epoch = 5)
+        assertEquals(end, r.expiresAt)
+        assertNull("Quiet repeating window needs no exact alarm", r.alarmAt)
+        assertEquals("scheduled", r.view().json(now).getString("status"))
+        assertEquals(start, r.view().json(now).getLong("from"))
+        assertEquals(end, r.view().json(now).getLong("until"))
+
+        fun post(at: Long, eventId: String) = store.enqueueInput(JSONObject()
+            .put("id", r.subscription).put("epoch", 5).put("packageName", "org.example.shop")
+            .put("observedAt", at).put("notificationKey", "same-key").put("contentHash", "same-hash").put("eventId", eventId))
+
+        // Event at from - 1 is ignored AND does not enter seen
+        now = start - 1
+        post(start - 1, "e-early")
+        assertNull(store.claimCheck(r.id, "notification"))
+
+        // Identical notification at from is accepted
+        now = start
+        assertEquals("watching", r.view().json(now).getString("status"))
+        post(start, "e-start")
+        val c1 = store.claimCheck(r.id, "notification")!!
+        assertTrue(store.commitCheck(c1, WatchEvaluation("{}", """{"msg":"started"}""", false, true)))
+
+        // Event at until - 1 accepted; event at until rejected
+        now = end - 1
+        store.enqueueInput(JSONObject().put("id", r.subscription).put("epoch", 5).put("packageName", "org.example.shop")
+            .put("observedAt", end - 1).put("notificationKey", "k2").put("contentHash", "h2").put("eventId", "e-last"))
+        now = end
+        store.enqueueInput(JSONObject().put("id", r.subscription).put("epoch", 5).put("packageName", "org.example.shop")
+            .put("observedAt", end).put("notificationKey", "k3").put("contentHash", "h3").put("eventId", "e-after"))
+
+        // Pre-deadline input still judged before ending
+        store.expire()
+        assertTrue(store.get(r.id)!!.active)
+        val c2 = store.claimCheck(r.id, "notification")!!
+        assertTrue(store.commitCheck(c2, WatchEvaluation("{}", """{"msg":"last"}""", false, true)))
+        assertNull(store.claimCheck(r.id, "notification"))
+
+        // Now expired quietly: not renewable, still visible while pending delivery, WatchFact preserves until
+        val finished = store.get(r.id)!!
+        assertEquals(WatchStatus.Expired, finished.status)
+        assertFalse(finished.renewable)
+        assertFalse(finished.view().renewable)
+        assertFalse(finished.view().watchFact().view.renewable)
+        assertTrue("Stays visible until pending wake delivers", finished.visible)
+        store.renew(r.id)
+        assertEquals("Bounded watch cannot be renewed", WatchStatus.Expired, store.get(r.id)!!.status)
+
+        val wake = store.claimDelivery("shop")!!
+        assertEquals("match", wake.reason)
+        assertEquals(2, wake.observations.length())
+        assertTrue(store.admitDelivery(wake))
+        store.finishDelivery(wake)
+        store.expire()
+        assertNull("Purged quietly once pending delivered", store.get(r.id))
+        assertNull(store.claimDelivery("shop"))
+    }
+
+    @Test fun dormantPollBlocksAllChecksAndTransitionsAlarmsCleanly() {
+        val start = now + 2 * HOUR
+        val end = now + 5 * HOUR
+        val r = install("poll", WatchSpec("Flights", WatchTrigger.Poll(30), repeat = false, check = "return false", from = start, until = end))
+        assertEquals(start, r.nextDue)
+        assertEquals(end, r.expiresAt)
+        assertEquals("Start alarm armed while dormant", start, r.alarmAt)
+
+        // All check paths blocked before from
+        now = start - 1
+        assertNull(store.claimCheck(r.id, "timer"))
+        assertNull(store.claimCheck(r.id, "manual"))
+        assertNull(store.claimCheck(r.id, "timer", fast = true))
+        assertNull(store.claimCheck(r.id, "start"))
+
+        // At from, check succeeds and alarm switches to one-shot until deadline
+        now = start
+        val claim = store.claimCheck(r.id, "timer")!!
+        assertTrue(store.commitCheck(claim, WatchEvaluation("{}", null, true, false)))
+        val afterFirst = store.get(r.id)!!
+        assertEquals("One-shot deadline alarm armed after start", end, afterFirst.alarmAt)
+
+        // At until with no match, one-shot produces exactly one timeout wake and purges
+        now = end
+        repeat(2) { store.expire() }
+        val wake = store.claimDelivery("poll")!!
+        assertEquals("timeout", wake.reason)
+        assertEquals(1, wake.observations.length())
+        assertTrue(store.admitDelivery(wake))
+        store.finishDelivery(wake)
+        store.expire()
+        assertNull(store.get(r.id))
+    }
+
+    @Test fun fromOnlyRepeatingWatchDefaultsTo24HoursAfterFromAndRemainsRenewable() {
+        val filter = NotificationFilter.parse(JSONObject("""{"packageName":"org.example.shop"}"""))
+        val start = now + 3 * HOUR
+        val r = install("open", WatchSpec("Alerts", WatchTrigger.Notification(filter), repeat = true, from = start), epoch = 2)
+        assertEquals(start + 24 * HOUR, r.expiresAt)
+        now = start + 24 * HOUR
+        store.expire()
+        val expired = store.get(r.id)!!
+        assertEquals(WatchStatus.Expired, expired.status)
+        assertTrue(expired.renewable)
+        assertTrue(expired.visible)
+        store.renew(r.id)
+        assertEquals(WatchStatus.Watching, store.get(r.id)!!.status)
+    }
+
+    @Test fun boundedRepeatingWatchWithNoMatchesEndsQuietlyAndPurges() {
+        val filter = NotificationFilter.parse(JSONObject("""{"packageName":"org.example.shop"}"""))
+        val r = install("quiet", WatchSpec("Quiet", WatchTrigger.Notification(filter), repeat = true, until = now + HOUR), epoch = 1)
+        now += HOUR
+        store.expire()
+        assertNull("Purged immediately when nothing pending", store.get(r.id))
+        assertNull("No timeout wake for repeating bounded watch", store.claimDelivery("quiet"))
+    }
 }

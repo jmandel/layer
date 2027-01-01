@@ -154,8 +154,105 @@ class ActivityPresentationTest {
         assertEquals(1f, Wait(0, 100).left(-50), 0f)
         assertEquals(0f, Wait(5, 5).left(5), 0f)
         val live = watch.copy(liveUntil = now + 60_000, lastChecked = now)
-        assertEquals(Wait(now, now + 20_000), live.wait)
-        assertNull(watch.copy(on = WatchTrigger.Timer(now + 300000, null)).wait)
+        assertEquals(Wait(now, now + 20_000), live.waitAt(now))
+        assertNull(watch.copy(on = WatchTrigger.Timer(now + 300000, null)).waitAt(now))
+    }
+
+    private val notifications = watch.copy(on = WatchTrigger.Notification(
+        NotificationFilter("com.example", null, null, null, null, emptyList(), true, true)))
+    // now is a Friday at 4:30 PM.
+    private fun at(time: String) = Instant.parse("2027-03-${time}:00Z").toEpochMilli()
+
+    private fun inEnglish(block: () -> Unit) {
+        val prior = Locale.getDefault()
+        Locale.setDefault(Locale.US)
+        try { block() } finally { Locale.setDefault(prior) }
+    }
+
+    @Test fun windowTimesNameTheDayOnlyWhenItDiffers() = inEnglish {
+        fun time(text: String, is24Hour: Boolean = false, beside: Long = now) = windowTime(at(text), now, is24Hour, zone, beside)
+        assertEquals("6:00 PM", time("12T18:00"))
+        assertEquals("18:00", time("12T18:00", is24Hour = true))
+        assertEquals("tomorrow 8:00 AM", time("13T08:00"))
+        assertEquals("tomorrow 08:00", time("13T08:00", is24Hour = true))
+        assertEquals("yesterday 8:00 AM", time("11T08:00"))
+        assertEquals("Mon 8:00 AM", time("15T08:00"))
+        assertEquals("Mar 19 8:00 AM", time("19T08:00"))
+        assertEquals("2:00 PM", time("13T14:00", beside = at("13T08:00")))
+        assertEquals("The day is the owner's", "tomorrow 1:00 AM",
+            windowTime(at("12T16:00"), at("12T14:00"), false, ZoneId.of("Asia/Tokyo")))
+    }
+
+    @Test fun aWatchThatHasYetToStartSaysWhen() = inEnglish {
+        val dormant = watch.copy(from = at("13T08:00"), until = at("13T14:00"), liveUntil = now + HOUR, lastChecked = now)
+        val segment = dormant.watchSegment(now, zone = zone)
+        assertEquals("Starts tomorrow 8:00 AM · until 2:00 PM", segment.full)
+        assertEquals("Starts tomorrow 8:00 AM", dormant.copy(until = null).watchSegment(now, zone = zone).full)
+        assertEquals(Presence.Armed, segment.presence)
+        assertTrue("Scheduled" in segment.description)
+        assertNull(segment.wait)
+        assertNull(activitySegments(listOf(dormant, dormant.copy(id = "x")), group(), now, zone = zone).single().wait)
+        assertFalse(dormant.canCheckAt(now) || dormant.copy(liveUntil = null).canAccelerateAt(now))
+        val ready = dormant.copy(pending = 1).watchSegment(now, zone = zone)
+        assertEquals("Update ready", ready.full)
+        assertEquals(Presence.NeedsYou, ready.presence)
+        assertEquals(Presence.Failed, dormant.copy(status = WatchStatus.Failed).watchSegment(now, zone = zone).presence)
+
+        val opens = at("13T08:00")
+        val open = dormant.copy(liveUntil = opens + HOUR, lastChecked = opens)
+        assertEquals("Find arrivals · every 20s", open.watchSegment(opens, zone = zone).full)
+        assertEquals(Wait(opens, opens + 20_000), open.watchSegment(opens, zone = zone).wait)
+        assertTrue(open.canCheckAt(opens) && open.copy(liveUntil = null).canAccelerateAt(opens))
+    }
+
+    @Test fun theStatusLineLeadsWithWhatIsUrgentThenTheWindow() = inEnglish {
+        fun line(watch: WatchView, is24Hour: Boolean = false) = watch.watchStatusLine(now, is24Hour, zone)
+        val later = notifications.copy(from = at("12T18:00"), until = at("12T20:00"))
+        assertEquals("Starts 6:00 PM · until 8:00 PM", line(later))
+        assertEquals("Starts 18:00 · until 20:00", line(later, is24Hour = true))
+        assertEquals("Starts 6:00 PM · until tomorrow 2:00 AM", line(later.copy(until = at("13T02:00"))))
+        assertEquals("Starts tomorrow 8:00 AM · until 2:00 PM", line(later.copy(from = at("13T08:00"), until = at("13T14:00"))))
+        assertEquals("Starts Mon 8:00 AM · Notifications", line(later.copy(from = at("15T08:00"), until = null)))
+
+        assertEquals("Notifications", line(notifications))
+        assertEquals("Notifications · until 8:00 PM", line(later.copy(from = at("12T08:00"))))
+        assertEquals("Notifications · until tomorrow 2:00 PM", line(notifications.copy(until = at("13T14:00"))))
+        assertEquals("About every 15 min · until 8:00 PM", line(watch.copy(until = at("12T20:00"))))
+        assertEquals("Every 20s · until 8:00 PM", line(watch.copy(until = at("12T20:00"), liveUntil = now + HOUR)))
+        assertEquals("Check back at 6:00 PM", line(watch.copy(on = WatchTrigger.Timer(at("12T18:00"), null))))
+        assertEquals("Check back tomorrow 8:00 AM", line(watch.copy(on = WatchTrigger.Timer(at("13T08:00"), null))))
+
+        val ready = notifications.copy(until = at("12T20:00"), pending = 1)
+        assertEquals("Update ready · until 8:00 PM", line(ready))
+        assertEquals("Its window no longer matters", "Update ready", line(ready.copy(status = WatchStatus.Completed)))
+        assertEquals("Failed", line(later.copy(status = WatchStatus.Failed)))
+        assertEquals("Expired · Renew", line(watch.copy(status = WatchStatus.Expired, repeat = true)))
+        assertEquals("Expired", line(watch.copy(status = WatchStatus.Expired, repeat = true, until = now)))
+    }
+
+    @Test fun stoppingAFinishedWatchOnlyCancelsItsUpdate() {
+        val ready = watch.copy(pending = 1)
+        assertEquals("Stop watching", watch.stopLabel)
+        assertEquals("Cancel pending update", ready.stopLabel)
+        assertEquals("Stop watching", ready.copy(repeat = true).stopLabel)
+        assertEquals("Cancel pending update", ready.copy(repeat = true, status = WatchStatus.Expired).stopLabel)
+    }
+
+    @Test fun aChatWithAWatchYetToStartSaysWhen() = inEnglish {
+        fun summary(watch: WatchView) = chatPresence(Head("root", "Trip", "", now), null, null, JobList(), listOf(watch),
+            now = now, zone = zone)
+        val dormant = notifications.copy(from = at("13T08:00"), until = at("13T14:00"))
+        assertEquals(ChatPresence(Presence.Armed, "Starts tomorrow 8:00 AM · until 2:00 PM"), summary(dormant))
+        assertEquals(ChatPresence(Presence.Armed, "Watching Find arrivals"), summary(dormant.copy(from = now)))
+    }
+
+    @Test fun watchFactsKeepTheWindow() {
+        val bounded = notifications.copy(from = now - HOUR, until = now, repeat = true, status = WatchStatus.Expired)
+        val fact = bounded.watchFact().view
+        assertEquals(now - HOUR, fact.from)
+        assertEquals(now, fact.until)
+        assertFalse("One with an end isn't renewed", bounded.renewable || fact.renewable)
+        assertTrue(bounded.copy(until = null).watchFact().view.renewable)
     }
 
     @Test fun boardCountsIncludeWaitingAndPreserveHistory() {
@@ -240,13 +337,13 @@ class ActivityPresentationTest {
     }
 
     @Test fun watchModesAndActions() {
-        assertTrue(watch.canCheck && watch.canAccelerate)
+        assertTrue(watch.canCheck && watch.canAccelerateAt(now))
         assertFalse(watch.copy(checking = true).canCheck)
         val coast = watch.watchSegment()
         assertEquals("Find arrivals · ~15m", coast.full)
         assertEquals(Presence.Armed, coast.presence)
         val live = watch.copy(liveUntil = now + 60_000)
-        assertFalse(live.canAccelerate)
+        assertFalse(live.canAccelerateAt(now))
         assertEquals("Find arrivals · every 20s", live.watchSegment().full)
         assertTrue("Live" in live.watchSegment().description)
         assertEquals("2 watches", segments(listOf(watch, live)).single().full)
@@ -267,7 +364,7 @@ class ActivityPresentationTest {
         for (left in listOf(59_999L, 0L, -5_000L))
             assertEquals("<1 min left", browser.copy(expiresAt = now + left).timeLeft(now))
         assertEquals("Watching tab · 5 min left", segments(listOf(browser.copy(on = WatchTrigger.Cdp("t1")))).single().full)
-        assertFalse("There's nothing to look at in between", browser.canCheck || browser.canAccelerate || browser.canPreview)
+        assertFalse("There's nothing to look at in between", browser.canCheck || browser.canAccelerateAt(now) || browser.canPreview)
     }
 
     @Test fun theToggleNamesTheMostUrgentOfWhatItHides() {

@@ -186,7 +186,7 @@ When capabilities().scratch, scratch.put(key, json), scratch.get(key), scratch.k
 db("select ...", value, ...) looks things up in """
 
     private const val WATCH = """
-watch({purpose,on,repeat?,state?,check?,timeoutSeconds?,prompt?}) observes for this chat. Use on:{afterSeconds}, {at:epochMs}, {everySeconds:15..60}, {notification:{app}}, {cdp:{tab,methods?,match?,since?}} or {screen:true}. Set repeat:true for changes, or timeoutSeconds to wake by a deadline. Isolated check JS gets event and state. Return false to stay quiet, true/object to wake. Separate public HTTPS from private reads. End after arming. watch.list(), watch.stop(id). Read guide("watches")."""
+watch({purpose,on,repeat?,from?,until?,state?,check?,timeoutSeconds?,prompt?}) observes for this chat. Use on:{afterSeconds}, {at:epochMs}, {everySeconds:15..60}, {notification:{app}}, {cdp:{tab,methods?,match?,since?}} or {screen:true}. Set repeat:true for changes, from/until (epochMs) for a bounded window on notification or everySeconds watches, or timeoutSeconds to wake by a deadline. Isolated check JS gets event and state. Return false to stay quiet, true/object to wake. Separate public HTTPS from private reads. End after arming. watch.list(), watch.stop(id). Read guide("watches")."""
     private const val ROUTINE_COORDINATION = """
 Check swarm.status() and reuse roles. End your turn while workers run. Replies and idle findings resume this trigger. trigger.resolve(...) requires no working or queued workers. Parked workers are quiet. Only watch.list(), schedule.list() and schedule.get(id) for automation."""
     private fun automation(authority: TurnAuthority) = when (authority) {

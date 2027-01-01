@@ -40,7 +40,7 @@ internal fun ExposedPort.previewFact() = PreviewFact(id, chatId, guestPort, titl
 internal data class WatchFact(val view: WatchView)
 internal fun WatchView.watchFact() = WatchFact(WatchView(chatId, id, purpose, on, "", expiresAt, status,
     expired = expired, app = app, repeat = repeat, liveUntil = liveUntil?.let { 1L }, pending = pending,
-    due = due.takeIf { on is WatchTrigger.Timer }))
+    due = due.takeIf { on is WatchTrigger.Timer }, from = from, until = until))
 
 internal data class WorkerFact(
     val rootId: String, val chatId: String, val name: String, val state: MemberState, val queued: Boolean = false,

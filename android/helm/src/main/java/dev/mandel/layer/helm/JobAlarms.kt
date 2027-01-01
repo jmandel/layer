@@ -1090,6 +1090,10 @@ internal class JobAlarms(private val app: Context) {
             kotlinx.coroutines.coroutineScope {
                 if (app is HelmApp) {
                     app.agent.awaitRecovered()
+                    // Drain any last-second Layer events before expiring notification watches that crossed their cutoff.
+                    if (watchStore.list().any { it.active && it.spec.on is WatchTrigger.Notification && clock().now >= it.expiresAt }) {
+                        runCatching { drain() }
+                    }
                     launch { app.agent.watches.resumeChildren() }
                     launch { app.agent.watches.dispatch() }
                 }

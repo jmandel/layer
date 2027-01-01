@@ -41,17 +41,18 @@ internal sealed interface WatchTrigger {
     val tabName get() = (this as? Cdp)?.tabLabel?.ifBlank { "tab" }
 }
 
-/** With [timeoutSeconds] a one-shot watch gives up by then, and wakes the chat to say so. */
+/** With [timeoutSeconds] a one-shot watch gives up by then, and wakes the chat to say so.
+ *  Optional [from] and [until] bound a durable condition watch to the half-open window [from, until). */
 internal data class WatchSpec(
     val purpose: String, val on: WatchTrigger, val repeat: Boolean = false,
     val initialState: String = "{}", val check: String? = null, val prompt: String? = null,
-    val timeoutSeconds: Int? = null,
+    val timeoutSeconds: Int? = null, val from: Long? = null, val until: Long? = null,
 ) {
     fun encode() = JSONObject().put("purpose", purpose).put("repeat", repeat).put("check", check)
         .put("prompt", prompt).put("poll", on.everySeconds).put("filter", on.notification?.json())
         .put("taskExit", true.takeIf { on == WatchTrigger.TaskExit })
         .put("cdp", (on as? WatchTrigger.Cdp)?.json()).put("tabLabel", (on as? WatchTrigger.Cdp)?.tabLabel)
-        .put("timeoutSeconds", timeoutSeconds)
+        .put("timeoutSeconds", timeoutSeconds).put("from", from).put("until", until)
         .put("due", (on as? WatchTrigger.Timer)?.due).put("delay", (on as? WatchTrigger.Timer)?.delayMs).toString()
 
     companion object {
@@ -63,10 +64,14 @@ internal data class WatchSpec(
                 has("cdp") -> WatchTrigger.Cdp.parse(getJSONObject("cdp")).copy(tabLabel = optString("tabLabel"))
                 else -> WatchTrigger.Timer(getLong("due"), optLong("delay").takeIf { has("delay") })
             }, getBoolean("repeat"), check = opt("check") as? String, prompt = opt("prompt") as? String,
-                timeoutSeconds = optInt("timeoutSeconds").takeIf { has("timeoutSeconds") })
+                timeoutSeconds = optInt("timeoutSeconds").takeIf { has("timeoutSeconds") },
+                from = optLong("from").takeIf { has("from") },
+                until = optLong("until").takeIf { has("until") })
         }
 
         private const val CDP_TIMEOUT = 300
+        private const val DAY = 24 * HOUR
+        private const val MAX_WINDOW = 7 * DAY
 
         /** The longest a watch with this trigger can be told to wait. */
         private fun longest(on: WatchTrigger) = when (on) {
@@ -76,7 +81,7 @@ internal data class WatchSpec(
         }
 
         fun parse(args: JSONObject, now: Long = System.currentTimeMillis(), resolve: (String) -> String = { it }): WatchSpec {
-            args.only("purpose", "on", "repeat", "state", "check", "prompt", "timeoutSeconds")
+            args.only("purpose", "on", "repeat", "state", "check", "prompt", "timeoutSeconds", "from", "until")
             val purpose = args.opt("purpose") as? String
             require(!purpose.isNullOrBlank() && purpose.length <= 160) { "Provide a purpose of 1–160 characters" }
             val on = args.getJSONObject("on")
@@ -94,6 +99,32 @@ internal data class WatchSpec(
             require(!repeat || trigger is WatchTrigger.Poll || trigger is WatchTrigger.Notification) {
                 "Only everySeconds and notification watches can repeat"
             }
+            val durableCondition = trigger is WatchTrigger.Poll || trigger is WatchTrigger.Notification
+            val from = if (args.has("from")) {
+                require(durableCondition) {
+                    if (trigger is WatchTrigger.Timer) "Use on:{at} for timers instead of from"
+                    else "Only everySeconds and notification watches support from"
+                }
+                require(!args.has("timeoutSeconds")) { "Use until instead of timeoutSeconds with from" }
+                val raw = args.number("from", 0, Long.MAX_VALUE - HOUR)
+                require(raw >= now - DAY) { "from must be recent or upcoming epoch milliseconds (now is $now)" }
+                require(raw <= now + MAX_WINDOW) { "from can be at most 7 days ahead; use schedule.add() for longer schedules" }
+                raw.takeIf { it > now }
+            } else null
+            val until = if (args.has("until")) {
+                require(durableCondition) {
+                    when (trigger) {
+                        is WatchTrigger.Timer -> "Timers already have an end time; omit until"
+                        else -> "Use timeoutSeconds for screen and browser event watches"
+                    }
+                }
+                require(!args.has("timeoutSeconds")) { "Use until instead of timeoutSeconds" }
+                val base = from ?: now
+                val raw = args.number("until", 0, Long.MAX_VALUE - HOUR)
+                require(raw > base) { "until must be after ${if (from != null) "from" else "now"} (now is $now)" }
+                require(raw - base <= MAX_WINDOW) { "Watch window can be at most 7 days; use schedule.add() for longer schedules" }
+                raw
+            } else null
             val timeout = if (args.has("timeoutSeconds")) {
                 require(!repeat && trigger !is WatchTrigger.Timer) { "timeoutSeconds needs a one-shot watch that isn't a timer" }
                 args.number("timeoutSeconds", 1, longest(trigger)).toInt()
@@ -105,7 +136,7 @@ internal data class WatchSpec(
                 trigger is WatchTrigger.Cdp) { "Provide a check" }
             val state = if (args.has("state")) args.getJSONObject("state").toString() else "{}"
             require(state.toByteArray().size <= 65536) { "Watch state exceeds 64 KiB" }
-            return WatchSpec(purpose.trim(), trigger, repeat, state, code, text("prompt", 2048), timeout)
+            return WatchSpec(purpose.trim(), trigger, repeat, state, code, text("prompt", 2048), timeout, from, until)
         }
     }
 }
@@ -122,14 +153,20 @@ internal data class WatchRecord(
 ) {
     val subscription get() = "watch/$id/$revision"
     val active get() = status == WatchStatus.Watching
-    /** When it needs an exact alarm. Other deadlines can slip with the phone's batching. */
-    val alarmAt get() = if (spec.on is WatchTrigger.Timer) nextDue else expiresAt.takeIf { spec.timeoutSeconds != null }
+    val renewable get() = status == WatchStatus.Expired && spec.repeat && spec.until == null
+    /** When it needs an exact alarm. Derived only from stored state so watchAlarm() always matches. */
+    val alarmAt get() = when {
+        spec.on is WatchTrigger.Timer -> nextDue
+        spec.from != null && nextDue == spec.from -> nextDue
+        spec.timeoutSeconds != null || (spec.until != null && !spec.repeat) -> expiresAt
+        else -> null
+    }
     val visible get() = spec.on != WatchTrigger.TaskExit &&
-        (active || (pending > 0 && status != WatchStatus.Installing) || status == WatchStatus.Expired && spec.repeat)
-    fun view(until: Long? = null) = WatchView(chatId, id, spec.purpose, spec.on, spec.check.orEmpty(),
-        expiresAt, status, checking, repeat = spec.repeat, liveUntil = until, lastChecked = lastChecked,
+        (active || (pending > 0 && status != WatchStatus.Installing) || renewable)
+    fun view(liveUntil: Long? = null) = WatchView(chatId, id, spec.purpose, spec.on, spec.check.orEmpty(),
+        expiresAt, status, checking, repeat = spec.repeat, liveUntil = liveUntil, lastChecked = lastChecked,
         lastMatched = lastMatched, failures = failures, pending = pending, wakes = wakes, due = nextDue,
-        checks = checks, droppedCount = dropped)
+        checks = checks, droppedCount = dropped, from = spec.from, until = spec.until)
 }
 
 internal data class WatchEvaluation(val state: String, val observation: String?, val web: Boolean, val privateData: Boolean,
@@ -171,6 +208,7 @@ internal data class WatchView(
     val liveUntil: Long? = null, val lastChecked: Long? = null, val lastMatched: Long? = null,
     val powerLimited: Boolean = false,
     val failures: Int = 0, val pending: Int = 0, val wakes: Int = 0, val due: Long? = null, val droppedCount: Int = 0,
+    val from: Long? = null, val until: Long? = null,
 ) {
     val mode get() = when (on) {
         is WatchTrigger.Poll -> if (liveUntil != null) WatchMode.Live else WatchMode.Coasting
@@ -180,13 +218,18 @@ internal data class WatchView(
         WatchTrigger.Screen -> WatchMode.Screen
         WatchTrigger.TaskExit -> error("Internal task subscriptions have no Watch UI")
     }
-    val renewable get() = status == WatchStatus.Expired && repeat
+    fun waiting(now: Long = System.currentTimeMillis()) = status == WatchStatus.Watching && from != null && now < from
+    val renewable get() = status == WatchStatus.Expired && repeat && until == null
     /** Whether the owner can ask for a check at all. Timers and browser events have nothing to look at in between. */
     val checkable get() = status == WatchStatus.Watching && on !is WatchTrigger.Timer && on !is WatchTrigger.Cdp
+    fun checkableAt(now: Long = System.currentTimeMillis()) = checkable && !waiting(now)
     val canCheck get() = checkable && !checking
-    fun json() = JSONObject().put("id", id).put("purpose", purpose).put("status", status.name.lowercase())
+    fun canCheckAt(now: Long = System.currentTimeMillis()) = checkableAt(now) && !checking
+    fun json(now: Long = System.currentTimeMillis()) = JSONObject().put("id", id).put("purpose", purpose)
+        .put("status", if (waiting(now)) "scheduled" else status.name.lowercase())
         .put("repeat", repeat).put("mode", mode.name.lowercase()).put("everySeconds", on.everySeconds)
         .put("powerLimited", powerLimited).put("due", due.takeIf { on is WatchTrigger.Timer })
+        .put("from", from).put("until", until)
         .put("liveUntil", liveUntil).put("coastSeconds", 900.takeIf { on is WatchTrigger.Poll })
         .put("expiresAt", expiresAt).put("survivesRestart", on != WatchTrigger.Screen && on !is WatchTrigger.Cdp)
         .put("tab", (on as? WatchTrigger.Cdp)?.tabId)

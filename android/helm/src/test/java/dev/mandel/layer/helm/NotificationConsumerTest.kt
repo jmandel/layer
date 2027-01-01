@@ -373,4 +373,33 @@ class NotificationConsumerTest {
         assertEquals("com.instacart.client" to "Instacart shopper updates", requested)
         assertTrue(err?.message.orEmpty().contains("Requested MATCH notification access"))
     }
+
+    @Test fun syncAddsDrainGraceAndPreservesQueuedEventsOnStale() {
+        val filter = NotificationFilter.parse(JSONObject("""{"packageName":"org.example.shop"}"""))
+        val end = t.now + HOUR
+        val watch = db.watches.install("shop", WatchSpec("Shop", WatchTrigger.Notification(filter), repeat = true, until = end), t, epoch = 4)
+        assertTrue(db.watches.activate(watch.id))
+        var sentExpires = 0L
+        var returnStale = false
+        val consumer = NotificationConsumer(
+            db = db,
+            stop = {},
+            statusOf = { JSONObject("""{"system":"ON","grant":"ALLOWED","epoch":4}""") },
+            replace = { _, subs ->
+                sentExpires = subs.getJSONObject(0).getLong("expiresAt")
+                val blocked = JSONArray()
+                if (returnStale) blocked.put(JSONObject().put("id", watch.subscription).put("error", "STALE"))
+                JSONObject().put("ok", true).put("blocked", blocked)
+            },
+        )
+        consumer.sync()
+        assertEquals(end + WATCH_DRAIN_GRACE, sentExpires)
+
+        // Queue a pre-deadline notification, then simulate Layer returning STALE during repair
+        db.watches.enqueueInput(org.json.JSONObject().put("id", watch.subscription).put("epoch", 4).put("packageName", "org.example.shop")
+            .put("observedAt", end - 1).put("notificationKey", "k").put("contentHash", "h").put("eventId", "e1"))
+        returnStale = true
+        consumer.repair()
+        assertNotNull("STALE must not destroy queued inputs", db.watches.claimCheck(watch.id, "notification"))
+    }
 }

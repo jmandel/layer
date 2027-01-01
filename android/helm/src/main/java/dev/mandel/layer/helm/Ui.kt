@@ -768,6 +768,26 @@ private fun Home(
     val is24Hour = DateFormat.is24HourFormat(ctx)
     val zone = ZoneId.systemDefault()
     val watching by agent.watchViews.collectAsState()
+    // The watch whose details are open. It's kept here since its row may be scrolled away or searched out.
+    var selectedWatchChat by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedWatchId by rememberSaveable { mutableStateOf<String?>(null) }
+    fun closeWatch() {
+        selectedWatchChat = null
+        selectedWatchId = null
+    }
+    val openWatch = selectedWatchId?.let { id -> watching[selectedWatchChat]?.find { it.id == id } }
+    var sawSelectedWatch by remember(selectedWatchId) { mutableStateOf(false) }
+    LaunchedEffect(tab, selectedWatchId, watching) {
+        if (tab != HomeTab.ROUTINES) closeWatch()
+        else if (openWatch != null) sawSelectedWatch = true
+        // Right after a restart the watches may only be yet to come.
+        else if (sawSelectedWatch || watching.isNotEmpty()) closeWatch()
+    }
+    if (tab == HomeTab.ROUTINES && openWatch != null) key(openWatch.id) {
+        WatchSheet(agent, listOf(openWatch), dismiss = { closeWatch() },
+            onStop = { agent.stopWatching(it.chatId, it.id); closeWatch() },
+            onOpenChat = { id -> closeWatch(); onChat(id) })
+    }
     val calls by agent.calls.allCalls.collectAsState()
     val statuses = remember(results, liveStates, runs, jobList, now, zone, is24Hour, watching, calls, openChat) {
         val callsByChat = calls.groupBy { it.chatId }
@@ -906,7 +926,8 @@ private fun Home(
                         }
                         HomeTab.ROUTINES -> {
                             routineItems(projection, jobList, term, runsOpen, { runsOpen = !runsOpen },
-                                endedOpen, { endedOpen = !endedOpen }, onOpenJob, onChat, { select(HomeTab.CHATS) },
+                                endedOpen, { endedOpen = !endedOpen }, onOpenJob,
+                                { selectedWatchChat = it.chatId; selectedWatchId = it.id }, onChat, { select(HomeTab.CHATS) },
                                 if((projection?.runs?.sumOf{it.size}?:0)>=limit)({limit+=60})else null)
                         }
                         HomeTab.SKILLS -> {

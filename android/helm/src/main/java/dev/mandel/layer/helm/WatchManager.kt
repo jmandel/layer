@@ -100,15 +100,23 @@ internal class WatchManager(
     fun leave(run: Run) = screen.leave(run)
     suspend fun beforeMutation(id: String) = screen.beforeMutation(id)
     fun provisional(id: String) = staged.containsKey(id) || screen.provisional(id)
-    fun list(chat: String) = JSONArray(views.value[chat].orEmpty().map { it.json() }).toString()
+    fun list(chat: String): String {
+        val now = System.currentTimeMillis()
+        return JSONArray(views.value[chat].orEmpty().map { it.json(now) }).toString()
+    }
 
     suspend fun start(id: String, server: IHelmServer?, args: JSONObject): String {
         check(eligible(id) && worker.working(id) && !provisional(id))
         val run = requireNotNull(store.run(id))
-        val spec = WatchSpec.parse(args, resolve = jobs::resolve)
+        val clock = jobs.clock()
+        val spec = WatchSpec.parse(args, clock.now, jobs::resolve)
         if (spec.on == WatchTrigger.Screen) return screen.start(id, server, spec)
         val off = installationOff(id)
         if (spec.on is WatchTrigger.Cdp) return startCdp(id, run, spec, spec.on, off)
+        val dormant = spec.from != null && spec.from > clock.now
+        if (spec.check != null && (spec.on is WatchTrigger.Notification || (spec.on is WatchTrigger.Poll && dormant))) {
+            WatchProbe.validateCheck(app, spec.check)
+        }
         val epoch = spec.on.notification?.let {
             check(Tools.Group.PHONE !in off) { "Enable Phone and grant Layer MATCH access" }
             jobs.watchEpoch(it.packageName, spec.purpose)
@@ -118,12 +126,13 @@ internal class WatchManager(
         try {
             check(staged.putIfAbsent(id, row.id to run.runToken) == null)
             if (epoch != null) jobs.refreshWatches(true)
-            if (spec.on is WatchTrigger.Poll) sample(row.id, "start")
+            if (spec.on is WatchTrigger.Poll && !dormant) sample(row.id, "start")
             val saved = requireNotNull(db.get(row.id))
             check(saved.status == WatchStatus.Installing && store.run(id)?.runToken == run.runToken)
-            val until = if (spec.on is WatchTrigger.Poll && lease.value == null && powerAllowed() && !(!spec.repeat && saved.pending > 0))
-                System.currentTimeMillis() + 900000 else null
-            return saved.view(until).copy(status = if (!spec.repeat && saved.pending > 0) WatchStatus.Completed else WatchStatus.Watching).json().toString()
+            val now = System.currentTimeMillis()
+            val liveUntil = if (spec.on is WatchTrigger.Poll && !dormant && lease.value == null && powerAllowed() && !(!spec.repeat && saved.pending > 0))
+                minOf(now + 900000, saved.expiresAt) else null
+            return saved.view(liveUntil).copy(status = if (!spec.repeat && saved.pending > 0) WatchStatus.Completed else WatchStatus.Watching).json(now).toString()
         } catch (e: Throwable) {
             staged.remove(id, row.id to run.runToken)
             db.stop(row.id)
@@ -167,7 +176,8 @@ internal class WatchManager(
                 // Browser events need nothing from Layer, so its trouble is no reason to give up on them.
                 jobs.refreshWatches(r.spec.on !is WatchTrigger.Cdp)
                 cdp.activated(key)
-                if (r.active && r.spec.on is WatchTrigger.Poll) accelerate(r, false)
+                if (r.active && r.spec.on is WatchTrigger.Poll && (r.spec.from == null || r.spec.from <= System.currentTimeMillis()))
+                    accelerate(r, false)
                 publish()
                 return false
             } catch (e: Exception) {
@@ -301,7 +311,9 @@ internal class WatchManager(
         val rows = db.list().filter { it.visible }
         val active = lease.value
         val elapsed = SystemClock.elapsedRealtime()
-        if (active != null && (elapsed >= active.untilElapsed || rows.none { it.id == active.watchId && it.active })) {
+        val now = System.currentTimeMillis()
+        if (active != null && (elapsed >= active.untilElapsed ||
+                rows.none { it.id == active.watchId && it.active && (it.spec.from == null || now >= it.spec.from) && now < it.expiresAt })) {
             if (active.untilElapsed == active.cap && elapsed >= active.cap) capped += active.watchId
             lease.value = null
             sampler?.cancel()
@@ -310,11 +322,10 @@ internal class WatchManager(
         }
         val live = lease.value?.takeIf { powered }
         val items = rows.map { row ->
-            row.view(live?.takeIf { it.watchId == row.id }?.let { System.currentTimeMillis() + it.untilElapsed - elapsed })
+            row.view(live?.takeIf { it.watchId == row.id }?.let { minOf(now + it.untilElapsed - elapsed, row.expiresAt) })
                 .copy(powerLimited = !powered && active?.watchId == row.id)
         } + screen.watches.value.values
         views.value = items.groupBy { it.chatId }
-        val now = System.currentTimeMillis()
         // A tab's events only come while the process lives. One that waits behind the owner holds on no longer than it was armed for.
         foregroundWatch.value = items.firstOrNull { it.mode == WatchMode.Live } ?: screen.watches.value.values.firstOrNull()
             ?: items.firstOrNull { it.mode == WatchMode.Cdp && now < it.expiresAt }
@@ -329,7 +340,9 @@ internal class WatchManager(
 
     @Synchronized
     private fun accelerate(r: WatchRecord, explicit: Boolean) {
-        if (!r.active || r.spec.on !is WatchTrigger.Poll || !explicit && r.id in capped) return
+        val now = System.currentTimeMillis()
+        if (!r.active || r.spec.on !is WatchTrigger.Poll || (r.spec.from != null && now < r.spec.from) || now >= r.expiresAt ||
+            !explicit && r.id in capped) return
         val old = lease.value
         val next = LiveLease.acquire(old, r.id, r.chatId, SystemClock.elapsedRealtime(), explicit) ?: return
         if (next.watchId != r.id) return
@@ -365,9 +378,11 @@ internal class WatchManager(
                     withTimeoutOrNull(5000) { while (!RunService.running) delay(100) }
                     while (isActive && RunService.running) {
                         val row = db.get(active.watchId)?.takeIf { it.active } ?: break
+                        val now = System.currentTimeMillis()
+                        if ((row.spec.from != null && now < row.spec.from) || now >= row.expiresAt) break
                         val interval = requireNotNull(row.spec.on.everySeconds) * 1000L
                         val next = if (row.failures > 0) row.nextDue else row.lastChecked?.plus(interval)
-                        delay(((next ?: 0L) - System.currentTimeMillis()).coerceIn(500L, 120000L))
+                        delay(((next ?: 0L) - now).coerceIn(500L, 120000L))
                         if (sample(row.id, "timer", true)) {
                             if ((db.get(row.id)?.pending ?: 0) > 0) {
                                 refresh()
@@ -393,7 +408,11 @@ internal class WatchManager(
         scope.launch {
             if (!worker.foreground) return@launch
             publish()
-            val rows = db.list().filter { it.chatId == chat && it.active && it.spec.on is WatchTrigger.Poll }
+            val now = System.currentTimeMillis()
+            val rows = db.list().filter {
+                it.chatId == chat && it.active && it.spec.on is WatchTrigger.Poll &&
+                    (it.spec.from == null || now >= it.spec.from) && now < it.expiresAt
+            }
             val id = synchronized(this@WatchManager) { recent[chat] }
             (rows.find { it.id == id } ?: rows.lastOrNull())?.let { accelerate(it, false) }
         }
@@ -411,7 +430,7 @@ internal class WatchManager(
         screen.checkNow(id)
         scope.launch {
             val row = db.get(id) ?: return@launch
-            if (!row.view().checkable) return@launch
+            if (!row.view().checkableAt(System.currentTimeMillis())) return@launch
             sample(id, "manual")
             refresh()
             if (worker.foreground || RunService.running) deliver(row.chatId, false) else jobs.requestDispatch()

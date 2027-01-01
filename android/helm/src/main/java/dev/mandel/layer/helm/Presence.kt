@@ -125,7 +125,8 @@ private fun runningLine(state: ChatLiveState, run: Run?, calls: List<CallSummary
 private fun armedLine(plans: List<Plan>, watches: List<WatchView>, now: Long, zone: ZoneId, is24Hour: Boolean): String {
     if (watches.size > 1) return "${watches.size} watches"
     watches.singleOrNull()?.let { watch ->
-        return if (watch.on is WatchTrigger.Timer) "Check back at ${formatHumanTime(watch.due ?: watch.on.due, now, zone, is24Hour)}"
+        return if (watch.waiting(now)) watch.watchWindow(now, is24Hour, zone).orEmpty()
+        else if (watch.on is WatchTrigger.Timer) "Check back at ${formatHumanTime(watch.due ?: watch.on.due, now, zone, is24Hour)}"
         else "Watching ${watch.purpose}"
     }
     val next = plans.filter { it.wakeable }.mapNotNull { plan ->

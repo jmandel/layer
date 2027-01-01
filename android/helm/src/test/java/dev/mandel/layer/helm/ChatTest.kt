@@ -40,7 +40,7 @@ class ChatTest {
             for (alias in listOf("live.watch", "live.status", "live.stop", "schedule.wait", "schedule.cancelWait", "schedule.watch", "schedule.waitForNotification"))
                 assertFalse(alias in description || alias in jobs || alias in methods)
         }
-        assertEquals(6, watches.split("print(watch(").size - 1)
+        assertEquals(7, watches.split("print(watch(").size - 1)
     }
 
     @Test fun examplesPassWatchParserAndRunChecks() = kotlinx.coroutines.runBlocking {
@@ -62,7 +62,9 @@ class ChatTest {
                 val output = js.run(block.groupValues[1], 3000) {}
                 assertFalse(output, js.failed)
             }
-            assertEquals(6, specs.size)
+            assertEquals(7, specs.size)
+            val bounded = specs.single { it.from != null && it.until != null }
+            assertTrue(bounded.repeat && bounded.on is WatchTrigger.Notification)
             val cdp = specs.single { it.on is WatchTrigger.Cdp }
             assertEquals(WatchTrigger.Cdp("t", listOf("Network.responseReceived"), """/\/exports\/.*ready/""", 7), cdp.on)
             assertEquals(600, cdp.timeoutSeconds)

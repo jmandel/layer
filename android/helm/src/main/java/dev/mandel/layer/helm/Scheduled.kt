@@ -343,6 +343,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
     endedOpen: Boolean,
     toggleEnded: () -> Unit,
     onOpen: (ActiveDest.Routine) -> Unit,
+    onOpenWatch: (WatchView) -> Unit,
     chat: (String) -> Unit,
     newChat: () -> Unit,
     more: (() -> Unit)?
@@ -451,8 +452,38 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
     if (data.watching.isNotEmpty()) {
         section("Watching", data.watching.size.toString())
         items(data.watching, key = { "watch:${it.id}" }) { watch ->
-            val label = watch.watchSegment(is24Hour = DateFormat.is24HourFormat(LocalContext.current)).full
-            WorkRow(watch.purpose, (titles[watch.chatId] ?: "Chat") + " · " + label) { chat(watch.chatId) }
+            val ctx = LocalContext.current
+            val agent = ctx.agent
+            val is24Hour = DateFormat.is24HourFormat(ctx)
+            val now by produceState(System.currentTimeMillis(), watch) {
+                while (true) {
+                    val at = System.currentTimeMillis()
+                    value = at
+                    // The row changes as its window opens, not up to a minute later.
+                    delay(watch.from?.minus(at)?.takeIf { it > 0 }?.coerceAtMost(60_000L) ?: 60_000L)
+                }
+            }
+            var menu by remember { mutableStateOf(false) }
+            val stop: MenuAction = watch.stopLabel to { agent.stopWatching(watch.chatId, watch.id); Unit }
+            val actions = buildList<MenuAction> {
+                add("Open chat" to { chat(watch.chatId) })
+                if (watch.canCheckAt(now)) add("Check now" to { agent.watches.checkNow(watch.id) })
+                if (watch.renewable) add("Renew" to { agent.watches.renew(watch.id) })
+            }
+            Box {
+                // The chat's title goes last, since a long one may be cut off.
+                HelmRow(
+                    watch.purpose, listOfNotNull(watch.watchStatusLine(now, is24Hour), titles[watch.chatId]).joinToString(" · "),
+                    watch.watchSegment(now, is24Hour).presence, null, selected = false,
+                    { onOpenWatch(watch) }, { menu = true }, gutter = 0.dp, longClickLabel = "Watch options",
+                    customActions = (actions + stop).map { (label, act) -> CustomAccessibilityAction(label) { act(); true } },
+                )
+                DropdownMenu(menu, { menu = false }) {
+                    actions.forEach { (label, act) -> DropdownMenuItem({ Text(label) }, { menu = false; act() }) }
+                    HorizontalDivider()
+                    DropdownMenuItem({ Text(stop.first, color = MaterialTheme.colorScheme.error) }, { menu = false; stop.second() })
+                }
+            }
         }
     }
     if (data.active.isNotEmpty()) {

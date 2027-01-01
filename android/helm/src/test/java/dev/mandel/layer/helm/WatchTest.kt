@@ -297,4 +297,86 @@ class WatchTest {
         assertFalse(s.release("preview"))
         assertTrue(runCatching { s.retain("late") }.isFailure)
     }
+
+    @Test fun boundedWindowParsingLegacyDecodeAndCompileOnly() = runBlocking {
+        val now = 1_800_000_000_000L
+        val day = 24 * HOUR
+        fun req(on: String, from: Any? = null, until: Any? = null, repeat: Boolean = false, timeout: Any? = null) =
+            JSONObject().put("purpose", "Window").put("on", JSONObject(on)).apply {
+                if (from != null) put("from", from)
+                if (until != null) put("until", until)
+                if (repeat) put("repeat", true)
+                if (timeout != null) put("timeoutSeconds", timeout)
+                if ("everySeconds" in on || "screen" in on) put("check", "return false")
+            }
+
+        // Valid combinations on notification and everySeconds
+        val notif = """{notification:{app:"org.example.shop"}}"""
+        val poll = """{everySeconds:30}"""
+        val both = WatchSpec.parse(req(notif, from = now + HOUR, until = now + 6 * HOUR, repeat = true), now)
+        assertEquals(now + HOUR, both.from)
+        assertEquals(now + 6 * HOUR, both.until)
+        assertEquals(both, WatchSpec.decode(both.encode()))
+
+        val untilOnly = WatchSpec.parse(req(poll, until = now + 2 * HOUR), now)
+        assertNull(untilOnly.from)
+        assertEquals(now + 2 * HOUR, untilOnly.until)
+        assertEquals(untilOnly, WatchSpec.decode(untilOnly.encode()))
+
+        val fromOnly = WatchSpec.parse(req(notif, from = now + 3 * HOUR, repeat = true), now)
+        assertEquals(now + 3 * HOUR, fromOnly.from)
+        assertNull(fromOnly.until)
+        assertEquals(fromOnly, WatchSpec.decode(fromOnly.encode()))
+
+        // Past from within 24h normalizes to null ("already started")
+        val recentFrom = WatchSpec.parse(req(notif, from = now - HOUR, until = now + HOUR, repeat = true), now)
+        assertNull(recentFrom.from)
+        assertEquals(now + HOUR, recentFrom.until)
+
+        // Boundary limits: 7 days ahead and 7 days long accepted; +1 ms rejected
+        val maxWindow = WatchSpec.parse(req(notif, from = now + 7 * day, until = now + 14 * day, repeat = true), now)
+        assertEquals(now + 7 * day, maxWindow.from)
+        assertEquals(now + 14 * day, maxWindow.until)
+        assertTrue(runCatching { WatchSpec.parse(req(notif, from = now + 7 * day + 1), now) }.isFailure)
+        assertTrue(runCatching { WatchSpec.parse(req(notif, from = now + HOUR, until = now + HOUR + 7 * day + 1), now) }.isFailure)
+        assertTrue("Epoch seconds mistake rejected", runCatching { WatchSpec.parse(req(notif, from = now / 1000L), now) }.isFailure)
+        assertTrue(runCatching { WatchSpec.parse(req(notif, from = now - day - 1), now) }.isFailure)
+        assertTrue(runCatching { WatchSpec.parse(req(notif, until = now), now) }.isFailure)
+        assertTrue(runCatching { WatchSpec.parse(req(notif, from = now + 2 * HOUR, until = now + 2 * HOUR), now) }.isFailure)
+        assertTrue(runCatching { WatchSpec.parse(req(notif, from = now + HOUR, timeout = 60), now) }.isFailure)
+        assertTrue(runCatching { WatchSpec.parse(req(notif, until = now + HOUR, timeout = 60), now) }.isFailure)
+
+        // Disallowed triggers
+        for (other in listOf("""{screen:true}""", """{cdp:{tab:"t1"}}""", """{afterSeconds:60}""", """{at:${now + 60_000}}""")) {
+            assertTrue("from $other", runCatching { WatchSpec.parse(req(other, from = now + HOUR), now) }.isFailure)
+            assertTrue("until $other", runCatching { WatchSpec.parse(req(other, until = now + HOUR), now) }.isFailure)
+        }
+
+        // Legacy serialized specs (no from/until keys) decode unchanged
+        val legacyNotif = """{"purpose":"Shopper","repeat":true,"filter":{"packageName":"com.instacart.client"},"prompt":"Watch"}"""
+        val decodedNotif = WatchSpec.decode(legacyNotif)
+        assertNull(decodedNotif.from)
+        assertNull(decodedNotif.until)
+        assertTrue(decodedNotif.repeat)
+        assertEquals("com.instacart.client", decodedNotif.on.notification?.packageName)
+
+        val legacyTimer = """{"purpose":"Cutoff","repeat":false,"due":1798833600000}"""
+        val decodedTimer = WatchSpec.decode(legacyTimer)
+        assertNull(decodedTimer.from)
+        assertNull(decodedTimer.until)
+        assertEquals(WatchTrigger.Timer(1798833600000L, null), decodedTimer.on)
+
+        val legacyTask = """{"purpose":"Linux task finished","repeat":true,"taskExit":true}"""
+        assertEquals(WatchTrigger.TaskExit, WatchSpec.decode(legacyTask).on)
+
+        // Compile-only check validates syntax without executing body or calling observe
+        var observed = 0
+        val compiled = WatchProbe.evaluate(JSONObject().put("code", "http('https://example.org'); return true")
+            .put("state", "{}").put("compileOnly", true)) { observed++; JSONObject() }
+        assertTrue(compiled.getBoolean("compiled"))
+        assertEquals(0, observed)
+        assertTrue(runCatching {
+            WatchProbe.evaluate(JSONObject().put("code", "if (").put("state", "{}").put("compileOnly", true))
+        }.isFailure)
+    }
 }

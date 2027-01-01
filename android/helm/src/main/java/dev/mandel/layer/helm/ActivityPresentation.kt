@@ -4,7 +4,11 @@ import dev.mandel.layer.helm.call.CallState
 import dev.mandel.layer.helm.call.CallSummary
 import dev.mandel.layer.helm.call.ongoing
 import dev.mandel.layer.helm.web.BrowserTabSummary
+import java.time.Instant
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 
 internal sealed interface ActivityDetail {
     data object Notice : ActivityDetail
@@ -61,7 +65,70 @@ internal data class WatchNotice(val message: String, val kind: Kind) {
 }
 
 internal val WatchView.canPreview get() = on == WatchTrigger.Screen && display != null && !expired
-internal val WatchView.canAccelerate get() = mode == WatchMode.Coasting && status == WatchStatus.Watching
+internal fun WatchView.canAccelerateAt(now: Long = System.currentTimeMillis()) =
+    mode == WatchMode.Coasting && status == WatchStatus.Watching && !waiting(now)
+
+/** What stopping it does. One that's over has only its update left to drop. */
+internal val WatchView.stopLabel get() =
+    if (pending > 0 && (!repeat || status != WatchStatus.Watching)) "Cancel pending update" else "Stop watching"
+
+/** A time within a line, like "tomorrow 8:00 AM". The day is left out when it's that of [beside]. */
+internal fun windowTime(at: Long, now: Long, is24Hour: Boolean = false, zone: ZoneId = ZoneId.systemDefault(),
+    beside: Long = now): String {
+    val moment = Instant.ofEpochMilli(at).atZone(zone)
+    fun day(time: Long) = Instant.ofEpochMilli(time).atZone(zone).toLocalDate()
+    fun format(pattern: String) = DateTimeFormatter.ofPattern(pattern, Locale.getDefault()).format(moment)
+    val time = format(if (is24Hour) "HH:mm" else "h:mm a")
+    val date = moment.toLocalDate()
+    if (date == day(beside)) return time
+    val today = day(now)
+    val name = when (ChronoUnit.DAYS.between(today, date)) {
+        0L -> "today"
+        1L -> "tomorrow"
+        -1L -> "yesterday"
+        in -6L..6L -> format("EEE")
+        else -> format(if (date.year == today.year) "MMM d" else "MMM d, yyyy")
+    }
+    return "$name $time"
+}
+
+/** When its window closes, or null if nothing closes it or it's over already. */
+private fun WatchView.windowEnd(now: Long, is24Hour: Boolean, zone: ZoneId): String? =
+    until?.takeIf { status == WatchStatus.Watching }
+        ?.let { windowTime(it, now, is24Hour, zone, beside = from?.takeIf { waiting(now) } ?: now) }
+
+/** "Starts …" before its window opens, "Until …" within one that closes, and otherwise null. */
+internal fun WatchView.watchWindow(now: Long = System.currentTimeMillis(), is24Hour: Boolean = false,
+    zone: ZoneId = ZoneId.systemDefault()): String? {
+    val end = windowEnd(now, is24Hour, zone)
+    val start = from?.takeIf { waiting(now) } ?: return end?.let { "Until $it" }
+    return listOfNotNull("Starts ${windowTime(start, now, is24Hour, zone)}", end?.let { "until $it" }).joinToString(" · ")
+}
+
+/** How it stands, for a row that already has its purpose as the title. */
+internal fun WatchView.watchStatusLine(now: Long = System.currentTimeMillis(), is24Hour: Boolean = false,
+    zone: ZoneId = ZoneId.systemDefault()): String {
+    val trigger = when (on) {
+        is WatchTrigger.Poll -> if (mode == WatchMode.Live) "Every ${on.seconds}s" else "About every 15 min"
+        is WatchTrigger.Notification -> "Notifications"
+        is WatchTrigger.Timer -> windowTime(due ?: on.due, now, is24Hour, zone).let {
+            if (it.first().isDigit()) "Check back at $it" else "Check back $it"
+        }
+        is WatchTrigger.Cdp -> "Browser events · ${timeLeft(now)}"
+        WatchTrigger.Screen -> "Screen changes"
+        WatchTrigger.TaskExit -> "Task exit"
+    }
+    val end = windowEnd(now, is24Hour, zone)?.let { "until $it" }
+    return when {
+        pending > 0 -> listOfNotNull("Update ready", end).joinToString(" · ")
+        status == WatchStatus.Failed -> "Failed"
+        renewable -> "Expired · Renew"
+        status == WatchStatus.Expired -> "Expired"
+        // With both ends there's no room left for the trigger.
+        waiting(now) -> listOfNotNull(watchWindow(now, is24Hour, zone), trigger.takeIf { end == null }).joinToString(" · ")
+        else -> listOfNotNull(trigger, end).joinToString(" · ")
+    }
+}
 
 /** How long it goes on waiting, in words. */
 internal fun WatchView.timeLeft(now: Long): String {
@@ -69,9 +136,9 @@ internal fun WatchView.timeLeft(now: Long): String {
     return if (left < 60_000) "<1 min left" else "${(left + 59_999) / 60_000} min left"
 }
 
-/** Null unless it checks at intervals. */
-internal val WatchView.wait: Wait? get() {
-    if (on !is WatchTrigger.Poll || status != WatchStatus.Watching) return null
+/** Null unless it checks at intervals, and has begun to. */
+internal fun WatchView.waitAt(now: Long = System.currentTimeMillis()): Wait? {
+    if (on !is WatchTrigger.Poll || status != WatchStatus.Watching || waiting(now)) return null
     val period = if (mode == WatchMode.Live) on.seconds * 1000L else 900_000L
     val until = (if (mode == WatchMode.Live && failures == 0) lastChecked?.plus(period) else null) ?: due ?: return null
     return Wait(until - period, until)
@@ -83,6 +150,7 @@ internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24
         pending > 0 -> "Update ready"
         renewable -> "Watch expired · Renew"
         status == WatchStatus.Installing -> "Starting…"
+        waiting(now) -> watchWindow(now, is24Hour, zone).orEmpty()
         checking -> "Checking…"
         mode == WatchMode.Live -> "$purpose · every ${on.everySeconds}s"
         mode == WatchMode.Coasting -> "$purpose · ~15m"
@@ -96,8 +164,9 @@ internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24
         pending > 0 || renewable -> Presence.NeedsYou
         else -> Presence.Armed
     }
-    return ActivitySegment(ActivityKind.Watch, "Watch, ${mode.name}, $purpose, $label", label, presence,
-        detail = purpose, wait = wait)
+    val how = if (waiting(now)) "Scheduled" else mode.name
+    return ActivitySegment(ActivityKind.Watch, "Watch, $how, $purpose, $label", label, presence,
+        detail = purpose, wait = waitAt(now))
 }
 
 /** Pending requests have their own consent cards above the dock. */
@@ -227,7 +296,7 @@ internal fun activitySegments(
         val each = watches.map { it.watchSegment(now, is24Hour, zone) }
         val label = "${watches.size} watches"
         add(ActivitySegment(ActivityKind.Watch, "$label, " + each.joinToString { it.description }, label,
-            each.minOf { it.presence }, wait = watches.firstOrNull { it.mode == WatchMode.Live }?.wait))
+            each.minOf { it.presence }, wait = watches.firstOrNull { it.mode == WatchMode.Live }?.waitAt(now)))
     }
     checklist?.current?.let { step ->
         val label = "${checklist.progress} · ${step.text}"

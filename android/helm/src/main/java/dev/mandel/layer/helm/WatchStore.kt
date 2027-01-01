@@ -126,12 +126,16 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         val phone = spec.on is WatchTrigger.Notification
         // Browser events keep Web on when they wake the chat. Private data would turn it off.
         val web = spec.on is WatchTrigger.Cdp
+        val startsAt = spec.from?.takeIf { it > clock.now }
+        require(spec.until == null || spec.until > clock.now) { "Watch window already ended" }
+        val expires = timer?.due?.plus(300000) ?: spec.until
+            ?: ((startsAt ?: clock.now) + (spec.timeoutSeconds?.times(1000L) ?: (24 * HOUR)))
         val id = "w-" + newId()
         sql("""INSERT INTO watches(id,chat,spec,status,state,web,privateData,disabled,used,epoch,expires,due,elapsed,boot,created)
             VALUES(?,?,?,'Installing',?,?,?,?,?,?,?,?,?,?,?)""", id, chat, spec.encode(), spec.initialState,
             if (web) 1 else 0, if (phone) 1 else 0, off.joinToString(","), if (phone) "PHONE" else if (web) "WEB" else "", epoch,
-            timer?.due?.plus(300000) ?: (clock.now + (spec.timeoutSeconds?.times(1000L) ?: (24 * HOUR))),
-            timer?.due ?: clock.now.takeIf { spec.on is WatchTrigger.Poll },
+            expires,
+            timer?.due ?: (startsAt ?: clock.now).takeIf { spec.on is WatchTrigger.Poll },
             timer?.delayMs?.let { clock.elapsed + it }, clock.boot, clock.now)
         get(id)!!
     }
@@ -139,7 +143,9 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     fun activate(id: String) = tx {
         val row = get(id) ?: return@tx false
         if (row.status != WatchStatus.Installing || row.checking) return@tx false
-        sql("UPDATE watches SET status=? WHERE id=?", if (!row.spec.repeat && row.pending > 0) "Completed" else "Watching", id)
+        val next = if (!row.spec.repeat && row.pending > 0) "Completed" else "Watching"
+        sql("UPDATE watches SET status=? WHERE id=?", next, id)
+        if (next == "Watching") expireIfSettled(id)
         true
     }
 
@@ -157,6 +163,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         val r = get(id) ?: return@tx null
         val at = now()
         if (r.spec.on == WatchTrigger.TaskExit || r.checking || !(r.active || kind == "start" && r.status == WatchStatus.Installing)) return@tx null
+        if (r.spec.from != null && at < r.spec.from) return@tx null
         if (fast && r.failures == 0 && r.spec.on is WatchTrigger.Poll && r.lastChecked != null &&
             at < r.lastChecked + r.spec.on.seconds * 1000L) return@tx null
         if (r.spec.on is WatchTrigger.Timer && r.nextDue == null) return@tx null
@@ -261,7 +268,8 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         val r = get(sub.substringAfter('/').substringBefore('/')) ?: return@tx
         val at = event.getLong("observedAt")
         if (sub != r.subscription || r.epoch != event.getLong("epoch") || at <= now() - HOUR ||
-            r.spec.on.notification?.packageName != event.getString("packageName") || at >= r.expiresAt ||
+            r.spec.on.notification?.packageName != event.getString("packageName") ||
+            (r.spec.from != null && at < r.spec.from) || at >= r.expiresAt ||
             !(r.active || r.status == WatchStatus.Installing)) return@tx
         val key = event.getString("notificationKey")
         val hash = event.getString("contentHash")
@@ -360,13 +368,13 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         // Keep renewable baselines and any in-flight admission until it finishes.
         rows("""status IN ('Stopped','Completed','Failed','Expired') AND
             NOT EXISTS(SELECT 1 FROM watch_events WHERE watch=id)""").filterNot {
-            it.status == WatchStatus.Expired && it.spec.repeat
+            it.renewable
         }.forEach { delete(it.id) }
     }
 
     fun renew(id: String) = tx {
         val r = get(id) ?: return@tx
-        if (r.status == WatchStatus.Expired && r.spec.repeat)
+        if (r.renewable)
             sql("UPDATE watches SET status='Watching',revision=revision+1,expires=?,due=? WHERE id=?",
                 now() + 24 * HOUR, now().takeIf { r.spec.on is WatchTrigger.Poll }, id)
     }

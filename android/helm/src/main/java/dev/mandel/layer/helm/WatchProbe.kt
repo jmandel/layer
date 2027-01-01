@@ -144,6 +144,7 @@ internal object WatchProbe {
                     const call = args => JSON.parse(_observe(JSON.stringify(args))).value
                     const state = JSON.parse(r.state)
                     const fn = new Function('event','state','ui','http','linux','notifications','"use strict";\n'+r.code)
+                    if (r.compileOnly) return JSON.stringify({compiled:true})
                     const v = fn(freeze(r.event), state,
                       Object.freeze({snapshot() {
                         if (!r.sample) throw Error('ui.snapshot requires on.screen')
@@ -169,6 +170,7 @@ internal object WatchProbe {
                 })(JSON.parse(${JSONObject.quote(request.toString())}))
             """
             return JSONObject(js.evaluate<String>(prelude)).also {
+                if (it.optBoolean("compiled")) return@also
                 val state = it.getString("state")
                 require(state.toByteArray().size <= 65536) { "Watch state exceeds 64 KiB" }
                 JSONObject(state)
@@ -250,6 +252,12 @@ internal object WatchProbe {
     }
 
     private val slot = kotlinx.coroutines.sync.Mutex()
+
+    suspend fun validateCheck(app: Context, code: String) {
+        submit(app, JSONObject().put("code", code).put("state", "{}").put("compileOnly", true)) {
+            error("No observations during syntax check")
+        }
+    }
 
     suspend fun submit(app: Context, request: JSONObject, observe: (suspend (JSONObject) -> Any)? = null): JSONObject {
         val owner = Any()
