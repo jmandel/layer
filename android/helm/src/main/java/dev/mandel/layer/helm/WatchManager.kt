@@ -111,7 +111,7 @@ internal class WatchManager(
         if (spec.on is WatchTrigger.Cdp) return startCdp(id, run, spec, spec.on, off)
         val epoch = spec.on.notification?.let {
             check(Tools.Group.PHONE !in off) { "Enable Phone and grant Layer MATCH access" }
-            jobs.watchEpoch(it.packageName)
+            jobs.watchEpoch(it.packageName, spec.purpose)
         }
         if (spec.on is WatchTrigger.Timer) jobs.requireExact()
         val row = db.install(id, spec, jobs.clock(), off, epoch)

@@ -213,7 +213,7 @@ internal class JobAlarms(private val app: Context) {
     val checked = MutableStateFlow(0L)
 
     val watchStore get() = db.watches
-    @Synchronized fun watchEpoch(pkg: String) = consumer.watchEpoch(pkg)
+    @Synchronized fun watchEpoch(pkg: String, reason: String = "") = consumer.watchEpoch(pkg, reason)
     @Synchronized fun verifyWatch(row: WatchRecord) = consumer.verifyWatch(row)
     @Synchronized fun refreshWatches(strict: Boolean = false) = refresh(strict)
     @Synchronized fun requestDispatch() = wake(clock().now)
@@ -253,7 +253,20 @@ internal class JobAlarms(private val app: Context) {
             "notifications.recent(app, limit): limit must be an integer from 1 to 20; got $rawLimit"
         }
         val result = notifications.recent(pkg, limit)
-        check(result.optBoolean("ok")) { "Check RECENT access in Layer" }
+        if (!result.optBoolean("ok")) {
+            val recentScope = dev.mandel.layer.client.notifications.LayerNotifications.Scope.RECENT
+            val status = runCatching { notifications.notificationStatus(pkg, recentScope) }.getOrNull()
+            val grant = status?.optString("grant").orEmpty()
+            val after = if (grant != "ALLOWED" && grant != "PENDING") {
+                runCatching {
+                    notifications.requestNotificationAccess(pkg, recentScope, "Read active notifications for $pkg in Helm")
+                }.getOrNull() ?: status
+            } else status
+            if (after?.optString("grant") == "PENDING") {
+                error("Requested RECENT notification access for $pkg in Layer — open Layer → Apps with access → Allow (or tap the Layer notification), then retry.")
+            }
+            error("Check RECENT access for $pkg in Layer → Apps with access.")
+        }
         return result.toString()
     }
 

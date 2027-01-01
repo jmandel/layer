@@ -72,20 +72,36 @@ internal class NotificationConsumer(
     private val db: JobStore,
     private val stop: (String) -> Unit,
     private val statusOf: suspend (String) -> JSONObject,
+    private val requestOf: suspend (String, String) -> JSONObject = { pkg, _ -> statusOf(pkg) },
     private val replace: suspend (Long, JSONArray) -> JSONObject
 ) {
     constructor(
         client: LayerNotifications,
         db: JobStore,
         stop: (String) -> Unit
-    ) : this(db, stop, { client.notificationStatus(it, LayerNotifications.Scope.MATCH) }, client::replace)
+    ) : this(
+        db,
+        stop,
+        { client.notificationStatus(it, LayerNotifications.Scope.MATCH) },
+        { pkg, reason -> client.requestNotificationAccess(pkg, LayerNotifications.Scope.MATCH, reason) },
+        client::replace,
+    )
 
     private var installed: List<String>? = null
 
-    fun watchEpoch(pkg: String): Long {
+    fun watchEpoch(pkg: String, reason: String = ""): Long {
         check(desired(null).size + subscriptions().size < 64) { "No free Layer notification subscriptions" }
         return try { checkAccess(pkg) } catch (_: AccessLost) {
-            error("Enable notification access and grant Helm MATCH access for $pkg in Layer")
+            val current = runCatching { runBlocking { statusOf(pkg) } }.getOrNull()
+            val grant = current?.optString("grant").orEmpty()
+            val why = reason.trim().ifEmpty { "Watch matching notifications for $pkg in Helm" }.take(240)
+            val after = if (grant != "ALLOWED" && grant != "PENDING") {
+                runCatching { runBlocking { requestOf(pkg, why) } }.getOrNull() ?: current
+            } else current
+            if (after?.optString("grant") == "PENDING") {
+                error("Requested MATCH notification access for $pkg in Layer — open Layer → Apps with access → Allow (or tap the Layer notification), then retry.")
+            }
+            error("Enable notification access and grant Helm MATCH access for $pkg in Layer → Apps with access.")
         }
     }
 

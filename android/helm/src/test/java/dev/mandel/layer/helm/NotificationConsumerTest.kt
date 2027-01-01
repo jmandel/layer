@@ -357,4 +357,20 @@ class NotificationConsumerTest {
         assertNotEquals(current.armGeneration, revoked.armGeneration)
     }
 
+    @Test fun watchEpochRequestsMatchGrantInLayerWhenMissing() {
+        var requested: Pair<String, String>? = null
+        val consumer = NotificationConsumer(
+            db = db,
+            stop = {},
+            statusOf = { JSONObject("""{"system":"ON","grant":"NONE","epoch":0}""") },
+            requestOf = { pkg, reason ->
+                requested = pkg to reason
+                JSONObject("""{"system":"ON","grant":"PENDING","epoch":0}""")
+            },
+            replace = { _, _ -> JSONObject().put("ok", true) },
+        )
+        val err = runCatching { consumer.watchEpoch("com.instacart.client", "Instacart shopper updates") }.exceptionOrNull()
+        assertEquals("com.instacart.client" to "Instacart shopper updates", requested)
+        assertTrue(err?.message.orEmpty().contains("Requested MATCH notification access"))
+    }
 }
