@@ -25,6 +25,8 @@ class PodsForwardingPlayer(
     private val onExternalPause: (() -> Unit)? = null,
     /** True to ignore `prepare()`: MediaSession calls it before `play()` on an idle player, and controllers may on their own. */
     private val onExternalPrepare: (() -> Boolean)? = null,
+    /** Invoked after a seek through MediaSession so the service can clear undo state and refresh UI/persistence. */
+    private val onExternalSeek: ((programmePositionMs: Long) -> Unit)? = null,
 ) : ForwardingPlayer(player) {
 
     @Volatile
@@ -141,14 +143,18 @@ class PodsForwardingPlayer(
 
     override fun seekTo(positionMs: Long) {
         adSkipController?.clearPendingResume()
-        val rawTarget = projectSeekToRaw(positionMs.coerceAtLeast(0L))
+        val clamped = clampProgrammePosition(positionMs)
+        val rawTarget = projectSeekToRaw(clamped)
         super.seekTo(rawTarget)
+        onExternalSeek?.invoke(clamped)
     }
 
     override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
         adSkipController?.clearPendingResume()
-        val rawTarget = projectSeekToRaw(positionMs.coerceAtLeast(0L))
+        val clamped = clampProgrammePosition(positionMs)
+        val rawTarget = projectSeekToRaw(clamped)
         super.seekTo(mediaItemIndex, rawTarget)
+        onExternalSeek?.invoke(clamped)
     }
 
     override fun getAvailableCommands(): Player.Commands {
@@ -181,7 +187,15 @@ class PodsForwardingPlayer(
     override fun getSeekBackIncrement() = 10_000L
 
     override fun seekForward() {
-        seekTo(currentPosition + 30_000L)
+        val pos = currentPosition.coerceAtLeast(0L)
+        val dur = duration
+        val rawNext = pos + 30_000L
+        val target = if (dur != C.TIME_UNSET && dur > 2_000L && pos < dur - 2_000L) {
+            rawNext.coerceAtMost(dur - 1_000L)
+        } else {
+            rawNext
+        }
+        seekTo(target)
     }
 
     override fun seekBack() {
@@ -207,6 +221,12 @@ class PodsForwardingPlayer(
     /** Seeks raw player directly (used only by explicit "Undo ad skip"). */
     fun seekToRaw(rawPositionMs: Long) {
         super.seekTo(rawPositionMs.coerceAtLeast(0L))
+    }
+
+    private fun clampProgrammePosition(positionMs: Long): Long {
+        val nonNeg = positionMs.coerceAtLeast(0L)
+        val dur = duration
+        return if (dur != C.TIME_UNSET && dur > 0L) nonNeg.coerceAtMost(dur) else nonNeg
     }
 
     private fun projectSeekToRaw(programmePosMs: Long): Long {

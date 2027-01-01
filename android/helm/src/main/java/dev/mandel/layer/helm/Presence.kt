@@ -143,6 +143,12 @@ internal val Presence.metaColor: Color
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
+/** Crisp X glyph for errors so failed states are distinct by shape as well as color. */
+internal fun DrawScope.drawErrorCross(color: Color, center: Offset, radius: Float, strokeWidth: Float) {
+    drawLine(color, Offset(center.x - radius, center.y - radius), Offset(center.x + radius, center.y + radius), strokeWidth, StrokeCap.Round)
+    drawLine(color, Offset(center.x + radius, center.y - radius), Offset(center.x - radius, center.y + radius), strokeWidth, StrokeCap.Round)
+}
+
 /** The one mark of a row, always in the same 20 dp slot. It says nothing itself; the row speaks [Presence.spoken]. */
 @Composable
 internal fun PresenceMark(presence: Presence, modifier: Modifier = Modifier) {
@@ -157,10 +163,7 @@ internal fun PresenceMark(presence: Presence, modifier: Modifier = Modifier) {
     Canvas(slot) {
         when (presence) {
             Presence.NeedsYou, Presence.Unread -> drawCircle(color, 4.dp.toPx())
-            Presence.Failed -> {
-                val side = 8.dp.toPx()
-                drawRoundRect(color, center - Offset(side / 2, side / 2), Size(side, side), CornerRadius(2.dp.toPx()))
-            }
+            Presence.Failed -> drawErrorCross(color, center, 4.dp.toPx(), 1.75.dp.toPx())
             Presence.Armed -> {
                 val stroke = 1.5.dp.toPx()
                 drawCircle(color, 4.dp.toPx() - stroke / 2, style = Stroke(stroke))

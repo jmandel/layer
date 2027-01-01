@@ -381,9 +381,12 @@ internal fun LazyListScope.routineItems(
                 val jobs = LocalContext.current.jobs
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    PresenceMark(Presence.Failed)
                     Column(Modifier.weight(1f)) {
                         Text("Delivery", style = HelmText.row, color = MaterialTheme.colorScheme.onSurface)
-                        Text(reason, style = HelmText.rowMeta.tabular, color = Presence.Failed.metaColor)
+                        Text(reason, style = HelmText.rowMeta.tabular,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                            color = Presence.Failed.metaColor)
                     }
                     TextButton({ jobs.change { jobs.acknowledge(issue.id) } }, Modifier.heightIn(min = TouchMin)) { Text("Dismiss") }
                 }

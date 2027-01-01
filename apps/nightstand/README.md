@@ -4,8 +4,8 @@ A screensaver for sleepless nights. With the phone on its stand showing
 Nightstand, turning on the Bose headphones starts a podcast through them at a
 very low volume. No buttons to press, nothing out loud, no vibration.
 
-- **Turn on the Bose:** plays the newest unfinished episode of the auto-start
-  show (*Spilled Milk* unless you choose another) with at least 15 minutes left,
+- **Turn on the Bose:** plays the newest episode of the auto-start
+  show (*Spilled Milk* unless you choose another) that is less than 75% played,
   resuming it if it's partly played, at volume 2/25. With **Last played**
   chosen instead of a show, it resumes whatever was playing last.
 - **Turn off the Bose:** pauses.
@@ -48,8 +48,8 @@ far right end is a soft low tone, and one flick left of the start is Spell.
   12 hours come first. The current show keeps its place in the ranking. Shows
   never listened to fill any slots left over.
 
-Picking a show plays its newest unfinished episode. If it's the show the Shelf just
-paused, that episode carries on. Without the headphones, a pick waits until
+Picking a show plays its newest episode that is less than 75% played (resuming it
+if it's already paused on the deck). Without the headphones, a pick waits until
 they connect. Leaving without a pick resumes the podcast only if opening the
 Shelf is what paused it (on the speaker, only within a minute).
 

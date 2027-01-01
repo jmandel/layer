@@ -2,17 +2,11 @@ package com.jmandel.nightstand;
 
 import android.service.dreams.DreamService;
 import android.util.Log;
-import android.window.OnBackInvokedCallback;
-import android.window.OnBackInvokedDispatcher;
 import java.util.Set;
 
-/** Android screensaver host for the same clock session available from the launcher. */
+/** Hand off to an ordinary window before another display group can interrupt the dream. */
 public class NightDream extends DreamService {
     private static final String TAG = Podcasts.TAG;
-    private NightView view;
-    private NightSession session;
-    private final OnBackInvokedCallback back = () -> session.back();
-    private OnBackInvokedDispatcher backDispatcher;
 
     /**
      * Turns down SystemUI's dream overlay. Android binds every screensaver to
@@ -52,26 +46,20 @@ public class NightDream extends DreamService {
         setInteractive(true);
         setFullscreen(true);
         setScreenBright(false);
-        view = new NightView(this);
-        setContentView(view);
+        holdBacklight(getWindow(), new Settings(this));
+        getWindow().setBackgroundDrawableResource(android.R.color.black);
     }
 
     @Override
     public void onDreamingStarted() {
         super.onDreamingStarted();
-        session = new NightSession(this, view, getWindow(), this::wakeUp);
-        session.start();
-        backDispatcher = getWindow().getOnBackInvokedDispatcher();
-        backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back);
+        startActivity(BedsideActivity.fromDream(this));
+        finish();
     }
 
     @Override
-    public void onDreamingStopped() {
-        // Android can detach the dream window before it reports that dreaming stopped.
-        backDispatcher.unregisterOnBackInvokedCallback(back);
-        backDispatcher = null;
-        session.close();
-        super.onDreamingStopped();
+    public void onWakeUp() {
+        finish();
     }
 
     /**

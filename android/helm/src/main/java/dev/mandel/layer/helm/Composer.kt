@@ -185,7 +185,11 @@ internal fun ContextRing(usage: ContextUsage?, onClick: () -> Unit) {
     }
     IconButton(onClick, Modifier.size(TouchMin).semantics { contentDescription = label }, enabled = usage != null) {
         Canvas(Modifier.size(16.dp)) {
-            val width = if (usage?.level == ContextLevel.TIGHT) 2.5.dp.toPx() else 2.dp.toPx()
+            val width = when (usage?.level) {
+                ContextLevel.FULL -> 3.dp.toPx()
+                ContextLevel.TIGHT -> 2.5.dp.toPx()
+                else -> 2.dp.toPx()
+            }
             val radius = (size.minDimension - width) / 2
             drawCircle(scheme.surfaceContainerHighest, radius, style = Stroke(width))
             usage?.fill?.let {

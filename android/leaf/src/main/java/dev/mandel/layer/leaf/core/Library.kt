@@ -53,7 +53,7 @@ data class Mark(val id: String, val book: String, val locator: String, val unit:
                 val quote: String, val ink: Int, val passage: Passage?, val notes: List<Branch>)
 
 val inks = listOf("Gold" to 0xffffc441.toInt(), "Mint" to 0xff42c998.toInt(),
-    "Sky" to 0xff4ca4ff.toInt(), "Rose" to 0xffff7092.toInt())
+    "Sky" to 0xff4ca4ff.toInt(), "Rose" to 0xffd81b60.toInt())
 
 fun markdown(book: Book, marks: List<Mark>): String = buildString {
     fun safe(text: String) = text.replace("\r", "").replace(Regex("""[\\`*_{}\[\]()<>#+.!|~-]""")) { "\\" + it.value }

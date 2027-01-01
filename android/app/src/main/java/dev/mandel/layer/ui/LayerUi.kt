@@ -50,7 +50,19 @@ fun LayerTheme(
     val ctx = LocalContext.current
     val scheme = remember(dark, ctx) {
         when {
-            Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+            Build.VERSION.SDK_INT >= 31 -> (if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)).let {
+                if (dark) it.copy(
+                    error = Color(0xFFFFC4B4),
+                    onError = Color(0xFF4A0A06),
+                    errorContainer = Color(0xFF4A1512),
+                    onErrorContainer = Color(0xFFFFDAD6),
+                ) else it.copy(
+                    error = Color(0xFF8C1D18),
+                    onError = Color(0xFFFFFFFF),
+                    errorContainer = Color(0xFFFFDAD6),
+                    onErrorContainer = Color(0xFF410E0B),
+                )
+            }
             dark -> SlateDark
             else -> SlateLight
         }
@@ -173,8 +185,8 @@ private val SlateLight = lightColorScheme(
     secondaryContainer = Color(0xFFD8E3F8), onSecondaryContainer = Color(0xFF111C2B),
     tertiary = Color(0xFF6C5677), onTertiary = Color(0xFFFFFFFF),
     tertiaryContainer = Color(0xFFF5D9FF), onTertiaryContainer = Color(0xFF261430),
-    error = Color(0xFFBA1A1A), onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFFDAD6), onErrorContainer = Color(0xFF410002),
+    error = Color(0xFF8C1D18), onError = Color(0xFFFFFFFF),
+    errorContainer = Color(0xFFFFDAD6), onErrorContainer = Color(0xFF410E0B),
     background = Color(0xFFF9F9FF), onBackground = Color(0xFF191C20),
     surface = Color(0xFFF9F9FF), onSurface = Color(0xFF191C20),
     surfaceVariant = Color(0xFFDFE2EB), onSurfaceVariant = Color(0xFF43474E),
@@ -195,8 +207,8 @@ private val SlateDark = darkColorScheme(
     secondaryContainer = Color(0xFF3C4758), onSecondaryContainer = Color(0xFFD8E3F8),
     tertiary = Color(0xFFD8BDE3), onTertiary = Color(0xFF3C2947),
     tertiaryContainer = Color(0xFF533F5E), onTertiaryContainer = Color(0xFFF5D9FF),
-    error = Color(0xFFFFB4AB), onError = Color(0xFF690005),
-    errorContainer = Color(0xFF93000A), onErrorContainer = Color(0xFFFFDAD6),
+    error = Color(0xFFFFC4B4), onError = Color(0xFF4A0A06),
+    errorContainer = Color(0xFF4A1512), onErrorContainer = Color(0xFFFFDAD6),
     background = Color(0xFF111318), onBackground = Color(0xFFE2E2E9),
     surface = Color(0xFF111318), onSurface = Color(0xFFE2E2E9),
     surfaceVariant = Color(0xFF43474E), onSurfaceVariant = Color(0xFFC3C6CF),

@@ -239,6 +239,7 @@ internal fun WindowBar(
             }
             if (exceeded && windowTokens != null) {
                 val limitX = (size.width * (windowTokens.toFloat() / scale)).coerceIn(1.dp.toPx(), size.width - 1.dp.toPx())
+                drawLine(scheme.surface, Offset(limitX, 0f), Offset(limitX, size.height), strokeWidth = 3.5.dp.toPx())
                 drawLine(scheme.error, Offset(limitX, 0f), Offset(limitX, size.height), strokeWidth = 1.5.dp.toPx())
             }
         }

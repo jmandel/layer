@@ -46,6 +46,11 @@
         </activity>
         <activity android:name=".LetterTrainingActivity" android:exported="false"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+        <activity android:name=".BedsideActivity" android:exported="false"
+            android:launchMode="singleTop" android:excludeFromRecents="true"
+            android:taskAffinity="com.jmandel.nightstand.bedside"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:theme="@style/Nightstand.Clock" />
         <activity android:name=".PreviewActivity" android:exported="false"
             android:theme="@style/Nightstand.Clock" />
 

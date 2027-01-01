@@ -90,6 +90,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.mandel.layer.design.withAccessibleError
 import dev.mandel.layer.pods.art.ArtworkCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -102,7 +103,7 @@ fun PodsTheme(content: @Composable () -> Unit) {
         Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
         dark -> darkColorScheme()
         else -> lightColorScheme()
-    }
+    }.withAccessibleError(dark)
     MaterialTheme(colorScheme = scheme, content = content)
 }
 

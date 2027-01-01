@@ -73,12 +73,14 @@ public class SettingsActivity extends Activity {
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-        action(actions, pill("Try Nightstand (Simulation)", true, () -> startActivity(new Intent(this, PreviewActivity.class)
+        action(actions, pill("Start bedside clock", true, () -> startActivity(new Intent(this, BedsideActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION))));
+        action(actions, pill("Try simulation", false, () -> startActivity(new Intent(this, PreviewActivity.class)
                 .putExtra(PreviewActivity.INTERACTIVE, true))));
         action(actions, pill("Practice handwriting", false,
                 () -> startActivity(new Intent(this, LetterTrainingActivity.class))));
         root.addView(actions);
-        text("Try it right here: no dock or headphones needed. Captions show what you'd hear.\n\n"
+        text("The bedside clock stays on until you exit. Try simulation without a dock or headphones. Captions show what you'd hear.\n\n"
                 + "Turn on your headphones and a podcast starts quietly through them. Tap to pause, double-tap to skip "
                 + "ahead, triple-tap to go back. Drag up or down for volume.\n\n"
                 + "Hold still to open the Shelf, then flick right for the next episode and your shows, and tap the one "
@@ -115,8 +117,8 @@ public class SettingsActivity extends Activity {
                 v -> v + "%", v -> settings.set("maxVolumePct", v));
 
         heading("Episodes & skipping");
-        slider("Skip episodes with less left than", 0, 60, 5, settings.minMinutesLeft(),
-                v -> v == 0 ? "never skip" : v + " min", v -> settings.set("minMinutesLeft", v));
+        slider("Skip episodes already played this much", 5, 100, 5, settings.maxPlayedPercent(),
+                v -> v + "%", v -> settings.set("maxPlayedPercent", v));
         slider("Double-tap skips forward", 10, 120, 5, settings.skipSeconds(),
                 v -> v + " s", v -> settings.set("skipSeconds", v));
         slider("Triple-tap skips back", 5, 60, 5, settings.skipBackSeconds(),
@@ -423,7 +425,7 @@ public class SettingsActivity extends Activity {
             titles.sort(String.CASE_INSENSITIVE_ORDER);
             titles.add(0, LAST_PLAYED);
             fill(spinner, titles, autoStartShow());
-            note.setText("Plays its newest unfinished episode from " + player + " with enough time left. "
+            note.setText("Plays its newest episode from " + player + " under " + settings.maxPlayedPercent() + "% played. "
                     + "It's also always the first show on the Shelf.");
             podcasts.disconnect();
         }).exceptionally(error -> {

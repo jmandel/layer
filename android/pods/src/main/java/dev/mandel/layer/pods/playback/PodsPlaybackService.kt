@@ -77,6 +77,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * First-class Media3 `MediaLibraryService` implementing:
@@ -125,6 +126,8 @@ class PodsPlaybackService : MediaLibraryService() {
     private var currentChapters: List<Chapter> = emptyList()
     private var currentPlan: AdCutPlan = AdCutPlan.EMPTY
     private var activePlaySeq: Long = 0L
+    /** Load-scoped cancel token: flipped only when the installed MediaSource is discarded/replaced/aborted, NEVER on ordinary pause/resume. */
+    @Volatile private var activeLoadCancelled: AtomicBoolean = AtomicBoolean(false)
     private var loadStage: PlaybackLoadStage = PlaybackLoadStage.IDLE
     private var episodeReachedReady: Boolean = false
     /** [parkEpisodePaused] put [currentEpisode] here and nothing has prepared it since. */
@@ -171,10 +174,32 @@ class PodsPlaybackService : MediaLibraryService() {
     }
 
     // Pending MediaSession external selection (separates prepare-only vs play requests safely)
+    private var externalSelectionToken: Long = 0L
+    @Volatile private var pendingExternalSelectionToken: Long = 0L
     private var pendingExternalMediaId: String? = null
     private var pendingExternalStartPosMs: Long? = null
     private var pendingExternalWantsPlay: Boolean = false
     private var pendingExternalPlaySeq: Long = 0L
+
+    private fun cancelActiveLoad() {
+        activeLoadCancelled.set(true)
+    }
+
+    private fun clearPendingExternalSelection() {
+        pendingExternalSelectionToken = 0L
+        pendingExternalMediaId = null
+        pendingExternalStartPosMs = null
+        pendingExternalWantsPlay = false
+    }
+
+    private fun needsRebuildForExternalPlay(): Boolean {
+        if (!::exoPlayer.isInitialized) return true
+        return exoPlayer.mediaItemCount == 0 ||
+            parkedUnprepared ||
+            exoPlayer.playerError != null ||
+            exoPlayer.playbackState == Player.STATE_IDLE ||
+            exoPlayer.playbackState == Player.STATE_ENDED
+    }
 
     // Cached button-bar state to avoid redundant Binder updates on 500ms playback ticks
     private var lastButtonSpeed: Float = Float.NaN
@@ -266,8 +291,12 @@ class PodsPlaybackService : MediaLibraryService() {
             }
         }
         adSkipController = skipCtrl
-        (app.adCutEngine as? AdCutPlaybackEngine)?.attachSkipController(skipCtrl) { _, plan ->
-            currentEpisode?.let { ep -> applyAdCutPlan(ep, plan) }
+        (app.adCutEngine as? AdCutPlaybackEngine)?.attachSkipController(skipCtrl) { urlOrPath, plan ->
+            val ep = currentEpisode ?: return@attachSkipController
+            val matchesLocal = playingLocalPathSnapshot?.let { Uri.fromFile(File(it)).toString() == urlOrPath } == true
+            if (urlOrPath == ep.mediaUrl || matchesLocal) {
+                applyAdCutPlan(ep, plan)
+            }
         }
 
         forwardingPlayer = PodsForwardingPlayer(
@@ -275,6 +304,8 @@ class PodsPlaybackService : MediaLibraryService() {
             adSkipController = skipCtrl,
             onExternalMediaItemSelected = { mediaId, startPositionMs, playWhenReady ->
                 val overridePos = if (startPositionMs != C.TIME_UNSET && startPositionMs >= 0L) startPositionMs else null
+                val token = ++externalSelectionToken
+                pendingExternalSelectionToken = token
                 pendingExternalMediaId = mediaId
                 pendingExternalStartPosMs = overridePos
                 pendingExternalWantsPlay = playWhenReady
@@ -285,19 +316,24 @@ class PodsPlaybackService : MediaLibraryService() {
                 }
                 pendingExternalPlaySeq = seq
                 if (playWhenReady) activePlaySeq = seq
-                prepareMediaIdAsync(mediaId, seq, overridePos, autoPlay = playWhenReady)
+                prepareMediaIdAsync(mediaId, seq, overridePos, autoPlay = playWhenReady, externalToken = token)
                 true
             },
             onExternalPlay = {
                 handleExternalPlayRequest()
             },
-            onExternalPrepare = { parkedUnprepared },
+            onExternalPrepare = { needsRebuildForExternalPlay() },
+            onExternalSeek = { _ ->
+                undoBypassCut = null
+                publishUiState()
+                val isPlaying = ::exoPlayer.isInitialized && exoPlayer.isPlaying
+                if (currentEpisode?.played == false) persistenceTracker.releasePlayedState()
+                persistCurrentPosition(force = !isPlaying, pushToLayer = !isPlaying, finishNearEnd = false)
+            },
             onExternalPause = {
                 activeResolveJob?.cancel()
                 activeResolveJob = null
-                pendingExternalMediaId = null
-                pendingExternalStartPosMs = null
-                pendingExternalWantsPlay = false
+                clearPendingExternalSelection()
                 if (coordinator.isDesiredPlaying() || exoPlayer.playWhenReady || exoPlayer.isPlaying) {
                     activePlaySeq = coordinator.onExternalPause()
                     loadStage = PlaybackLoadStage.IDLE
@@ -305,6 +341,7 @@ class PodsPlaybackService : MediaLibraryService() {
                     activelyPlayingMediaIdSnapshot = null
                     forwardingPlayer.probingPreRoll = false
                     if (!episodeReachedReady) {
+                        cancelActiveLoad()
                         exoPlayer.stop()
                         app.adCutEngine.cancelActiveProbe(currentEpisode?.mediaUrl)
                     }
@@ -361,9 +398,8 @@ class PodsPlaybackService : MediaLibraryService() {
             val posOverride = pendingExternalStartPosMs
             pendingExternalWantsPlay = true
             val ep = currentEpisode
-            if (ep != null && ep.mediaId == pendingId && exoPlayer.mediaItemCount > 0) {
-                pendingExternalMediaId = null
-                pendingExternalStartPosMs = null
+            if (ep != null && ep.mediaId == pendingId && !needsRebuildForExternalPlay()) {
+                clearPendingExternalSelection()
                 val seq = coordinator.beginPlayRequest(
                     episode = ep,
                     feed = currentFeed,
@@ -386,9 +422,13 @@ class PodsPlaybackService : MediaLibraryService() {
             return true
         }
         val ep = currentEpisode
-        if (ep != null && (exoPlayer.mediaItemCount == 0 || parkedUnprepared)) {
-            // A parked playhead may have been scrubbed; start where the deck says.
-            val startPos = if (parkedUnprepared) forwardingPlayer.currentPosition.takeIf { it > 0L } else null
+        if (ep != null && needsRebuildForExternalPlay()) {
+            val startPos = when {
+                exoPlayer.playbackState == Player.STATE_ENDED -> 0L
+                parkedUnprepared -> forwardingPlayer.currentPosition.takeIf { it > 0L }
+                exoPlayer.mediaItemCount > 0 -> forwardingPlayer.currentPosition.takeIf { it > 0L } ?: ep.positionMs.takeIf { it > 0L }
+                else -> ep.positionMs.takeIf { it > 0L }
+            }
             val seq = coordinator.beginPlayRequest(ep, currentFeed, chapters = currentChapters, startPositionOverrideMs = startPos)
             playTarget(PlayTarget.SpecificEpisode(ep.feedId, ep.id), seq, startPos)
             return true
@@ -513,6 +553,7 @@ class PodsPlaybackService : MediaLibraryService() {
         taps.reset()
         listening.boundary(false, 1f)
         destroyed = true
+        cancelActiveLoad()
         inForeground = false
         persistCurrentPosition(force = true)
         main.removeCallbacksAndMessages(null)
@@ -568,9 +609,7 @@ class PodsPlaybackService : MediaLibraryService() {
         activeResolveJob?.cancel()
         activeResolveJob = null
         activePlaySeq = seq
-        pendingExternalMediaId = null
-        pendingExternalStartPosMs = null
-        pendingExternalWantsPlay = false
+        clearPendingExternalSelection()
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
         activelyPlayingMediaIdSnapshot = null
@@ -581,6 +620,7 @@ class PodsPlaybackService : MediaLibraryService() {
             exoPlayer.playWhenReady = false
             exoPlayer.pause()
             if (!episodeReachedReady) {
+                cancelActiveLoad()
                 exoPlayer.stop()
                 app.adCutEngine.cancelActiveProbe(currentEpisode?.mediaUrl)
             }
@@ -630,6 +670,7 @@ class PodsPlaybackService : MediaLibraryService() {
             }
             if (::exoPlayer.isInitialized && exoPlayer.playbackState != Player.STATE_IDLE) {
                 if (!episodeReachedReady) {
+                    cancelActiveLoad()
                     exoPlayer.playWhenReady = false
                     exoPlayer.stop()
                     app.adCutEngine.cancelActiveProbe(currentEpisode?.mediaUrl)
@@ -691,16 +732,23 @@ class PodsPlaybackService : MediaLibraryService() {
         seq: Long,
         startPositionOverrideMs: Long?,
         autoPlay: Boolean,
+        externalToken: Long,
     ) {
         runOnIo {
-            if (autoPlay && !coordinator.isRequestActive(seq)) return@runOnIo
-            val ep = app.repo.getEpisodeByMediaId(mediaId) ?: return@runOnIo
+            if (pendingExternalSelectionToken != externalToken) return@runOnIo
+            val ep = app.repo.getEpisodeByMediaId(mediaId) ?: run {
+                main.post {
+                    if (pendingExternalSelectionToken == externalToken) clearPendingExternalSelection()
+                }
+                return@runOnIo
+            }
             prepareResolvedEpisodeAsync(
                 ep = ep,
                 seq = seq,
                 startPositionOverrideMs = startPositionOverrideMs,
                 autoPlay = autoPlay,
                 fromExternalMediaSelection = true,
+                externalToken = externalToken,
             )
         }
     }
@@ -711,8 +759,13 @@ class PodsPlaybackService : MediaLibraryService() {
         startPositionOverrideMs: Long?,
         autoPlay: Boolean = true,
         fromExternalMediaSelection: Boolean = false,
+        externalToken: Long = 0L,
     ) {
-        if (autoPlay && !coordinator.isRequestActive(seq)) return
+        if (fromExternalMediaSelection) {
+            if (pendingExternalSelectionToken != externalToken) return
+        } else if (autoPlay && !coordinator.isRequestActive(seq)) {
+            return
+        }
         val feed = app.repo.getFeed(ep.feedId)
         val defaults = app.repo.getShowDefaults()
         val rawPrefs = app.repo.getFeedPrefs(ep.feedId)
@@ -720,19 +773,22 @@ class PodsPlaybackService : MediaLibraryService() {
         val isSpeedCustom = rawPrefs.isPlaybackSpeedCustom
         val cachedEditMap = app.repo.getEditMapJson(ep.feedId, ep.id)
         val chapters = app.repo.getChapters(ep.feedId, ep.id)
-        if (autoPlay && !coordinator.isRequestActive(seq)) return
-        if (autoPlay) {
+        if (fromExternalMediaSelection) {
+            if (pendingExternalSelectionToken != externalToken) return
+        } else if (autoPlay && !coordinator.isRequestActive(seq)) {
+            return
+        }
+        if (!fromExternalMediaSelection && autoPlay) {
             coordinator.onEpisodeResolved(seq, ep, feed, chapters, startPositionOverrideMs)
         }
         main.post {
             val effectiveAutoPlay: Boolean
             val effectiveSeq: Long
             if (fromExternalMediaSelection) {
-                if (pendingExternalMediaId != ep.mediaId) return@post
+                if (pendingExternalSelectionToken != externalToken || pendingExternalMediaId != ep.mediaId) return@post
                 effectiveAutoPlay = pendingExternalWantsPlay
                 effectiveSeq = if (effectiveAutoPlay) pendingExternalPlaySeq else seq
-                pendingExternalMediaId = null
-                pendingExternalStartPosMs = null
+                clearPendingExternalSelection()
                 if (effectiveAutoPlay) {
                     if (!coordinator.isRequestActive(effectiveSeq)) return@post
                     coordinator.onEpisodeResolved(effectiveSeq, ep, feed, chapters, startPositionOverrideMs)
@@ -958,6 +1014,7 @@ class PodsPlaybackService : MediaLibraryService() {
      */
     fun releaseLocalFileHandleIfPaused(mediaId: String) = runOnMainImmediate {
         if (loadedMediaIdSnapshot == mediaId && playingLocalPathSnapshot != null && !coordinator.isDesiredPlaying()) {
+            cancelActiveLoad()
             playingLocalPathSnapshot = null
             episodeReachedReady = false
             if (::exoPlayer.isInitialized) {
@@ -979,9 +1036,8 @@ class PodsPlaybackService : MediaLibraryService() {
         activeResolveJob?.cancel()
         activeResolveJob = null
         activePlaySeq = seq
-        pendingExternalMediaId = null
-        pendingExternalStartPosMs = null
-        pendingExternalWantsPlay = false
+        clearPendingExternalSelection()
+        cancelActiveLoad()
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
         activelyPlayingMediaIdSnapshot = null
@@ -1027,9 +1083,8 @@ class PodsPlaybackService : MediaLibraryService() {
         activeResolveJob?.cancel()
         activeResolveJob = null
         activePlaySeq = seq
-        pendingExternalMediaId = null
-        pendingExternalStartPosMs = null
-        pendingExternalWantsPlay = false
+        clearPendingExternalSelection()
+        cancelActiveLoad()
         loadStage = PlaybackLoadStage.IDLE
         playingMediaIdSnapshot = null
         activelyPlayingMediaIdSnapshot = null
@@ -1163,14 +1218,23 @@ class PodsPlaybackService : MediaLibraryService() {
         val mediaItem = buildPlayableMediaItem(ep, feed, uri)
         val startProgrammeMs = startPositionOverrideMs ?: if (ep.played) 0L else ep.positionMs.coerceAtLeast(0L)
 
-        val isCancelled = { autoPlay && !coordinator.isRequestActive(seq) }
+        // Scope MediaSource cancellation to THIS load's lifetime, not the coordinator play-request seq!
+        // Ordinary pause/resume increments requestSeq while keeping the same MediaSource installed;
+        // tying DataSource.open() to requestSeq caused any subsequent seek outside the buffer to throw
+        // InterruptedIOException("Playback cancelled") and strand playback in an unrecoverable error.
+        cancelActiveLoad()
+        val loadCancelled = AtomicBoolean(false)
+        activeLoadCancelled = loadCancelled
+        val isCancelled = { destroyed || loadCancelled.get() }
         val onStageChanged: (PlaybackLoadStage) -> Unit = { stage ->
             main.post {
+                if (destroyed || loadCancelled.get() || currentEpisode?.mediaId != ep.mediaId) return@post
+                val curSeq = activePlaySeq
                 val allowSeeking = stage == PlaybackLoadStage.SEEKING ||
                     (stage == PlaybackLoadStage.IDLE && loadStage == PlaybackLoadStage.SEEKING)
-                if (autoPlay && activePlaySeq == seq && (coordinator.isRequestActive(seq) || allowSeeking)) {
+                if (coordinator.isRequestActive(curSeq) || allowSeeking) {
                     loadStage = stage
-                    coordinator.onLoadStage(seq, stage)
+                    coordinator.onLoadStage(curSeq, stage)
                 }
             }
         }
@@ -1185,14 +1249,14 @@ class PodsPlaybackService : MediaLibraryService() {
                 dataSourceFactory = dataSourceFactory,
                 onProbingChanged = { probing ->
                     main.post {
-                        if (activePlaySeq != seq || (autoPlay && !coordinator.isRequestActive(seq))) return@post
+                        if (destroyed || loadCancelled.get() || currentEpisode?.mediaId != ep.mediaId) return@post
                         forwardingPlayer.probingPreRoll = probing
                         publishUiState()
                     }
                 },
                 onPlanUpdated = { plan ->
                     main.post {
-                        if (destroyed) return@post
+                        if (destroyed || loadCancelled.get()) return@post
                         if (currentEpisode?.mediaId != ep.mediaId) return@post
                         applyAdCutPlan(ep, plan)
                     }
@@ -1204,7 +1268,10 @@ class PodsPlaybackService : MediaLibraryService() {
         } else null
 
         // Re-check cancellation right before touching ExoPlayer so audio NEVER starts after Pause!
-        if (autoPlay && !coordinator.isRequestActive(seq)) return
+        if (autoPlay && !coordinator.isRequestActive(seq)) {
+            loadCancelled.set(true)
+            return
+        }
 
         adSkipController?.clear()
         if (startProgrammeMs > 0L) {
@@ -1388,16 +1455,20 @@ class PodsPlaybackService : MediaLibraryService() {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            episodeReachedReady = false
             val isCancelled = !coordinator.isDesiredPlaying() ||
                 !coordinator.isRequestActive(activePlaySeq) ||
                 hasCause(error, InterruptedIOException::class.java)
             if (isCancelled && !coordinator.isDesiredPlaying()) {
                 Log.i(TAG, "Suppressed player error after pause/cancel: ${error.errorCodeName}")
+                exoPlayer.playWhenReady = false
                 loadStage = PlaybackLoadStage.IDLE
                 publishUiState()
                 return
             }
             Log.w(TAG, "Player error: ${error.errorCodeName} ${error.message}")
+            cancelActiveLoad()
+            exoPlayer.playWhenReady = false
             loadStage = PlaybackLoadStage.IDLE
             publishUiState(errorMsg = error.localizedMessage ?: "Playback error")
         }

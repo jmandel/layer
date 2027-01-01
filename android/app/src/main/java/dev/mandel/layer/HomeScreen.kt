@@ -314,6 +314,17 @@ private fun HomeNoticeBanner(
                     .semantics { liveRegion = LiveRegionMode.Polite },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (isError) {
+                    androidx.compose.foundation.Canvas(Modifier.size(14.dp)) {
+                        val r = 4.5.dp.toPx()
+                        val w = 1.75.dp.toPx()
+                        drawLine(fg, androidx.compose.ui.geometry.Offset(center.x - r, center.y - r),
+                            androidx.compose.ui.geometry.Offset(center.x + r, center.y + r), w, androidx.compose.ui.graphics.StrokeCap.Round)
+                        drawLine(fg, androidx.compose.ui.geometry.Offset(center.x + r, center.y - r),
+                            androidx.compose.ui.geometry.Offset(center.x - r, center.y + r), w, androidx.compose.ui.graphics.StrokeCap.Round)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                }
                 Text(
                     notice,
                     style = MaterialTheme.typography.bodyMedium,

@@ -127,7 +127,7 @@ private fun CallSpineDock(index: CallSpine, spine: SpineState, modifier: Modifie
         val length = if (step % 5 == 0) 10.dp else 4.dp
         drawLine(if (step == 0) colors.primary else colors.outline, Offset(x, 0f),
             Offset(x, length.toPx()), 1.5.dp.toPx())
-        if (stop.dead || stop.supervision) drawCircle(if (stop.dead) colors.error else colors.secondary,
-            2.5.dp.toPx(), Offset(x, 7.dp.toPx()))
+        if (stop.dead) drawErrorCross(colors.error, Offset(x, 7.dp.toPx()), 2.75.dp.toPx(), 1.5.dp.toPx())
+        else if (stop.supervision) drawCircle(colors.secondary, 2.5.dp.toPx(), Offset(x, 7.dp.toPx()))
     }
 }

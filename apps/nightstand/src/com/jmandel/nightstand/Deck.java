@@ -24,9 +24,12 @@ interface Deck {
     String show();
     boolean isFrom(String show);
     long position();
+    long duration();
     void play();
     void pause();
     void seekTo(long ms);
+    void fastForward();
+    void rewind();
     void play(String id, String show, String title, long position);
 
     /** The connected player, through its media session. */
@@ -86,18 +89,33 @@ interface Deck {
                     || String.valueOf(m.getDescription().getSubtitle()).contains(show));
         }
 
-        /** Extrapolated from the last update while playing. */
+        /** Extrapolated from the last update while playing, guarded against unknown/stale timestamps. */
         @Override public long position() {
-            PlaybackState s = controller.getPlaybackState();
+            return extrapolatedPosition(controller.getPlaybackState(), SystemClock.elapsedRealtime());
+        }
+
+        static long extrapolatedPosition(PlaybackState s, long nowElapsedMs) {
             if (s == null) return 0;
-            if (s.getState() != PlaybackState.STATE_PLAYING) return s.getPosition();
-            long elapsed = SystemClock.elapsedRealtime() - s.getLastPositionUpdateTime();
-            return s.getPosition() + (long) (elapsed * s.getPlaybackSpeed());
+            long base = s.getPosition();
+            if (base < 0) return 0;
+            if (s.getState() != PlaybackState.STATE_PLAYING) return base;
+            long updated = s.getLastPositionUpdateTime();
+            float speed = s.getPlaybackSpeed();
+            if (updated <= 0 || !Float.isFinite(speed) || speed <= 0f) return base;
+            long elapsed = Math.max(0L, nowElapsedMs - updated);
+            return base + (long) (elapsed * speed);
+        }
+
+        @Override public long duration() {
+            MediaMetadata m = controller.getMetadata();
+            return m == null ? 0L : Math.max(0L, m.getLong(MediaMetadata.METADATA_KEY_DURATION));
         }
 
         @Override public void play() { controller.getTransportControls().play(); }
         @Override public void pause() { controller.getTransportControls().pause(); }
         @Override public void seekTo(long ms) { controller.getTransportControls().seekTo(ms); }
+        @Override public void fastForward() { controller.getTransportControls().fastForward(); }
+        @Override public void rewind() { controller.getTransportControls().rewind(); }
         @Override public void play(String id, String show, String title, long position) {
             controller.getTransportControls().playFromMediaId(id, null);
         }
@@ -140,9 +158,12 @@ interface Deck {
         @Override public String show() { return show; }
         @Override public boolean isFrom(String name) { return Objects.equals(show, name); }
         @Override public long position() { return playing ? position + clock.getAsLong() - since : position; }
+        @Override public long duration() { return 0L; }
         @Override public void play() { set(true); }
         @Override public void pause() { set(false); }
         @Override public void seekTo(long ms) { load(episode, show, title, ms, playing); }
+        @Override public void fastForward() { seekTo(position() + 30_000L); }
+        @Override public void rewind() { seekTo(Math.max(0L, position() - 10_000L)); }
         @Override public void play(String id, String show, String title, long position) {
             load(id, show, title, position, true);
         }

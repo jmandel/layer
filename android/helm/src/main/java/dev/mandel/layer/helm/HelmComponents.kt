@@ -233,7 +233,7 @@ internal fun HelmRow(
                     color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (meta.isNotEmpty()) Text(
                     meta, style = HelmText.rowMeta.tabular, color = presence.metaColor,
-                    fontWeight = if (presence == Presence.NeedsYou) FontWeight.Medium else null,
+                    fontWeight = if (presence == Presence.NeedsYou || presence == Presence.Failed) FontWeight.Medium else null,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }

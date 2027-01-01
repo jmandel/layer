@@ -457,11 +457,10 @@ class AdCutPlaybackEngine(
                         }
                         val s = streamStore.open(url, name, sourceFactory, feedDurationMs / 1000.0, isMetered)
                         stream = s
-                        onActiveStream(s)
                         if (isCancelled()) {
-                            s.cancel()
                             throw InterruptedIOException("Playback cancelled")
                         }
+                        onActiveStream(s)
                         if (s.sequentialWritten() > 0L && !s.isIndexReady) {
                             onStageChanged(PlaybackLoadStage.SCANNING_ADS)
                         }

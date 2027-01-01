@@ -432,8 +432,7 @@ private fun SpineMap(index: ChatSpine, active: Boolean, leftEdge: Boolean) {
                 if (b.era) drawLine(colors.primary.copy(alpha = if (active) .95f else .48f),
                     Offset(x + inward * 10.dp.toPx(), y), Offset(x - inward * 4.dp.toPx(), y), 2.dp.toPx())
                 if (active && b.routine) drawCircle(colors.tertiary, 2.dp.toPx(), Offset(x + inward * 13.dp.toPx(), y))
-                if (b.error) drawCircle(colors.error.copy(alpha = if (active) 1f else .6f),
-                    2.5.dp.toPx(), Offset(x + inward * 7.dp.toPx(), y))
+                if (b.error) drawErrorCross(colors.error, Offset(x + inward * 7.dp.toPx(), y), 2.75.dp.toPx(), 1.5.dp.toPx())
             }
         }
     })
@@ -452,8 +451,10 @@ private fun SpineDock(index: ChatSpine, turn: Int, gear: SpineGear, modifier: Mo
         }
         drawLine(if (step == 0 || t.eraStart) colors.primary else colors.outline,
             Offset(x, 0f), Offset(x, length.toPx()), 1.5.dp.toPx())
-        if (t.errors > 0 || t.routine != null) {
-            drawCircle(if (t.errors > 0) colors.error else colors.tertiary, 2.5.dp.toPx(), Offset(x, 7.dp.toPx()))
+        if (t.errors > 0) {
+            drawErrorCross(colors.error, Offset(x, 7.dp.toPx()), 2.75.dp.toPx(), 1.5.dp.toPx())
+        } else if (t.routine != null) {
+            drawCircle(colors.tertiary, 2.5.dp.toPx(), Offset(x, 7.dp.toPx()))
         }
     }
 }

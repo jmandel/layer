@@ -1034,27 +1034,34 @@ private fun SmartCacheSection(a: Actions, s: PredictiveCacheStatus) {
             Spacer(Modifier.width(12.dp))
             Switch(checked = s.enabled, onCheckedChange = { a.c.setPredictiveCacheEnabled(it) })
         }
-        Column(Modifier.padding(start = 40.dp).alpha(if (s.enabled) 1f else 0.55f)) {
-            Spacer(Modifier.height(12.dp))
-            StorageBar(s.usageFraction)
-            Spacer(Modifier.height(6.dp))
-            Text(Fmt.cacheCaption(s), style = MaterialTheme.typography.bodyMedium)
-            Text(Fmt.manualCaption(s), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(12.dp))
-            Text("Budget", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(4.dp))
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                BUDGETS.forEachIndexed { i, b ->
-                    SegmentedButton(
-                        selected = s.budgetBytes == b, onClick = { a.tick(); a.c.setPredictiveCacheBudgetBytes(b) },
-                        shape = SegmentedButtonDefaults.itemShape(i, BUDGETS.size), icon = {},
-                    ) { Text(Fmt.budget(b), maxLines = 1, style = MaterialTheme.typography.labelMedium) }
+        val dimmed = Modifier.alpha(if (s.enabled) 1f else 0.55f)
+        Column(Modifier.padding(start = 40.dp)) {
+            Column(dimmed) {
+                Spacer(Modifier.height(12.dp))
+                StorageBar(s.usageFraction)
+                Spacer(Modifier.height(6.dp))
+                Text(Fmt.cacheCaption(s), style = MaterialTheme.typography.bodyMedium)
+                Text(Fmt.manualCaption(s), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(12.dp))
+                Text("Budget", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(4.dp))
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    BUDGETS.forEachIndexed { i, b ->
+                        SegmentedButton(
+                            selected = s.budgetBytes == b, onClick = { a.tick(); a.c.setPredictiveCacheBudgetBytes(b) },
+                            shape = SegmentedButtonDefaults.itemShape(i, BUDGETS.size), icon = {},
+                        ) { Text(Fmt.budget(b), maxLines = 1, style = MaterialTheme.typography.labelMedium) }
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
+            val hasError = s.lastError != null && !s.isRunning
             Text(
-                Fmt.lastOptimized(s, now), style = MaterialTheme.typography.bodySmall,
-                color = if (s.lastError != null && !s.isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                Fmt.lastOptimized(s, now),
+                modifier = if (hasError) Modifier else dimmed,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = if (hasError) FontWeight.Medium else null,
+                color = if (hasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(8.dp))

@@ -23,6 +23,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.util.SparseArray;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.MotionEvent;
@@ -57,7 +58,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 30;
+    public static final int VERSION = 31;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -87,6 +88,7 @@ public final class HelmServer extends IHelmServer.Stub {
     private final Object tasks; // IActivityTaskManager
     private final Object windows; // IWindowManager
     private final Object power; // IPowerManager
+    private final Object dreams; // IDreamManager
 
     /** One hidden display, its latest frame, and what the model last read. */
     private static final class Screen {
@@ -135,6 +137,9 @@ public final class HelmServer extends IHelmServer.Stub {
         tasks = service("activity_task", "android.app.IActivityTaskManager");
         windows = service("window", "android.view.IWindowManager");
         power = service("power", "android.os.IPowerManager");
+        Object d = null;
+        try { d = service("dreams", "android.service.dreams.IDreamManager"); } catch (Exception ignored) {}
+        dreams = d;
     }
 
     static Object service(String name, String type) throws Exception {
@@ -393,47 +398,189 @@ public final class HelmServer extends IHelmServer.Stub {
         return true;
     }
 
+    // Adding a display group while dreaming can wake the physical lock screen.
+    // Serialize the sleep, display creation and eventual dream restart in that order.
+    private final Object dreamLock = new Object();
+    private boolean resumeDreamPending;
+    private boolean dreamUserWoke;
+    private boolean listeningForWake;
+    private final Runnable restoreDream = this::restoreDream;
+
+    private boolean isInteractive() throws ReflectiveOperationException {
+        return (boolean) power.getClass().getMethod("isInteractive").invoke(power);
+    }
+
+    private boolean isDisplayInteractive(int id) throws ReflectiveOperationException {
+        try {
+            return (boolean) power.getClass().getMethod("isDisplayInteractive", int.class).invoke(power, id);
+        } catch (NoSuchMethodException unavailable) {
+            return isInteractive();
+        }
+    }
+
+    private boolean isScreensaverActive() throws ReflectiveOperationException {
+        return dreams != null && (boolean) dreams.getClass().getMethod("isDreaming").invoke(dreams)
+                && isDisplayInteractive(0);
+    }
+
+    private boolean ownerPanelOff() {
+        Display owner = displays.getDisplay(0);
+        return owner != null && owner.getState() == Display.STATE_OFF;
+    }
+
+    private boolean display0Off() throws ReflectiveOperationException {
+        return ownerPanelOff() && !isDisplayInteractive(0);
+    }
+
+    private final DisplayManager.DisplayListener ownerDisplay = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int id) {}
+        @Override public void onDisplayRemoved(int id) { onDisplayChanged(id); }
+        @Override public void onDisplayChanged(int id) {
+            if (id != 0) return;
+            synchronized (dreamLock) {
+                if (resumeDreamPending && !ownerPanelOff()) {
+                    dreamUserWoke = true;
+                    cancelDreamRestore();
+                }
+            }
+        }
+    };
+
+    private void stopListeningForWake() {
+        if (listeningForWake) {
+            displays.unregisterDisplayListener(ownerDisplay);
+            listeningForWake = false;
+        }
+    }
+
+    private void cancelDreamRestore() {
+        frames.removeCallbacks(restoreDream);
+        resumeDreamPending = false;
+        stopListeningForWake();
+    }
+
+    private void prepareDream() throws ReflectiveOperationException {
+        frames.removeCallbacks(restoreDream);
+        if (!isScreensaverActive()) return;
+        dreamUserWoke = false;
+        long now = SystemClock.uptimeMillis();
+        // GO_TO_SLEEP_REASON_APPLICATION, GO_TO_SLEEP_FLAG_NO_DOZE
+        try {
+            power.getClass().getMethod("goToSleepWithDisplayId", int.class, long.class, int.class, int.class)
+                    .invoke(power, 0, now, 0, 1);
+        } catch (NoSuchMethodException unavailable) {
+            power.getClass().getMethod("goToSleep", long.class, int.class, int.class).invoke(power, now, 0, 1);
+        }
+        long deadline = SystemClock.uptimeMillis() + 2_000;
+        while (!display0Off()) {
+            if (SystemClock.uptimeMillis() >= deadline) {
+                if (isScreensaverActive()) throw new IllegalStateException("Screensaver did not sleep safely");
+                return;
+            }
+            SystemClock.sleep(25);
+        }
+        if (!listeningForWake) {
+            displays.registerDisplayListener(ownerDisplay, frames);
+            listeningForWake = true;
+        }
+        resumeDreamPending = true;
+        // A wake during listener registration won't necessarily generate a callback.
+        if (!display0Off()) {
+            dreamUserWoke = true;
+            cancelDreamRestore();
+            if (isScreensaverActive()) throw new IllegalStateException("Screensaver restarted during sleep");
+        }
+    }
+
+    private boolean noScreens() {
+        synchronized (screens) { return screens.size() == 0; }
+    }
+
+    private void scheduleDreamRestore() {
+        synchronized (dreamLock) {
+            if (!resumeDreamPending || !noScreens()) return;
+            frames.removeCallbacks(restoreDream);
+            frames.postDelayed(restoreDream, 2_500);
+        }
+    }
+
+    private void restoreDream() {
+        synchronized (dreamLock) {
+            if (!resumeDreamPending || dreamUserWoke || !noScreens()) return;
+            stopListeningForWake();
+            try {
+                // PowerGroup removal trails VirtualDisplay.release(). Never dream while globally awake.
+                long deadline = SystemClock.uptimeMillis() + 2_000;
+                while (isInteractive()) {
+                    if (SystemClock.uptimeMillis() >= deadline || !ownerPanelOff()) return;
+                    SystemClock.sleep(25);
+                }
+                if (noScreens() && !dreamUserWoke && display0Off() && !isInteractive()) {
+                    dreams.getClass().getMethod("dream").invoke(dreams);
+                }
+            } catch (Exception e) {
+                System.err.println("dream restore: " + e);
+            } finally {
+                resumeDreamPending = false;
+            }
+        }
+    }
+
     @Override public int createScreen(int width, int height, int dpi) {
         checkCaller();
         evictParked();
         long me = Binder.clearCallingIdentity();
         try {
-            Screen s = new Screen();
-            s.width = width;
-            s.height = height;
-            s.dpi = dpi;
-            s.reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
-            s.reader.setOnImageAvailableListener(r -> {
-                synchronized (s) {
-                    Image i;
-                    try { i = r.acquireLatestImage(); } catch (IllegalStateException e) { return; }
-                    if (i == null) return;
-                    if (s.last != null) s.last.close();
-                    s.last = i;
-                    s.lastFrameAt = SystemClock.uptimeMillis();
-                    String preview = hasPixels(i, width, height) ? "Visible" : "Unavailable";
-                    if (!preview.equals(s.preview)) {
-                        s.preview = preview;
-                        IHelmListener l = listener;
-                        if (l != null) try { l.onPreview(s.id, preview); } catch (android.os.RemoteException ignored) {}
-                    }
+            synchronized (dreamLock) {
+                try {
+                    prepareDream();
+                    return createHiddenDisplay(width, height, dpi);
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException("Could not verify screensaver safety", e);
+                } finally {
+                    // A failed display allocation must not strand a sleeping screensaver.
+                    scheduleDreamRestore();
                 }
-            }, frames);
-            try {
-                s.display = displays.createVirtualDisplay("helm", width, height, dpi, s.reader.getSurface(), FLAGS);
-            } catch (SecurityException e) {
-                s.display = displays.createVirtualDisplay("helm", width, height, dpi, s.reader.getSurface(), FLAGS_BASIC);
             }
-            s.id = s.display.getDisplay().getDisplayId();
-            synchronized (screens) {
-                if (screens.size() == 0) reader(true);
-                screens.put(s.id, s);
-            }
-            imePolicy(s.id, IME_HIDE);
-            return s.id;
         } finally {
             Binder.restoreCallingIdentity(me);
         }
+    }
+
+    private int createHiddenDisplay(int width, int height, int dpi) {
+        Screen s = new Screen();
+        s.width = width;
+        s.height = height;
+        s.dpi = dpi;
+        s.reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
+        s.reader.setOnImageAvailableListener(r -> {
+            synchronized (s) {
+                Image i;
+                try { i = r.acquireLatestImage(); } catch (IllegalStateException e) { return; }
+                if (i == null) return;
+                if (s.last != null) s.last.close();
+                s.last = i;
+                s.lastFrameAt = SystemClock.uptimeMillis();
+                String preview = hasPixels(i, width, height) ? "Visible" : "Unavailable";
+                if (!preview.equals(s.preview)) {
+                    s.preview = preview;
+                    IHelmListener l = listener;
+                    if (l != null) try { l.onPreview(s.id, preview); } catch (android.os.RemoteException ignored) {}
+                }
+            }
+        }, frames);
+        try {
+            s.display = displays.createVirtualDisplay("helm", width, height, dpi, s.reader.getSurface(), FLAGS);
+        } catch (SecurityException e) {
+            s.display = displays.createVirtualDisplay("helm", width, height, dpi, s.reader.getSurface(), FLAGS_BASIC);
+        }
+        s.id = s.display.getDisplay().getDisplayId();
+        synchronized (screens) {
+            if (screens.size() == 0) reader(true);
+            screens.put(s.id, s);
+        }
+        imePolicy(s.id, IME_HIDE);
+        return s.id;
     }
 
     @Override public void parkScreen(int id, long ttlMs) {
@@ -501,7 +648,10 @@ public final class HelmServer extends IHelmServer.Stub {
                 s = screens.get(id);
                 screens.remove(id);
             }
-            if (s != null) close(s);
+            if (s != null) {
+                close(s);
+                scheduleDreamRestore();
+            }
         }
     }
 
@@ -567,6 +717,7 @@ public final class HelmServer extends IHelmServer.Stub {
                 mirrors.clear();
             }
             for (Screen s : all) close(s);
+            scheduleDreamRestore();
         }
     }
 
@@ -798,7 +949,7 @@ public final class HelmServer extends IHelmServer.Stub {
                 if (all.isEmpty()) continue;
                 if (SystemClock.uptimeMillis() - keptAwakeAt > 4_000) {
                     keptAwakeAt = SystemClock.uptimeMillis();
-                    for (Screen s : all) keepAwake(s.id);
+                    for (Screen s : all) if (s.parkedUntil == 0) keepAwake(s.id);
                 }
                 try {
                     for (Screen s : all) if (s.transfer == null) trackTasks(s);
@@ -847,10 +998,19 @@ public final class HelmServer extends IHelmServer.Stub {
      */
     private void keepAwake(int id) {
         try {
-            power.getClass().getMethod("userActivity", int.class, long.class, int.class, int.class).invoke(power, id, SystemClock.uptimeMillis(), 0, 0);
+            long now = SystemClock.uptimeMillis();
+            power.getClass().getMethod("userActivity", int.class, long.class, int.class, int.class).invoke(power, id, now, 0, 0);
             android.view.Display d = displays.getDisplay(id);
             if (d != null && d.getState() == android.view.Display.STATE_OFF) {
-                exec(List.of("input", "-d", "" + id, "keyevent", "KEYCODE_WAKEUP"), null, 5000);
+                // Never run `input -d <id> keyevent KEYCODE_WAKEUP`: PhoneWindowManager ignores -d
+                // and wakes DEFAULT_DISPLAY (the physical screen). Only wake this display group if supported.
+                try {
+                    power.getClass()
+                            .getMethod("wakeUpWithDisplayId", long.class, int.class, String.class, String.class, int.class)
+                            .invoke(power, now, 2 /* WAKE_REASON_APPLICATION */, "helm", "com.android.shell", id);
+                } catch (NoSuchMethodException ignored) {
+                    // Older/variant signature; userActivity above already keeps active virtual displays awake.
+                }
             }
         } catch (Exception e) {
             System.err.println("keep awake: " + e);

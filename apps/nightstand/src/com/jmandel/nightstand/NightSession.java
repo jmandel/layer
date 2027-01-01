@@ -215,6 +215,15 @@ final class NightSession implements ClockGestures.Actions {
     private final MediaController.Callback playbackChanges = new MediaController.Callback() {
         @Override public void onPlaybackStateChanged(PlaybackState state) { realChanged(); }
         @Override public void onMetadataChanged(MediaMetadata metadata) { realChanged(); }
+        @Override public void onSessionDestroyed() {
+            Log.i(TAG, "media session destroyed; clearing cached controller");
+            if (real != null) {
+                real.controller.unregisterCallback(this);
+                real = null;
+            }
+            podcasts.disconnect();
+            playerChanged();
+        }
     };
 
     private void realChanged() {
@@ -501,8 +510,20 @@ final class NightSession implements ClockGestures.Actions {
 
     private void skip(long deltaMs) {
         Deck d = deck();
-        if (d == null || !d.playing()) return;
-        d.seekTo(Math.max(0, d.position() + deltaMs));
+        if (d == null || !d.active()) return;
+        if (d == real && podcasts.isPods() && deltaMs == 30_000L) {
+            d.fastForward();
+        } else if (d == real && podcasts.isPods() && deltaMs == -10_000L) {
+            d.rewind();
+        } else {
+            long pos = d.position();
+            long target = Math.max(0L, pos + deltaMs);
+            long dur = d.duration();
+            if (deltaMs > 0 && dur > 2_000L && pos < dur - 2_000L) {
+                target = Math.min(target, dur - 1_000L);
+            }
+            d.seekTo(target);
+        }
         caption((deltaMs > 0 ? "+" : "−") + Math.abs(deltaMs) / 1000 + "s");
     }
 
@@ -813,20 +834,13 @@ final class NightSession implements ClockGestures.Actions {
 
     // --- Choosing what to play -------------------------------------------
 
-    /** A show picked from the Shelf or by spelling. The one that's paused right now simply carries on. */
+    /** A show picked from the Shelf or by spelling: picks its newest episode under the played threshold. */
     private void choose(MediaItem feed) {
         String show = title(feed);
         if (!settings.podcast().isEmpty() && settings.podcast().equals(show)) rememberBeforeBedtime(show);
-        Deck d = deck();
-        boolean pausedHere = show.equals(showOf(d)) && (d.paused() || spellingPause.active());
         shows().picked(show, System.currentTimeMillis());
         saveShows();
-        if (pausedHere && canListen()) {
-            select(feed);
-            resume(true);
-        } else {
-            start(feed, null);
-        }
+        start(feed, null);
     }
 
     private void select(MediaItem feed) {
@@ -980,16 +994,17 @@ final class NightSession implements ClockGestures.Actions {
                 play(next.choice(), title(feed));
                 return;
             }
-            Log.w(TAG, "no unfinished episode with enough left");
-            if (selected != null) voice.message("No unfinished episode with enough time left.");
-            else caption("No unfinished episode with enough time left");
+            Log.w(TAG, "no episode under " + settings.maxPlayedPercent() + "% played");
+            String msg = "No episode under " + settings.maxPlayedPercent() + " percent played.";
+            if (selected != null) voice.message(msg);
+            else caption("No episode under " + settings.maxPlayedPercent() + "% played");
         }).exceptionally(error -> {
             if (request == playRequest && selected != null) voice.message("Could not load episodes.");
             return null;
         });
     }
 
-    /** Unfinished, with at least the configured minutes to go from the furthest known position. */
+    /** Unfinished and below the configured played-percentage threshold (default <75%). */
     private boolean worthPlaying(String id, Podcasts.Episode e) {
         boolean useLegacyHistory = !podcasts.isPods();
         boolean historyFinished = false;
@@ -1002,7 +1017,7 @@ final class NightSession implements ClockGestures.Actions {
             historyPos = h.getLong("pos:" + id, 0);
         }
         return worthPlayingEpisode(e, useLegacyHistory, historyFinished, historyDur, historyPos,
-                settings.minMinutesLeft());
+                settings.maxPlayedPercent());
     }
 
     static boolean worthPlayingEpisode(
@@ -1011,7 +1026,7 @@ final class NightSession implements ClockGestures.Actions {
             boolean historyFinished,
             long historyDur,
             long historyPos,
-            int minMinutesLeft) {
+            int maxPlayedPercent) {
         if (useLegacyHistory && historyFinished) return false;
         if (e != null && e.played) return false;
         long duration = useLegacyHistory
@@ -1020,7 +1035,8 @@ final class NightSession implements ClockGestures.Actions {
         long position = useLegacyHistory
                 ? Math.max(e == null ? 0 : e.position, historyPos)
                 : (e == null ? 0 : e.position);
-        return duration <= 0 || duration - position >= minMinutesLeft * 60_000L;
+        if (duration <= 0) return true;
+        return position * 100L < duration * maxPlayedPercent;
     }
 
     private void play(MediaItem it, String show) {
@@ -1032,8 +1048,12 @@ final class NightSession implements ClockGestures.Actions {
         if (volumeChosen) clampVolume();
         else useStartVolume();
         onHeadphones = d == real;
-        Podcasts.Episode e = Podcasts.episode(it);
-        d.play(it.getMediaId(), show, title(it), e == null ? 0 : e.position);
+        if (d.paused() && Objects.equals(it.getMediaId(), d.playableId())) {
+            d.play();
+        } else {
+            Podcasts.Episode e = Podcasts.episode(it);
+            d.play(it.getMediaId(), show, title(it), e == null ? 0 : e.position);
+        }
         caption("Playing " + show + ": " + title(it));
     }
 

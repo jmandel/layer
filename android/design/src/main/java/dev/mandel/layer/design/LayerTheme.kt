@@ -52,7 +52,7 @@ fun LayerTheme(
     val scheme = remember(dark, ctx, palette) {
         when {
             palette == LayerPalette.Instrument -> if (dark) InstrumentDark else InstrumentLight
-            Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+            Build.VERSION.SDK_INT >= 31 -> (if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)).withAccessibleError(dark)
             dark -> SlateDark
             else -> SlateLight
         }
@@ -61,6 +61,32 @@ fun LayerTheme(
         MaterialTheme(colorScheme = scheme, typography = typography, content = content)
     }
 }
+
+/**
+ * Overrides Material's red error roles with high-luminance-separation values verified under
+ * full deuteranopia and protanopia so error copy stays crisp on both OLED dark and light surfaces.
+ */
+fun ColorScheme.withAccessibleError(dark: Boolean): ColorScheme = if (dark) copy(
+    error = AccessibleErrorDark,
+    onError = AccessibleOnErrorDark,
+    errorContainer = AccessibleErrorContainerDark,
+    onErrorContainer = AccessibleOnErrorContainerDark,
+) else copy(
+    error = AccessibleErrorLight,
+    onError = AccessibleOnErrorLight,
+    errorContainer = AccessibleErrorContainerLight,
+    onErrorContainer = AccessibleOnErrorContainerLight,
+)
+
+private val AccessibleErrorDark = Color(0xFFFFC4B4)
+private val AccessibleOnErrorDark = Color(0xFF4A0A06)
+private val AccessibleErrorContainerDark = Color(0xFF4A1512)
+private val AccessibleOnErrorContainerDark = Color(0xFFFFDAD6)
+
+private val AccessibleErrorLight = Color(0xFF8C1D18)
+private val AccessibleOnErrorLight = Color(0xFFFFFFFF)
+private val AccessibleErrorContainerLight = Color(0xFFFFDAD6)
+private val AccessibleOnErrorContainerLight = Color(0xFF410E0B)
 
 val SignalsDark = LayerSignals(
     ink3 = Color(0xFF969BA5), attention = Color(0xFFFFB84D),
@@ -89,8 +115,8 @@ val InstrumentDark = ColorScheme(
     surfaceVariant = Color(0xFF2C2F36), onSurfaceVariant = Color(0xFFB9BDC6),
     surfaceTint = Color(0xFFB9BDC6),
     inverseSurface = Color(0xFFF2F3F5), inverseOnSurface = Color(0xFF15171A),
-    error = Color(0xFFFF8A80), onError = Color(0xFF4A0A06),
-    errorContainer = Color(0xFF4A1512), onErrorContainer = Color(0xFFFFDAD6),
+    error = AccessibleErrorDark, onError = AccessibleOnErrorDark,
+    errorContainer = AccessibleErrorContainerDark, onErrorContainer = AccessibleOnErrorContainerDark,
     outline = Color(0xFF737882), outlineVariant = Color(0xFF33363D),
     scrim = Color(0xFF000000),
     surfaceBright = Color(0xFF393D45), surfaceDim = Color(0xFF08090B),
@@ -112,8 +138,8 @@ val InstrumentLight = ColorScheme(
     surfaceVariant = Color(0xFFE2E5EA), onSurfaceVariant = Color(0xFF454A53),
     surfaceTint = Color(0xFF454A53),
     inverseSurface = Color(0xFF202227), inverseOnSurface = Color(0xFFF2F3F5),
-    error = Color(0xFFB3261E), onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFFDAD6), onErrorContainer = Color(0xFF410E0B),
+    error = AccessibleErrorLight, onError = AccessibleOnErrorLight,
+    errorContainer = AccessibleErrorContainerLight, onErrorContainer = AccessibleOnErrorContainerLight,
     outline = Color(0xFF767B85), outlineVariant = Color(0xFFD5D9DF),
     scrim = Color(0xFF000000),
     surfaceBright = Color(0xFFFCFCFD), surfaceDim = Color(0xFFD8DCE2),
@@ -130,8 +156,8 @@ private val SlateLight = lightColorScheme(
     secondaryContainer = Color(0xFFD8E3F8), onSecondaryContainer = Color(0xFF111C2B),
     tertiary = Color(0xFF6C5677), onTertiary = Color(0xFFFFFFFF),
     tertiaryContainer = Color(0xFFF5D9FF), onTertiaryContainer = Color(0xFF261430),
-    error = Color(0xFFBA1A1A), onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFFDAD6), onErrorContainer = Color(0xFF410002),
+    error = AccessibleErrorLight, onError = AccessibleOnErrorLight,
+    errorContainer = AccessibleErrorContainerLight, onErrorContainer = AccessibleOnErrorContainerLight,
     background = Color(0xFFF9F9FF), onBackground = Color(0xFF191C20),
     surface = Color(0xFFF9F9FF), onSurface = Color(0xFF191C20),
     surfaceVariant = Color(0xFFDFE2EB), onSurfaceVariant = Color(0xFF43474E),
@@ -152,8 +178,8 @@ private val SlateDark = darkColorScheme(
     secondaryContainer = Color(0xFF3C4758), onSecondaryContainer = Color(0xFFD8E3F8),
     tertiary = Color(0xFFD8BDE3), onTertiary = Color(0xFF3C2947),
     tertiaryContainer = Color(0xFF533F5E), onTertiaryContainer = Color(0xFFF5D9FF),
-    error = Color(0xFFFFB4AB), onError = Color(0xFF690005),
-    errorContainer = Color(0xFF93000A), onErrorContainer = Color(0xFFFFDAD6),
+    error = AccessibleErrorDark, onError = AccessibleOnErrorDark,
+    errorContainer = AccessibleErrorContainerDark, onErrorContainer = AccessibleOnErrorContainerDark,
     background = Color(0xFF111318), onBackground = Color(0xFFE2E2E9),
     surface = Color(0xFF111318), onSurface = Color(0xFFE2E2E9),
     surfaceVariant = Color(0xFF43474E), onSurfaceVariant = Color(0xFFC3C6CF),

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -458,11 +459,27 @@ internal fun VoiceCloneCard(modifier: Modifier = Modifier) {
             }
             if (statusMessage != null) {
                 Spacer(Modifier.height(6.dp))
-                Text(
-                    text = statusMessage!!,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isError) scheme.error else scheme.primary,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (isError) {
+                        androidx.compose.foundation.Canvas(Modifier.size(12.dp)) {
+                            val r = 3.5.dp.toPx()
+                            val w = 1.5.dp.toPx()
+                            drawLine(scheme.error, androidx.compose.ui.geometry.Offset(center.x - r, center.y - r),
+                                androidx.compose.ui.geometry.Offset(center.x + r, center.y + r), w, androidx.compose.ui.graphics.StrokeCap.Round)
+                            drawLine(scheme.error, androidx.compose.ui.geometry.Offset(center.x + r, center.y - r),
+                                androidx.compose.ui.geometry.Offset(center.x - r, center.y + r), w, androidx.compose.ui.graphics.StrokeCap.Round)
+                        }
+                    }
+                    Text(
+                        text = statusMessage!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (isError) androidx.compose.ui.text.font.FontWeight.Medium else null,
+                        color = if (isError) scheme.error else scheme.primary,
+                    )
+                }
             }
         }
     }

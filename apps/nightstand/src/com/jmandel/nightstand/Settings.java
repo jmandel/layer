@@ -111,8 +111,8 @@ class Settings {
                     "media volume step to start at (the phone has 25 steps)"),
             Field.num("maxVolumePct", "Never louder than", 20, 5, 50,
                     "volume cap in percent; dragging never goes above it"),
-            Field.num("minMinutesLeft", "Skip episodes with less left than", 15, 0, 60,
-                    "minutes; episodes with less remaining are passed over when picking one (0 = never)"),
+            Field.num("maxPlayedPercent", "Skip episodes already played this much", 75, 5, 100,
+                    "percent; episodes played at least this far are passed over when picking one (default 75%)"),
             Field.num("skipSeconds", "Double-tap skips forward", 30, 10, 120,
                     "seconds forward on double-tap"),
             Field.num("skipBackSeconds", "Triple-tap skips back", 10, 5, 60,
@@ -188,7 +188,7 @@ class Settings {
     /** Volume steps (of the stream's max, 25 on this phone). */
     int startVolume() { return policy.optInt("startVolume"); }
     int maxVolumePct() { return policy.optInt("maxVolumePct"); }
-    int minMinutesLeft() { return policy.optInt("minMinutesLeft"); }
+    int maxPlayedPercent() { return policy.optInt("maxPlayedPercent"); }
     int skipSeconds() { return policy.optInt("skipSeconds"); }
     int skipBackSeconds() { return policy.optInt("skipBackSeconds"); }
     boolean soundCues() { return policy.optBoolean("soundCues"); }
@@ -247,7 +247,7 @@ class Settings {
         }
         for (Iterator<String> it = in.keys(); it.hasNext(); ) {
             String k = it.next();
-            if (!k.equals("kind") && !k.equals("version") && field(k) == null) {
+            if (!k.equals("kind") && !k.equals("version") && !k.equals("minMinutesLeft") && field(k) == null) {
                 errors.add("unknown field \"" + k + "\"");
             }
         }
