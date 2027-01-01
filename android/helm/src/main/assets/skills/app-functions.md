@@ -1,4 +1,4 @@
-Installed app functions for direct actions. Screen controls use guide("using-apps").
+Installed app functions for direct actions (use only when listed in your prompt; otherwise use guide("using-apps")).
 
 ## Discovery
 

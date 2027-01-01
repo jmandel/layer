@@ -20,7 +20,7 @@ object Tools {
     internal fun previewGroup(path: String) = if (path.startsWith("linux:")) Group.LINUX else Group.PHONE
 
     /** Calls that drive apps on the hidden virtual display. */
-    internal val SCREEN_CALLS = setOf("capture", "open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "setText", "paste", "report", "back", "look", "ocr")
+    internal val SCREEN_CALLS = setOf("capture", "open", "see", "nodes", "item", "again", "act", "tapAt", "point", "drag", "scale", "scroll", "keys", "key", "type", "setText", "paste", "report", "back", "look", "ocr")
 
     internal val CALL_CALLS = setOf(
         "callDial", "callAttach", "callDetach", "callStatus", "callList", "callTranscript", "callNote", "callAnswer", "callSetPhase",
@@ -183,7 +183,7 @@ llm.ask(model,prompt,options?).text and llm.askAll(requests,options?) consult mo
     }
 
     private const val JS = """
-Runs a JavaScript program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line, so write plain code from top to bottom. Make one verifiable change at a time. Check the result before continuing. Stop and look when you can't tell what comes next. A failed call throws. keep lasts across programs in this run only. Store live functions directly, e.g. keep.fmt = rows => rows.join(", "). A new run or interruption can clear keep. Never evaluate code recovered from history. capabilities() lists available tools, phoneControl, linux state (READY, SETTING_UP, NOT_ALLOWED, NONE or DISABLED), scratch support and configured models. timeLeft() gives remaining milliseconds. Omit seconds ordinarily. Use 120–3600 only to extend long work. On timeout check what changed before retrying. Printed text over 14,000 characters is cut in the middle, so print what you need.
+Runs a synchronous QuickJS program on the phone, and returns what it prints. It's how you do everything. Every function below finishes before the next line—no await, promises, .catch() or setTimeout; use try/catch and sleep(s). Make one verifiable change at a time. Check the result before continuing. Stop and look when you can't tell what comes next. A failed call throws. keep lasts across programs in this run only. Store live functions directly, e.g. keep.fmt = rows => rows.join(", "). A new run or interruption can clear keep. Never evaluate code recovered from history. capabilities() lists available tools, phoneControl, linux state (READY, SETTING_UP, NOT_ALLOWED, NONE or DISABLED), scratch support and configured models. timeLeft() gives remaining milliseconds. Omit seconds ordinarily. Use 120–3600 only to extend long work. On timeout check what changed before retrying. Printed text over 14,000 characters is cut in the middle, so print what you need.
 
 print(...); apps("word") finds installed apps as "Name = package"; guideInfo(name) returns {revision,source,about,agentEditable}. Read guide(name) once per revision or guide(name, {section:"Docs"}) for one heading. sideChat(id) and sideChats({all?}) read side chats. llm.ask(model, prompt, options?) and llm.askAll(requests) call models without tools or history. See guide("models") for details and model selection. sleep(seconds) pauses up to 60s only for genuine non-UI waits (never to wait for screens or routines).
 When capabilities().scratch, scratch.put(key, json), scratch.get(key), scratch.keys(), scratch.remove(key) keep plain JSON state across runs (routine-scoped during routines, branch-local in chats). Missing gives undefined. Local only. Keep secrets out. Up to 64 keys, 128 KiB each, 512 KiB live, 4 MiB history.
@@ -222,12 +222,12 @@ ui.open(target): an app's name or package, a link (a web link opens in Chrome Ca
 ui.see() returns the screen as text, with a [number] for each control, when your program itself needs to inspect the text. ui.report("auto") shortens repeats except after navigation. "full" keeps all controls, "summary" highlights changes, "none" skips the automatic view for this program. Errors, popups and confirmation prompts still show. Long field values are clipped in all automatic views. Print ui.see() for details.
 In what follows x is words on the control (not role words like "button" or "field"), "id:foo", a number from the last ui.see(), or an element. Words are waited for, up to 6 s. Numbers are only for the screen you last saw.
 ui.tap(x), ui.hold(x), ui.set(x, true) for a box or switch. ui.tap(px, py) taps a spot in your last picture.
-ui.type(x, "text", enter) replaces what's in a field (or use ui.keys("text") when a field is already focused), and throws if it didn't take it.
+ui.type(x, "text", enter) replaces text in a field—or taps a search button that opens one—and throws if it didn't take it. For an already-focused field use ui.type(null, "text", enter), ui.type(e => e.edit, "text", enter), or ui.keys("text").
 ui.setText(x, text, {mode:"selection",verify:"exact"}) splices a known plain selection. Default mode "replace" sets the whole field. Unicode, no clipboard. Returns verified, unsupported or uncertain. Check before retrying.
 ui.paste(options) with {text,html?} pastes into the focused field. Shared clipboard, best-effort restore of simple text only. Use only when needed and verify the result.
 For ordinary keyboard characters ui.keys("text") types at the cursor. ui.key("enter") presses a key: tab, escape, backspace, page_down, "ctrl+a", "shift+tab".
 ui.scroll("down") moves the largest list, or the page where there's none, and is false when nothing moved. ui.drag(x, x, seconds); [px, py] is a spot in your last picture. ui.back().
-ui.wait(seconds?) or ui.wait({seconds?,since?,stableMs?,ignore?}) waits for any real screen change (ignoring clocks/typing by default) and returns {changed,app,added,removed,truncated} plus chainable non-enumerable .screen without throwing on timeout. ui.wait(x, seconds) waits for a known element (string, RegExp, or predicate e => e.edit). ui.find(x) returns it or null, ui.findAll(x) all of them.
+ui.wait({since, seconds?, stableMs?, ignore?}) waits for an asynchronous screen change relative to a prior ui.snapshot() (ignoring clocks/typing by default) and returns {changed,app,added,removed,truncated} plus chainable non-enumerable .screen without throwing on timeout; do not call ui.wait after ordinary ui.open/ui.tap actions that already settle. ui.wait(x, seconds) waits for a known element (string, RegExp, or predicate e => e.edit). ui.find(x) returns it or null, ui.findAll(x) all of them.
 An element has label, words (all the text inside it), checked, selected, edit, id, at [left, top, right, bottom], up, kids; and tap(), hold(), type(text, enter), set(on), scroll("down"), and do("name") for any other action it offers.
 ui.rows(x) reads a list from here down as an array, one text per row, and marks where any may be missing; without x, the largest list. Read the whole list before you say what's best, cheapest, newest or missing, and compare in the program. For drawn text, loop over the list itself: do { ... ui.ocr(list) ... } while (list.scroll()), or for a page without one ui.ocr() and ui.scroll().
 ui.look() shows you a picture of the screen, ui.look(x) one control close up; 4 at most in a program. For images, maps, charts, or a tap that did nothing.
@@ -247,7 +247,7 @@ web.open(url|[urls],{ephemeral?}), web.tabs(), web.goto(t,url|"back"|"forward"|"
 show(t,{note}) puts a tab in the chat as a card for the owner to look over. A handoff adds its own card, with the reason."""
 
     private const val SEARCH = """
-web.search(query, opts?) returns {provider,kind,results,truncated}. Use kind "context" for source chunks. Public queries only. See guide("web")."""
+web.search(query, {count?, kind?, freshness?, country?, offset?}?) returns {provider,kind,results,truncated}. Use kind "context" for source chunks. Public queries only. See guide("web")."""
 
     private const val WEB = """
 http(url) returns the body as text; http(url, {method, headers, body}) for other text requests. With phone access, http(url, {saveTo, expectedType, maxBytes, overwrite}) saves an HTTPS GET and returns {status,contentType,bytes,path}. A simple name goes under /data/local/tmp/helm/downloads/ or give /sdcard/Download/name. Defaults to 25 MiB, at most 64 MiB, no overwrite."""

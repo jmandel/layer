@@ -1,4 +1,8 @@
-Music, podcasts and video playback, active media sessions and Pods controls.
+Play a named song, artist, podcast or video, or control active playback and Pods.
+
+## Play by name
+
+For a named song or artist, open the requested music app with `ui.open(...)` (see guide("using-apps")), search inside it, verify the track and artist, and tap to play. For a video the owner wants to watch now, let them know when it's ready on their screen without taking it over.
 
 ## Now playing
 
@@ -37,4 +41,4 @@ For ring and alarm streams see guide("settings").
 
 ## Pods
 
-Prefer the native `pods.*` API (`guide("pods")` / `pods.help()`) over driving the Pods UI whenever available — use it for subscriptions, episodes, transcripts, starring, downloads, and queueing, and only open `dev.mandel.layer.pods` with `ui.open` when direct playback UI is needed. For music by name search the music app and verify the artist and track. For video the owner wants to watch now, let them know when it's ready on their screen without taking it over.
+Prefer the native `pods.*` API (`guide("pods")` / `pods.help()`) over driving the Pods UI whenever available — use it for subscriptions, episodes, transcripts, starring, downloads, and queueing, and only open `dev.mandel.layer.pods` with `ui.open` when direct playback UI is needed.

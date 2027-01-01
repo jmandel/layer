@@ -2085,7 +2085,8 @@ class Agent(private val app: Context) {
     private fun system(id: String, phone: Boolean = true, local: Boolean = false): String {
         val privateData = false
         val unavailable = without(id) + if (phone) emptySet() else setOf(Tools.Group.PHONE)
-        val hide = Skills.hiddenFor(unavailable, authority(id), privateData)
+        val hide = Skills.hiddenFor(unavailable, authority(id), privateData) +
+            if (functions.isBlank()) setOf("app-functions") else emptySet()
         val private = privateMemory(id) || scheduled(id) != null
         val pinned = scheduled(id)?.bindings.orEmpty().joinToString("") {
             if (it.type == "skill") "\nPinned guide: ${it.name}" else "\nPinned file: ${it.attachment().path}"
@@ -3190,6 +3191,7 @@ class Agent(private val app: Context) {
                     }
                     "paste" -> server.paste(s, a.get("text") as String, if (a.has("html")) a.get("html") as String else null)
                     "keys" -> ok(server.keys(s, a.optString("text")))
+                    "type" -> ok(server.type(s, a.optString("text"), a.optBoolean("enter")))
                     "key" -> ok(server.key(s, a.optString("name")))
                     "back" -> ok(server.key(s, "back"))
                     "ocr" -> {
@@ -3581,7 +3583,7 @@ class Agent(private val app: Context) {
         /** Calls that work without phone control, and the tools that don't. */
         private val NO_PHONE = Tools.Group.APPS.calls + setOf("http", "web", "webSearch", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "sideChat", "sideChats", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
         private val EXTERNAL_TRIAL_OPS = setOf("appApiCall", "llmAsk", "llmAskAll", "http", "web", "sh", "shs", "shRun", "contentQuery", "contentInsert", "contentUpdate", "contentDelete", "waitScreen", "read", "write", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS + Tools.LINUX_COMMANDS.keys
-        private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
+        private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "type", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)
         private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "
         private const val OVER = "this chat is over: the owner stopped it"

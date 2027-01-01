@@ -806,6 +806,9 @@ const ui = (() => {
   // Some lists hold their rows inside a wrapper.
   const rowsOf = list => { let box = list; while (box.kids.length === 1 && box.kids[0].kids.length) box = box.kids[0]; return box.kids.filter(k => !k.place); };
 
+  // Prefer editable controls consistently across string, RegExp and predicate queries before falling back (e.g. a search button that opens a field).
+  const editTarget = q => (isQuery(q) && findAll(q).find(e => e.edit)) || el(q);
+
   return {
     open: (target, more = {}) => {
       if ('target' in more) throw new Error("Use one target");
@@ -822,7 +825,7 @@ const ui = (() => {
     },
     report: mode => { _op('report', {mode}); },
     setText: (q, text, options = {}) => actOn(q, () => {
-      const field = (typeof q === 'string' && findAll(q).find(e => e.edit)) || el(q);
+      const field = editTarget(q);
       return _op('setText', {ref:field.ref, text, mode:options.mode, verify:options.verify});
     }),
     paste: options => {
@@ -836,8 +839,11 @@ const ui = (() => {
     all, find, findAll, wait,
     tap: (q, y) => { if (y != null) _op('tapAt', { x: q, y }); else actOn(q, () => el(q).tap()); },
     hold: q => { actOn(q, () => el(q).hold()); },
-    // A field before a button of the same name, though a button may open one.
-    type: (q, text, enter = false) => { actOn(q, () => ((typeof q === 'string' && findAll(q).find(e => e.edit)) || el(q)).type(text, enter)); },
+    // Pass null to type into the currently focused field; otherwise prefer an editable match (or tap a search button that opens one).
+    type: (q, text, enter = false) => {
+      if (q == null) _op('type', { text: String(text), enter: !!enter });
+      else actOn(q, () => editTarget(q).type(text, enter));
+    },
     keys: text => { _op('keys', { text: String(text) }); },
     key: name => { _op('key', { name }); },
     // Two numbers are a spot in the last picture, which may be smaller than the screen.

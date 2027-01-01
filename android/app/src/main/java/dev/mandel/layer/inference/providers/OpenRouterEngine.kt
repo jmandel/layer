@@ -21,11 +21,13 @@ import dev.mandel.layer.inference.withImmediateCancelHook
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -41,6 +43,8 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToLong
 
 /** Backward-compatible alias unified onto [CloudModelOption]. */
@@ -75,6 +79,7 @@ sealed interface PkceValidationResult {
 class OpenRouterEngine(
     private val http: OkHttpClient = sharedHttp,
     private val chatUrl: String = CHAT_URL,
+    private val progressTimeoutMs: Long = PROGRESS_TIMEOUT_MS,
 ) {
     fun generate(
         account: CloudAccount,
@@ -172,9 +177,28 @@ class OpenRouterEngine(
         var startedSent = false
         var upstreamProvider: String? = null
         var servedTier: String? = null
+        val lastProgressNanos = AtomicLong(System.nanoTime())
+        val progressTimedOut = AtomicBoolean(false)
         fun currentServing(): ServingInfo? =
             ServingInfo(upstream = upstreamProvider, serviceTier = servedTier)
                 .takeIf { it.upstream != null || it.serviceTier != null }
+
+        // SSE keepalive comments (e.g. ": OPENROUTER PROCESSING") reset OkHttp's socket readTimeout,
+        // so guard against stalled upstream providers with an independent generation-progress watchdog.
+        val watchdog = if (progressTimeoutMs > 0L) {
+            val timeoutNanos = TimeUnit.MILLISECONDS.toNanos(progressTimeoutMs)
+            val pollMs = (progressTimeoutMs / 4L).coerceIn(25L, 1_000L)
+            launch(Dispatchers.IO) {
+                while (isActive) {
+                    delay(pollMs)
+                    if (System.nanoTime() - lastProgressNanos.get() >= timeoutNanos) {
+                        progressTimedOut.set(true)
+                        call.cancel()
+                        break
+                    }
+                }
+            }
+        } else null
 
         try {
             currentCoroutineContext().ensureActive()
@@ -222,6 +246,7 @@ class OpenRouterEngine(
                             val data = ev.data.trim()
                             if (data.isEmpty()) return@read true
                             if (data == "[DONE]") {
+                                lastProgressNanos.set(System.nanoTime())
                                 sawTerminal = true
                                 return@read false
                             }
@@ -264,13 +289,21 @@ class OpenRouterEngine(
                             if (choices.length() == 0) return@read true
                             val c0 = choices.optJSONObject(0) ?: return@read true
                             val delta = c0.optJSONObject("delta")
-                            if (delta != null) for (e in toolCalls.read(delta)) send(e)
+                            if (delta != null) {
+                                val toolEvents = toolCalls.read(delta)
+                                if (toolEvents.isNotEmpty() || (delta.optJSONArray("reasoning_details")?.length() ?: 0) > 0) {
+                                    lastProgressNanos.set(System.nanoTime())
+                                }
+                                for (e in toolEvents) send(e)
+                            }
                             val content = if (delta == null || delta.isNull("content")) "" else delta.optString("content")
                             if (content.isNotEmpty()) {
+                                lastProgressNanos.set(System.nanoTime())
                                 send(InferenceEvent.Delta(content))
                             }
                             val fr = c0.optString("finish_reason")
                             if (fr.isNotBlank() && fr != "null") {
+                                lastProgressNanos.set(System.nanoTime())
                                 sawTerminal = true
                                 finish = when (fr) {
                                     "length" -> FinishReason.LENGTH
@@ -320,6 +353,19 @@ class OpenRouterEngine(
             call.cancel()
             throw ce
         } catch (io: IOException) {
+            if (progressTimedOut.get()) {
+                Log.w(TAG, "OpenRouter stream stalled for ${progressTimeoutMs}ms without output")
+                send(
+                    InferenceEvent.Failed(
+                        InferenceError(
+                            InferenceErrorCode.NETWORK,
+                            "OpenRouter stream stalled — timed out waiting for output.",
+                        ),
+                        serving = currentServing(),
+                    ),
+                )
+                return@channelFlow
+            }
             if (call.isCanceled() || !currentCoroutineContext().isActive) {
                 throw CancellationException("OpenRouter request cancelled", io)
             }
@@ -328,6 +374,8 @@ class OpenRouterEngine(
         } catch (t: Throwable) {
             Log.w(TAG, "OpenRouter request failed", t)
             send(InferenceEvent.Failed(InferenceError(InferenceErrorCode.PROVIDER_ERROR, "Couldn't reach OpenRouter."), serving = currentServing()))
+        } finally {
+            watchdog?.cancel()
         }
     }.flowOn(Dispatchers.IO)
 
@@ -338,6 +386,7 @@ class OpenRouterEngine(
         private const val MODELS_URL = "https://openrouter.ai/api/v1/models"
         const val CALLBACK_URL = "layer://auth/openrouter"
         const val PKCE_TTL_MS = 5 * 60 * 1000L
+        const val PROGRESS_TIMEOUT_MS = 60_000L
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         private val sharedHttp: OkHttpClient = OkHttpClient.Builder()

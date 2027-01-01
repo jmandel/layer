@@ -1,4 +1,4 @@
-Android apps, deep links, hidden screen controls, OCR, captures and owner handoff. Websites use guide("web").
+Operate Android apps on your hidden screen (open, tap, type, scroll, OCR). Actions settle and return the screen.
 
 ## Open an app
 
@@ -20,7 +20,7 @@ print(sh("dumpsys package com.google.android.apps.maps | grep -A2 -E 'scheme|Act
 
 - **Ordinary actions (`ui.open`, `ui.tap`, `ui.type`):** Already settle and automatically return the updated screen when your program ends — do **not** follow them with `ui.wait(3)` or `print(ui.see())`. Calling `ui.wait(3)` after an action that already settled just sits idle for 3 seconds waiting for a new change.
 - **Known control:** `ui.wait(x, seconds)` waits for a specific element (string, RegExp, or predicate) and throws on timeout.
-- **Any asynchronous screen change (within ~60 s):** Capture `const before = ui.snapshot()` *before* acting, then call `ui.wait({since: before, seconds: 20})` (or `ui.wait(15)` only when waiting for something asynchronous like a chat reply or slow load). It compares full normalized lines, ignores pure clocks and typing indicators by default (`ignore: []` disables), settles briefly, and returns `{changed, app, added, removed, truncated}` plus a non-enumerable `r.screen` snapshot without throwing on timeout. Never guess reply keywords or hand-roll label-diff loops. If only your own action appeared, wait again with `since: r.screen`.
+- **Any asynchronous screen change (within ~60 s):** Capture `const before = ui.snapshot()` *before* acting, then call `ui.wait({since: before, seconds: 20})` when waiting for something asynchronous like a chat reply or slow load. It compares full normalized lines, ignores pure clocks and typing indicators by default (`ignore: []` disables), settles briefly, and returns `{changed, app, added, removed, truncated}` plus a non-enumerable `r.screen` snapshot without throwing on timeout. Never guess reply keywords or hand-roll label-diff loops. If only your own action appeared, wait again with `since: r.screen`.
 - **Longer waits (up to 5 minutes):** Arm a screen watch with `since` and end the turn. By default `on:{screen:true}` or `on:{screen:{since}}` wakes on the first real screen change (no `check` script needed). You can still pass a custom `check` when waiting for a specific state. Restart or owner takeover ends a screen watch. Only arm from an interactive or resumption chat. Snapshot returns `{app, text, lines, truncated}`.
 
 ```js
@@ -39,10 +39,12 @@ On wake, Memory writes and `schedule.add` are off; Phone and other enabled tools
 Inspect before acting. Screen numbers expire when the view changes. Use words or IDs for later actions. After navigation, get a fresh ui.look() before tapping coordinates. Actions automatically return the settled screen at program end. Usually finish after opening or tapping. Check timeLeft() before another edit.
 
 ```js
-ui.type("Search", "coffee", true)
+ui.type(e => e.edit, "coffee", true)
 ui.wait("Results")
 print(ui.rows())
 ```
+
+`ui.type(x, text, enter)` prefers editable fields matching `x`, and can also tap a search-bar button that opens a real input field. Pass `ui.type(null, text, enter)` or `ui.keys(text)` when a field is already focused.
 
 Search long pages with ui.findAll(/term/i) or ui.see({around:/term/i}). Expand collapsed sections. Check the whole list before ranking, sorting or claiming absence. Select a specific list with ui.rows("id:results"). Verify summaries against underlying details. Skip optional tours, tips and ratings. Avoid granting new permissions.
 

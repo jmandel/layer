@@ -179,6 +179,45 @@ class BridgeTest {
         } finally { js.close() }
     }
 
+    @Test fun uiTypePrefersEditableControlsForRegexAndSupportsFocusedNullTarget() = runBlocking {
+        val calls = mutableListOf<String>()
+        val nodes = """[
+            {"ref":1,"in":0,"at":[0,0,200,80],"name":"Search","can":true},
+            {"ref":2,"in":0,"at":[0,80,400,160],"name":"Search songs","edit":true,"can":true}
+        ]"""
+        val js = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, a ->
+            when (op) {
+                "nodes" -> nodes
+                "act" -> {
+                    calls += "act:${a.getInt("ref")}:${a.getString("action")}:${a.getString("arg")}"
+                    "ok"
+                }
+                "type" -> {
+                    calls += "type:${a.getString("text")}:${a.getBoolean("enter")}"
+                    "ok"
+                }
+                "setText" -> {
+                    calls += "setText:${a.getInt("ref")}:${a.getString("text")}"
+                    "verified"
+                }
+                else -> error(op)
+            }
+        }
+        try {
+            val out = js.run("""
+                ui.type(/Search/i, "Meadow", true);
+                ui.setText(/Search/i, "Meadow");
+                ui.type(null, "Focused", true);
+                print("done");
+            """.trimIndent(), 5000) {}
+            assertEquals("done", out)
+            assertEquals(
+                listOf("act:2:enter:Meadow", "setText:2:Meadow", "type:Focused:true"),
+                calls,
+            )
+        } finally { js.close() }
+    }
+
     @Test fun linuxFailureStopsTheProgramBeforeCopy() = runBlocking {
         assertEquals("ok", linuxResult("ok\n\u001e0", 5))
         assertTrue(linuxResult("partial", 5).startsWith("error: stopped after 5"))
