@@ -6,7 +6,13 @@ import android.view.MotionEvent;
 import android.view.Surface;
 import dev.mandel.layer.helm.server.IHelmListener;
 
-/** What HelmServer (shell user) does for the app. Results are plain text for the model; "error: ..." on failure. */
+/**
+ * What HelmServer (shell user) does for the app. Results are plain text for the model; "error: ..." on failure.
+ *
+ * APPEND-ONLY: Always add new methods at the very end of this interface!
+ * Inserting or reordering methods shifts Binder transaction codes and breaks Phone.attach()'s
+ * version()/quit() eviction of an older already-running HelmServer across upgrades.
+ */
 interface IHelmServer {
     int version();
     void setListener(IHelmListener listener);
@@ -14,8 +20,6 @@ interface IHelmServer {
     int createScreen(int width, int height, int dpi);
     /** Closes a hidden screen. Its apps go to the back of the owner's recents, still running. */
     void releaseScreen(int screen);
-    void parkScreen(int id, long ttlMs);
-    boolean unparkScreen(int id);
 
     /** Draws a screen live onto a surface, at any size. Returns a token for unmirror. */
     int mirror(int screen, in Surface surface, int width, int height);
@@ -91,4 +95,7 @@ interface IHelmServer {
     String callHangup(String callId);
     String callState(String callId);
     String callFlush(String callId, long epoch);
+
+    void parkScreen(int id, long ttlMs);
+    boolean unparkScreen(int id);
 }
