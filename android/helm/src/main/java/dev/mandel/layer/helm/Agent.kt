@@ -2643,7 +2643,14 @@ class Agent(private val app: Context) {
                 }
             }
         }
-        if (what in setOf("snapshot", "watch", "watchList", "watchStop")) {
+        if (what == "snapshot") {
+            if (Tools.Group.PHONE in disabled(id)) return "error: the owner turned off phone for this chat"
+            val s = server ?: return "error: phone control is off. Start phone control in Layer"
+            val display = store.run(id)?.screen ?: error("Open an app on a connected hidden screen first")
+            desks[id]?.usedScreen = true
+            return watches.snapshot(s, display).toString()
+        }
+        if (what in setOf("watch", "watchList", "watchStop")) {
             check(worker.working(id) && authority.coordinator)
             return when (what) {
                 "watchStop" -> {
@@ -2652,7 +2659,6 @@ class Agent(private val app: Context) {
                     JSONObject().put("stopped", watches.stop(id, target)).toString()
                 }
                 "watchList" -> watches.list(id)
-                "snapshot" -> watches.snapshot(requireNotNull(server), requireNotNull(store.run(id)?.screen)).toString()
                 else -> {
                     check(authority == TurnAuthority.Interactive || authority == TurnAuthority.Resumption)
                     watches.start(id, server, a).also { desks[id]?.usedScreen = false }

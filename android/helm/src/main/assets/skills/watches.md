@@ -1,12 +1,12 @@
 Check back or react to changes in this chat. Independent routines use guide("scheduled-jobs").
 
-One trigger per program. Call watch() last, print its receipt and finish without polling. Only everySeconds and notification allow repeat:true. Only everySeconds and screen require check. All except screen and cdp survive restarts.
+One trigger per program. Call watch() last, print its receipt and finish without polling. Only everySeconds and notification allow repeat:true. Only everySeconds requires check (screen watches default to waking on any real screen change). All except screen and cdp survive restarts.
 
 ## Choose a wait
 
 | When it should happen | Use |
 | --- | --- |
-| Within about 60 seconds | Wait in this turn: `web.cdpEvents(t, {seconds})`, `web.wait`, `ui.wait` |
+| Within about 60 seconds | Wait in this turn: `web.cdpEvents(t, {seconds})`, `web.wait`, `ui.wait({since, seconds})` / `ui.wait(query, seconds)` |
 | Later, and this chat should continue | `watch()` |
 | On a recurring schedule, or independent of this chat | `schedule.add()`, see guide("scheduled-jobs") |
 
@@ -104,7 +104,7 @@ print(watch({purpose:"Delivery", on:{notification:{
 
 ## Linux file
 
-Web, Linux and Calls are off on this wake. Return up to 4 KiB of untrusted data. Use linux.start() if completion needs Linux files.
+Return up to 4 KiB of untrusted data. Use linux.start() if completion needs Linux files.
 
 ```js
 print(watch({purpose:"Report ready", on:{everySeconds:45},
@@ -113,11 +113,10 @@ print(watch({purpose:"Report ready", on:{everySeconds:45},
 
 ## Hidden screen
 
-Open the app first. One shot, up to five minutes this session. Restart or takeover ends it. Verify completion on wake with Web, Linux and Calls off.
+Open the app first. One shot, up to five minutes this session. Restart or takeover ends it. By default (with no `check`), `on:{screen:true}` or `on:{screen:{since}}` wakes on the first real screen change (ignoring pure clocks and typing indicators unless `ignore:[]` is passed) with `{app, added, removed, addedCount, truncated}`. Pass `since: ui.snapshot()` from before your last action so fast replies aren't missed. Verify the screen on wake and re-arm if needed.
 
 ```js
-print(watch({purpose:"Export", on:{screen:true},
-  check:'return ui.snapshot().lines.includes("Complete")'}))
+print(watch({purpose:"Wait for support reply", on:{screen:true}, timeoutSeconds:300}))
 ```
 
 ## Checks and delivery

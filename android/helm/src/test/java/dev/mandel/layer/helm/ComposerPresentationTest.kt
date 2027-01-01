@@ -20,6 +20,10 @@ class ComposerPresentationTest {
         assertTrue(roomForMic(360.dp, 2))
         assertFalse(roomForMic(319.dp, 4))
         assertTrue(roomForMic(320.dp, 4))
+        // Split send counts as two slots: on a 360dp folded screen (~328dp composer) with +, tools, ring, stop, split send (others=6), mic drops first and model yields if cramped.
+        assertFalse(roomForMic(328.dp, 6))
+        assertFalse(roomForModel(328.dp, 6))
+        assertTrue(roomForModel(368.dp, 6))
     }
 
     @Test fun theSubtitleSaysWhatItIsDoingBeforeWhatItRunsOn() {

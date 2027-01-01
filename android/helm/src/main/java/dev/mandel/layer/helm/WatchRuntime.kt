@@ -16,15 +16,19 @@ internal class WatchRuntime(
 ) {
     suspend fun check(event: JSONObject, sample: JSONObject? = null, stored: WatchEvaluation =
         WatchEvaluation(spec.initialState, null, false, false)): WatchEvaluation {
-        var privateData = stored.privateData || spec.on is WatchTrigger.Notification || spec.on == WatchTrigger.Screen
+        var privateData = stored.privateData || spec.on is WatchTrigger.Notification || spec.on is WatchTrigger.Screen
         var web = stored.web
         val used = stored.used.toMutableSet()
-        require(sample == null || spec.on == WatchTrigger.Screen)
+        require(sample == null || spec.on is WatchTrigger.Screen)
         fun permit(group: Tools.Group, resource: String) {
             authorize(group, resource)
             used += group
         }
         val cdp = event.optJSONObject("cdp")
+        if (spec.check == null && spec.on is WatchTrigger.Screen) {
+            val (nextState, observation) = ScreenDiff.evaluate(spec.on, event, requireNotNull(sample), stored.state)
+            return WatchEvaluation(nextState, observation, web, privateData, used)
+        }
         if (spec.check == null) {
             val value = (event.optJSONObject("notification") ?: cdp)?.toString() ?: "true"
             require(value.toByteArray().size <= 4096) { "Observation exceeds 4 KiB" }

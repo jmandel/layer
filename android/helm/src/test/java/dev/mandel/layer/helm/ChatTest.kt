@@ -3,6 +3,7 @@ package dev.mandel.layer.helm
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,7 +73,7 @@ class ChatTest {
                 val runtime = WatchRuntime(spec, { _, _ -> }, { _,_,_ -> JSONObject().put("exists", true) },
                     { JSONObject() }, { JSONObject().put("status", 200).put("body", "[1,2,3]") }, WatchProbe::evaluate)
                 val result = runtime.check(JSONObject().put("kind", "start"),
-                    if (spec.on == WatchTrigger.Screen) JSONObject("""{"lines":["Complete"]}""") else null)
+                    if (spec.on is WatchTrigger.Screen) JSONObject("""{"lines":["Complete"]}""") else null)
                 assertEquals(spec.repeat, result.observation == null)
             }
         } finally { js.close() }
@@ -139,15 +140,19 @@ class ChatTest {
     @Test fun guideExampleUsesRealBridgeAndIsolatedSample() = kotlinx.coroutines.runBlocking {
         val guide = java.io.File("src/main/assets/skills/using-apps.md").readText()
         val examples = Regex("```js\\n([\\s\\S]*?)\\n```").findAll(guide.substringAfter("## Waiting for a screen")).take(2)
-        val sample = JSONObject("""{"app":"task","text":"Complete","lines":["Complete"],"truncated":false}""")
+        val initial = JSONObject("""{"app":"task","text":"Waiting","lines":["Waiting"],"truncated":false}""")
+        val updated = JSONObject("""{"app":"task","text":"Complete","lines":["Complete"],"truncated":false}""")
         val calls = mutableListOf<String>()
         val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { op, args ->
             calls += op
             when (op) {
-                "snapshot" -> sample.toString()
+                "snapshot" -> initial.toString()
                 "watch" -> {
-                    WatchSpec.parse(args)
-                    WatchProbe.evaluate(args.put("sample", sample).put("code", args.getString("check")).put("state", "{}").put("event", JSONObject().put("kind", "start"))).getString("value")
+                    val spec = WatchSpec.parse(args)
+                    val rt = WatchRuntime(spec, { _, _ -> }, { _, _, _ -> error("file") }, { error("recent") }, evaluate = WatchProbe::evaluate)
+                    val first = rt.check(JSONObject().put("kind", "start"), initial)
+                    assertNull(first.observation)
+                    rt.check(JSONObject().put("kind", "screen"), updated, first).observation!!
                 }
                 else -> "{}"
             }
@@ -155,8 +160,8 @@ class ChatTest {
         try {
             val output = js.run(examples.joinToString("\n") { it.groupValues[1] } + "\nwatch.list();watch.stop('id')", 3000) {}
             assertFalse(output, js.failed)
-            assertTrue(output, "status" in output && "Complete" in output)
-            assertEquals(listOf("snapshot", "watch", "watchList", "watchStop"), calls)
+            assertTrue(output, "Complete" in output)
+            assertEquals(listOf("snapshot", "snapshot", "watch", "watchList", "watchStop"), calls)
         } finally { js.close() }
     }
 

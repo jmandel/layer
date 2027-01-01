@@ -114,7 +114,7 @@ internal class WatchManager(
         val run = requireNotNull(store.run(id))
         val clock = jobs.clock()
         val spec = WatchSpec.parse(args, clock.now, jobs::resolve)
-        if (spec.on == WatchTrigger.Screen) return screen.start(id, server, spec)
+        if (spec.on is WatchTrigger.Screen) return screen.start(id, server, spec)
         val off = installationOff(id)
         if (spec.on is WatchTrigger.Cdp) return startCdp(id, run, spec, spec.on, off)
         val dormant = spec.from != null && spec.from > clock.now

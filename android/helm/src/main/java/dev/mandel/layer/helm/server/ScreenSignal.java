@@ -28,23 +28,28 @@ final class ScreenSignal {
         private final List<String> lines = new ArrayList<>();
         private int visited, bytes;
         boolean truncated;
+        private boolean full;
+        private String nodeLast;
 
         boolean visit() {
-            if (++visited > 2000 || lines.size() >= 256) truncated = true;
-            return !truncated;
+            if (++visited > 2000 || lines.size() >= 256) { truncated = true; full = true; }
+            return !full;
         }
 
+        void startNode() { nodeLast = null; }
+
         void add(CharSequence raw) {
-            if (raw == null || truncated) return;
+            if (raw == null || full) return;
             int n = Math.min(raw.length(), 4096);
             String line = raw.subSequence(0, n).toString().replaceAll("[\\s\\p{Z}]+", " ").trim();
-            truncated = n < raw.length() || line.length() > 512;
+            if (n < raw.length() || line.length() > 512) truncated = true;
             if (line.length() > 512) line = line.substring(0, 512);
             if (!line.isEmpty() && Character.isHighSurrogate(line.charAt(line.length()-1)))
                 line = line.substring(0, line.length()-1);
-            if (line.isEmpty() || (!lines.isEmpty() && line.equals(lines.get(lines.size()-1)))) return;
+            if (line.isEmpty() || line.equals(nodeLast)) return;
+            nodeLast = line;
             bytes += line.getBytes(StandardCharsets.UTF_8).length + 1;
-            if (bytes > 24576 || lines.size() >= 256) truncated = true;
+            if (bytes > 24576 || lines.size() >= 256) { truncated = true; full = true; }
             else lines.add(line);
         }
 

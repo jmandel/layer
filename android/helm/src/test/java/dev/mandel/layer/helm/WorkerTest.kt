@@ -440,7 +440,7 @@ class WorkerTest {
             val value = predicate(request.getJSONObject("sample").getString("text"))
             JSONObject().put("triggered", value != null).put("value", value).put("state", "{}")
         }
-        val options get() = WatchSpec("Wait", WatchTrigger.Screen, check = "return false")
+        val options get() = WatchSpec("Wait", WatchTrigger.Screen(), check = "return false")
         val view get() = manager.watches.value.getValue(C)
         init {
             h.leaving = { manager.leave(h.store.run(C)!!) }

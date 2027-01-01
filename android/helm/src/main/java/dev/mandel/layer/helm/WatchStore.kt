@@ -116,7 +116,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     }
 
     fun install(chat: String, spec: WatchSpec, clock: ClockReading, off: Set<Tools.Group> = emptySet(), epoch: Long? = null) = tx {
-        require(spec.on != WatchTrigger.Screen && spec.on != WatchTrigger.TaskExit)
+        require(spec.on !is WatchTrigger.Screen && spec.on != WatchTrigger.TaskExit)
         val timer = spec.on as? WatchTrigger.Timer
         val phone = spec.on is WatchTrigger.Notification
         // Browser events keep Web on when they wake the chat. Private data would turn it off.

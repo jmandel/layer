@@ -60,7 +60,7 @@ internal data class WatchNotice(val message: String, val kind: Kind) {
 
 /** It still watches. One that's failed or over is only there for what the owner can do about it. */
 internal val WatchView.healthy get() = !expired && (status == WatchStatus.Watching || status == WatchStatus.Installing)
-internal val WatchView.canPreview get() = on == WatchTrigger.Screen && display != null && !expired
+internal val WatchView.canPreview get() = on is WatchTrigger.Screen && display != null && !expired
 internal fun WatchView.canAccelerateAt(now: Long = System.currentTimeMillis()) =
     mode == WatchMode.Coasting && status == WatchStatus.Watching && !waiting(now)
 
@@ -111,7 +111,7 @@ internal fun WatchView.watchStatusLine(now: Long = System.currentTimeMillis(), i
             if (it.first().isDigit()) "Check back at $it" else "Check back $it"
         }
         is WatchTrigger.Cdp -> "Browser events · ${timeLeft(now)}"
-        WatchTrigger.Screen -> "Screen changes"
+        is WatchTrigger.Screen -> "Screen changes"
         WatchTrigger.TaskExit -> "Task exit"
     }
     val end = windowEnd(now, is24Hour, zone)?.let { "until $it" }
@@ -151,7 +151,7 @@ internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24
         mode == WatchMode.Live -> "$purpose · every ${on.everySeconds}s"
         mode == WatchMode.Coasting -> "$purpose · ~15m"
         on is WatchTrigger.Timer -> "Check back at ${formatHumanTime(due ?: on.due, now, zone, is24Hour)}"
-        on == WatchTrigger.Screen -> "Watching $app"
+        on is WatchTrigger.Screen -> "Watching $app"
         on is WatchTrigger.Cdp -> "Watching ${on.tabName} · ${timeLeft(now)}"
         else -> "Watching $purpose"
     }

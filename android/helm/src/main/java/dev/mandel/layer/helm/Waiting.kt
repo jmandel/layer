@@ -73,6 +73,9 @@ private val How.choice get() = label
 /** Sending one so. */
 internal val How.sending get() = when (this) { How.AFTER -> "Send when done"; How.NEXT -> "Send at next step"; How.NOW -> "Interrupt now" }
 
+/** Sending one so, accounting for an app currently handed to the owner. */
+internal fun How.sending(away: Boolean) = if (away && this == How.AFTER) "Send after you return the app" else sending
+
 /** As in the menus, which open upwards from the thumb: what cuts work off is the furthest from it. */
 internal val HOWS = listOf(How.NOW, How.NEXT, How.AFTER)
 

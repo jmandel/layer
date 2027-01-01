@@ -168,12 +168,16 @@ internal class ScreenWatchSession(
     suspend fun start(id: String, server: IHelmServer?, spec: WatchSpec): String {
         val run = requireNotNull(store.run(id))
         check(running()) { "Foreground service unavailable" }
-        require(spec.on == WatchTrigger.Screen)
+        require(spec.on is WatchTrigger.Screen)
+        val screenTrigger = spec.on
         val display = run.screen
         check(Tools.Group.PHONE !in disabled(id) && display != null && display > 0 && server != null && connected(server)) {
             "Enable Phone and open an app on a connected hidden screen first"
         }
         val pkg = server.topApp(display)?.takeIf { it.isNotBlank() } ?: error("Unknown foreground app")
+        require(screenTrigger.sinceApp == null || screenTrigger.sinceApp == pkg) {
+            "screen.since is from ${screenTrigger.sinceApp}, but the open app is $pkg"
+        }
         val label = runCatching { Apps.label(app, pkg) }.getOrNull()?.takeIf { it.isNotBlank() } ?: pkg
         val token = UUID.randomUUID().toString()
         val (watch, previous) = synchronized(lock) {
@@ -255,6 +259,7 @@ internal class ScreenWatchSession(
     }
 
     private class ScreenUnavailable(cause: Exception) : Exception("Screen unavailable", cause)
+    private class AppSwitched(val toApp: String) : Exception("App switched to $toApp")
 
     // null means skipped. A completed false predicate is an Evaluation(null).
     private class Evaluation(val value: String?)
@@ -265,8 +270,16 @@ internal class ScreenWatchSession(
             authorize(w, Tools.Group.PHONE, "screen: ${w.pkg}")
             try {
                 session.operations.withLock {
-                    snapshot(session.server, session.display).also { check(it.getString("app") == w.pkg) }
+                    snapshot(session.server, session.display).also {
+                        val currentApp = it.getString("app")
+                        if (currentApp != w.pkg) {
+                            if (w.spec.check == null) throw AppSwitched(currentApp)
+                            error("App changed to $currentApp")
+                        }
+                    }
                 }
+            } catch (e: AppSwitched) {
+                throw e
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 throw ScreenUnavailable(e)
@@ -316,6 +329,14 @@ internal class ScreenWatchSession(
                     complete(w, "match", result.value, kind)
                     return
                 }
+            } catch (e: AppSwitched) {
+                currentCoroutineContext().ensureActive()
+                if (++failures < 2 && now() < w.deadline) {
+                    retry = event
+                    continue
+                }
+                complete(w, "match", ScreenDiff.appSwitchedObservation(w.pkg, e.toApp), "screen")
+                return
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 if ((e is ScreenUnavailable || e is TransientWatchFailure) && ++failures < 3 && now() < w.deadline) {

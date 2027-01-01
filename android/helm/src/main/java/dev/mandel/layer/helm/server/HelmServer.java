@@ -388,6 +388,7 @@ public final class HelmServer extends IHelmServer.Stub {
         if (!text.visit()) return false;
         if (node == null || !ScreenSignal.readable(node.isPassword(), node.getPackageName(), PKG)) return true;
         if (node.isVisibleToUser()) {
+            text.startNode();
             text.add(node.getText());
             text.add(node.getContentDescription());
             text.add(node.getStateDescription());

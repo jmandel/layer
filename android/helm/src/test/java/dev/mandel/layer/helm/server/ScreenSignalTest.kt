@@ -45,4 +45,36 @@ class ScreenSignalTest {
         line.add("x".repeat(600))
         assertEquals(512, JSONObject(line.encode("task")).getString("text").length)
     }
+
+    @Test fun longLineClipsWithoutDroppingSubsequentNodes() {
+        val text = ScreenSignal.Text()
+        text.startNode()
+        text.add("Header")
+        text.startNode()
+        text.add("A".repeat(650))
+        text.startNode()
+        text.add("Agent said: $7.39 credit applied")
+        val encoded = JSONObject(text.encode("com.shop"))
+        assertTrue(encoded.getBoolean("truncated"))
+        val lines = encoded.getJSONArray("lines")
+        assertEquals(3, lines.length())
+        assertEquals("Header", lines.getString(0))
+        assertEquals(512, lines.getString(1).length)
+        assertEquals("Agent said: $7.39 credit applied", lines.getString(2))
+    }
+
+    @Test fun repeatedConsecutiveLinesAcrossNodesArePreservedWhileSameNodeDuplicatesCollapse() {
+        val text = ScreenSignal.Text()
+        text.startNode()
+        text.add("Ok")
+        text.add("Ok")
+        text.startNode()
+        text.add("Ok")
+        val encoded = JSONObject(text.encode("com.shop"))
+        assertFalse(encoded.getBoolean("truncated"))
+        val lines = encoded.getJSONArray("lines")
+        assertEquals(2, lines.length())
+        assertEquals("Ok", lines.getString(0))
+        assertEquals("Ok", lines.getString(1))
+    }
 }

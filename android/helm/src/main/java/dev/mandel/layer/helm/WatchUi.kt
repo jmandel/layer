@@ -104,7 +104,7 @@ internal fun ColumnScope.WatchDetails(agent: Agent, watch: WatchView, now: Long,
         is WatchTrigger.Notification -> "Notifications from ${on.filter.packageName}"
         is WatchTrigger.Timer -> "Check back at ${formatHumanTime(watch.due ?: on.due, now, is24Hour = clock)}"
         is WatchTrigger.Cdp -> "Browser events in ${on.tabName}"
-        WatchTrigger.Screen -> "Screen changes in ${watch.app}"
+        is WatchTrigger.Screen -> "Screen changes in ${watch.app}"
         WatchTrigger.TaskExit -> ""
     }
     Text(if (watch.renewable) "Watch expired" else window.takeIf { dormant } ?: trigger,
@@ -120,7 +120,7 @@ internal fun ColumnScope.WatchDetails(agent: Agent, watch: WatchView, now: Long,
             val seconds = ((now - at) / 1000).coerceAtLeast(0)
             return if (seconds < 60) "${seconds}s ago" else "${seconds / 60}m ago"
         }
-        if (watch.on == WatchTrigger.Screen) WatchField("Checks completed", watch.checks.toString())
+        if (watch.on is WatchTrigger.Screen) WatchField("Checks completed", watch.checks.toString())
         else {
             Text((watch.lastChecked?.let { "Checked ${age(it)}" } ?: "No checks yet") +
                 " · " + (watch.lastMatched?.let { "Last match ${age(it)}" } ?: "No matches yet"))
@@ -153,7 +153,8 @@ internal fun ColumnScope.WatchDetails(agent: Agent, watch: WatchView, now: Long,
             watch.on.notification?.let { Text(it.json().toString(2).orEmpty()) }
             (watch.on as? WatchTrigger.Cdp)?.let { Text(it.json().toString(2).orEmpty()) }
             if (watch.resources.isNotEmpty()) Text(watch.resources.joinToString("\n"))
-            Text(watch.code, fontFamily = FontFamily.Monospace)
+            if (watch.code.isNotBlank()) Text(watch.code, fontFamily = FontFamily.Monospace)
+            else if (watch.on is WatchTrigger.Screen) Text("Wake on screen change")
         }
     }
 }

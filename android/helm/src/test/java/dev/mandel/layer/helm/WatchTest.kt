@@ -11,7 +11,7 @@ class WatchTest {
     private fun options() = JSONObject().put("purpose", "Waiting").put("on", JSONObject().put("screen", true)).put("check", "return false")
 
     @Test fun screenListShowsChecksWithoutPredicateData() {
-        val json = WatchView("chat", "id", "Export", WatchTrigger.Screen, "secret", 1000L, checks = 3).json()
+        val json = WatchView("chat", "id", "Export", WatchTrigger.Screen(), "secret", 1000L, checks = 3).json()
         assertEquals(3, json.getInt("checks"))
         assertEquals(0, json.getInt("droppedCount"))
         assertFalse(json.has("state") || "secret" in json.toString())
@@ -62,7 +62,10 @@ class WatchTest {
         for (raw in listOf("{}", "{screen:false}", "{screen:'true'}", "{everySeconds:14}", "{everySeconds:61}",
             "{everySeconds:15.5}", "{screen:true,extra:true}", "{notification:{app:'org.foo',extra:true}}"))
             assertTrue(raw, runCatching { WatchSpec.parse(options().put("on", JSONObject(raw))) }.isFailure)
-        assertTrue(runCatching { WatchSpec.parse(options().apply { remove("check") }) }.isFailure)
+        // Default screen watches allow omitting check; poll watches still require check.
+        assertNull(WatchSpec.parse(options().apply { remove("check") }).check)
+        val pollNoCheck = JSONObject().put("purpose", "Poll").put("on", JSONObject().put("everySeconds", 15))
+        assertTrue(runCatching { WatchSpec.parse(pollNoCheck) }.isFailure)
     }
 
     private fun cdp(on: String) = JSONObject().put("purpose", "Export").put("on", JSONObject().put("cdp", JSONObject(on)))
@@ -166,7 +169,7 @@ class WatchTest {
         WatchRuntime(WatchSpec("Wait", on, check = code), { _, _ -> }, file, { JSONObject().put("limit", it.getInt("limit")) },
             fetch, WatchProbe::evaluate)
 
-    private suspend fun evaluate(code: String) = runtime(code, WatchTrigger.Screen).check(event("start"), sample).observation
+    private suspend fun evaluate(code: String) = runtime(code, WatchTrigger.Screen()).check(event("start"), sample).observation
 
     @Test fun isolatedDeepFrozenPredicateHasNoForegroundBindings() = runBlocking {
         val result = evaluate("""
@@ -365,5 +368,93 @@ class WatchTest {
         assertTrue(runCatching {
             WatchProbe.evaluate(JSONObject().put("code", "if (").put("state", "{}").put("compileOnly", true))
         }.isFailure)
+    }
+
+    @Test fun defaultScreenWatchBaselinesDiffsNoiseAndBoundsObservation() = runBlocking {
+        val spec = WatchSpec.parse(JSONObject("""{"purpose":"Wait for support","on":{"screen":true}}"""))
+        assertNull(spec.check)
+        val rt = WatchRuntime(spec, { _, _ -> }, { _, _, _ -> error("file") }, { error("recent") }, evaluate = WatchProbe::evaluate)
+        val s0 = JSONObject("""{"app":"com.shop","lines":["Agent said","Ok","12:04 PM"],"text":"Agent said\nOk\n12:04 PM","truncated":false}""")
+        val r0 = rt.check(event("start"), s0)
+        assertNull("start without since must baseline quietly", r0.observation)
+
+        // Noise-only updates (clock tick + typing indicator) stay quiet.
+        val sNoise = JSONObject("""{"app":"com.shop","lines":["Agent said","Ok","12:05 PM","Abhishek is typing..."],"truncated":false}""")
+        val rNoise = rt.check(event("screen"), sNoise, r0)
+        assertNull("clock and typing indicator should not wake", rNoise.observation)
+
+        // Repeated identical line ("Ok") must still be detected via sequence diff.
+        val sRepeat = JSONObject("""{"app":"com.shop","lines":["Agent said","Ok","Ok","12:05 PM"],"truncated":false}""")
+        val rRepeat = rt.check(event("screen"), sRepeat, rNoise)
+        val obs = JSONObject(rRepeat.observation!!)
+        assertEquals("com.shop", obs.getString("app"))
+        assertEquals(1, obs.getJSONArray("added").length())
+        assertEquals("Ok", obs.getJSONArray("added").getString(0))
+        assertEquals(1, obs.getInt("addedCount"))
+
+        // Pre-action since catches an already-arrived reply on start.
+        val sinceSpec = WatchSpec.parse(JSONObject("""{"purpose":"Catch fast reply","on":{"screen":{"since":{"app":"com.shop","lines":["You said","Hi"]}}}}"""))
+        val rtSince = WatchRuntime(sinceSpec, { _, _ -> }, { _, _, _ -> error("file") }, { error("recent") }, evaluate = WatchProbe::evaluate)
+        val rFast = rtSince.check(event("start"), JSONObject("""{"app":"com.shop","lines":["You said","Hi","Agent said","$7.39 credit applied"],"truncated":false}"""))
+        val fastObs = JSONObject(rFast.observation!!)
+        assertEquals("$7.39 credit applied", fastObs.getJSONArray("added").getString(1))
+
+        // ignore: [] disables default noise filtering so clocks wake.
+        val noIgnoreSpec = WatchSpec.parse(JSONObject("""{"purpose":"Watch clock","on":{"screen":{"ignore":[]}}}"""))
+        val rtNoIgnore = WatchRuntime(noIgnoreSpec, { _, _ -> }, { _, _, _ -> error("file") }, { error("recent") }, evaluate = WatchProbe::evaluate)
+        val c0 = rtNoIgnore.check(event("start"), JSONObject("""{"app":"com.clock","lines":["12:04 PM"],"truncated":false}"""))
+        assertNull(c0.observation)
+        val c1 = rtNoIgnore.check(event("screen"), JSONObject("""{"app":"com.clock","lines":["12:05 PM"],"truncated":false}"""), c0)
+        assertEquals("12:05 PM", JSONObject(c1.observation!!).getJSONArray("added").getString(0))
+
+        // Oversized multi-byte diff stays <= 4096 UTF-8 bytes and prioritizes newest added lines.
+        val bigLines = (1..30).map { i -> "Message #$i: " + "é".repeat(120) }
+        val bigDiff = ScreenDiff.diff(emptyList(), bigLines)
+        val bigObs = ScreenDiff.buildObservation("com.shop", bigDiff, sampleTruncated = false)
+        assertTrue("UTF-8 size ${bigObs.toByteArray().size} > 4096", bigObs.toByteArray().size <= 4096)
+        val bigJson = JSONObject(bigObs)
+        assertTrue(bigJson.getBoolean("truncated"))
+        assertEquals(30, bigJson.getInt("addedCount"))
+        val kept = bigJson.getJSONArray("added")
+        assertTrue(kept.length() > 0)
+        assertTrue("newest line must be kept", kept.getString(kept.length() - 1).startsWith("Message #30:"))
+    }
+
+    @Test fun uiWaitDefaultsToScreenChangeAndPreservesQueryMode() = runBlocking {
+        var calls = 0
+        val snaps = listOf(
+            """{"app":"com.shop","lines":["You said","Hello","12:04 PM"],"text":"You said\nHello\n12:04 PM","truncated":false}""",
+            """{"app":"com.shop","lines":["You said","Hello","12:05 PM","Abhishek is typing..."],"text":"...","truncated":false}""",
+            """{"app":"com.shop","lines":["You said","Hello","Agent said","Credit applied!"],"text":"...","truncated":false}""",
+        )
+        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { op, _ ->
+            when (op) {
+                "snapshot" -> snaps[(calls++).coerceAtMost(snaps.lastIndex)]
+                "nodes" -> "[]"
+                else -> "{}"
+            }
+        }
+        try {
+            val out = js.run("""
+                const before = ui.snapshot();
+                const r = ui.wait({since: before, seconds: 2, stableMs: 0});
+                const keys = Object.keys(r);
+                const r2 = ui.wait({since: r.screen, seconds: 0.15, stableMs: 0});
+                print(JSON.stringify({changed: r.changed, added: r.added, hasScreenEnum: keys.includes('screen'), hasScreenProp: !!r.screen, r2Changed: r2.changed}));
+            """, 6000) {}
+            assertFalse(out, js.failed)
+            val parsed = JSONObject(out.trim())
+            assertTrue(parsed.getBoolean("changed"))
+            assertEquals("Credit applied!", parsed.getJSONArray("added").getString(1))
+            assertFalse("screen must be non-enumerable", parsed.getBoolean("hasScreenEnum"))
+            assertTrue("screen must be chainable via r.screen", parsed.getBoolean("hasScreenProp"))
+            assertFalse("timeout returns changed=false without throwing", parsed.getBoolean("r2Changed"))
+
+            // Query mode still throws on timeout; null throws TypeError.
+            val err1 = js.run("""ui.wait("NonexistentControl", 0.05)""", 6000) {}
+            assertTrue(err1, js.failed && "not on the screen" in err1)
+            val err2 = js.run("""ui.wait(null, 5)""", 6000) {}
+            assertTrue(err2, js.failed && "TypeError" in err2)
+        } finally { js.close() }
     }
 }

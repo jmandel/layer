@@ -366,7 +366,7 @@ class ActivityPresentationTest {
         assertEquals("2 watches", segments(listOf(watch, live)).single().full)
         assertEquals(Presence.NeedsYou, watch.copy(pending = 1).watchSegment().presence)
         assertTrue(watch.copy(repeat = true, status = WatchStatus.Expired).renewable)
-        val screen = watch.copy(on = WatchTrigger.Screen, display = 7)
+        val screen = watch.copy(on = WatchTrigger.Screen(), display = 7)
         assertTrue(screen.canPreview)
         assertFalse(screen.copy(expired = true).canPreview)
         val timer = watch.copy(on = WatchTrigger.Timer(now + 300000, null))

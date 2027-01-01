@@ -167,7 +167,7 @@ class WatchComposerTest {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val poll = WatchView(newId(), newId(), "News", WatchTrigger.Poll(30), "return false",
             System.currentTimeMillis() + HOUR, liveUntil = System.currentTimeMillis() + 900000)
-        val screen = poll.copy(id = newId(), purpose = "Reader", on = WatchTrigger.Screen,
+        val screen = poll.copy(id = newId(), purpose = "Reader", on = WatchTrigger.Screen(),
             app = "Reader", display = 7, liveUntil = null)
         val watches = mutableStateOf(listOf(poll, screen))
         val opened = mutableStateOf<ActivityKind?>(null)
@@ -201,7 +201,7 @@ class WatchComposerTest {
         val answering = mutableStateOf(false)
         val watching = mutableStateOf(true)
         val opened = mutableStateOf<ActivityKind?>(null)
-        val view = WatchView(chat, newId(), "Waiting for completion", WatchTrigger.Screen,
+        val view = WatchView(chat, newId(), "Waiting for completion", WatchTrigger.Screen(),
             "return false", System.currentTimeMillis() + 300000, app = "Example", display = 7)
         compose.setContent {
             Column {

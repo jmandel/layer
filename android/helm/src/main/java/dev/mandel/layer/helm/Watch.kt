@@ -8,7 +8,45 @@ internal sealed interface WatchTrigger {
     data class Poll(val seconds: Int) : WatchTrigger
     data class Notification(val filter: NotificationFilter) : WatchTrigger
     data class Timer(val due: Long, val delayMs: Long?) : WatchTrigger
-    data object Screen : WatchTrigger
+    data class Screen(
+        val sinceApp: String? = null,
+        val sinceLines: List<String>? = null,
+        val ignore: List<String>? = null,
+    ) : WatchTrigger {
+        companion object {
+            fun parse(raw: Any?): Screen = when (raw) {
+                true -> Screen()
+                is JSONObject -> {
+                    raw.only("since", "ignore")
+                    var sinceApp: String? = null
+                    var sinceLines: List<String>? = null
+                    if (raw.has("since")) {
+                        val s = raw.optJSONObject("since") ?: error("screen.since must be a snapshot object from ui.snapshot()")
+                        sinceApp = (s.opt("app") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        val arr = s.optJSONArray("lines") ?: error("screen.since needs a lines array")
+                        require(arr.length() <= 512) { "screen.since has too many lines" }
+                        val parsed = ArrayList<String>(arr.length())
+                        var totalBytes = 0
+                        for (i in 0 until arr.length()) {
+                            val line = arr.opt(i) as? String ?: error("screen.since.lines must contain strings")
+                            require(line.length <= 1024) { "screen.since line is too long" }
+                            totalBytes += line.toByteArray().size + 1
+                            require(totalBytes <= 32_768) { "screen.since exceeds 32 KiB" }
+                            if (line.isNotEmpty()) parsed.add(line)
+                        }
+                        sinceLines = parsed
+                    }
+                    val ignore = if (raw.has("ignore")) {
+                        val arr = raw.optJSONArray("ignore") ?: error("screen.ignore must be an array of strings or regexes")
+                        List(arr.length()) { arr.opt(it) as? String ?: error("screen.ignore entries must be strings or regexes") }
+                            .also(ScreenDiff::validateIgnore)
+                    } else null
+                    Screen(sinceApp, sinceLines, ignore)
+                }
+                else -> error("Use on:{screen:true} or on:{screen:{since?,ignore?}}")
+            }
+        }
+    }
     data object TaskExit : WatchTrigger
     /** Chrome DevTools events of one open tab. [since] is a web.cdpEvents cursor, and 0 takes all that's buffered. */
     data class Cdp(val tabId: String, val methods: List<String> = emptyList(), val match: String? = null,
@@ -76,7 +114,7 @@ internal data class WatchSpec(
         /** The longest a watch with this trigger can be told to wait. */
         private fun longest(on: WatchTrigger) = when (on) {
             is WatchTrigger.Cdp -> 1_800L
-            WatchTrigger.Screen -> 300L
+            is WatchTrigger.Screen -> 300L
             else -> 86_400L
         }
 
@@ -87,7 +125,7 @@ internal data class WatchSpec(
             val on = args.getJSONObject("on")
             require(on.length() == 1) { "Provide exactly one trigger" }
             val trigger = when (on.keys().next()) {
-                "screen" -> WatchTrigger.Screen.also { require(on.get("screen") == true) }
+                "screen" -> WatchTrigger.Screen.parse(on.get("screen"))
                 "notification" -> WatchTrigger.Notification(NotificationFilter.parse(on.getJSONObject("notification"), resolve))
                 "cdp" -> WatchTrigger.Cdp.parse(on.getJSONObject("cdp"))
                 "everySeconds" -> WatchTrigger.Poll(on.number("everySeconds", 15, 60).toInt())
@@ -133,7 +171,7 @@ internal data class WatchSpec(
                 .also { require(!it.isNullOrBlank() && it.toByteArray().size <= max) { "Provide nonblank $key up to $max bytes" } }
             val code = text("check", 8192)
             require(code != null || trigger is WatchTrigger.Timer || trigger is WatchTrigger.Notification ||
-                trigger is WatchTrigger.Cdp) { "Provide a check" }
+                trigger is WatchTrigger.Cdp || trigger is WatchTrigger.Screen) { "Provide a check" }
             val state = if (args.has("state")) args.getJSONObject("state").toString() else "{}"
             require(state.toByteArray().size <= 65536) { "Watch state exceeds 64 KiB" }
             return WatchSpec(purpose.trim(), trigger, repeat, state, code, text("prompt", 2048), timeout, from, until)
@@ -218,7 +256,7 @@ internal data class WatchView(
         is WatchTrigger.Notification -> WatchMode.Notification
         is WatchTrigger.Timer -> WatchMode.Timer
         is WatchTrigger.Cdp -> WatchMode.Cdp
-        WatchTrigger.Screen -> WatchMode.Screen
+        is WatchTrigger.Screen -> WatchMode.Screen
         WatchTrigger.TaskExit -> error("Internal task subscriptions have no Watch UI")
     }
     fun waiting(now: Long = System.currentTimeMillis()) = status == WatchStatus.Watching && from != null && now < from
@@ -234,7 +272,7 @@ internal data class WatchView(
         .put("powerLimited", powerLimited).put("due", due.takeIf { on is WatchTrigger.Timer })
         .put("from", from).put("until", until)
         .put("liveUntil", liveUntil).put("coastSeconds", 900.takeIf { on is WatchTrigger.Poll })
-        .put("expiresAt", expiresAt).put("survivesRestart", on != WatchTrigger.Screen && on !is WatchTrigger.Cdp)
+        .put("expiresAt", expiresAt).put("survivesRestart", on !is WatchTrigger.Screen && on !is WatchTrigger.Cdp)
         .put("tab", (on as? WatchTrigger.Cdp)?.tabId)
         .put("checks", checks).put("droppedCount", droppedCount)
         .put("wakeLimitPerHour", 30).put("wakes", wakes).put("lastChecked", lastChecked)

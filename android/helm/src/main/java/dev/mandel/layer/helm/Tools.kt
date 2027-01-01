@@ -190,7 +190,7 @@ When capabilities().scratch, scratch.put(key, json), scratch.get(key), scratch.k
 db("select ...", value, ...) looks things up in """
 
     private const val WATCH = """
-watch({purpose,on,repeat?,from?,until?,state?,check?,timeoutSeconds?,prompt?}) observes for this chat. Use on:{afterSeconds}, {at:epochMs}, {everySeconds:15..60}, {notification:{app}}, {cdp:{tab,methods?,match?,since?}} or {screen:true}. Set repeat:true for changes, from/until (epochMs) for a bounded window on notification or everySeconds watches, or timeoutSeconds to wake by a deadline. Isolated check JS gets event and state. Return false to stay quiet, true/object to wake. Separate public HTTPS from private reads. End after arming. watch.list(), watch.stop(id). Read guide("watches")."""
+watch({purpose,on,repeat?,from?,until?,state?,check?,timeoutSeconds?,prompt?}) observes for this chat. Use on:{afterSeconds}, {at:epochMs}, {everySeconds:15..60}, {notification:{app}}, {cdp:{tab,methods?,match?,since?}} or {screen:true} / {screen:{since?,ignore?}}. Screen watches omit check by default to wake on any real screen change (pass a prior snapshot as since so fast replies aren't missed). Set repeat:true for recurring notification/poll changes, from/until (epochMs) for bounded windows, or timeoutSeconds for deadlines. End after arming. watch.list(), watch.stop(id). Read guide("watches")."""
     private const val ROUTINE_COORDINATION = """
 Check swarm.status() and reuse roles. End your turn while workers run. Replies and idle findings resume this trigger. trigger.resolve(...) requires no working or queued workers. Parked workers are quiet. Only watch.list(), schedule.list() and schedule.get(id) for automation."""
     private fun automation(authority: TurnAuthority) = when (authority) {
@@ -216,7 +216,7 @@ read(path) and write(path, text) for files.
 look(path, page) shows you a picture or a page of a PDF from the phone.
 
 Apps, on your own hidden screen:
-Screen actions automatically return the settled screen when the program ends. Usually end right after ui.open, ui.tap, or navigation—do not add sleep() or print(ui.see()) to refresh. Use ui.wait(x, seconds) when later lines in the same program depend on a control.
+Screen actions automatically return the settled screen when the program ends. Usually end right after ui.open, ui.tap, or navigation—do not add sleep() or print(ui.see()) to refresh. Use ui.wait(x, seconds) for a known control, or ui.wait({seconds, since}) to wait for any screen change (never write brittle keyword or label-diff loops). For waits over ~60s (up to 5m), end the turn with watch({purpose, on:{screen:{since}}}).
 ui.capture(target?, options?) makes a private temporary image. Use an element or integer screen-pixel rectangle. Share shot.path with ui.open and an exact app, or copy to Linux. No image paste. Verify import visually.
 ui.open(target): an app's name or package, a link (a web link opens in Chrome Canary; for the site's own app name it: {app: "YouTube"}), a file's path, a settings page such as "android.settings.BLUETOOTH_SETTINGS", or "package/.Activity". ui.open(target, {app, action, type, extras: {name: value}}) to choose the app or send an exact intent.
 ui.see() returns the screen as text, with a [number] for each control, when your program itself needs to inspect the text. ui.report("auto") shortens repeats except after navigation. "full" keeps all controls, "summary" highlights changes, "none" skips the automatic view for this program. Errors, popups and confirmation prompts still show. Long field values are clipped in all automatic views. Print ui.see() for details.
@@ -227,7 +227,7 @@ ui.setText(x, text, {mode:"selection",verify:"exact"}) splices a known plain sel
 ui.paste(options) with {text,html?} pastes into the focused field. Shared clipboard, best-effort restore of simple text only. Use only when needed and verify the result.
 For ordinary keyboard characters ui.keys("text") types at the cursor. ui.key("enter") presses a key: tab, escape, backspace, page_down, "ctrl+a", "shift+tab".
 ui.scroll("down") moves the largest list, or the page where there's none, and is false when nothing moved. ui.drag(x, x, seconds); [px, py] is a spot in your last picture. ui.back().
-ui.wait(x, seconds) returns the element once it's there. ui.find(x) returns it or null, ui.findAll(x) all of them; x can also be a regular expression or a test such as e => e.edit.
+ui.wait(seconds?) or ui.wait({seconds?,since?,stableMs?,ignore?}) waits for any real screen change (ignoring clocks/typing by default) and returns {changed,app,added,removed,truncated} plus chainable non-enumerable .screen without throwing on timeout. ui.wait(x, seconds) waits for a known element (string, RegExp, or predicate e => e.edit). ui.find(x) returns it or null, ui.findAll(x) all of them.
 An element has label, words (all the text inside it), checked, selected, edit, id, at [left, top, right, bottom], up, kids; and tap(), hold(), type(text, enter), set(on), scroll("down"), and do("name") for any other action it offers.
 ui.rows(x) reads a list from here down as an array, one text per row, and marks where any may be missing; without x, the largest list. Read the whole list before you say what's best, cheapest, newest or missing, and compare in the program. For drawn text, loop over the list itself: do { ... ui.ocr(list) ... } while (list.scroll()), or for a page without one ui.ocr() and ui.scroll().
 ui.look() shows you a picture of the screen, ui.look(x) one control close up; 4 at most in a program. For images, maps, charts, or a tap that did nothing.
@@ -354,7 +354,7 @@ watch({purpose,on,...}), watch.list(), watch.stop(id). Separate private reads fr
                 append(browserDescription(browserAccess(authority, off, privateData, browser)))
                 append(" http(url, opts?).")
             }
-            if (phone) append(" UI actions return settled screens. Use ui.wait(x,sec) for controls.")
+            if (phone) append(" UI actions return settled screens. Use ui.wait({since,seconds}) for screen changes or ui.wait(x,sec) for controls.")
             append("\nFunctions: print(v), sleep(s), capabilities(), guide(name), guideInfo(name), apps(\"name\"), db(sql, ...), scratch.{get,put,keys,remove}.")
             if (authority == TurnAuthority.Interactive || authority == TurnAuthority.Resumption)
                 append("\nPlan: scratch.put(\"plan\",[{text,done?}]).")

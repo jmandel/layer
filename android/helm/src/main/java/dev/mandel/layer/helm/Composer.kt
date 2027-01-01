@@ -32,6 +32,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -335,11 +336,14 @@ internal fun composerExpanded(focused: Boolean, draft: Draft, listening: Boolean
  */
 internal fun roomForMic(width: Dp, others: Int): Boolean = width >= 8.dp + TouchMin * (others + 1) + 72.dp
 
+/** Whether the model selector fits beside [buttons] touch slots in a row [width] wide. */
+internal fun roomForModel(width: Dp, buttons: Int): Boolean = width >= 8.dp + TouchMin * buttons + 72.dp
+
 /**
  * What to do next, all within reach of a thumb. At rest it's one row. Once there's something to say, the message is
  * on top, and under it what goes with it (files, tools, the model) and ways to send it. What's in
  * it is the draft of [chat], or Home's. While the chat is busy ([onStop]) and
- * there's something to send, when it'll be read takes the place of tools and model.
+ * there's something to send, the Send button becomes a split pill whose chevron opens delivery timing.
  * Each new [focus] puts the cursor in it.
  */
 @Composable
@@ -392,9 +396,9 @@ fun Composer(
     val shell by LayerShell.state.collectAsState()
     val phoneBlocked = onAllow != null && Tools.Group.PHONE !in off && connected == null &&
         shell != LayerShell.State.UNKNOWN && shell != LayerShell.State.READY
-    val waiting = onStop != null && ready
-    val toolsShown = expanded && !waiting && onAllow != null
+    val toolsShown = expanded && onAllow != null
     val stoppable = onStop != null && ownership !is ScreenOwnership.RecoveryRequired
+    val away = ownership is ScreenOwnership.Transfer
     val ring = contextRing?.takeIf { expanded || contextLevel != null && contextLevel >= ContextLevel.GETTING_FULL }
     val add: @Composable () -> Unit = { AddButton(phoneBlocked && !toolsShown) { adding = true } }
     val mic: @Composable () -> Unit = {
@@ -433,35 +437,32 @@ fun Composer(
                 }
             }
             if (expanded) BoxWithConstraints {
-                val others = 1 + listOf(toolsShown, ring != null, stoppable, ready).count { it }
+                val splitSend = ready && onStop != null
+                val others = 1 + listOf(toolsShown, ring != null, stoppable, ready).count { it } + if (splitSend) 1 else 0
+                val showMic = host.voice.listening || !ready || roomForMic(this@BoxWithConstraints.maxWidth, others)
+                val showModel = model != null && roomForModel(this@BoxWithConstraints.maxWidth, others + if (showMic) 1 else 0)
                 Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     add()
-                    if (waiting) Box(Modifier.weight(1f)) {
-                        var choosing by remember { mutableStateOf(false) }
-                        Named(usual.queueLabel(ownership is ScreenOwnership.Transfer), "Choose delivery time", lines = 2) { choosing = true }
-                        SendMenu(choosing, usual, { choosing = false }) { send(it) }
-                    } else {
-                        // Coloured while something is off, or while Phone is on but Layer can't connect.
-                        if (toolsShown) LayerIconButton(
-                            R.drawable.ic_helm_tools,
-                            when {
-                                phoneBlocked -> "Tools, phone access unavailable"
-                                off.isEmpty() -> "Tools"
-                                else -> "Tools, ${off.size} off"
-                            },
-                            onClick = { allowing = true },
-                            tint = when {
-                                phoneBlocked -> LocalLayerSignals.current.attention
-                                off.isNotEmpty() -> scheme.primary
-                                else -> scheme.onSurfaceVariant
-                            },
-                        )
-                        Box(Modifier.weight(1f)) { if (model != null) Named(shortModel(model), "Change model", onClick = onModel) }
-                    }
+                    // Coloured while something is off, or while Phone is on but Layer can't connect.
+                    if (toolsShown) LayerIconButton(
+                        R.drawable.ic_helm_tools,
+                        when {
+                            phoneBlocked -> "Tools, phone access unavailable"
+                            off.isEmpty() -> "Tools"
+                            else -> "Tools, ${off.size} off"
+                        },
+                        onClick = { allowing = true },
+                        tint = when {
+                            phoneBlocked -> LocalLayerSignals.current.attention
+                            off.isNotEmpty() -> scheme.primary
+                            else -> scheme.onSurfaceVariant
+                        },
+                    )
+                    Box(Modifier.weight(1f)) { if (showModel) Named(shortModel(model), "Change model", onClick = onModel) }
                     ring?.invoke()
-                    if (host.voice.listening || !ready || roomForMic(this@BoxWithConstraints.maxWidth, others)) mic()
+                    if (showMic) mic()
                     if (stoppable) StopButton(requireNotNull(onStop))
-                    if (ready) SendButton(if (onStop != null) usual else null) { send(it) }
+                    if (ready) SendButton(if (onStop != null) usual else null, away = away) { send(it) }
                 }
             }
         }
@@ -533,33 +534,59 @@ private fun Named(text: String, description: String, lines: Int = 1, onClick: ()
     Icon(painterResource(R.drawable.ic_helm_down), description, Modifier.padding(start = 4.dp).size(18.dp))
 }
 
-/** Sends as [usual], or when held asks when. With no [usual] the chat is idle, so there's nothing to ask. */
+/** Sends as [usual], or opens delivery choices from the attached split chevron (or long-press). With no [usual] the chat is idle. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun SendButton(usual: How?, enabled: Boolean = true, onSend: (How?) -> Unit) {
+private fun SendButton(usual: How?, enabled: Boolean = true, away: Boolean = false, onSend: (How?) -> Unit) {
     var choosing by remember { mutableStateOf(false) }
     val feel = LocalHapticFeedback.current
     val scheme = MaterialTheme.colorScheme
-    Box(
-        Modifier.size(TouchMin).clip(CircleShape).combinedClickable(
-            enabled, role = Role.Button, onLongClickLabel = if (usual != null) "Choose delivery time" else null,
-            onLongClick = if (usual != null) ({ feel.performHapticFeedback(HapticFeedbackType.LongPress); choosing = true }) else null,
-        ) { onSend(null) }.semantics {
-            if (usual != null) customActions = HOWS.filter { it != usual }.map { h -> CustomAccessibilityAction(h.sending) { onSend(h); true } }
-        },
-        Alignment.Center,
-    ) {
-        Box(Modifier.size(40.dp).background(if (enabled) scheme.primary else scheme.surfaceContainerHigh, CircleShape), Alignment.Center) {
-            Icon(painterResource(R.drawable.ic_helm_send), usual?.sending ?: "Send", Modifier.size(24.dp),
-                tint = if (enabled) scheme.onPrimary else LocalLayerSignals.current.ink3)
+    val fill = if (enabled) scheme.primary else scheme.surfaceContainerHigh
+    val ink = if (enabled) scheme.onPrimary else LocalLayerSignals.current.ink3
+    if (usual == null) {
+        Box(
+            Modifier.size(TouchMin).clip(CircleShape).clickable(enabled, role = Role.Button) { onSend(null) },
+            Alignment.Center,
+        ) {
+            Box(Modifier.size(40.dp).background(fill, CircleShape), Alignment.Center) {
+                Icon(painterResource(R.drawable.ic_helm_send), "Send", Modifier.size(24.dp), tint = ink)
+            }
         }
-        if (usual != null) SendMenu(choosing, usual, { choosing = false }, onSend)
+        return
+    }
+    val leftShape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp, topEnd = 4.dp, bottomEnd = 4.dp)
+    val rightShape = RoundedCornerShape(topStart = 4.dp, bottomStart = 4.dp, topEnd = 20.dp, bottomEnd = 20.dp)
+    Box {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(TouchMin).clip(leftShape).combinedClickable(
+                    enabled, role = Role.Button, onLongClickLabel = "Choose delivery time",
+                    onLongClick = { feel.performHapticFeedback(HapticFeedbackType.LongPress); choosing = true },
+                ) { onSend(null) }.semantics {
+                    customActions = HOWS.filter { it != usual }.map { h -> CustomAccessibilityAction(h.sending(away)) { onSend(h); true } }
+                },
+                Alignment.Center,
+            ) {
+                Box(Modifier.padding(start = 4.dp, end = 1.dp, top = 4.dp, bottom = 4.dp).size(width = 43.dp, height = 40.dp).background(fill, leftShape), Alignment.Center) {
+                    Icon(painterResource(R.drawable.ic_helm_send), usual.sending(away), Modifier.size(22.dp), tint = ink)
+                }
+            }
+            Box(
+                Modifier.size(TouchMin).clip(rightShape).clickable(enabled, role = Role.Button) { choosing = true },
+                Alignment.Center,
+            ) {
+                Box(Modifier.padding(start = 1.dp, end = 4.dp, top = 4.dp, bottom = 4.dp).size(width = 43.dp, height = 40.dp).background(fill, rightShape), Alignment.Center) {
+                    Icon(painterResource(R.drawable.ic_helm_down), "Send options", Modifier.size(20.dp), tint = ink)
+                }
+            }
+        }
+        SendMenu(choosing, usual, away, { choosing = false }, onSend)
     }
 }
 
 @Composable
-private fun SendMenu(open: Boolean, usual: How, onDismiss: () -> Unit, onSend: (How) -> Unit) = DropdownMenu(open, onDismiss, properties = OVER_KEYBOARD) {
-    for (h in HOWS) HowItem(h, h.sending, h == usual) { onDismiss(); onSend(h) }
+private fun SendMenu(open: Boolean, usual: How, away: Boolean = false, onDismiss: () -> Unit, onSend: (How) -> Unit) = DropdownMenu(open, onDismiss, properties = OVER_KEYBOARD) {
+    for (h in HOWS) HowItem(h, h.sending(away), h == usual) { onDismiss(); onSend(h) }
 }
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
