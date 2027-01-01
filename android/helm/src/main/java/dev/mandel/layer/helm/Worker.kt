@@ -1230,6 +1230,8 @@ class Worker(
             "gateway timeout",
             "empty response",
             "couldn't reach",
+            "stream ended unexpectedly",
+            "ended unexpectedly before completion",
         )
 
         internal fun isRetryable(error: InferenceError): Boolean {

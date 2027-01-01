@@ -4,6 +4,7 @@ import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -73,6 +74,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
@@ -82,9 +84,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
@@ -378,9 +382,11 @@ private fun ChatColumn(
                 show(if (id == root) null else ChatDetail.Worker(id))
             }
             detail is ChatDetail.Screen -> if (!expanded) {
-                ScreenPane(detail, run, gutter, ::back, expand) {
+                ScreenPane(host, detail, chat, run, gutter, ::back, expand) {
                     // Follow without clearing focus so typing in the adjacent chat composer isn't interrupted.
-                    navigation.dispatch(nav.showDetail(detail.copy(sessionId = it.displaySession)))
+                    // A pane on its way out is still composed, and mustn't bring itself back.
+                    val now = navigation.nav
+                    if (now.open?.active == owner) navigation.dispatch(now.showDetail(detail.copy(sessionId = null)))
                 }
             }
             detail is ChatDetail.Browser -> BrowserPane(agent, detail, gutter, width >= 600f, ::back)
@@ -448,23 +454,76 @@ private fun MarkSeen(agent: Agent, chat: Chat) {
     }
 }
 
+/** The chat's screen while it has one, and how it last looked in between. [follow] goes on to a newer session. */
 @Composable
 private fun ScreenPane(
-    detail: ChatDetail.Screen, run: Run?, gutter: Dp, back: () -> Unit, expand: (Rect) -> Unit, replace: (Run) -> Unit,
+    host: Host, detail: ChatDetail.Screen, chat: Chat?, run: Run?, gutter: Dp, back: () -> Unit, expand: (Rect) -> Unit,
+    follow: () -> Unit,
 ) {
     val display = run?.screen
     val live = display != null && (detail.sessionId == null || detail.sessionId == run.displaySession)
     var at by remember(run?.displaySession, display, run?.shape, run?.preview) { mutableStateOf(Rect.Zero) }
+    // Read while the screen is still live too, so it's there when the turn ends.
+    val last = rememberLastScreen(chat)
+    if (display != null && !live) LaunchedEffect(run.displaySession) { follow() }
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-        DetailBar(if (live) "Live screen" else "Screen ended", gutter, null, back,
+        DetailBar(if (live) "Live screen" else if (run != null) "Screen" else "Last screen", gutter, null, back,
             actions = if (live && run.transfer == null) listOf("Full screen" to { expand(at) }) else emptyList())
-        if (live) {
-            val use = remember(display) { androidx.compose.runtime.mutableLongStateOf(0L) }
-            if (run.transfer == null) PreviewLifetime(display, use)
-            Box(Modifier.weight(1f).padding(horizontal = gutter, vertical = 8.dp)) { StageScreen(run, use) { at = it } }
-        } else if (display != null) {
-            TextButton({ replace(run) }) { Text("Open new screen") }
+        Box(Modifier.weight(1f).padding(horizontal = gutter, vertical = 8.dp)) {
+            if (live) {
+                val use = remember(display) { androidx.compose.runtime.mutableLongStateOf(0L) }
+                if (run.transfer == null) PreviewLifetime(display, use)
+                StageScreen(run, use) { at = it }
+            } else LastScreen(host, chat, last, running = run != null)
         }
+    }
+}
+
+/** [image] is null when there's no picture for [at]. */
+private class LastPicture(val at: String?, val image: ImageBitmap?)
+
+/** Null until it's been looked for. An older picture stays until the newer one is read. */
+@Composable
+private fun rememberLastScreen(chat: Chat?): LastPicture? {
+    val agent = LocalContext.current.agent
+    val at = chat?.pictureAt
+    val last by key(chat?.id) {
+        produceState<LastPicture?>(null, at) {
+            value = LastPicture(at, withContext(Dispatchers.IO) { at?.let { agent.chats.picture("left-$it", 960) } })
+        }
+    }
+    return last
+}
+
+/** Laid out as [StageScreen] is, so the picture hardly moves when the screen comes back. */
+@Composable
+private fun LastScreen(host: Host, chat: Chat?, last: LastPicture?, running: Boolean) {
+    val agent = LocalContext.current.agent
+    val quiet = MaterialTheme.colorScheme.surfaceContainerLow
+    val ink = HelmTheme.signals.ink3
+    val spoken = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+    val image = last?.image
+    if (image == null) {
+        Box(Modifier.fillMaxSize().clip(TileShape).background(quiet).padding(16.dp), Alignment.Center) {
+            // Says nothing while a picture is still being read.
+            if (running || last != null && last.at == chat?.pictureAt) {
+                Text(if (running) "Waiting for screen…" else "No screen yet", spoken, style = HelmText.rowMeta, color = ink)
+            }
+        }
+        return
+    }
+    Column(Modifier.fillMaxSize().clip(TileShape).background(quiet)) {
+        Row(Modifier.fillMaxWidth().height(SCREEN_BAR).padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(if (running) "Waiting for screen…" else "Resumes on next step", spoken.weight(1f),
+                style = HelmText.rowMeta, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (chat != null) chat.lastApp?.let { app ->
+                TextButton({ agent.releaseParkedScreen(chat.id); host.openApp(app) }, Modifier.heightIn(min = TouchMin)) {
+                    Text("Open app", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Image(image, "Last screen, as Helm left it", Modifier.weight(1f).fillMaxWidth())
     }
 }
 

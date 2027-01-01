@@ -290,7 +290,7 @@ class OpenRouterEngine(
                 send(
                     InferenceEvent.Failed(
                         InferenceError(
-                            InferenceErrorCode.PROVIDER_ERROR,
+                            InferenceErrorCode.INTERRUPTED,
                             "OpenRouter stream ended unexpectedly before completion.",
                         ),
                         serving = currentServing(),

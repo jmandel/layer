@@ -30,13 +30,16 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -352,6 +355,7 @@ internal fun ActivitySheets(
     }
 }
 
+/** The chat's plan, step by step. It can be cleared only while [idle], since a running Helm is still working from it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChecklistSheet(checklist: Checklist, idle: Boolean, onClear: () -> Unit, dismiss: () -> Unit) {
@@ -359,39 +363,59 @@ internal fun ChecklistSheet(checklist: Checklist, idle: Boolean, onClear: () -> 
     ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = colors.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Plan", style = MaterialTheme.typography.titleLarge)
+            .padding(start = 24.dp, end = 24.dp, bottom = 12.dp)) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 4.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f), Arrangement.spacedBy(8.dp)) {
+                    Text("Plan", Modifier.alignByBaseline().semantics { heading() },
+                        style = MaterialTheme.typography.titleLarge, color = colors.onSurface)
                     Text("${checklist.completed} of ${checklist.steps.size} complete",
-                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        Modifier.weight(1f).alignByBaseline().semantics { liveRegion = LiveRegionMode.Polite },
+                        style = HelmText.rowMeta.tabular, color = HelmTheme.signals.ink3)
                 }
-                TextButton(onClick = onClear, enabled = idle) { Text("Clear") }
+                // Moved over by its own padding, so the word ends on the rail.
+                if (idle) TextButton(onClear, Modifier.offset(x = 12.dp).heightIn(min = TouchMin)) {
+                    Text("Clear", color = colors.onSurfaceVariant)
+                }
             }
-            HorizontalDivider()
-            checklist.steps.forEachIndexed { index, step ->
-                val current = index == checklist.currentIndex
-                val status = when {
-                    step.done -> "Done"
-                    current -> "Current"
-                    else -> "Pending"
-                }
-                val tint = if (current) colors.onPrimaryContainer else colors.onSurfaceVariant
-                Row(Modifier.fillMaxWidth()
-                    .then(if (current) Modifier.background(colors.primaryContainer, RoundedCornerShape(12.dp)) else Modifier)
-                    .semantics(mergeDescendants = true) { stateDescription = status }
-                    .padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-                        if (step.done) Icon(painterResource(LayerIcons.Check), null, Modifier.size(20.dp), tint = tint)
-                        else Text("${index + 1}", style = MaterialTheme.typography.labelLarge, color = tint)
-                    }
-                    Column(Modifier.weight(1f)) {
-                        if (current) Text("Current", style = MaterialTheme.typography.labelMedium, color = tint)
-                        Text(step.text, style = MaterialTheme.typography.bodyLarge,
-                            color = if (current || step.done) tint else colors.onSurface)
-                    }
+            Column(Modifier.fillMaxWidth().semantics { collectionInfo = CollectionInfo(checklist.steps.size, 1) }) {
+                checklist.steps.forEachIndexed { index, step ->
+                    ChecklistRow(index, step, current = index == checklist.currentIndex, idle = idle)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ChecklistRow(index: Int, step: Checklist.Step, current: Boolean, idle: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val ink3 = HelmTheme.signals.ink3
+    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {
+        stateDescription = when {
+            step.done -> "Done"
+            !current -> "Pending"
+            idle -> "Next"
+            else -> "In progress"
+        }
+        collectionItemInfo = CollectionItemInfo(index, 1, 0, 1)
+    }.padding(vertical = 8.dp), Arrangement.spacedBy(12.dp)) {
+        // As tall as the first line of the step, at any font size.
+        val line = with(LocalDensity.current) { 20.sp.toDp() }
+        Box(Modifier.size(20.dp, line).clearAndSetSemantics {}, Alignment.Center) {
+            when {
+                step.done -> Icon(painterResource(LayerIcons.Check), null, Modifier.size(18.dp), tint = ink3)
+                current && !idle -> PresenceMark(Presence.Running)
+                // Two large digits can be wider than the slot. They spill over evenly instead of wrapping.
+                else -> Text("${index + 1}", Modifier.wrapContentWidth(unbounded = true),
+                    style = MaterialTheme.typography.labelMedium.tabular, color = if (current) colors.onSurface else ink3)
+            }
+        }
+        Text(step.text, Modifier.weight(1f), style = HelmText.trace,
+            fontWeight = if (current) FontWeight.Medium else FontWeight.Normal,
+            color = when {
+                step.done -> ink3
+                current -> colors.onSurface
+                else -> colors.onSurfaceVariant
+            })
     }
 }

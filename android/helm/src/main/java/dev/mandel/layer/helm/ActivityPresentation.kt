@@ -191,7 +191,7 @@ internal fun activitySegments(
         add(ActivitySegment(ActivityKind.Browser, label, label, presence, browserSelected, waiting?.handoffReason))
     }
     if (screenLive || screenSelected) {
-        val label = if (!screenLive) "Screen ended" else if (screenNeedsYou) "Screen · Needs you" else "Screen live"
+        val label = if (!screenLive) "Last screen" else if (screenNeedsYou) "Screen · Needs you" else "Screen live"
         add(ActivitySegment(ActivityKind.Screen, label, label,
             if (!screenLive) Presence.Idle else if (screenNeedsYou) Presence.NeedsYou else Presence.Running, screenSelected))
     }

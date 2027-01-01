@@ -64,7 +64,8 @@ class WatchComposerTest {
     private val watch = WatchView("root", "watch", "News", WatchTrigger.Poll(30), "return false", Long.MAX_VALUE)
     private val member = AgentMember("root", "child", "root", "agent", AgentKind.SWARM, "read", MemberState.Working, 1, null, true)
 
-    private val expanded = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Expanded")
+    private fun says(state: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, state)
+    private val expanded = says("Expanded")
     private val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
 
     @Test fun theBarOpensTheFirstAndItsTrayTheRestAtBothWidths() {
@@ -143,10 +144,19 @@ class WatchComposerTest {
             }
         }
         compose.onNodeWithContentDescription("Plan, 0/1 · Find flights").performClick()
-        compose.onNodeWithText("Clear").assertIsNotEnabled()
+        val step = compose.onNodeWithText("Find flights")
+        step.assert(says("In progress"))
+        compose.onNodeWithText("Clear").assertDoesNotExist()
+        compose.runOnIdle { idle.value = true }
+        step.assert(says("Next"))
+        compose.onNodeWithText("Clear").assertIsEnabled()
+        compose.runOnIdle { idle.value = false }
+        compose.onNodeWithText("Clear").assertDoesNotExist()
         compose.runOnIdle { plan.value = Checklist(listOf(Checklist.Step("Find flights", true))) }
         compose.onNodeWithContentDescription("Plan, 0/1 · Find flights").assertDoesNotExist()
         compose.onNodeWithText("1 of 1 complete").assertExists()
+        step.assert(says("Done"))
+        compose.onNodeWithText("Clear").assertDoesNotExist()
         compose.runOnIdle { idle.value = true }
         compose.onNodeWithText("Clear").assertIsEnabled().performClick()
         compose.runOnIdle { assertNull(detail.value) }

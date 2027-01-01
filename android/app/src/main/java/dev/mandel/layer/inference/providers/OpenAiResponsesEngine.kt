@@ -304,7 +304,7 @@ class OpenAiResponsesEngine(
                 send(
                     InferenceEvent.Failed(
                         InferenceError(
-                            InferenceErrorCode.PROVIDER_ERROR,
+                            InferenceErrorCode.INTERRUPTED,
                             "OpenAI stream ended unexpectedly before completion.",
                         ),
                         serving = currentServing(),

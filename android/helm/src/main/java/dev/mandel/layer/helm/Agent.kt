@@ -1926,7 +1926,13 @@ class Agent(private val app: Context) {
             }
             val screen = leaving.screen ?: return
             if (server == null) return
-            if (store.run(id)?.ownership == ScreenOwnership.Finished && server.availability(screen) == PreviewAvailability.Visible) {
+            val helms = when (leaving.ownership) {
+                ScreenOwnership.Finished -> true
+                // Cut short. Stopping hides an earlier handoff, but that one left the preview unknown.
+                ScreenOwnership.Helm, ScreenOwnership.Stopped -> leaving.preview == PreviewAvailability.Visible
+                else -> false
+            }
+            if (helms && server.availability(screen) == PreviewAvailability.Visible) {
                 runCatching { server.picture(screen, 900) }.getOrNull()?.let { b ->
                     if (leaf == null || store.chat(id) == null) return@let
                     runCatching { chats.savePicture("left-$leaf", b) }

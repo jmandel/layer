@@ -63,7 +63,7 @@ Background runtime events (**swarms, live screens, live previews, background tas
 
 - **Unfolded:** Tapping an item opens that Detail root (collapsing Home) and highlights the item in `surfaceContainerHigh`. Tapping a highlighted item collapses Detail; tapping a different one replaces Detail.
 - **Folded:** Tapping an item pushes full-screen Detail over the chat.
-- An item that was live while its Detail was open stays until that Detail closes, so `"Screen ended"` / `"Cedar Dental · Ended"` remains coherent. Something already over, opened from elsewhere, never enters the dock.
+- An item that was live while its Detail was open stays until that Detail closes, so `"Last screen"` / `"Cedar Dental · Ended"` remains coherent. Something already over, opened from elsewhere, never enters the dock.
 - The open tray takes Back first, and only while it's open.
 
 **Finished and parked things** are at the top of `Files`, each only when there's something: `Agents & board`, `Browser` (with **Close all** unless a tab is in use by a run, waits for the owner or is under their control), `Plan`, `Tasks`, and `Calls` (under way, and those that were answered). `Call`, `Browser` and `Tasks` opened there have `up = Files`, so Back returns to it. `Board` has no `up`, so Back from it closes Detail. Receipts in the thread open `Board` and `Call`, and tab cards open `Browser`, with nothing above them. A tab card is a link and not a toggle: with the browser already open it only changes the tab.
@@ -184,7 +184,7 @@ internal sealed interface RoutineDetail : DetailDest {
      - Trigger notification → `Routine(jobId, Trigger(triggerId))`
      - `openedByOwner` (one-shot, dropped on next owner nav or missing run) → `Chat(rootId, Screen(chatId))`
 5. **Endings stay put:**
-   - When a live screen ends, `Screen(sourceChatId)` renders `"Screen ended"`, and shows the chat's next screen session by itself once one starts. Only a `Screen` bound to a `sessionId` stays ended and offers `"Open new screen"` instead. Expired previews, removed workers, or deleted artifacts render `"No longer available"` until the owner leaves.
+   - When a live screen ends, `Screen(sourceChatId)` is titled `"Last screen"` and keeps the last captured picture (`left-<pictureAt>`), with `"Resumes on next step"`. While a run has no screen yet it's `"Screen"`, `"Waiting for screen…"`. It shows the chat's next screen session by itself once one starts; a `Screen` bound to an older `sessionId` lets go of it and follows too. Expired previews, removed workers, or deleted artifacts render `"No longer available"` until the owner leaves.
 6. **Virtual display sizing:**
    - `agent.stage` always computes from the Detail pane bounds (even while Detail is closed) so a newly launched screen starts at the exact right aspect ratio.
 7. **Reserved seam for Phase 5 — Artifact inline comments:**
