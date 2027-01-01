@@ -402,4 +402,30 @@ class NotificationConsumerTest {
         consumer.repair()
         assertNotNull("STALE must not destroy queued inputs", db.watches.claimCheck(watch.id, "notification"))
     }
+
+    @Test fun gapAndOverflowWakeAgentsInsteadOfPinningDeliveryAttentionBanner() {
+        val p = arm()
+        val filter = NotificationFilter.parse(JSONObject("""{"packageName":"org.example.shop"}"""))
+        val watch = db.watches.install("shop-chat", WatchSpec("Shop updates", WatchTrigger.Notification(filter), repeat = true), t, epoch = 1)
+        assertTrue(db.watches.activate(watch.id))
+
+        val gap = JSONObject()
+            .put("kind", "GAP")
+            .put("eventId", newId())
+            .put("epoch", 1)
+            .put("packageName", "org.example.shop")
+            .put("observedAt", t.now)
+            .put("disconnectedMs", 90_000L)
+        send(gap)
+
+        assertTrue("GAP must not create static delivery banner", db.snapshot().issues.isEmpty())
+        val wake = db.watches.claimDelivery("shop-chat")
+        assertNotNull("Active watch should wake on GAP", wake)
+        assertEquals("notification_reconnected", wake!!.reason)
+        assertTrue(wake.context().contains("only notify the owner"))
+
+        val claimedPlan = claim(p)
+        assertNotNull("Active notification plan should wake immediately on GAP", claimedPlan)
+        assertTrue(claimedPlan!!.input!!.contains("\"kind\":\"GAP\""))
+    }
 }

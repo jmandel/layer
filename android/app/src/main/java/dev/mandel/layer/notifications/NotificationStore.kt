@@ -17,6 +17,7 @@ internal fun errorReply(code: String) = JSONObject().put("ok", false).put("error
 internal class NotificationStore(file: File, private val now: () -> Long = System::currentTimeMillis) : AutoCloseable {
     private val db = SQLiteDatabase.openOrCreateDatabase(file, null)
     private var index = emptyMap<String, List<Subscription>>()
+    private var createdAt = emptyMap<String, Long>()
 
     private fun <T> rows(sql: String, vararg args: String, read: Cursor.() -> T) =
         db.rawQuery(sql, args).use { c -> buildList { while (c.moveToNext()) add(c.read()) } }
@@ -34,19 +35,28 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
 
     init {
         db.enableWriteAheadLogging()
-        check(db.version in 0..1)
+        check(db.version in 0..2)
         if (db.version == 0)
             write {
                 db.execSQL(
                     "CREATE TABLE grants(client TEXT, signer TEXT, package TEXT, scope TEXT, state TEXT, epoch INTEGER, reason TEXT, changed INTEGER, PRIMARY KEY(client,package,scope))")
                 db.execSQL("CREATE TABLE snapshots(client TEXT PRIMARY KEY, generation INTEGER, digest TEXT)")
                 db.execSQL(
-                    "CREATE TABLE subscriptions(client TEXT,id TEXT,package TEXT,epoch INTEGER, filter TEXT,expires INTEGER,PRIMARY KEY(client,id))")
+                    "CREATE TABLE subscriptions(client TEXT,id TEXT,package TEXT,epoch INTEGER, filter TEXT,expires INTEGER,created INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(client,id))")
                 db.execSQL(
                     "CREATE TABLE events(seq INTEGER PRIMARY KEY,eventId TEXT UNIQUE,client TEXT, sub TEXT,kind TEXT,package TEXT,epoch INTEGER,observed INTEGER,expires INTEGER,payload TEXT)")
                 db.execSQL("CREATE INDEX delivery ON events(client,seq)")
+                db.execSQL(
+                    "CREATE TABLE delivered(client TEXT,sub TEXT,keyHash TEXT,contentHash TEXT,at INTEGER,PRIMARY KEY(client,sub,keyHash,contentHash))")
                 db.execSQL("CREATE TABLE audit(at INTEGER,client TEXT,package TEXT,scope TEXT,operation TEXT)")
-                db.version = 1
+                db.version = 2
+            }
+        else if (db.version == 1)
+            write {
+                db.execSQL("ALTER TABLE subscriptions ADD COLUMN created INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS delivered(client TEXT,sub TEXT,keyHash TEXT,contentHash TEXT,at INTEGER,PRIMARY KEY(client,sub,keyHash,contentHash))")
+                db.version = 2
             }
         prune()
         rebuild()
@@ -123,15 +133,16 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
 
     private fun rebuild() {
         val byPkg = grants().filter { it.scope == "MATCH" }.associateBy { it.pkg }
-        index =
-            rows("SELECT filter FROM subscriptions WHERE client=? AND expires>?", CLIENT, now().toString()) {
-                    Subscription(JSONObject(getString(0)))
+        val active =
+            rows("SELECT filter,created FROM subscriptions WHERE client=? AND expires>?", CLIENT, now().toString()) {
+                    Subscription(JSONObject(getString(0))) to getLong(1)
                 }
-                .filter { sub ->
+                .filter { (sub, _) ->
                     val g = byPkg[sub.pkg]
                     g == null || (g.state != "DENIED" && (g.state != "ALLOWED" || g.epoch == sub.epoch))
                 }
-                .groupBy { it.pkg }
+        createdAt = active.associate { (sub, created) -> sub.id to created }
+        index = active.map { it.first }.groupBy { it.pkg }
     }
 
     fun replace(generation: Long, raw: String, system: String): JSONObject {
@@ -163,17 +174,24 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
             }
         write {
             prune()
+            val at = now()
+            val priorCreated = rows("SELECT id,created FROM subscriptions WHERE client=?", CLIENT) { getString(0) to getLong(1) }.toMap()
             sql("DELETE FROM subscriptions WHERE client=?", CLIENT)
             for (sub in keep) sql(
-                "INSERT INTO subscriptions(client,id,package,epoch,filter,expires) VALUES(?,?,?,?,?,?)",
+                "INSERT INTO subscriptions(client,id,package,epoch,filter,expires,created) VALUES(?,?,?,?,?,?,?)",
                 CLIENT,
                 sub.id,
                 sub.pkg,
                 sub.epoch,
                 sub.canonical,
-                sub.expires)
+                sub.expires,
+                priorCreated[sub.id] ?: at)
             sql(
                 "DELETE FROM events WHERE client=? AND kind='MATCH' AND sub NOT IN (SELECT id FROM subscriptions WHERE client=?)",
+                CLIENT,
+                CLIENT)
+            sql(
+                "DELETE FROM delivered WHERE client=? AND sub NOT IN (SELECT id FROM subscriptions WHERE client=?)",
                 CLIENT,
                 CLIENT)
             sql("INSERT OR REPLACE INTO snapshots(client,generation,digest) VALUES(?,?,?)", CLIENT, generation, digest)
@@ -183,13 +201,33 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
     }
 
     private fun prune() {
-        sql("DELETE FROM events WHERE expires<=?", now())
-        sql("DELETE FROM subscriptions WHERE expires<=?", now())
+        val at = now()
+        sql("DELETE FROM events WHERE expires<=?", at)
+        sql("DELETE FROM subscriptions WHERE expires<=?", at)
+        sql("DELETE FROM delivered WHERE at<=?", at - 7L * 86_400_000L)
     }
 
     fun interested(pkg: String) = index[pkg]?.any { it.expires > now() } == true
 
     fun matches(p: Post) = index[p.pkg].orEmpty().filter { it.matches(p, now()) }
+
+    private fun alreadyDelivered(subId: String, p: Post): Boolean =
+        rows(
+                "SELECT 1 FROM delivered WHERE client=? AND sub=? AND keyHash=? AND contentHash=? LIMIT 1",
+                CLIENT,
+                subId,
+                p.keyHash,
+                p.hash) { true }
+            .isNotEmpty()
+
+    private fun enforceQueueBound() {
+        val lost =
+            rows("SELECT seq FROM events WHERE client=? AND kind='MATCH' ORDER BY seq DESC LIMIT -1 OFFSET 256", CLIENT) { getLong(0) }
+        if (lost.isNotEmpty()) {
+            sql("DELETE FROM events WHERE client=? AND kind='MATCH' AND seq<=?", CLIENT, lost.first())
+            control("OVERFLOW", "", 0, lost.size)
+        }
+    }
 
     fun post(p: Post): Boolean {
         val matches = matches(p)
@@ -200,27 +238,64 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
             for (sub in matches) {
                 val data = p.json(at).put("id", sub.id)
                 insert("MATCH", p.pkg, sub.epoch, sub.id, minOf(at + 3600000, sub.expires), data)
+                sql(
+                    "INSERT OR REPLACE INTO delivered(client,sub,keyHash,contentHash,at) VALUES(?,?,?,?,?)",
+                    CLIENT,
+                    sub.id,
+                    p.keyHash,
+                    p.hash,
+                    at)
             }
-            val lost =
-                rows("SELECT seq FROM events WHERE client=? AND kind='MATCH' ORDER BY seq DESC LIMIT -1 OFFSET 256", CLIENT) { getLong(0) }
-            if (lost.isNotEmpty()) {
-                sql("DELETE FROM events WHERE client=? AND kind='MATCH' AND seq<=?", CLIENT, lost.first())
-                control("OVERFLOW", "", 0, lost.size)
-            }
+            enforceQueueBound()
         }
         return true
     }
 
-    fun gap() = write { index.values.forEach { list -> list.firstOrNull()?.let { control("GAP", it.pkg, it.epoch) } } }
+    /**
+     * Delivers any matching currently-active notifications that have not already been delivered
+     * and were posted at or after each subscription's creation time (with 5 s clock-skew grace).
+     */
+    fun reconcile(active: List<Post>): Boolean {
+        if (active.isEmpty()) return false
+        var enqueued = false
+        write {
+            prune()
+            val at = now()
+            for (p in active) {
+                for (sub in matches(p)) {
+                    val created = createdAt[sub.id] ?: 0L
+                    if (created > 0L && p.posted > 0L && p.posted < created - 5_000L) continue
+                    if (alreadyDelivered(sub.id, p)) continue
+                    val data = p.json(at).put("id", sub.id)
+                    insert("MATCH", p.pkg, sub.epoch, sub.id, minOf(at + 3600000, sub.expires), data)
+                    sql(
+                        "INSERT OR REPLACE INTO delivered(client,sub,keyHash,contentHash,at) VALUES(?,?,?,?,?)",
+                        CLIENT,
+                        sub.id,
+                        p.keyHash,
+                        p.hash,
+                        at)
+                    enqueued = true
+                }
+            }
+            if (enqueued) enforceQueueBound()
+        }
+        return enqueued
+    }
 
-    private fun control(kind: String, pkg: String, epoch: Long, lost: Int = 0) {
+    fun gap(disconnectedMs: Long = 0L) = write {
+        val meta = if (disconnectedMs > 0L) JSONObject().put("disconnectedMs", disconnectedMs) else null
+        index.values.forEach { list -> list.firstOrNull()?.let { control("GAP", it.pkg, it.epoch, data = meta) } }
+    }
+
+    private fun control(kind: String, pkg: String, epoch: Long, lost: Int = 0, data: JSONObject? = null) {
         val old =
             rows("SELECT payload FROM events WHERE client=? AND kind=? AND package=? AND expires>?", CLIENT, kind, pkg, now().toString()) {
                     getString(0)?.toIntOrNull() ?: 0
                 }
                 .sum()
         sql("DELETE FROM events WHERE client=? AND kind=? AND package=?", CLIENT, kind, pkg)
-        insert(kind, pkg, epoch, null, now() + 86400000, null, (lost + old).takeIf { it > 0 })
+        insert(kind, pkg, epoch, null, now() + 86400000, data, (lost + old).takeIf { it > 0 })
     }
 
     private fun insert(kind: String, pkg: String, epoch: Long, sub: String?, expires: Long, data: JSONObject?, lost: Int? = null) {
@@ -250,7 +325,12 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
                 "SELECT eventId,kind,package,epoch,observed,payload FROM events WHERE client=? ORDER BY seq LIMIT ?",
                 CLIENT,
                 (limit + 1).toString()) {
-                    val o = if (getString(1) == "MATCH") JSONObject(getString(5)) else JSONObject().put("lost", getString(5)?.toIntOrNull())
+                    val rawPayload = getString(5)
+                    val o = when {
+                        getString(1) == "MATCH" -> JSONObject(rawPayload)
+                        rawPayload != null && rawPayload.startsWith("{") -> JSONObject(rawPayload)
+                        else -> JSONObject().put("lost", rawPayload?.toIntOrNull())
+                    }
                     o.put("eventId", getString(0))
                         .put("kind", getString(1))
                         .put("packageName", getString(2).ifBlank { null })

@@ -26,6 +26,7 @@ import org.json.JSONObject
 
 private const val ACCESS = "dev.mandel.layer.ACCESS"
 private const val RETRY = "notification-hints"
+private const val RECONNECT_GAP_THRESHOLD_MS = 60_000L
 
 internal fun Context.verifyCaller() {
     val uid = Binder.getCallingUid()
@@ -102,6 +103,7 @@ internal class Broker private constructor(private val app: Context) {
     private var listener: LayerNotificationListener? = null
     private var connection = 0L
     private var reconnect = false
+    private var disconnectedAt = 0L
     private val baseline = Baseline()
 
     fun <T> call(block: Broker.() -> T): T = worker.submit<T> { block() }.get()
@@ -158,6 +160,7 @@ internal class Broker private constructor(private val app: Context) {
     fun repair() =
         worker.execute {
             if (system() == "CONNECTING") {
+                if (!reconnect) disconnectedAt = System.currentTimeMillis()
                 reconnect = true
                 rebind(5)
             }
@@ -173,11 +176,15 @@ internal class Broker private constructor(private val app: Context) {
                 rebind(5)
                 return@execute
             }
-            baseline.connect(active.mapNotNull { it.extract() })
+            val posts = active.mapNotNull { it.extract() }
+            baseline.connect(posts)
             listener = service
             connection = token
-            if (reconnect) store.gap()
+            store.reconcile(posts)
+            val gapMs = if (reconnect && disconnectedAt > 0L) (System.currentTimeMillis() - disconnectedAt).coerceAtLeast(0L) else 0L
+            if (reconnect && gapMs >= RECONNECT_GAP_THRESHOLD_MS) store.gap(gapMs)
             reconnect = false
+            disconnectedAt = 0L
             hint()
         }
 
@@ -198,6 +205,7 @@ internal class Broker private constructor(private val app: Context) {
             if (listener !== service) return@execute
             listener = null
             if (system() != "OFF") {
+                if (!reconnect) disconnectedAt = System.currentTimeMillis()
                 reconnect = true
                 rebind(5)
             }

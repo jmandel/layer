@@ -274,6 +274,37 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         sql("INSERT OR IGNORE INTO watch_inputs VALUES(?,?,?,?)", r.id, event.getString("eventId"), at, event.toString())
     }
 
+    /**
+     * Wakes active notification watches after a real listener gap or queue overflow so the agent
+     * can reconcile app state itself and decide whether the owner needs any explanation.
+     */
+    fun enqueueDeliveryNotice(pkg: String, kind: String, event: JSONObject): Int = tx {
+        val at = event.optLong("observedAt").takeIf { it > 0L } ?: now()
+        val reason = if (kind == "OVERFLOW") "notification_overflow" else "notification_reconnected"
+        val targets = list().filter { r ->
+            r.active && r.spec.on is WatchTrigger.Notification &&
+                (pkg.isEmpty() || r.spec.on.notification?.packageName == pkg) &&
+                (r.spec.from == null || at >= r.spec.from) && at < r.expiresAt
+        }
+        val payload = JSONObject()
+            .put("event", reason)
+            .put("packageName", pkg.ifEmpty { JSONObject.NULL })
+            .apply {
+                if (event.has("lost") && !event.isNull("lost")) put("lost", event.optInt("lost"))
+                if (event.has("disconnectedMs") && !event.isNull("disconnectedMs")) put("disconnectedMs", event.optLong("disconnectedMs"))
+            }
+            .put(
+                "guidance",
+                "Notification delivery recovered after an interruption; active notifications were reconciled. Check current app state if needed, handle silently if everything looks normal, and only message the owner with a clear explanation if something needs their attention.",
+            )
+            .toString()
+        for (r in targets) {
+            queue(r, reason, payload, at)
+            sql("UPDATE watches SET seq=seq+1 WHERE id=?", r.id)
+        }
+        targets.size
+    }
+
     /** Queues browser events by number. False when more wait than can be judged. */
     fun enqueueCdp(id: String, events: List<Pair<Long, JSONObject>>, observed: Long): Boolean = tx {
         val r = get(id) ?: return@tx true

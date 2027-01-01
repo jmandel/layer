@@ -180,4 +180,45 @@ class BrokerTest {
         assertFalse(store.pending())
         assertFalse(store.post(post.safe()!!))
     }
+
+    @Test
+    fun reconcileDeliversNewActiveNotificationsAcrossRestartWithoutReplayingOldOnes() {
+        at = 100_000L
+        allow()
+        assertTrue(replace().getBoolean("ok"))
+        // Notification posted before the subscription was created should not be spuriously replayed.
+        val oldPreSub = post.copy(key = "old-key", posted = at - 60_000L).safe()!!
+        // Notification posted while Layer was disconnected should be delivered on reconnect.
+        val missedDuringRestart = post.copy(key = "new-key", posted = at + 1_000L).safe()!!
+        at += 2_000L
+        assertTrue(store.reconcile(listOf(oldPreSub, missedDuringRestart)))
+        val batch1 = store.drain(32).getJSONArray("events")
+        assertEquals(1, batch1.length())
+        assertEquals(missedDuringRestart.keyHash, batch1.getJSONObject(0).getString("notificationKey"))
+        store.ack(JSONArray(listOf(batch1.getJSONObject(0).getString("eventId"))).toString())
+
+        // Reopen DB (simulating process restart / APK upgrade): same notification must NOT redeliver.
+        store.close()
+        store = NotificationStore(file) { at }
+        assertFalse(store.reconcile(listOf(oldPreSub, missedDuringRestart)))
+        assertFalse(store.pending())
+
+        // Updated content under the same key MUST deliver on reconnect.
+        val updated = post.copy(key = "new-key", text = "Shipped parcel updated", posted = at + 500L).safe()!!
+        assertTrue(store.reconcile(listOf(updated)))
+        val batch2 = store.drain(32).getJSONArray("events")
+        assertEquals(1, batch2.length())
+        assertEquals(updated.hash, batch2.getJSONObject(0).getString("contentHash"))
+    }
+
+    @Test
+    fun gapCarriesDisconnectedDuration() {
+        allow()
+        assertTrue(replace().getBoolean("ok"))
+        store.gap(120_000L)
+        val events = store.drain(32).getJSONArray("events")
+        assertEquals(1, events.length())
+        assertEquals("GAP", events.getJSONObject(0).getString("kind"))
+        assertEquals(120_000L, events.getJSONObject(0).getLong("disconnectedMs"))
+    }
 }

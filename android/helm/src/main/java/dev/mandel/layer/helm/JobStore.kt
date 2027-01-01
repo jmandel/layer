@@ -283,6 +283,8 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
         if (db.version < 7) migrateConversationModes()
         if (db.version == 0) backfill()
         db.execSQL("UPDATE proposals SET stage='Pending' WHERE stage='Installing'")
+        // Delivery gaps/overflows wake the watching agent instead of pinning static red banners.
+        db.execSQL("DELETE FROM attention WHERE id LIKE 'loss/%'")
         rows("SELECT id,job,kind FROM runs WHERE kind IS NULL OR kind NOT IN ('Running','Success','Failed','Missed','Stopped')") {
             val id = getString(0)
             db.execSQL("INSERT OR REPLACE INTO quarantine(origin,id,raw) VALUES('runs',?,?)", arrayOf(id, getString(2)))
@@ -702,12 +704,40 @@ internal class JobStore(file: File, private val now: () -> Long = System::curren
                     save(p.copy(matches = p.matches + 1))
                 }
                 "GAP",
-                "OVERFLOW" ->
-                    attention(
-                        "loss/$pkg",
-                        "",
-                        if (e.has("lost")) "Missed ${e.optInt("lost")} notifications from $pkg"
-                        else "Notification delivery interrupted for $pkg")
+                "OVERFLOW" -> {
+                    val kind = e.getString("kind")
+                    watches.enqueueDeliveryNotice(pkg, kind, e)
+                    val targets = plans().filter { p ->
+                        p.wakeable && p.notification != null &&
+                            (pkg.isEmpty() || p.notification?.packageName == pkg) &&
+                            at <= (p.timeoutAt ?: Long.MAX_VALUE)
+                    }
+                    for (p in targets) {
+                        val synthetic = JSONObject(e.toString())
+                            .put("notificationKey", "delivery/$kind/${pkg.ifEmpty { "all" }}")
+                            .put("observedAt", e.optLong("observedAt").takeIf { it > 0L } ?: at)
+                            .put(
+                                "guidance",
+                                "Notification delivery recovered after an interruption; active notifications were reconciled. Check current state if needed and only notify the owner (explaining clearly) if something needs their attention.",
+                            )
+                        val prior = inbox(p)
+                        val bodies =
+                            (listOf(synthetic) + prior?.events.orEmpty())
+                                .sortedByDescending { it.getLong("observedAt") }
+                                .distinctBy { it.getString("notificationKey") }
+                                .take(8)
+                        db.execSQL(
+                            "INSERT OR REPLACE INTO inbox(job,rev,firstId,ready,count,data,armGeneration) VALUES(?,?,?,?,?,?,?)",
+                            arrayOf<Any>(
+                                p.id,
+                                p.revision,
+                                prior?.first ?: event,
+                                minOf(prior?.ready ?: at, at),
+                                (prior?.count ?: 0) + 1,
+                                JSONArray(bodies).toString(),
+                                p.armGeneration))
+                    }
+                }
             }
             event
         }
