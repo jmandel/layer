@@ -197,20 +197,21 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     // The composer asks for a routine until the owner goes anywhere else.
     var wantsRoutine by rememberSaveable { mutableStateOf(false) }
     fun go(next: Nav) = navigation.dispatch(next) { wantsRoutine = false; focus.clearFocus() }
-    fun newRoutine() = navigation.dispatch(nav.copy(home = HomeTab.CHATS, open = null)) {
+    fun newRoutine() = navigation.dispatch(navigation.nav.copy(home = HomeTab.CHATS, open = null)) {
         focus.clearFocus()
         wantsRoutine = true
         focusNewChat++
     }
     /** What's open of it goes with it, its editor too. */
     fun delete(plan: Plan) {
-        val open = (nav.open?.active as? ActiveDest.Routine)?.id == plan.id
-        navigation.dispatch(if (open) nav.leave() else nav) { focus.clearFocus(); jobs.changeRoutine(plan, "remove") }
+        val current = navigation.nav
+        val open = (current.open?.active as? ActiveDest.Routine)?.id == plan.id
+        navigation.dispatch(if (open) current.leave() else current) { focus.clearFocus(); jobs.changeRoutine(plan, "remove") }
     }
-    fun open(dest: ActiveDest) = go(nav.open(dest))
-    fun follow(dest: ActiveDest) = go(nav.follow(dest))
-    fun show(dest: DetailDest) = go(nav.showDetail(dest))
-    fun close() = go(nav.closeDetail())
+    fun open(dest: ActiveDest) = go(navigation.nav.open(dest))
+    fun follow(dest: ActiveDest) = go(navigation.nav.follow(dest))
+    fun show(dest: DetailDest) = go(navigation.nav.showDetail(dest))
+    fun close() = go(navigation.nav.closeDetail())
     /** It has been pushed out of sight already, so there's nothing left to slide. */
     fun closeDraggedDetail() = navigation.dispatch(navigation.nav.closeDetail()) { motion.skipTo(navigation.nav); focus.clearFocus() }
     fun back() { navigation.nav.back()?.let(::go) }
@@ -240,7 +241,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         val density = LocalDensity.current
         val covered = viewing != null || expanded
         val strip = if (active == null || covered) null else stripBetween(rest, stage)
-        val other = motion.other(navigation, strip, ::close)
+        val other = motion.other(navigation, strip) { close() }
         val sliding = strip.takeIf { other != null }
         val bars = if (stage.tabletop) 0f else WindowInsets.navigationBars.getBottom(density) / density.density
         val bounds = stage.secondary ?: stage.primary
@@ -252,7 +253,7 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         val width = maxWidth.value
         val gutter = if (layout.split) 16.dp else screenGutter(layout.primary.width.dp)
         val settleDivider: (Float?) -> Unit = if (detail != null) ({ fraction = it }) else ({ rail = rail.settled(it) })
-        val divider = rememberDividerDrag(layout, home = detail == null, navigation, ::closeDraggedDetail, settleDivider)
+        val divider = rememberDividerDrag(layout, home = detail == null, navigation, { closeDraggedDetail() }, settleDivider)
         // A detail pushed under its readable width goes out as wide as that, and Home comes in on its other side.
         val pushed = if (strip == null || detail == null) null else stripBetween(rest, workspaceLayout(posture, false, 0f))
         val coming = if (pushed != null && divider.under) nav.closeDetail() else null
@@ -277,50 +278,53 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
             CompositionLocalProvider(LocalNavigation provides navigation, LocalHomeToggle provides home) {
                 WorkspacePanes(paneSlots(nav, layout, raised, other ?: coming, if (detail != null) rest else stage), layout, slots, arrange,
                     divider.takeIf { active != null && layout.split && !layout.fixed && sliding == null }, settleDivider,
-                    { focused = it }, ::close) { slot ->
+                    { focused = it }, { close() }) { slot ->
                     val fill = Modifier.fillMaxSize()
                     val pane = slot.pane
                     when (pane) {
-                        Pane.Home -> Home(host, list, runs, nav.home, { go(nav.selectHome(it)) },
+                        Pane.Home -> Home(host, list, runs, nav.home, { go(navigation.nav.selectHome(it)) },
                             gutter, fill, split = layout.split, openChat = openChatId, held = heldUnread,
                             selected = active.takeIf { layout.split },
-                            query = homeQuery, onQuery = { homeQuery = it }, onChat = ::openChat, onOpen = ::open,
-                            onDeleteRoutine = ::delete, onNewRoutine = ::newRoutine, wantsRoutine = wantsRoutine,
+                            query = homeQuery, onQuery = { homeQuery = it }, onChat = { openChat(it) }, onOpen = { open(it) },
+                            onDeleteRoutine = { delete(it) }, onNewRoutine = { newRoutine() }, wantsRoutine = wantsRoutine,
                             onNewChat = if (layout.split && active is ActiveDest.Chat) ({
-                                go(nav.copy(open = null))
+                                go(navigation.nav.copy(open = null))
                                 focusNewChat++
                             }) else null,
                             focusComposer = focusNewChat)
-                        Pane.Dashboard -> HelmDeck(host, jobs, fill, ::openChat, ::openScreen,
+                        Pane.Dashboard -> HelmDeck(host, jobs, fill, { openChat(it) }, { openScreen(it) },
                             onOpenBoard = { open(ActiveDest.Chat(it, ChatDetail.Board)) },
-                            onOpen = ::open, onOpenTab = { homeQuery = ""; go(nav.selectHome(it)) },
+                            onOpen = { open(it) }, onOpenTab = { homeQuery = ""; go(navigation.nav.selectHome(it)) },
                             onOpenSettings = { open(ActiveDest.Settings) })
                         // A detail on its way out is still the one its owner had.
                         Pane.Active, Pane.Detail -> when (val owner = slot.nav.open?.active) {
                             is ActiveDest.Chat -> ChatColumn(host, drafts, owner, pane == Pane.Detail,
                                 gutter, slot.rect, width, reveals, { viewing = it }, expanded, { grownFrom = it; expanded = true })
                             is ActiveDest.Routine -> if (pane == Pane.Detail) {
-                                RoutineInspector(owner.id, requireNotNull(owner.detail), gutter, fill, ::back, ::followRunChat)
-                            } else RoutinePane(owner.id, gutter, fill, ::back, ::show,
-                                { follow(ActiveDest.Chat(it)) }, ::delete) { name, body ->
+                                RoutineInspector(owner.id, requireNotNull(owner.detail), gutter, fill, { back() }) { id, reply ->
+                                    followRunChat(id, reply)
+                                }
+                            } else RoutinePane(owner.id, gutter, fill, { back() }, { show(it) },
+                                { follow(ActiveDest.Chat(it)) }, { delete(it) }) { name, body ->
                                 if (navigation.nav == nav) {
                                     val draft = newId()
                                     navigation.prefills[draft] = name to body
                                     follow(ActiveDest.NewSkill(draft))
                                 }
                             }
-                            is ActiveDest.Watch -> WatchPane(agent, owner, gutter, fill, ::back) { follow(chat(it)) }
-                            is ActiveDest.Result -> RunPane(owner.job, owner.id, gutter, fill, ::back, ::followRunChat) {
+                            is ActiveDest.Watch -> WatchPane(agent, owner, gutter, fill, { back() }) { follow(chat(it)) }
+                            is ActiveDest.Result -> RunPane(owner.job, owner.id, gutter, fill, { back() },
+                                { id, reply -> followRunChat(id, reply) }) {
                                 follow(ActiveDest.Routine(owner.job))
                             }
                             is ActiveDest.Skill, is ActiveDest.NewSkill -> {
                                 val prefill = (owner as? ActiveDest.NewSkill)?.let { navigation.prefills[it.draftId] }
                                 SkillDetailScreen((owner as? ActiveDest.Skill)?.slug, gutter, fill,
                                     prefill?.first.orEmpty(), prefill?.second.orEmpty(), host.copy,
-                                    onSaved = { go(nav.replace(ActiveDest.Skill(it))) },
-                                    onBack = ::back)
+                                    onSaved = { go(navigation.nav.replace(ActiveDest.Skill(it))) },
+                                    onBack = { back() })
                             }
-                            ActiveDest.Settings -> SettingsScreen(host, gutter, fill, ::back)
+                            ActiveDest.Settings -> SettingsScreen(host, gutter, fill) { back() }
                             null -> Unit
                         }
                     }
@@ -370,8 +374,8 @@ private fun ChatColumn(
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     fun go(next: Nav) = navigation.dispatch(next) { focus.clearFocus() }
-    fun back() { nav.back()?.let(::go) }
-    fun show(next: ChatDetail?) = go(nav.showDetail(next))
+    fun back() { navigation.nav.back()?.let(::go) }
+    fun show(next: ChatDetail?) = go(navigation.nav.showDetail(next))
     fun revealSource() = show(if (source == root) null else ChatDetail.Worker(source))
     fun artifact(target: ArtifactTarget) {
         if (target.chatId == source) show(ChatDetail.Artifact(target, detail as? ChatDetail.OpensArtifact))
@@ -392,41 +396,41 @@ private fun ChatColumn(
     fun screen(target: Run) = show(ChatDetail.Screen(target.chatId, null, detail as? ChatDetail.OpensScreen))
     val fill = Modifier.fillMaxSize()
     val (left, right) = rect.screenEdges(width)
-    CompositionLocalProvider(LocalSideChat provides ::side, LocalOpenArtifact provides ::artifact) {
+    CompositionLocalProvider(LocalSideChat provides { side(it) }, LocalOpenArtifact provides { artifact(it) }) {
         when {
-            detail == ChatDetail.Board -> BoardPane(host, agent, drafts, root, group, ::back, gutter, ::screen) { id ->
+            detail == ChatDetail.Board -> BoardPane(host, agent, drafts, root, group, { back() }, gutter, { screen(it) }) { id ->
                 show(if (id == root) null else ChatDetail.Worker(id))
             }
             detail is ChatDetail.Screen -> if (!expanded) {
-                ScreenPane(host, detail, chat, run, gutter, ::back, expand) {
+                ScreenPane(host, detail, chat, run, gutter, { back() }, expand) {
                     // Follow without clearing focus so typing in the adjacent chat composer isn't interrupted.
                     // A pane on its way out is still composed, and mustn't bring itself back.
                     val now = navigation.nav
                     if (now.open?.active == owner) navigation.dispatch(now.showDetail(detail.copy(sessionId = null)))
                 }
             }
-            detail is ChatDetail.Browser -> BrowserPane(agent, detail, gutter, width >= 600f, ::back)
-            detail is ChatDetail.Call -> CallPane(agent, detail, gutter, left, right, ::back)
-            detail is ChatDetail.Tasks -> TasksPane(agent, detail, gutter, ::back)
-            detail is ChatDetail.Watches -> WatchesPane(agent, detail, gutter, fill, ::back)
+            detail is ChatDetail.Browser -> BrowserPane(agent, detail, gutter, width >= 600f) { back() }
+            detail is ChatDetail.Call -> CallPane(agent, detail, gutter, left, right) { back() }
+            detail is ChatDetail.Tasks -> TasksPane(agent, detail, gutter) { back() }
+            detail is ChatDetail.Watches -> WatchesPane(agent, detail, gutter, fill) { back() }
             source != root && summary != null && group.members.none { it.chatId == source } ->
-                Column { DetailBar("Agent", gutter, "No longer available", ::back) }
-            chat == null -> Unread(source in lost, gutter, fill, ::back)
-            detail is ChatDetail.Artifact -> ArtifactDestination(agent, host, chat, detail.target, gutter, width >= 600f, fill, view, ::back)
+                Column { DetailBar("Agent", gutter, "No longer available", { back() }) }
+            chat == null -> Unread(source in lost, gutter, fill) { back() }
+            detail is ChatDetail.Artifact -> ArtifactDestination(agent, host, chat, detail.target, gutter, width >= 600f, fill, view) { back() }
             detail is ChatDetail.Files -> {
                 val jobs by LocalContext.current.jobs.list.collectAsState()
-                ChatFiles(agent, chat, group, jobs.plans, gutter, detail, ::show, fill, view, ::artifact,
-                    { go(nav.follow(ActiveDest.Routine(it))) }, host.copy, ::back)
+                ChatFiles(agent, chat, group, jobs.plans, gutter, detail, { show(it) }, fill, view, { artifact(it) },
+                    { go(navigation.nav.follow(ActiveDest.Routine(it))) }, host.copy) { back() }
             }
-            detail is ChatDetail.Plan -> PlanPane(agent, chat, idle = run == null, gutter, fill, ::back)
-            detail == ChatDetail.Info -> ChatDetails(host, agent, chat, gutter, fill, ::back)
+            detail is ChatDetail.Plan -> PlanPane(agent, chat, idle = run == null, gutter, fill) { back() }
+            detail == ChatDetail.Info -> ChatDetails(host, agent, chat, gutter, fill) { back() }
             detail is ChatDetail.SideChats || detail is ChatDetail.SideThread -> {
                 val thread = detail as? ChatDetail.SideThread
                 val worker = if (source == root) null else ChatDetail.Worker(source)
                 val list = ChatDetail.SideChats(source, worker)
                 val manager = agent.sideChats(source)
                 CompositionLocalProvider(LocalChatFileOpener provides { id ->
-                    chat.path.visibleFile(chat.path.lastIndex, id)?.let { openChatFile(source, it, view, ::artifact) }
+                    chat.path.visibleFile(chat.path.lastIndex, id)?.let { openChatFile(source, it, view, { target -> artifact(target) }) }
                 }) {
                     SideChatDestination(host, drafts, chat, run?.routineModel, manager, thread?.threadId,
                         focus = if (thread != null && navigation.focusThread == thread.threadId) 1 else 0,
@@ -434,7 +438,7 @@ private fun ChatColumn(
                             navigation.focusThread = id.takeIf { focusEditor }
                             show(if (id == null) list else ChatDetail.SideThread(source, id, if (thread == null) list else thread.up))
                         },
-                        back = ::back, onClose = ::revealSource,
+                        back = { back() }, onClose = { revealSource() },
                         onReveal = { reveals[source] = it; revealSource() },
                         onScreen = run?.takeIf { it.screen != null }?.let { { screen(it) } })
                 }
@@ -447,8 +451,8 @@ private fun ChatColumn(
                 ChatPane(host, drafts, reveals[source], { reveals.remove(source) }, chat, run, group, selected,
                     screens, gutter, fill.then(onPaneTouch(owner.detail is ChatDetail.Screen) { agent.handBack() }),
                     (owner.detail as? ChatDetail.Screen)?.sourceChatId != source, left, right,
-                    owner.replyToTriggerId.takeUnless { inspector }, ::back, { go(nav.copy(open = null)) },
-                    { show(ChatDetail.Board) }, { go(nav.follow(ActiveDest.Chat(it))) }, ::show, view,
+                    owner.replyToTriggerId.takeUnless { inspector }, { back() }, { go(navigation.nav.copy(open = null)) },
+                    { show(ChatDetail.Board) }, { go(navigation.nav.follow(ActiveDest.Chat(it))) }, { show(it) }, view,
                     { run?.let(::screen) })
             }
         }
@@ -864,11 +868,11 @@ private fun Home(
             if (searchOpen) {
                 val (measure, cutout) = rememberBarCutout()
                 Column(measure.fillMaxWidth().padding(top = cutoutTopPadding(cutout)).padding(horizontal = gutter, vertical = 6.dp)) {
-                    DockSearch(query, onQuery, tab.searchHint, beginSearch, { beginSearch = false }, ::closeSearch)
+                    DockSearch(query, onQuery, tab.searchHint, beginSearch, { beginSearch = false }) { closeSearch() }
                     if (tab == HomeTab.CHATS) ChatFilterBar(chatFilter, filterCounts, { chatFilter = it }, Modifier.padding(top = 4.dp))
                 }
             } else {
-                HomeHeader(tab, ::select, mapOf(HomeTab.ROUTINES to activeJobs, HomeTab.SKILLS to skillConflicts), gutter,
+                HomeHeader(tab, { select(it) }, mapOf(HomeTab.ROUTINES to activeJobs, HomeTab.SKILLS to skillConflicts), gutter,
                     onSearch = { searching = true; beginSearch = true }, onSettings = { onOpen(ActiveDest.Settings) })
             }
         }) { top ->
@@ -950,7 +954,7 @@ private fun Home(
                             routineItems(projection, jobList, term, searching = term.isNotEmpty() && page == null, selected, now,
                                 pausedOpen, { pausedToggled = !pausedOpen }, endedOpen, { endedToggled = !endedOpen },
                                 shownResults = limit, moreResults = if (more) ({ limit += RESULTS_PAGE }) else null,
-                                open = onOpen, chat = onChat, newRoutine = ::newRoutine, delete = onDeleteRoutine)
+                                open = onOpen, chat = onChat, newRoutine = { newRoutine() }, delete = onDeleteRoutine)
                         }
                         HomeTab.SKILLS -> {
                             val data = library
@@ -1027,7 +1031,7 @@ private fun Home(
                     LaunchedEffect(focusComposer) { focusGiven = focusComposer }
                 }
                 HomeTab.ROUTINES -> Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                    DockPill(LayerIcons.Add, "New routine", ::newRoutine)
+                    DockPill(LayerIcons.Add, "New routine") { newRoutine() }
                     DockMenu("More routines options", listOf("Pause all routines" to { pausingAll = true }))
                 }
                 HomeTab.SKILLS -> Row(verticalAlignment = Alignment.CenterVertically) {

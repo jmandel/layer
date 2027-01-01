@@ -139,8 +139,8 @@ internal fun HomeHeader(
         ) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 when (shape) {
-                    HeaderTabs.Menu -> TabMenu(tab, onTab, ::label)
-                    HeaderTabs.Row -> Tabs(HomeTab.entries, tab, onTab, ::label)
+                    HeaderTabs.Menu -> TabMenu(tab, onTab) { label(it) }
+                    HeaderTabs.Row -> Tabs(HomeTab.entries, tab, onTab) { label(it) }
                 }
             }
             LayerIconButton(LayerIcons.Search, tab.searchHint, onClick = onSearch)
@@ -524,9 +524,9 @@ private fun SwipeChatRow(
         }
     }
     val latestRevealed by rememberUpdatedState(revealed)
-    val latestStart by rememberUpdatedState(::start)
-    val latestDrag by rememberUpdatedState(::drag)
-    val latestStop by rememberUpdatedState(::stop)
+    val latestStart by rememberUpdatedState({ start() })
+    val latestDrag by rememberUpdatedState({ delta: Float -> drag(delta) })
+    val latestStop by rememberUpdatedState({ velocity: Float -> stop(velocity) })
 
     Box(Modifier.fillMaxWidth().onSizeChanged { width = it.width }) {
         if (moved) {

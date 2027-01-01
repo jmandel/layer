@@ -314,7 +314,7 @@ internal fun ChatPane(
                                                 Entry.Kind.MESSAGE -> AgentMessageCard(chat.agent, e, host)
                                                 Entry.Kind.OWNER -> if (rewriting == e.id) {
                                                     Rewrite(e.text, onCancel = { rewriting = null }) { rewriting = null; follow = true; agent.rewrite(chat.id, e.id, it) }
-                                                } else Asked(e, idle && link == null, ::openFile, onCopy = host.copy,
+                                                } else Asked(e, idle && link == null, { file, gallery -> openFile(file, gallery) }, onCopy = host.copy,
                                                     onMenuOpen = clearSelection,
                                                     // The list's own padding does for the first.
                                                     Modifier.padding(top = if (i == 0) 0.dp else if (path[i - 1].kind == Entry.Kind.OWNER) 8.dp else 24.dp)) { rewriting = e.id }
@@ -350,7 +350,7 @@ internal fun ChatPane(
                                         }
                                     }
                                     deliveries[e.id]?.let { DeliverableCards(it) { file, gallery -> openFile(file, gallery) } }
-                                    tabRows[e.id]?.let { TabCards(agent, it, run, ::openTab) }
+                                    tabRows[e.id]?.let { TabCards(agent, it, run) { card -> openTab(card) } }
                                     // Alternatives sit where the branches part: on the owner's message, or at the end of the answer they belong to.
                                     if (link == null && versions.size > 1 && e.kind == Entry.Kind.OWNER) Box(Modifier.reading(), Alignment.CenterEnd) {
                                         Versions(versions, e, idle) { agent.show(chat.id, it) }
@@ -498,7 +498,7 @@ internal fun ChatPane(
         }
         key(chat.id) {
             ChatDock(agent, chat, idle, summary, selected, screens, gutter,
-                newest = { if (active == null && !spine.visible && !follow && newestJob == null && state.canScrollForward) ::toNewest else null },
+                newest = { if (active == null && !spine.visible && !follow && newestJob == null && state.canScrollForward) ({ toNewest() }) else null },
                 onDetail = onDetail) { follow = true; agent.send(chat.id, it) }
         }
         if (link != null) {

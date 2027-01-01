@@ -166,7 +166,7 @@ internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, away
             HorizontalDivider(Modifier.padding(horizontal = gutter), color = MaterialTheme.colorScheme.outlineVariant)
             Column(Modifier.heightIn(max = height).verticalScroll(scroll, enabled = from < 0)) {
                 shown.forEachIndexed { i, a ->
-                    if (removed?.at == i) RemovedRow(gutter, ::undo)
+                    if (removed?.at == i) RemovedRow(gutter) { undo() }
                     key(a.id) {
                         // The others make way for the one being moved.
                         val aside by animateIntAsState(
@@ -191,7 +191,7 @@ internal fun Waiting(chatId: String, asks: List<Ask>, room: Dp, gutter: Dp, away
                         )
                     }
                 }
-                if ((removed?.at ?: -1) >= shown.size) RemovedRow(gutter, ::undo)
+                if ((removed?.at ?: -1) >= shown.size) RemovedRow(gutter) { undo() }
                 if (late) Said("Helm has already read that one", gutter)
             }
         }

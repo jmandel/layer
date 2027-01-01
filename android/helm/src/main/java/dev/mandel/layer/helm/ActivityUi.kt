@@ -136,7 +136,8 @@ internal fun ChatDock(
             ActivityKind.Screen -> toggle(screens.singleOrNull()?.let { ChatDetail.Screen(it.chatId) } ?: ChatDetail.Board)
         }
     }
-    LiveDock(segments, ::open, newest, Modifier.padding(horizontal = gutter).reading())
+    // Lambda (not ::open) so Compose doesn't treat FunctionReferenceImpl.equals() as unchanged across dockCall updates.
+    LiveDock(segments, { open(it) }, newest, Modifier.padding(horizontal = gutter).reading())
     if (noticing) NoticeSheet(notice, onRestart = {
         agent.watches.dismissNotice(chat.id)
         onAsk("The watch stopped: ${notice?.message.orEmpty()} Start it again.")

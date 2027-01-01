@@ -390,7 +390,7 @@ private fun ArtifactReview(
                 Surface(Modifier.fillMaxWidth().heightIn(max = most), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                     Box {
                         panel()
-                        LayerIconButton(LayerIcons.Close, "Close", ::dismiss, Modifier.align(Alignment.TopEnd).padding(4.dp))
+                        LayerIconButton(LayerIcons.Close, "Close", { dismiss() }, Modifier.align(Alignment.TopEnd).padding(4.dp))
                     }
                 }
             } else if (items.isNotEmpty()) ReviewPill(items.size, allowed && !busy, { focus = items.first().row.id }) {

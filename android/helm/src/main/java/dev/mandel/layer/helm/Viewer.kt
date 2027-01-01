@@ -197,7 +197,7 @@ fun Viewer(viewing: Viewing, onClosed: () -> Unit) {
                 counter.padding(start = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }.clip(CircleShape).background(PILL).padding(horizontal = 12.dp, vertical = 4.dp),
                 style = MaterialTheme.typography.labelLarge.tabular, color = Color.White, maxLines = 1,
             ) else Spacer(Modifier)
-            Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = ::close).padding(6.dp).background(PILL, CircleShape), Alignment.Center) {
+            Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button) { close() }.padding(6.dp).background(PILL, CircleShape), Alignment.Center) {
                 Icon(painterResource(LayerIcons.Close), "Close", Modifier.size(20.dp), tint = Color.White)
             }
         }

@@ -188,7 +188,7 @@ fun DrivenScreen(
             runCatching { Phone.server.value?.touch(screen, e) }
         }
         PreviewAvailability.Unknown -> Placeholder(modifier, preview)
-        PreviewAvailability.Unavailable -> SemanticControls(screen, modifier, ::interact)
+        PreviewAvailability.Unavailable -> SemanticControls(screen, modifier) { interact() }
     }
     if (manageLifetime) PreviewLifetime(screen, use)
 }
@@ -536,7 +536,7 @@ fun Expanded(run: Run, from: Rect, onClosed: () -> Unit) {
                     tint = Color.White,
                 )
                 LayerIconButton(R.drawable.ic_helm_stop, "Stop", onClick = { agent.stop(run.chatId) }, tint = Color.White)
-                LayerIconButton(R.drawable.ic_helm_down, "Minimize preview", onClick = ::close, tint = Color.White)
+                LayerIconButton(R.drawable.ic_helm_down, "Minimize preview", onClick = { close() }, tint = Color.White)
             }
             FieldBox(
                 screen, use, Modifier,

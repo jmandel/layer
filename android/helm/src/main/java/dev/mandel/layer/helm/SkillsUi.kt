@@ -318,7 +318,7 @@ private fun SkillEditor(
     fun leave() { if (!busy) navigation.guard { back() } }
     BackHandler { leave() }
     Column(modifier) {
-        DetailBar(if (from == null) "New skill" else "Edit skill", gutter, from?.let(::skillTitle), ::leave,
+        DetailBar(if (from == null) "New skill" else "Edit skill", gutter, from?.let(::skillTitle), { leave() },
             actions = if (from == null || busy) emptyList() else listOf("Save as new" to { fork = true; name = "" }),
         ) {
             FilledTonalButton({ save(from, name, body.text, revision.takeUnless { fork }, canAgentUpdate && allowAgent) },

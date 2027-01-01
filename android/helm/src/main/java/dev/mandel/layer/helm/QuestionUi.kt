@@ -176,7 +176,7 @@ internal fun QuestionActions(form: QuestionForm, visible: Boolean, gutter: Dp, r
         when {
             draft.dismissed -> {
                 fun reopen() { form.undo = false; form.go(page); returnToCard() }
-                TextButton(::reopen, target) {
+                TextButton({ reopen() }, target) {
                     Text(
                         when {
                             form.undo -> "Undo"

@@ -113,8 +113,8 @@ internal fun BrowserPane(agent: Agent, detail: ChatDetail.Browser, gutter: Dp, u
         }
         // On loan the owner can use the page, but Helm still has it. Taking it for longer is one tap.
         val driver = Driver.of(tab.taken, tab.handoffReason)
-        BrowserTopBar(agent, tab, tabs, driver, unfolded, ::select, back)
-        if (tabs.size > 1 && unfolded) TabStrip(tabs, tab, ::select) { scope.launch { browser.closeTab(it) } }
+        BrowserTopBar(agent, tab, tabs, driver, unfolded, { select(it) }, back)
+        if (tabs.size > 1 && unfolded) TabStrip(tabs, tab, { select(it) }) { scope.launch { browser.closeTab(it) } }
         key(tab.id) {
             // Only the one on screen loads.
             var unreachable by remember { mutableStateOf(false) }
