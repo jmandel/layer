@@ -23,8 +23,8 @@ Only check recent OTPs for a login the owner initiated. Prefer owner entry. If a
 Use the code only in that verified sign-in flow. Never print, repeat, forward or save it. Extract and enter it inside one program without printing the value; avoid screenshots and the clipboard. `ui.report("none")` suppresses automatic views, though errors and popups can still show. Hand off if secrecy is uncertain.
 
 ```js
-const recent = notifications.recent("com.google.android.apps.messaging", 5)
-const hit = recent.find(n => /YourService/i.test(n.text))
+const {items} = notifications.recent("com.google.android.apps.messaging", 5)
+const hit = items.find(n => /YourService/i.test(n.text))
 const code = hit?.text.match(/\b(\d{6})\b/)?.[1]
 if (!code) throw Error("No matching verification code found")
 web.type(keep.tab, "@code", code, {append: false, enter: true})

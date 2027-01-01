@@ -254,18 +254,51 @@ internal class JobAlarms(private val app: Context) {
         }
         val result = notifications.recent(pkg, limit)
         if (!result.optBoolean("ok")) {
-            val recentScope = dev.mandel.layer.client.notifications.LayerNotifications.Scope.RECENT
-            val status = runCatching { notifications.notificationStatus(pkg, recentScope) }.getOrNull()
-            val grant = status?.optString("grant").orEmpty()
-            val after = if (grant != "ALLOWED" && grant != "PENDING") {
-                runCatching {
-                    notifications.requestNotificationAccess(pkg, recentScope, "Read active notifications for $pkg in Helm")
-                }.getOrNull() ?: status
-            } else status
-            if (after?.optString("grant") == "PENDING") {
-                error("Requested RECENT notification access for $pkg in Layer — open Layer → Apps with access → Allow (or tap the Layer notification), then retry.")
-            }
-            error("Check RECENT access for $pkg in Layer → Apps with access.")
+            val err = result.optString("error").ifEmpty { "Unavailable" }
+            if (err == "DENIED") error("Notification access for $pkg is turned off in Layer → Apps with access.")
+            error("Enable Android notification access for Layer to read notifications ($err).")
+        }
+        return result.toString()
+    }
+
+    suspend fun replyNotification(args: JSONObject): String {
+        val pkg = resolve(args.getString("app"))
+        val key = args.getString("key").trim()
+        val text = args.getString("text")
+        val hash = args.optString("contentHash", "")
+        val actionId = args.optString("actionId", "")
+        require(key.isNotEmpty() && text.isNotBlank()) { "notifications.reply requires notificationKey and nonblank text" }
+        val result = notifications.reply(pkg, key, text, hash, actionId)
+        if (!result.optBoolean("ok") && result.optString("error") in setOf("OFF", "DISCONNECTED", "DENIED")) {
+            val err = result.optString("error")
+            if (err == "DENIED") error("Notification access for $pkg is turned off in Layer → Apps with access.")
+            error("Notification listener unavailable in Layer ($err).")
+        }
+        return result.toString()
+    }
+
+    suspend fun actNotification(args: JSONObject): String {
+        val pkg = resolve(args.getString("app"))
+        val key = args.getString("key").trim()
+        val actionId = args.getString("actionId").trim()
+        val hash = args.optString("contentHash", "")
+        require(key.isNotEmpty() && actionId.isNotEmpty()) { "notifications.act requires notificationKey and actionId" }
+        val result = notifications.act(pkg, key, actionId, hash)
+        if (!result.optBoolean("ok") && result.optString("error") in setOf("OFF", "DISCONNECTED", "DENIED")) {
+            val err = result.optString("error")
+            if (err == "DENIED") error("Notification access for $pkg is turned off in Layer → Apps with access.")
+            error("Notification listener unavailable in Layer ($err).")
+        }
+        return result.toString()
+    }
+
+    suspend fun dismissNotification(args: JSONObject): String {
+        val pkg = resolve(args.getString("app"))
+        val key = args.getString("key").trim()
+        require(key.isNotEmpty()) { "notifications.dismiss requires notificationKey" }
+        val result = notifications.dismiss(pkg, key)
+        if (!result.optBoolean("ok") && result.optString("error") in setOf("OFF", "DISCONNECTED")) {
+            error("Notification listener unavailable in Layer (${result.optString("error")}).")
         }
         return result.toString()
     }

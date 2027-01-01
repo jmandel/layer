@@ -18,7 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
-private const val MAX_CDP_WATCHES = 3
+private const val MAX_CDP_WATCHES = 10
 
 internal class WatchManager(
     private val app: Context, private val scope: CoroutineScope, private val worker: Worker,

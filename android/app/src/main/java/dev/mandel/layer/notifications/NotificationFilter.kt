@@ -44,17 +44,24 @@ internal data class Post(
     val text: String,
     val posted: Long,
     val ongoing: Boolean,
-    val summary: Boolean
+    val summary: Boolean,
+    val messages: List<JSONObject> = emptyList(),
+    val lines: List<String> = emptyList(),
+    val actions: List<JSONObject> = emptyList(),
 ) {
     fun safe(extra: String = ""): Post? {
         if (!sourceAllowed(pkg)) return null
         val t = normalized(title).cap(256)
         val body = normalized(text).cap(2048)
-        if (t.isEmpty() && body.isEmpty()) return null
-        return copy(title = t, text = body)
+        val safeLines = lines.map { normalized(it).cap(256) }.filter { it.isNotEmpty() }.take(16)
+        if (t.isEmpty() && body.isEmpty() && messages.isEmpty() && safeLines.isEmpty()) return null
+        return copy(title = t, text = body, lines = safeLines)
     }
 
-    val hash by lazy { sha(JSONArray(listOf(pkg, channel, category, title, text)).toString()) }
+    val hash by lazy {
+        val lastMsg = messages.lastOrNull()?.optString("text").orEmpty()
+        sha(JSONArray(listOf(pkg, channel, category, title, text, lastMsg)).toString())
+    }
     val keyHash by lazy { sha(key) }
 
     fun json(at: Long) =
@@ -68,6 +75,11 @@ internal data class Post(
             .put("category", category ?: JSONObject.NULL)
             .put("title", title)
             .put("text", text)
+            .apply {
+                if (messages.isNotEmpty()) put("messages", JSONArray(messages))
+                if (lines.isNotEmpty()) put("lines", JSONArray(lines))
+                if (actions.isNotEmpty()) put("actions", JSONArray(actions))
+            }
 }
 
 internal class Subscription(val json: JSONObject) {

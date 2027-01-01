@@ -18,7 +18,25 @@ const capabilities = () => JSON.parse(_op('capabilities'));
 const _sleep = ms => { const r = _nap(ms); if (r && r.startsWith('\u0000')) throw new Error(r.slice(1)); };
 const sleep = s => _sleep(Math.round(s * 1000));
 
-const notifications = {recent: (app, limit=10) => JSON.parse(_op("recent", {app, limit}))};
+const _notifTarget = target => {
+  if (!target || typeof target !== 'object') throw new Error('Pass a notification object from notifications.recent() or {app, notificationKey}');
+  const app = target.packageName || target.app;
+  const key = target.notificationKey || target.key;
+  if (!app || !key) throw new Error('Notification target needs packageName/app and notificationKey/key');
+  return { app, key, contentHash: target.contentHash || '' };
+};
+const notifications = Object.freeze({
+  recent: (app, limit = 10) => JSON.parse(_op("recent", {app, limit})),
+  reply: (target, text, opts = {}) => JSON.parse(_op("notifReply", {
+    ..._notifTarget(target), text: String(text), actionId: opts.actionId || '',
+    ...(opts.contentHash !== undefined ? { contentHash: opts.contentHash } : {}),
+  })),
+  act: (target, actionId, opts = {}) => JSON.parse(_op("notifAct", {
+    ..._notifTarget(target), actionId: String(actionId),
+    ...(opts.contentHash !== undefined ? { contentHash: opts.contentHash } : {}),
+  })),
+  dismiss: target => JSON.parse(_op("notifDismiss", _notifTarget(target))),
+});
 const _fixtures = opts => {
   const out = {};
   if (Object.hasOwn(opts, 'phase')) Object.assign(out, _resolution({phase: opts.phase}));
@@ -543,8 +561,9 @@ const _watchSpec = spec => {
   if ('match' in cdp) named.match = _normTarget(cdp.match);
   return {...spec, on:{...spec.on, cdp:named}};
 };
+const _canWatch = _interactive || (_role === 'resumption' && !(typeof _routineCoordinator !== 'undefined' && _routineCoordinator));
 const watch = !_coordinator ? undefined : Object.freeze(Object.assign(
-  _interactive ? spec => JSON.parse(_op('watch', JSON.parse(_encode(_watchSpec(spec))))) : {},
+  _canWatch ? spec => JSON.parse(_op('watch', JSON.parse(_encode(_watchSpec(spec))))) : {},
   {
     list: () => JSON.parse(_op('watchList')),
     ...(typeof _routineCoordinator !== 'undefined' && _routineCoordinator ? {} : {stop: id => JSON.parse(_op('watchStop', {id}))}),

@@ -42,7 +42,7 @@ To edit one field, verify its MIME type and old value, then scope `content updat
 
 ## Add contact
 
-Confirm identity, fields, destination and absence of duplicates. Use Contacts for synced accounts. Some devices with a cloud default account reject local `raw_contacts` inserts; if the check below fails, open the Contacts insert screen instead (`sh("am start -a android.intent.action.INSERT -t vnd.android.cursor.dir/raw_contact")`) and complete it with the owner per guide("using-apps"). Never use the newest row as proof of ownership. Use fixed, safely quoted values only. For free-form text prefer the Contacts app.
+Confirm identity, fields, destination and absence of duplicates. Use Contacts for synced accounts. Some devices with a cloud default account reject local `raw_contacts` inserts; if the check below fails, open the Contacts insert screen instead (`ui.open({action:"android.intent.action.INSERT", type:"vnd.android.cursor.dir/raw_contact"})`) and complete it with the owner per guide("using-apps"). Never use the newest row as proof of ownership. Use fixed, safely quoted values only. For free-form text prefer the Contacts app.
 
 ```js
 const base = "content://com.android.contacts"

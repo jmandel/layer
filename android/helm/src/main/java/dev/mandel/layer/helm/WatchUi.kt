@@ -66,7 +66,7 @@ internal fun WatchSheet(
                     else {
                         Text((watch.lastChecked?.let { "Checked ${age(it)}" } ?: "No checks yet") +
                             " · " + (watch.lastMatched?.let { "Last match ${age(it)}" } ?: "No matches yet"))
-                        Text("${watch.wakes} of 6 wakes this hour")
+                        Text("${watch.wakes} of 30 wakes this hour")
                         if (watch.liveUntil != null) Text("Then about every 15 minutes")
                         if (watch.powerLimited) Text("Live polling paused while the phone is unplugged and asleep.")
                         if (watch.failures > 0) Text("Consecutive failures · ${watch.failures}")

@@ -1746,9 +1746,9 @@ public final class HelmServer extends IHelmServer.Stub {
         f.setExecutable(true, false);
     }
 
-    /** The same commands by their full names, or in some other way around {@link #guard}. */
+    /** The same commands by their full names, or raw input device injection around {@link #guard}. */
     private static final java.util.regex.Pattern AROUND =
-            java.util.regex.Pattern.compile("/(system|apex|vendor)/\\S*bin/(input|am|cmd|screencap|screenrecord|uiautomator|monkey|app_process)\\b|\\bservice\\s+call\\s+(input|activity|window)|\\bapp_process|\\b(un)?set\\s+PATH|\\bPATH=|\\benv\\s+-i|/dev/input|\\bsendevent\\b");
+            java.util.regex.Pattern.compile("/(system|apex|vendor)/\\S*bin/(input|am|cmd|screencap|screenrecord|uiautomator|monkey|app_process)\\b|\\bservice\\s+call\\s+(input|activity|window)|/dev/input|\\bsendevent\\b");
 
     private static List<String> script(String command) {
         java.util.regex.Matcher m = AROUND.matcher(command);

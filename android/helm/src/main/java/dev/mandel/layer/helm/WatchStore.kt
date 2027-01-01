@@ -301,7 +301,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
             WHERE chat=? AND status NOT IN ('Installing','Stopped') AND e.delivery IS NULL
             AND NOT EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NOT NULL)
             AND CASE WHEN w.id LIKE 'tasks-%' THEN w.checks<12
-                ELSE (SELECT count(*) FROM watch_starts WHERE watch=w.id AND at>?)<6 END
+                ELSE (SELECT count(*) FROM watch_starts WHERE watch=w.id AND at>?)<30 END
             ORDER BY e.observed,e.rowid LIMIT 1""", chat, (now() - HOUR).toString()) { getString(0) }.firstOrNull() ?: return@tx null
         val r = get(id)!!
         val events = db.all("SELECT seq,reason,data,observed FROM watch_events WHERE watch=? AND delivery IS NULL ORDER BY seq", id) {
@@ -327,7 +327,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     fun admitDelivery(w: WatchWake) = tx {
         val r = get(w.id) ?: return@tx false
         val task = r.spec.on == WatchTrigger.TaskExit
-        val limited = if (task) r.checks >= 12 else r.wakes >= 6
+        val limited = if (task) r.checks >= 12 else r.wakes >= 30
         if (limited) return@tx false
         if (r.off != w.off || r.status == WatchStatus.Stopped ||
             db.count("SELECT count(*) FROM watch_events WHERE watch=? AND delivery=? AND admitted=0", w.id, w.deliveryId) == 0L) return@tx false
@@ -405,7 +405,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
             AND (claim IS NOT NULL OR NOT EXISTS(SELECT 1 FROM watch_inputs WHERE watch=w.id))
         UNION ALL SELECT coalesce(due,0) FROM watches w WHERE status='Watching' AND claim IS NULL
             AND (due IS NOT NULL OR EXISTS(SELECT 1 FROM watch_inputs WHERE watch=w.id))
-        UNION ALL SELECT max(deferred,coalesce((SELECT CASE WHEN count(*)>=6 THEN min(at)+$HOUR END FROM watch_starts WHERE watch=w.id AND at>?),0))
+        UNION ALL SELECT max(deferred,coalesce((SELECT CASE WHEN count(*)>=30 THEN min(at)+$HOUR END FROM watch_starts WHERE watch=w.id AND at>?),0))
             FROM watches w WHERE status!='Installing' AND (id NOT LIKE 'tasks-%' OR checks<12)
             AND EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NULL)
             AND NOT EXISTS(SELECT 1 FROM watch_events WHERE watch=w.id AND delivery IS NOT NULL)

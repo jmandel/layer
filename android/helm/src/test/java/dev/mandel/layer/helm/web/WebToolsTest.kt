@@ -112,8 +112,8 @@ class WebToolsTest {
             val off = if (mask and 1 != 0) setOf(Tools.Group.WEB) else emptySet()
             val expected = when {
                 mask != 0 -> BrowserAccess.NONE
-                authority == TurnAuthority.Interactive -> BrowserAccess.PERSISTENT
-                authority in setOf(TurnAuthority.Child, TurnAuthority.Routine, TurnAuthority.Resumption) -> BrowserAccess.EPHEMERAL
+                authority in setOf(TurnAuthority.Interactive, TurnAuthority.Resumption) -> BrowserAccess.PERSISTENT
+                authority in setOf(TurnAuthority.Child, TurnAuthority.Routine) -> BrowserAccess.EPHEMERAL
                 else -> BrowserAccess.NONE
             }
             assertEquals("$authority/$mask", expected, browserAccess(authority, off, mask and 2 != 0, mask and 4 == 0))

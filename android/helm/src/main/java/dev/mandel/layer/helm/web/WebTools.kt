@@ -17,8 +17,8 @@ internal fun browserAccess(authority: TurnAuthority, off: Set<Tools.Group>, priv
                           multiProfileSupported: Boolean): BrowserAccess {
     if (Tools.Group.WEB in off || privateData || !multiProfileSupported) return BrowserAccess.NONE
     return when (authority) {
-        TurnAuthority.Interactive -> BrowserAccess.PERSISTENT
-        TurnAuthority.Child, TurnAuthority.Routine, TurnAuthority.Resumption -> BrowserAccess.EPHEMERAL
+        TurnAuthority.Interactive, TurnAuthority.Resumption -> BrowserAccess.PERSISTENT
+        TurnAuthority.Child, TurnAuthority.Routine -> BrowserAccess.EPHEMERAL
         TurnAuthority.Restricted, TurnAuthority.Guest, TurnAuthority.Probe -> BrowserAccess.NONE
     }
 }

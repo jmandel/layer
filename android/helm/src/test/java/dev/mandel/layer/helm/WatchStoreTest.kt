@@ -145,7 +145,7 @@ class WatchStoreTest {
 
     @Test fun rollingBudgetAndRenewal() {
         sample("ABC")
-        repeat(6) {
+        repeat(30) {
             sample("$it")
             val w = store.claimDelivery("chat")!!
             assertTrue(store.admitDelivery(w))

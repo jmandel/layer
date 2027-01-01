@@ -112,7 +112,11 @@ class ChatTest {
         for (role in listOf(TurnAuthority.Interactive, TurnAuthority.Resumption, TurnAuthority.Routine, TurnAuthority.Restricted)) {
             val caps = Tools.capabilities(emptySet(), true, Linux.State.READY, authority = role).getJSONArray("tools")
             val names = List(caps.length()) { caps.getString(it) }
-            assertEquals(role.manageAutomation, "watch" in names)
+            assertEquals(role == TurnAuthority.Interactive || role == TurnAuthority.Resumption, "watch" in names)
+            if (role.coordinator) {
+                for (n in listOf("notifications.recent", "notifications.reply", "notifications.act", "notifications.dismiss"))
+                    assertTrue(n, n in names)
+            }
             assertEquals(role.coordinator, "board.post" in names)
             assertEquals(role.coordinator, runCatching { AgentPolicy.requireAgentAccess(role) }.isSuccess)
             assertEquals(role.coordinator, runCatching { checkScheduling("get", role) }.isSuccess)

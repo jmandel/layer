@@ -95,8 +95,9 @@ class WebContractTest {
                 val doc = defs.single().description
                 assertEquals(http, "http(" in doc)
                 for (method in WebTools.jsNames) assertEquals("$role $mask $method", enabled, "$method(" in doc)
-                assertEquals(enabled && role != TurnAuthority.Interactive, "Isolated signed-out browser (no owner sessions)." in doc)
-                assertEquals(enabled && role == TurnAuthority.Interactive, "Persistent signed-in browser" in doc)
+                val persistent = role == TurnAuthority.Interactive || role == TurnAuthority.Resumption
+                assertEquals(enabled && !persistent, "Isolated signed-out browser (no owner sessions)." in doc)
+                assertEquals(enabled && persistent, "Persistent signed-in browser" in doc)
                 if (enabled && "ui.open" in doc) assertTrue(doc.indexOf("web.open") < doc.indexOf("ui.open"))
             }
             val missing = if (child != null) setOf(Tools.Group.PHONE, Tools.Group.LINUX) else emptySet()

@@ -234,7 +234,7 @@ internal data class WatchView(
         .put("expiresAt", expiresAt).put("survivesRestart", on != WatchTrigger.Screen && on !is WatchTrigger.Cdp)
         .put("tab", (on as? WatchTrigger.Cdp)?.tabId)
         .put("checks", checks).put("droppedCount", droppedCount)
-        .put("wakeLimitPerHour", 6).put("wakes", wakes).put("lastChecked", lastChecked)
+        .put("wakeLimitPerHour", 30).put("wakes", wakes).put("lastChecked", lastChecked)
         .put("lastMatched", lastMatched).put("pending", pending).put("failures", failures).put("checking", checking)
 }
 

@@ -55,6 +55,15 @@ class BrokerTest {
                 "com.azure.authenticator",
                 "com.google.android.apps.authenticator2")) assertNull(post.copy(pkg = pkg).safe())
         assertEquals("🙂".repeat(64), post.copy(title = "🙂".repeat(65)).safe()!!.title)
+        val rich = post.copy(
+            messages = listOf(JSONObject().put("sender", "Shopper").put("text", "Want 32 oz instead?").put("time", 100L)),
+            lines = listOf("Line 1", "Line 2"),
+            actions = listOf(JSONObject().put("id", "action-0").put("title", "Reply").put("reply", true).put("opensApp", false)),
+        ).safe()!!
+        val json = rich.json(at)
+        assertEquals(1, json.getJSONArray("messages").length())
+        assertEquals(2, json.getJSONArray("lines").length())
+        assertTrue(json.getJSONArray("actions").getJSONObject(0).getBoolean("reply"))
     }
 
     @Test

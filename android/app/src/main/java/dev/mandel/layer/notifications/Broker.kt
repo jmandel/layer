@@ -2,6 +2,8 @@ package dev.mandel.layer.notifications
 
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.Person
+import android.app.RemoteInput
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -9,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Binder
+import android.os.Bundle
 import android.os.Process
 import android.os.UserHandle
 import android.service.notification.NotificationListenerService
@@ -42,16 +45,52 @@ private fun StatusBarNotification.extract(): Post? =
             val small = field(Notification.EXTRA_TEXT)
             val large = field(Notification.EXTRA_BIG_TEXT)
             if (n.channelId.isNullOrBlank() || n.channelId.length > 256 || (n.category?.length ?: 0) > 256) return null
+            val rawMessages =
+                @Suppress("DEPRECATION")
+                (n.extras.getParcelableArray(Notification.EXTRA_MESSAGES) ?: emptyArray()).mapNotNull { p ->
+                    val b = p as? Bundle ?: return@mapNotNull null
+                    val body = (b.getCharSequence("text")?.toString() ?: "").trim().take(1024)
+                    if (body.isEmpty()) return@mapNotNull null
+                    val sender =
+                        @Suppress("DEPRECATION")
+                        (b.getParcelable("sender_person") as? Person)?.name?.toString()
+                            ?: b.getCharSequence("sender")?.toString()
+                            ?: ""
+                    JSONObject()
+                        .put("sender", sender.trim().take(128))
+                        .put("text", body)
+                        .put("time", b.getLong("time", postTime))
+                }.takeLast(12)
+            val rawLines =
+                (n.extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES) ?: emptyArray())
+                    .mapNotNull { it?.toString()?.trim()?.take(256)?.takeIf(String::isNotEmpty) }
+                    .take(16)
+            val rawActions =
+                (n.actions ?: emptyArray()).mapIndexedNotNull { idx, a ->
+                    val title = a.title?.toString()?.trim().orEmpty().take(80)
+                    if (title.isEmpty() || a.actionIntent == null) return@mapIndexedNotNull null
+                    val hasReply = a.remoteInputs?.any { it.allowFreeFormInput } == true
+                    JSONObject()
+                        .put("id", "action-$idx")
+                        .put("title", title)
+                        .put("reply", hasReply)
+                        .put("opensApp", !hasReply)
+                }
+            val body = large.ifBlank { small }.ifBlank { rawMessages.lastOrNull()?.optString("text").orEmpty() }
+                .ifBlank { rawLines.joinToString("\n") }
             Post(
                     packageName,
                     key,
                     n.channelId,
                     n.category,
                     field(Notification.EXTRA_TITLE),
-                    large.ifBlank { small },
+                    body,
                     postTime,
                     isOngoing,
-                    n.flags and Notification.FLAG_GROUP_SUMMARY != 0)
+                    n.flags and Notification.FLAG_GROUP_SUMMARY != 0,
+                    rawMessages,
+                    rawLines,
+                    rawActions)
                 .safe(if (large.isNotBlank()) small else "")
         }
         .getOrNull()
@@ -191,6 +230,92 @@ internal class Broker private constructor(private val app: Context) {
         return store.recent(pkg, limit) { listener!!.activeNotifications.filter { it.packageName == pkg }.mapNotNull { it.extract() } }
     }
 
+    private fun findActive(pkg: String, keyHash: String): StatusBarNotification? =
+        listener?.activeNotifications?.firstOrNull {
+            it.user == Process.myUserHandle() && it.packageName == pkg && sha(it.key) == keyHash
+        }
+
+    fun reply(pkg: String, keyHash: String, contentHash: String, actionId: String, text: String): JSONObject {
+        require(sourceAllowed(pkg) && keyHash.isNotBlank() && text.isNotBlank() && text.length <= 4000)
+        if (system() != "ON") return errorReply(if (granted()) "DISCONNECTED" else "OFF")
+        if (store.grant(pkg, "RECENT")?.state == "DENIED" || store.grant(pkg, "MATCH")?.state == "DENIED")
+            return errorReply("DENIED")
+        val sbn = findActive(pkg, keyHash)
+            ?: return errorReply("GONE").put("state", "gone")
+        val post = sbn.extract()
+            ?: return errorReply("UNSUPPORTED").put("state", "unsupported")
+        if (contentHash.isNotBlank() && post.hash != contentHash) {
+            return errorReply("STALE").put("state", "stale").put("currentHash", post.hash)
+        }
+        val actions = sbn.notification.actions ?: emptyArray()
+        val chosen = if (actionId.isBlank()) {
+            actions.withIndex().firstOrNull { (_, a) -> a.actionIntent != null && a.remoteInputs?.any { it.allowFreeFormInput } == true }
+        } else {
+            val idx = actionId.removePrefix("action-").toIntOrNull()
+            actions.withIndex().firstOrNull { (i, a) ->
+                (idx != null && i == idx || a.title?.toString()?.trim().equals(actionId.trim(), ignoreCase = true)) &&
+                    a.actionIntent != null && a.remoteInputs?.any { it.allowFreeFormInput } == true
+            }
+        } ?: return errorReply("NO_REPLY_ACTION").put("state", "unsupported")
+        val remoteInput = chosen.value.remoteInputs!!.first { it.allowFreeFormInput }
+        val fillIn = Intent()
+        val results = Bundle().apply { putCharSequence(remoteInput.resultKey, text) }
+        RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillIn, results)
+        return runCatching {
+            chosen.value.actionIntent.send(app, 0, fillIn)
+            ok().put("state", "submitted")
+                .put("deliveryVerified", false)
+                .put("actionId", "action-${chosen.index}")
+                .put("title", chosen.value.title?.toString().orEmpty())
+        }.getOrElse {
+            errorReply("SEND_FAILED").put("state", "failed").put("message", it.message.orEmpty().take(200))
+        }
+    }
+
+    fun act(pkg: String, keyHash: String, contentHash: String, actionId: String): JSONObject {
+        require(sourceAllowed(pkg) && keyHash.isNotBlank() && actionId.isNotBlank())
+        if (system() != "ON") return errorReply(if (granted()) "DISCONNECTED" else "OFF")
+        if (store.grant(pkg, "RECENT")?.state == "DENIED" || store.grant(pkg, "MATCH")?.state == "DENIED")
+            return errorReply("DENIED")
+        val sbn = findActive(pkg, keyHash)
+            ?: return errorReply("GONE").put("state", "gone")
+        val post = sbn.extract()
+            ?: return errorReply("UNSUPPORTED").put("state", "unsupported")
+        if (contentHash.isNotBlank() && post.hash != contentHash) {
+            return errorReply("STALE").put("state", "stale").put("currentHash", post.hash)
+        }
+        val actions = sbn.notification.actions ?: emptyArray()
+        val idx = actionId.removePrefix("action-").toIntOrNull()
+        val chosen = actions.withIndex().firstOrNull { (i, a) ->
+            a.actionIntent != null &&
+                (idx != null && i == idx || a.title?.toString()?.trim().equals(actionId.trim(), ignoreCase = true))
+        } ?: return errorReply("NO_ACTION").put("state", "unsupported")
+        if (chosen.value.remoteInputs?.any { it.allowFreeFormInput } == true) {
+            return errorReply("USE_REPLY").put("state", "unsupported")
+        }
+        return runCatching {
+            chosen.value.actionIntent.send()
+            ok().put("state", "submitted")
+                .put("actionId", "action-${chosen.index}")
+                .put("title", chosen.value.title?.toString().orEmpty())
+        }.getOrElse {
+            errorReply("SEND_FAILED").put("state", "failed").put("message", it.message.orEmpty().take(200))
+        }
+    }
+
+    fun dismiss(pkg: String, keyHash: String): JSONObject {
+        require(sourceAllowed(pkg) && keyHash.isNotBlank())
+        if (system() != "ON") return errorReply(if (granted()) "DISCONNECTED" else "OFF")
+        val sbn = findActive(pkg, keyHash)
+            ?: return ok().put("state", "gone")
+        return runCatching {
+            listener!!.cancelNotification(sbn.key)
+            ok().put("state", "dismissed")
+        }.getOrElse {
+            errorReply("DISMISS_FAILED").put("state", "failed")
+        }
+    }
+
     fun hint(retry: Int = 0) {
         if (!store.pending()) return
         app.sendBroadcast(Intent("dev.mandel.layer.NOTIFICATIONS_READY").setClassName(CLIENT, "$CLIENT.NotificationReadyReceiver"), ACCESS)
@@ -279,7 +404,7 @@ class NotificationBrokerService : Service() {
 
             override fun version(): Int {
                 verifyCaller()
-                return 1
+                return 2
             }
 
             override fun replace(generation: Long, subscriptionsJson: String) = request { replace(generation, subscriptionsJson) }
@@ -289,6 +414,15 @@ class NotificationBrokerService : Service() {
             override fun ack(eventIdsJson: String) = request { ack(eventIdsJson) }
 
             override fun recent(packageName: String, limit: Int) = request { recent(packageName, limit) }
+
+            override fun reply(packageName: String, notificationKey: String, contentHash: String, actionId: String, text: String) =
+                request { reply(packageName, notificationKey, contentHash, actionId, text) }
+
+            override fun act(packageName: String, notificationKey: String, contentHash: String, actionId: String) =
+                request { act(packageName, notificationKey, contentHash, actionId) }
+
+            override fun dismiss(packageName: String, notificationKey: String) =
+                request { dismiss(packageName, notificationKey) }
         }
 
     override fun onBind(intent: Intent) = binder

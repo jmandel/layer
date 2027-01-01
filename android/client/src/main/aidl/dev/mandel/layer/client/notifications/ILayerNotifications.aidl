@@ -5,4 +5,7 @@ interface ILayerNotifications {
     String drain(int limit);
     String ack(String eventIdsJson);
     String recent(String packageName, int limit);
+    String reply(String packageName, String notificationKey, String contentHash, String actionId, String text);
+    String act(String packageName, String notificationKey, String contentHash, String actionId);
+    String dismiss(String packageName, String notificationKey);
 }

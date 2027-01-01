@@ -69,7 +69,25 @@ class LayerNotifications(context: Context) {
 
     suspend fun recent(packageName: String, limit: Int = 10) = call { recent(packageName, limit) }
 
-    private suspend fun call(block: ILayerNotifications.() -> String): JSONObject =
+    suspend fun reply(
+        packageName: String,
+        notificationKey: String,
+        text: String,
+        contentHash: String = "",
+        actionId: String = "",
+    ) = call(minVersion = 2) { reply(packageName, notificationKey, contentHash, actionId, text) }
+
+    suspend fun act(
+        packageName: String,
+        notificationKey: String,
+        actionId: String,
+        contentHash: String = "",
+    ) = call(minVersion = 2) { act(packageName, notificationKey, contentHash, actionId) }
+
+    suspend fun dismiss(packageName: String, notificationKey: String) =
+        call(minVersion = 2) { dismiss(packageName, notificationKey) }
+
+    private suspend fun call(minVersion: Int = 1, block: ILayerNotifications.() -> String): JSONObject =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             withTimeoutOrNull(5000) {
                 repeat(2) {
@@ -84,7 +102,7 @@ class LayerNotifications(context: Context) {
                                                 val result =
                                                     runCatching {
                                                             val remote = ILayerNotifications.Stub.asInterface(binder)
-                                                            require(remote.version() == 1)
+                                                            require(remote.version() >= minVersion)
                                                             decode(remote.block())
                                                         }
                                                         .getOrElse { disconnected() }
