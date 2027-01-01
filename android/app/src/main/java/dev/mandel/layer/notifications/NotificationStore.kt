@@ -88,7 +88,8 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
         require(sourceAllowed(pkg) && scope in setOf("MATCH", "RECENT") && reason.length <= 240)
         val old = grant(pkg, scope)
         if (state == "PENDING" && old != null && old.state in setOf("ALLOWED", "PENDING")) return old
-        if (state == "ALLOWED" || state == "DENIED") require(old?.state == "PENDING" && old.signer == signer)
+        if (state == "ALLOWED") require(old?.state in setOf("PENDING", "DENIED") && old?.signer == signer)
+        if (state == "DENIED") require(old?.state in setOf("PENDING", "ALLOWED") && old?.signer == signer)
         val g = Grant(pkg, scope, state, (old?.epoch ?: 0) + 1, reason, signer)
         write {
             prune()
@@ -143,6 +144,8 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
         val last = rows("SELECT generation,digest FROM snapshots WHERE client=?", CLIENT) { getLong(0) to getString(1) }.singleOrNull()
         if (last != null && (generation < last.first || generation == last.first && digest != last.second))
             return errorReply("STALE").put("generation", last.first)
+        val current = index.values.flatten().associateBy { it.id }
+        require(desired.all { current[it.id]?.canonicalWithoutExpiry?.equals(it.canonicalWithoutExpiry) != false })
         val blocked = JSONArray()
         val keep =
             desired.filter { sub ->

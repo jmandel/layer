@@ -313,10 +313,16 @@ class AccessActivity : ComponentActivity() {
                                     ) {
                                         Text(g.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                                         Spacer(Modifier.width(8.dp))
+                                        val denied = g.notification?.state == "DENIED"
                                         TextButton(
-                                            onClick = { act { if (g.notification != null) notifications.call { decide(g.notification,"NONE") } else Layer.access.revoke(app.principal, g.prefix) } },
+                                            onClick = {
+                                                act {
+                                                    if (g.notification != null) notifications.call { decide(g.notification, if (denied) "ALLOWED" else "DENIED") }
+                                                    else Layer.access.revoke(app.principal, g.prefix)
+                                                }
+                                            },
                                             modifier = Modifier.heightIn(min = 48.dp),
-                                        ) { Text("Revoke") }
+                                        ) { Text(if (denied) "Allow" else "Revoke") }
                                     }
                                 }
                                 if (app.notInstalled) {

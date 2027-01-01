@@ -139,6 +139,18 @@ class BrokerTest {
         assertTrue(replace(2).getBoolean("ok"))
         at += 2_000
         assertTrue(store.post(post.safe()!!))
+        // Changing filter terms while reusing the same subscription id must still be rejected.
+        sub.put("titleContains", "other")
+        assertThrows(IllegalArgumentException::class.java) { replace(3) }
+    }
+
+    @Test
+    fun revokeFromAllowedPersistsDeniedAndBlocksAutoAllow() {
+        val allowed = store.ensureAllowed(post.pkg, "MATCH", "signed")
+        assertEquals("ALLOWED", allowed.state)
+        val denied = store.change(post.pkg, "MATCH", "DENIED", "signed")
+        assertEquals("DENIED", denied.state)
+        assertEquals("DENIED", store.ensureAllowed(post.pkg, "MATCH", "signed").state)
     }
 
     @Test

@@ -136,15 +136,16 @@ object AccessModel {
         val requests = base.requests.toMutableList()
         val apps = base.apps.associateByTo(linkedMapOf()) { it.principal }
         for (g in grants) {
-            if (g.state !in setOf("PENDING","ALLOWED")) continue
+            if (g.state !in setOf("PENDING", "ALLOWED", "DENIED")) continue
             val recipient = meta(CLIENT)
             val action = if (g.scope == "MATCH") "receive matching notifications" else "read currently active notifications"
             val description = "$action from ${g.pkg} and send their text to the selected model"
             val key = "notification/${g.scope}/${g.pkg}"
-            if (g.state == "PENDING") requests += AccessRequest(CLIENT,key,"Allow ${recipient.label} ($CLIENT) to $description?",g.reason.ifBlank { null },g)
+            if (g.state == "PENDING") requests += AccessRequest(CLIENT, key, "Allow ${recipient.label} ($CLIENT) to $description?", g.reason.ifBlank { null }, g)
             else {
-                val app = apps[CLIENT] ?: AccessApp(CLIENT,recipient.label,null,emptyList(),!recipient.installed)
-                apps[CLIENT] = app.copy(grants = app.grants + AccessGrant(key,"May $description",g))
+                val app = apps[CLIENT] ?: AccessApp(CLIENT, recipient.label, null, emptyList(), !recipient.installed)
+                val label = if (g.state == "DENIED") "Blocked from $description" else "May $description"
+                apps[CLIENT] = app.copy(grants = app.grants + AccessGrant(key, label, g))
             }
         }
         val recent = audit.mapIndexed { i,o ->

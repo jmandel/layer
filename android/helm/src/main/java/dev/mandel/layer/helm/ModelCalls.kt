@@ -186,7 +186,8 @@ internal class ModelCalls(
 
     suspend fun askAll(ctx: Context, requests: List<ModelRequest>): List<ModelResult> = coroutineScope {
         require(requests.size <= 64) { "llm.askAll accepts at most 64 requests" }
-        requests.map { async { ask(ctx, it) } }.awaitAll()
+        val batchGate = Semaphore(5)
+        requests.map { async { batchGate.withPermit { ask(ctx, it) } } }.awaitAll()
     }
 
     suspend fun call(ctx: Context, op: String, args: JSONObject): String {

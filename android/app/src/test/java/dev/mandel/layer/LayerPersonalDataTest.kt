@@ -32,6 +32,8 @@ class LayerPersonalDataTest {
         assertFalse(LayerProvider.isPersonalReadAllowed("app.secrets"))
         assertFalse(LayerProvider.isPersonalReadAllowed("app.private_key"))
         assertFalse(LayerProvider.isPersonalReadAllowed("app.tokens"))
+        assertFalse(LayerProvider.isPersonalReadAllowed("app.api_key"))
+        assertFalse(LayerProvider.isPersonalReadAllowed("app.access_token"))
         assertFalse(LayerProvider.isPersonalReadAllowed("PASS.LOGIN"))
     }
 }

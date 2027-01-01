@@ -244,11 +244,16 @@ internal class LeafApi(private val controller: LeafController) {
         }
         val slice = full.substring(offset)
         val truncated = slice.length > max
-        val endIdx = if (truncated && slice[max - 1].isHighSurrogate()) max - 1 else minOf(max, slice.length)
+        val endIdx = when {
+            !truncated -> slice.length
+            slice[max - 1].isHighSurrogate() -> if (max == 1 && slice.length >= 2) 2 else max - 1
+            else -> max
+        }
+        val more = endIdx < slice.length
         return JSONObject().put("unit", index).put("totalUnits", units)
             .put("text", slice.substring(0, endIdx))
-            .put("truncated", truncated).apply {
-                if (truncated) put("nextCursor", (offset + endIdx).toString())
+            .put("truncated", more).apply {
+                if (more) put("nextCursor", (offset + endIdx).toString())
             }
     }
 

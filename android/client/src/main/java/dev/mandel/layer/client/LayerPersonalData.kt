@@ -12,7 +12,7 @@ import org.json.JSONObject
  * secrets/keys) are always excluded on the Layer provider side.
  */
 class LayerPersonalData(private val context: Context) {
-    private val authority = Uri.parse(LayerClient.AUTHORITY)
+    private val authority = Uri.parse("content://${LayerClient.AUTHORITY}")
 
     private fun call(method: String, arg: String? = null, extras: Bundle = Bundle.EMPTY): JSONObject {
         val reply = context.contentResolver.call(authority, method, arg, extras)

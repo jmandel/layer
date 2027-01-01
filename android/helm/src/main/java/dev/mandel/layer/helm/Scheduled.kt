@@ -953,7 +953,12 @@ internal fun RunPane(
                     OutlinedTextField(reply, { reply = it }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text("Your reply") })
                     FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(
-                            { jobs.change { jobs.continueTrigger(t, Ask(newId(), reply, emptyList(), How.NEXT)) } },
+                            {
+                                val text = reply
+                                composing = false
+                                reply = ""
+                                jobs.change { jobs.continueTrigger(t, Ask(newId(), text, emptyList(), How.NEXT)) }
+                            },
                             enabled = reply.isNotBlank(),
                         ) {
                             Text("Send")

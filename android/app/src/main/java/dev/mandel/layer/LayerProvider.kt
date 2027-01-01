@@ -298,8 +298,11 @@ class LayerProvider : ContentProvider() {
                     require(isPersonalReadAllowed(coll)) { "collection not readable: $coll" }
                     val raw = node.get(coll, id)
                     if (raw.isEmpty()) org.json.JSONObject().put("ok", true).put("found", false)
-                    else org.json.JSONObject().put("ok", true).put("found", true).put("collection", coll)
-                        .put("id", id).put("fields", org.json.JSONObject(raw))
+                    else {
+                        require(raw.toByteArray(Charsets.UTF_8).size <= MAX_LIST_PAGE_BYTES) { "record exceeds page limit" }
+                        org.json.JSONObject().put("ok", true).put("found", true).put("collection", coll)
+                            .put("id", id).put("fields", org.json.JSONObject(raw))
+                    }
                 }
                 "personal_search" -> {
                     val q = extras.getString("query")?.trim().orEmpty()
@@ -312,6 +315,7 @@ class LayerProvider : ContentProvider() {
                     } else allReadableCollections()
                     val terms = q.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
                     val hits = org.json.JSONArray()
+                    var bytes = 0
                     var truncated = false
                     outer@ for (c in colls) {
                         val ids = org.json.JSONArray(node.iDs(c))
@@ -321,12 +325,14 @@ class LayerProvider : ContentProvider() {
                             if (raw.isEmpty()) continue
                             val hay = "$c $id $raw".lowercase()
                             if (terms.all { it in hay }) {
-                                if (hits.length() >= limit) {
+                                val entryBytes = c.length + id.length + raw.toByteArray(Charsets.UTF_8).size + 32
+                                if (hits.length() >= limit || (hits.length() > 0 && bytes + entryBytes > DEFAULT_LIST_PAGE_BYTES)) {
                                     truncated = true
                                     break@outer
                                 }
                                 hits.put(org.json.JSONObject().put("collection", c).put("id", id)
                                     .put("fields", org.json.JSONObject(raw)))
+                                bytes += entryBytes
                             }
                         }
                     }
@@ -391,7 +397,7 @@ class LayerProvider : ContentProvider() {
         internal fun isPersonalReadAllowed(collection: String): Boolean {
             val c = collection.trim().lowercase()
             if (c.isEmpty() || c.startsWith("_")) return false
-            val segments = c.split('.', '/', '-', ':').filter { it.isNotEmpty() }
+            val segments = c.split('.', '/', '-', ':', '_').filter { it.isNotEmpty() }
             if (segments.isEmpty()) return false
             if (segments.first() in EXCLUDED_PREFIXES) return false
             return segments.none { it in EXCLUDED_SEGMENTS }

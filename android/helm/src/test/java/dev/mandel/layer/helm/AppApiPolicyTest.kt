@@ -10,9 +10,10 @@ class AppApiPolicyTest {
     private val normal = AppApiPolicy(TurnAuthority.Interactive, false, false, false, false)
 
     @Test fun authoritiesAndGrants() {
-        for (role in listOf(TurnAuthority.Child, TurnAuthority.Guest, TurnAuthority.Probe)) {
+        for (role in listOf(TurnAuthority.Guest, TurnAuthority.Probe)) {
             assertFalse(normal.copy(authority = role).available)
         }
+        assertTrue(normal.copy(authority = TurnAuthority.Child).available)
         assertThrows(IllegalStateException::class.java) { normal.checkMethod(OFF, false, false) }
         assertThrows(IllegalStateException::class.java) { normal.checkMethod(VIEW, true, false) }
         normal.checkMethod(VIEW, false, true)

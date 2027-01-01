@@ -53,9 +53,13 @@ internal data class Posted(val seq: Int, val recipients: Set<String>, val recipi
 internal class SwarmStore(private val db: ChatDb, private val store: Store? = null) {
     fun restricted(root: String) = false
 
-    fun limits(root: String) = Restrictions(emptySet(), false)
+    private val activeOff = java.util.concurrent.ConcurrentHashMap<String, Set<Tools.Group>>()
 
-    fun restrict(root: String, value: Restrictions) = Unit
+    fun limits(root: String) = Restrictions(activeOff[root].orEmpty(), false)
+
+    fun restrict(root: String, value: Restrictions) {
+        if (value.off.isEmpty()) activeOff.remove(root) else activeOff[root] = value.off
+    }
 
     private val summaries = mutableMapOf<String, MutableStateFlow<GroupSummary>>()
 

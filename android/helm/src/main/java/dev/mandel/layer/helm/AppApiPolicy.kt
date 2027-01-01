@@ -6,7 +6,7 @@ internal data class AppApiPolicy(
     val authority: TurnAuthority, val routine: Boolean, val privateData: Boolean = false,
     val wake: Boolean = false, val dryRun: Boolean = false,
 ) {
-    val available get() = authority.coordinator || authority == TurnAuthority.Restricted && routine
+    val available get() = authority.coordinator || authority == TurnAuthority.Child || authority == TurnAuthority.Restricted && routine
     val viewOnly get() = false
 
     fun checkMethod(level: AppApiAccess, mutating: Boolean, network: Boolean) {

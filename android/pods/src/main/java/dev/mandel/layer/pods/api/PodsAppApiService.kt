@@ -108,16 +108,19 @@ internal class PodsApi(private val app: PodsApp) {
             inputSchema(feed, id, "positionMs" to "integer"), mutating = true) { a ->
             if (a.has("feedId") || a.has("id")) {
                 val resolved = resolve(a, requireMedia = true)
-                controller.play(PlayTarget.SpecificEpisode(resolved.episode.feedId, resolved.episode.id))
                 if (a.has("positionMs")) {
                     val pos = a.getLong("positionMs").coerceAtLeast(0L)
-                    controller.seekTo(pos)
+                    controller.playEpisodeAt(resolved.episode.feedId, resolved.episode.id, pos)
+                } else {
+                    controller.play(PlayTarget.SpecificEpisode(resolved.episode.feedId, resolved.episode.id))
                 }
-                JSONObject().put("playing", true).put("episode", metadata(resolved.episode))
+                val state = controller.playbackState.value
+                JSONObject().put("started", true).put("playing", state.isPlaying).put("episode", metadata(resolved.episode))
             } else {
                 controller.play(PlayTarget.Resume)
                 val state = controller.playbackState.value
-                JSONObject().put("playing", true).put("episode", state.episode?.let(::metadata) ?: JSONObject.NULL)
+                JSONObject().put("started", true).put("playing", state.isPlaying)
+                    .put("episode", state.episode?.let(::metadata) ?: JSONObject.NULL)
             }
         }
         method("player", "Control playback: action is play, pause, toggle, or seek (with positionMs)",
@@ -247,9 +250,14 @@ internal class PodsApi(private val app: PodsApp) {
         }
         val slice = text.substring(offset)
         val truncated = slice.length > max
-        val size = if (truncated && slice[max - 1].isHighSurrogate()) max - 1 else minOf(max, slice.length)
-        return JSONObject().put("text", slice.substring(0, size)).put("truncated", truncated).apply {
-            if (truncated) put("nextCursor", (offset + size).toString())
+        val size = when {
+            !truncated -> slice.length
+            slice[max - 1].isHighSurrogate() -> if (max == 1 && slice.length >= 2) 2 else max - 1
+            else -> max
+        }
+        val more = size < slice.length
+        return JSONObject().put("text", slice.substring(0, size)).put("truncated", more).apply {
+            if (more) put("nextCursor", (offset + size).toString())
         }
     }
 }

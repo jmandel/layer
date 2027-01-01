@@ -445,7 +445,7 @@ const linux = (command, seconds = 60) => _op('linux', { command, seconds });
 linux.write = (path, text) => JSON.parse(_op('linuxWrite', {path, text}));
 linux.read = (path, {maxBytes} = {}) => JSON.parse(_op('linuxRead', {path, maxBytes}));
 linux.edit = (path, oldText, newText, opts = {}) => JSON.parse(_op('linuxEdit', {path, oldText, newText, replaceAll: !!opts?.replaceAll}));
-if (_interactive) {
+if (_interactive || (_role === 'resumption' && !(typeof _routineCoordinator !== 'undefined' && _routineCoordinator))) {
   linux.start = (command, {title, seconds = 3600} = {}) => JSON.parse(_op('linuxStart', {command, title, seconds}));
   linux.tasks = () => JSON.parse(_op('linuxTasks', {}));
   linux.stop = id => JSON.parse(_op('linuxStop', {id}));

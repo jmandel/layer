@@ -306,6 +306,8 @@ internal class Broker private constructor(private val app: Context) {
     fun dismiss(pkg: String, keyHash: String): JSONObject {
         require(sourceAllowed(pkg) && keyHash.isNotBlank())
         if (system() != "ON") return errorReply(if (granted()) "DISCONNECTED" else "OFF")
+        if (store.grant(pkg, "RECENT")?.state == "DENIED" || store.grant(pkg, "MATCH")?.state == "DENIED")
+            return errorReply("DENIED")
         val sbn = findActive(pkg, keyHash)
             ?: return ok().put("state", "gone")
         return runCatching {

@@ -2799,22 +2799,25 @@ class Agent(private val app: Context) {
             }
         }
         "appApiList", "appApiDescribe", "appApiCall" -> appOperation(id, desk, what, a)
-        "layerCollections" -> withContext(Dispatchers.IO) { personalData.collections().toString() }
-        "layerSchema" -> withContext(Dispatchers.IO) { personalData.schema(a.text("collection")).toString() }
-        "layerList" -> withContext(Dispatchers.IO) {
-            personalData.list(
-                a.text("collection"),
-                a.optString("afterId").takeIf { it.isNotBlank() },
-                a.optInt("limit", 50).coerceIn(1, 200),
-            ).toString()
-        }
-        "layerGet" -> withContext(Dispatchers.IO) { personalData.get(a.text("collection"), a.text("id")).toString() }
-        "layerSearch" -> withContext(Dispatchers.IO) {
-            personalData.search(
-                a.text("query"),
-                a.optString("collection").takeIf { it.isNotBlank() },
-                a.optInt("limit", 50).coerceIn(1, 200),
-            ).toString()
+        "layerCollections", "layerSchema", "layerList", "layerGet", "layerSearch" -> {
+            check(authority(id) != TurnAuthority.Guest) { "Layer data unavailable in guest chats" }
+            withContext(Dispatchers.IO) {
+                when (what) {
+                    "layerCollections" -> personalData.collections().toString()
+                    "layerSchema" -> personalData.schema(a.text("collection")).toString()
+                    "layerList" -> personalData.list(
+                        a.text("collection"),
+                        a.optString("afterId").takeIf { it.isNotBlank() },
+                        a.optInt("limit", 50).coerceIn(1, 200),
+                    ).toString()
+                    "layerGet" -> personalData.get(a.text("collection"), a.text("id")).toString()
+                    else -> personalData.search(
+                        a.text("query"),
+                        a.optString("collection").takeIf { it.isNotBlank() },
+                        a.optInt("limit", 50).coerceIn(1, 200),
+                    ).toString()
+                }
+            }
         }
         "http" -> http(id, a, browserAccessFor(id) != BrowserAccess.NONE)
         "web" -> {

@@ -133,6 +133,9 @@ internal class Subscription(val json: JSONObject) {
     val canonical
         get() = JSONObject().apply { json.keys().asSequence().sorted().forEach { put(it, json.get(it)) } }.toString()
 
+    val canonicalWithoutExpiry
+        get() = JSONObject().apply { json.keys().asSequence().filter { it != "expiresAt" }.sorted().forEach { put(it, json.get(it)) } }.toString()
+
     fun matches(p: Post, at: Long): Boolean {
         if (p.pkg != pkg ||
             at >= expires ||
