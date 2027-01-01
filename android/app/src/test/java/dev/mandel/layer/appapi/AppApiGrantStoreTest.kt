@@ -20,18 +20,19 @@ class AppApiGrantStoreTest {
         assertFalse(touched)
     }
 
-    @Test fun pendingDenialAndManualChange() {
-        assertEquals(OFF, store.grant(target).level)
-        assertEquals(true to false, store.request(target))
-        assertEquals(false to false, store.request(target))
+    @Test fun defaultsToChangeAndHonorsManualOptOut() {
+        // Same-signature Layer apps default to CHANGE until explicitly restricted.
+        assertEquals(CHANGE, store.grant(target).level)
+        assertTrue(store.checkAccess(target, CHANGE, "add").second)
         store.set(target, OFF)
+        assertEquals(OFF, store.grant(target).level)
         assertEquals(false to true, store.request(target))
         store.set(target, VIEW)
         assertTrue(store.checkAccess(target, VIEW, "books").second)
         assertFalse(store.checkAccess(target, CHANGE, "add").second)
         store.set(target, CHANGE)
         assertTrue(store.checkAccess(target, CHANGE, "add").second)
-        assertEquals(4L, store.grant(target).epoch)
+        assertEquals(3L, store.grant(target).epoch)
         signer = "different"
         assertEquals(OFF, store.grant(target).level)
         repeat(65) { store.checkAccess(target, VIEW, "books") }

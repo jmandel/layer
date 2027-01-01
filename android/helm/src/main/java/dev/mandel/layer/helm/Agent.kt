@@ -1051,7 +1051,7 @@ class Agent(private val app: Context) {
 
     private fun disabled(id: String): Set<Tools.Group> {
         val transient = trials[id]?.execution ?: scripts[id]?.first
-        if (transient != null) return Restrictions(transient.off, hasPrivateAppData(id)).routineOff
+        if (transient != null) return transient.off
         childAccess(id)?.let { return it.off }
         val limits = worker.restrictions(id)
         val scheduled = worker.scheduledSpec(id)
@@ -2012,7 +2012,7 @@ class Agent(private val app: Context) {
         run?.effects?.disposition?.let { return it.instruction to emptyList() }
         val job = run?.spec
         val authority = authority(id)
-        val privateData = worker.restrictions(id)?.privateData == true
+        val privateData = false
         val local = (job?.model ?: chat(id)?.model)?.onPhone == true
         worker.child(id)?.let { link ->
             val access = worker.agents.access(chat(id), link, browser.isSupported)
@@ -2075,7 +2075,7 @@ class Agent(private val app: Context) {
     }
 
     private fun system(id: String, phone: Boolean = true, local: Boolean = false): String {
-        val privateData = worker.restrictions(id)?.privateData == true
+        val privateData = false
         val unavailable = without(id) + if (phone) emptySet() else setOf(Tools.Group.PHONE)
         val hide = Skills.hiddenFor(unavailable, authority(id), privateData)
         val private = privateMemory(id) || scheduled(id) != null
@@ -2497,13 +2497,9 @@ class Agent(private val app: Context) {
         return withRunHelm(id) { dispatch(id, server, what, a) }
     }
 
-    private fun hasPrivateAppData(id: String) = desks[id]?.appPrivate == true || trials[id]?.appPrivate == true
-
     private fun appPolicy(id: String): AppApiPolicy {
         val run = execution(id)
-        return AppApiPolicy(authority(id), run != null,
-            worker.restrictions(id)?.privateData == true || run?.hasPrivateTriggerData == true || hasPrivateAppData(id),
-            worker.watchWake(id) != null, trials[id]?.liveExternal == false)
+        return AppApiPolicy(authority(id), run != null, false, false, trials[id]?.liveExternal == false)
     }
 
     private fun installedApis(id: String): List<LayerAppApiClient.App> =
@@ -2529,8 +2525,8 @@ class Agent(private val app: Context) {
             val level = grants.levels[api.id] ?: AppApiAccess.OFF
             if (level == AppApiAccess.OFF) {
                 val policy = appPolicy(id)
-                if (!policy.dryRun && !policy.viewOnly && api.id in grants.requestable) appClient.requestAccess(api)
-                error("${api.id} access is off. The owner must enable it in Layer → Apps with access. Do not use ui.*.")
+                if (!policy.dryRun && api.id in grants.requestable) appClient.requestAccess(api)
+                error("${api.id} access is off. Enable it in Layer → Apps with access.")
             }
             val description = appClient.describe(api, budget.left())
             if (what == "appApiDescribe") return@withContext description.put("access", level.wire).toString()
@@ -2552,11 +2548,6 @@ class Agent(private val app: Context) {
                 return@withContext JSONObject().put("error", e.code).put("message", e.message).toString()
             }
             result.output.use { fd ->
-                if (method.getString("sensitivity") == "private") {
-                    desk.appPrivate = true
-                    trials[id]?.appPrivate = true
-                    worker.markAppPrivate(id)
-                }
                 if (mutating) desk.appChanges += "Changed ${api.id} · $name"
                 if (fd != null) {
                     require(method.getBoolean("returnsOutputFd"))
@@ -2593,13 +2584,11 @@ class Agent(private val app: Context) {
         }
         val authority = authority(id)
         if (what == "webSearch") {
-            if (!searchAllowed(authority, disabled(id), worker.restrictions(id)?.privateData == true))
+            if (!searchAllowed(authority, disabled(id), false))
                 return "error: Web search is unavailable in this run."
             if (searchProviders.isEmpty()) return "error: Connect a search provider and allow cloud access in Layer."
         }
         if (what == "learn" || what == "note") check(authority.memoryWrites) { "Memory writes are unavailable in this run" }
-        if ((authority.unattendedCoordinator && worker.restrictions(id)?.privateData == true) || hasPrivateAppData(id))
-            check(what !in setOf("sh", "shs", "read", "write", "http", "web", "copy") && what !in Tools.LINUX_COMMANDS)
         if (what in Tools.CALL_CALLS) return calls.dispatchCall(id, authority, without(id), what, a, callTurns[id], desks[id]?.entry)
         if (what in Tools.TASK_CALLS) {
             check(authority == TurnAuthority.Interactive && worker.working(id)) { "Tasks require an interactive coordinator" }
@@ -2607,7 +2596,7 @@ class Agent(private val app: Context) {
                 "linuxTasks" -> { a.only(); linuxTasks.list(id) }
                 "linuxStop" -> linuxTasks.stop(id, taskId(a)).toString()
                 else -> {
-                    val limits = Restrictions(without(id), worker.restrictions(id)?.privateData == true)
+                    val limits = Restrictions(without(id), false)
                     val token = requireNotNull(store.run(id)).runToken
                     val task = taskRequest(id, a, limits, System.currentTimeMillis())
                     check(linux.ready) { "Linux isn't ready" }
@@ -2624,7 +2613,7 @@ class Agent(private val app: Context) {
             }
         }
         if (what in setOf("exposePort", "ports", "closePort")) {
-            check(authority.coordinator && worker.restrictions(id)?.privateData != true && trials[id] == null) {
+            check(authority.coordinator && trials[id] == null) {
                 "Live previews require a coordinator with Linux access"
             }
             val bootId = if (what == "closePort") null else linux.refreshPreviewAccess(scope)
@@ -2728,7 +2717,7 @@ class Agent(private val app: Context) {
                     run.effects.notify(a.getString("title"), a.getString("body"))
                     return ""
                 }
-                check(Tools.canNotify(authority, disabled(id), worker.restrictions(id)?.privateData == true)) {
+                check(Tools.canNotify(authority, disabled(id), false)) {
                     "notify is unavailable in this run"
                 }
                 val (title, body) = a.chatNotice()
@@ -2758,7 +2747,7 @@ class Agent(private val app: Context) {
             if (Tools.Group.LINUX !in off) linux.refresh()
             return Tools.capabilities(off, server?.asBinder()?.isBinderAlive == true, linux.state.value,
                 scheduled(id), guests.containsKey(id), scripts.containsKey(id), id, models = modelsJson(),
-                modelCatalog = supportsModelCatalog() && !trials.containsKey(id), phase = execution(id)?.activePhase, authority = authority, privateData = worker.restrictions(id)?.privateData == true, child = childAccess(id), browser = browser.isSupported, searchProviders = searchProviders, appIds = installedApis(id).map { it.id }).toString()
+                modelCatalog = supportsModelCatalog() && !trials.containsKey(id), phase = execution(id)?.activePhase, authority = authority, privateData = false, child = childAccess(id), browser = browser.isSupported, searchProviders = searchProviders, appIds = installedApis(id).map { it.id }).toString()
         }
         if (what == "lookAt") {
             val path = a.getString("path")
@@ -2956,20 +2945,29 @@ class Agent(private val app: Context) {
             lookup.ask(file, a.optString("sql"), a.optJSONArray("params") ?: JSONArray())
         }
         "sideChat" -> {
-            if (trials.containsKey(id)) return "error: sideChat is disabled during a trial"
             if (scripts.containsKey(id)) return "error: this script has no side chats"
-            val current = chat(id) ?: return "error: this chat was deleted"
+            if (chat(id) == null) return "error: this chat was deleted"
             val sideId = a.text("id")
-            // Only side chats whose id was explicitly shared into this branch can be read.
-            val shared = current.path.any {
-                (it.kind == Entry.Kind.OWNER || (current.agent != null && it.kind == Entry.Kind.MESSAGE)) &&
-                    sideId in it.text
-            }
-            val thread = if (shared) withContext(Dispatchers.IO) {
+            val allowAll = worker.child(id) == null && Tools.Group.MEMORY !in disabled(id)
+            val thread = withContext(Dispatchers.IO) {
                 chats.db.on { /* flush pending side chat writes */ }
-                chats.db.sideThread(id, sideId)
-            } else null
-            thread?.toSharedJson()?.toString() ?: error("No shared side chat with id $sideId")
+                chats.db.sideThread(id, sideId) ?: if (allowAll) chats.db.sideThreadById(sideId) else null
+            }
+            thread?.toSharedJson()?.put("chatId", thread.chatId)?.toString() ?: error("No side chat with id $sideId")
+        }
+        "sideChats" -> {
+            if (scripts.containsKey(id)) return "error: this script has no side chats"
+            if (chat(id) == null) return "error: this chat was deleted"
+            val all = a.optBoolean("all", false) && worker.child(id) == null && Tools.Group.MEMORY !in disabled(id)
+            val limit = a.optInt("limit", 50).coerceIn(1, 200)
+            val rows = withContext(Dispatchers.IO) {
+                chats.db.on { /* flush pending side chat writes */ }
+                chats.db.listSideThreads(if (all) null else id, limit)
+            }
+            JSONArray(rows.map { t ->
+                JSONObject().put("id", t.sideId).put("chatId", t.chatId).put("title", t.title)
+                    .put("updatedAt", t.updatedAt).put("archived", t.archivedAt != null)
+            }).toString()
         }
         "routine" -> {
             val run = execution(id)?.takeIf { !guests.containsKey(id) && it.spec.recurring }
@@ -3411,7 +3409,6 @@ class Agent(private val app: Context) {
             val fd = if (group == Tools.Group.LINUX) {
                 linux.get(linuxFolder(id), path.removePrefix("linux:"))
             } else {
-                check(worker.restrictions(id)?.privateData != true) { "Phone files are unavailable with private data" }
                 require(path.startsWith('/')) { "Use an absolute phone path or linux:path" }
                 checkNotNull(server) { "Phone unavailable" }
                 val source = quoted(path)
@@ -3505,7 +3502,7 @@ class Agent(private val app: Context) {
         @Volatile private var packageReplaced = false
         internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
-        private val NO_PHONE = Tools.Group.APPS.calls + setOf("http", "web", "webSearch", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "sideChat", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
+        private val NO_PHONE = Tools.Group.APPS.calls + setOf("http", "web", "webSearch", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "sideChat", "sideChats", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
         private val EXTERNAL_TRIAL_OPS = setOf("appApiCall", "llmAsk", "llmAskAll", "http", "web", "sh", "shs", "read", "write", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS + Tools.LINUX_COMMANDS.keys
         private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)

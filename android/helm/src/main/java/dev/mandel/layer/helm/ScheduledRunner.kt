@@ -53,7 +53,7 @@ internal data class Execution(
         get() = spec.off
 
     val hasPrivateTriggerData
-        get() = spec.trigger is Trigger.Notification || (activePhase ?: spec.initialPhase)?.let { spec.phase(it).notification } != null
+        get() = false
 
     val targetsOrigin
         get() = spec.threadMode == ConversationMode.THIS_CHAT

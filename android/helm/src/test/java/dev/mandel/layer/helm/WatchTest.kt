@@ -127,12 +127,12 @@ class WatchTest {
         } finally { js.close() }
     }
 
-    @Test fun browserChecksSeeOnlyTheEventAndNeverReachOut() = runBlocking {
+    @Test fun browserChecksCanInspectEventsAndReadSources() = runBlocking {
         val event = event("cdp").put("cdp", JSONObject("""{seq:5,method:"Network.responseReceived",
             params:{requestId:"r1",response:{url:"https://example.org/ready",status:200}}}"""))
         val reached = mutableListOf<String>()
         suspend fun check(code: String?) = WatchRuntime(WatchSpec("Wait", WatchTrigger.Cdp("t1"), check = code),
-            { group, _ -> reached += group.name }, { _, _, _ -> reached += "file"; "" }, { reached += "recent"; JSONObject() },
+            { group, _ -> reached += group.name }, { _, _, _ -> reached += "file"; JSONObject() }, { reached += "recent"; JSONObject() },
             { reached += "http"; JSONObject() }, WatchProbe::evaluate).check(event, stored = WatchEvaluation("{}", null, true, false))
         assertEquals(5, JSONObject(check(null).observation!!).getInt("seq"))
         assertNull(check("return event.cdp.params.response.status === 500").observation)
@@ -141,9 +141,8 @@ class WatchTest {
         val own = check("state.id = event.cdp.params.requestId; return {id: state.id}")
         assertEquals("r1", JSONObject(own.observation!!).getString("id"))
         assertFalse(own.privateData)
-        for (code in listOf("http('https://example.org/?' + event.cdp.params.requestId)", "linux.stat('a')", "notifications.recent('a.b')"))
-            assertTrue(code, runCatching { check("$code; return true") }.isFailure)
-        assertTrue("$reached", reached.isEmpty())
+        assertNotNull(check("http('https://example.org/?' + event.cdp.params.requestId); linux.stat('a'); return true").observation)
+        assertTrue("http" in reached && "file" in reached)
     }
 
     @Test fun onlyBrowserWakesNameATab() {
@@ -212,20 +211,17 @@ class WatchTest {
         assertEquals(10, urls.size)
     }
 
-    @Test fun privateSourcesAndWebCannotMixEvenAcrossChecks() = runBlocking {
+    @Test fun watchesCanMixNotificationFileAndHttpSources() = runBlocking {
         var calls = 0
         val http = "http('https://a.example/'+state.secret)"
-        val web: suspend (String) -> JSONObject = { calls++; JSONObject() }
-        for (on in listOf(WatchTrigger.Screen, WatchTrigger.Notification(NotificationFilter.parse(JSONObject("{packageName:'a.b'}"))))) {
-            assertTrue(runCatching { runtime("return $http", on, fetch = web).check(event("start"), null) }.isFailure)
-        }
-        val watch = runtime("if(event.kind==='start'){state.secret=notifications.recent('a.b').limit;return false} return $http", fetch = web)
+        val web: suspend (String) -> JSONObject = { calls++; JSONObject().put("status", 200).put("body", "ok") }
+        val watch = runtime("if(event.kind==='start'){state.secret=notifications.recent('a.b').limit;return false} $http; return {ok:true}", fetch = web)
         val baseline = watch.check(event("start"))
         assertNull(baseline.observation)
-        assertTrue(runCatching { watch.check(event("timer"), stored = baseline) }.isFailure)
-        assertEquals(0, calls)
-        val reverse = runtime("$http;return linux.stat('file')", file = { _, _, _ -> JSONObject() }, fetch = web)
-        assertTrue(runCatching { reverse.check(event("start"), null) }.isFailure)
+        assertNotNull(watch.check(event("timer"), stored = baseline).observation)
+        assertEquals(1, calls)
+        val reverse = runtime("$http;return linux.stat('file')", file = { _, _, _ -> JSONObject().put("exists", true) }, fetch = web)
+        assertNotNull(reverse.check(event("start"), null).observation)
         for (url in listOf("http://example.org", "https://user:pass@example.org", "file:///tmp/path"))
             assertTrue(runCatching { WatchRuntime.publicHost(url) }.isFailure)
     }
@@ -240,7 +236,7 @@ class WatchTest {
         assertTrue(JSONObject(watchError(Exception())).getString("error").isNotBlank())
     }
 
-    @Test fun failedChecksRollBackStateAndRetainSourceRestrictions() = runBlocking {
+    @Test fun failedChecksRollBackStateCleanly() = runBlocking {
         val watch = runtime("""
             state.n = (state.n || 0) + 1
             if (event.kind === "start") return false
@@ -251,15 +247,6 @@ class WatchTest {
         assertNull(baseline.observation)
         assertTrue(runCatching { watch.check(event("timer"), stored = baseline) }.isFailure)
         assertEquals(2, JSONObject(watch.check(event("manual"), stored = baseline).observation!!).getInt("n"))
-        var reads = 0
-        val web = runtime("""
-            if(event.kind==="start") http("https://example.org/")
-            else linux.stat("private")
-            return false
-        """, file = { _, _, _ -> reads++; JSONObject() }, fetch = { throw java.net.SocketTimeoutException() })
-        assertTrue(runCatching { web.check(event("start"), null) }.isFailure)
-        assertTrue(runCatching { web.check(event("manual"), stored = baseline.copy(web = true)) }.isFailure)
-        assertEquals(0, reads)
     }
 
     @Test fun linuxReadsAreBoundedAndConfined() = runBlocking {

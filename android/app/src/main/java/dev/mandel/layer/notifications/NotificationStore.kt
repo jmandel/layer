@@ -66,6 +66,24 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
             JSONObject().put("at", getLong(0)).put("package", getString(1)).put("scope", getString(2)).put("operation", getString(3))
         }
 
+    /** Auto-allows verified same-signature Helm unless the owner explicitly denied [pkg]. Preserves existing epochs. */
+    fun ensureAllowed(pkg: String, scope: String, signer: String, reason: String = ""): Grant {
+        require(sourceAllowed(pkg) && scope in setOf("MATCH", "RECENT") && reason.length <= 240)
+        val old = grant(pkg, scope)
+        if (old != null && old.state == "DENIED" && old.signer == signer) return old
+        if (old != null && old.state == "ALLOWED" && old.signer == signer) return old
+        val g = Grant(pkg, scope, "ALLOWED", maxOf(1L, (old?.epoch ?: 0L) + 1L), reason, signer)
+        write {
+            prune()
+            sql(
+                "INSERT OR REPLACE INTO grants(client,signer,package,scope,state,epoch,reason,changed) VALUES(?,?,?,?,?,?,?,?)",
+                CLIENT, signer, pkg, scope, "ALLOWED", g.epoch, reason, now())
+            sql("UPDATE snapshots SET digest=NULL WHERE client=?", CLIENT)
+        }
+        rebuild()
+        return g
+    }
+
     fun change(pkg: String, scope: String, state: String, signer: String, reason: String = ""): Grant {
         require(sourceAllowed(pkg) && scope in setOf("MATCH", "RECENT") && reason.length <= 240)
         val old = grant(pkg, scope)
@@ -103,12 +121,15 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
     }
 
     private fun rebuild() {
-        val allowed = grants().filter { it.state == "ALLOWED" && it.scope == "MATCH" }.associate { it.pkg to it.epoch }
+        val byPkg = grants().filter { it.scope == "MATCH" }.associateBy { it.pkg }
         index =
             rows("SELECT filter FROM subscriptions WHERE client=? AND expires>?", CLIENT, now().toString()) {
                     Subscription(JSONObject(getString(0)))
                 }
-                .filter { allowed[it.pkg] == it.epoch }
+                .filter { sub ->
+                    val g = byPkg[sub.pkg]
+                    g == null || (g.state != "DENIED" && (g.state != "ALLOWED" || g.epoch == sub.epoch))
+                }
                 .groupBy { it.pkg }
     }
 
@@ -131,7 +152,8 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
                 val why =
                     when {
                         system == "OFF" -> "OFF"
-                        grant?.state != "ALLOWED" || grant.epoch != sub.epoch -> "DENIED"
+                        grant?.state == "DENIED" -> "DENIED"
+                        grant?.state == "ALLOWED" && grant.epoch != sub.epoch -> "DENIED"
                         sub.expires <= now() -> "STALE"
                         else -> null
                     }
@@ -239,7 +261,7 @@ internal class NotificationStore(file: File, private val now: () -> Long = Syste
 
     fun recent(pkg: String, limit: Int, active: () -> List<Post>): JSONObject {
         require(limit in 1..20 && sourceAllowed(pkg))
-        if (grant(pkg, "RECENT")?.state != "ALLOWED") return errorReply("DENIED")
+        if (grant(pkg, "RECENT")?.state == "DENIED") return errorReply("DENIED")
         return batch(
             active().filter { it.pkg == pkg }.sortedByDescending { it.posted }.take(limit + 1).map { it.json(now()) },
             limit,

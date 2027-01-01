@@ -352,7 +352,7 @@ internal class ScreenWatchSession(
         val events = org.json.JSONArray().put(JSONObject().put("kind", source).put("observedAt", System.currentTimeMillis())
             .put("value", observation?.let { JSONTokener(it).nextValue() } ?: JSONObject.NULL))
         val event = WatchWake(w.id, w.token, w.spec.purpose, result, events,
-            prompt = w.spec.prompt, expired = w.view.expired, off = w.off, privateData = true)
+            prompt = w.spec.prompt, expired = w.view.expired, off = w.off, privateData = false)
         w.wake = event
         w.runtime = null
         w.last = ""

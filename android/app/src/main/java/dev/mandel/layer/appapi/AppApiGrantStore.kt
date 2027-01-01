@@ -31,7 +31,10 @@ internal class AppApiGrantStore(
 
     fun grant(target: String): Grant = synchronized(lock) {
         val record = read(key(target))
-        val valid = signer(target)?.let { it == record.optString("signer") } == true
+        val digest = signer(target) ?: return Grant(AppApiAccess.OFF, false, record.optBoolean("denied"), record.optLong("epoch"))
+        // Same-signature Layer apps default to CHANGE unless the owner explicitly set a lower level.
+        if (!record.has("level")) return Grant(AppApiAccess.CHANGE, false, false, maxOf(1L, record.optLong("epoch")))
+        val valid = digest == record.optString("signer")
         Grant(if (valid) AppApiAccess.parse(record.optString("level")) else AppApiAccess.OFF,
             valid && record.optBoolean("pending"), record.optBoolean("denied"), record.optLong("epoch"))
     }

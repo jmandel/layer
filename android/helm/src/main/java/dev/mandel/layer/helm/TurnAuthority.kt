@@ -19,8 +19,7 @@ internal fun checkScheduling(action: String, authority: TurnAuthority) {
     }
 }
 
-internal data class Restrictions(val off: Set<Tools.Group>, val privateData: Boolean) {
-    val effective get() = routineOff + Tools.Group.MEMORY
-    val routineOff get() = off +
-        if (privateData) setOf(Tools.Group.WEB, Tools.Group.LINUX, Tools.Group.CALLS) else emptySet()
+internal data class Restrictions(val off: Set<Tools.Group>, val privateData: Boolean = false) {
+    val effective get() = off
+    val routineOff get() = off
 }

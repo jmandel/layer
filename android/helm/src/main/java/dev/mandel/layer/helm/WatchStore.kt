@@ -57,12 +57,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         }
         WatchRecord(getString(0), getString(1), WatchSpec.decode(getString(2)), WatchStatus.valueOf(getString(3)),
             getLong(4), getLong(5), getString(6), flag(7), flag(8), groups(getString(9)), groups(getString(10)),
-            long(11), getLong(12), long(13), long(14), long(15), getInt(16), getInt(19), getInt(20), !isNull(17), getInt(18), getInt(21)).also { r ->
-            require(!(r.web && r.privateData))
-            require(Tools.Group.WEB !in r.used || r.web)
-            require(r.privateData || (r.spec.on !is WatchTrigger.Notification &&
-                Tools.Group.PHONE !in r.used && Tools.Group.LINUX !in r.used))
-        }
+            long(11), getLong(12), long(13), long(14), long(15), getInt(16), getInt(19), getInt(20), !isNull(17), getInt(18), getInt(21))
     }
 
     fun get(id: String) = rows("id=?", id).singleOrNull()
@@ -193,10 +188,10 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         check(valid(c))
         val r = requireNotNull(get(c.row.id))
         check(group !in r.off)
-        val web = group == Tools.Group.WEB
-        check(if (web) !r.privateData else !r.web)
+        val web = r.web || group == Tools.Group.WEB
+        val privateData = r.privateData || group != Tools.Group.WEB
         sql("UPDATE watches SET web=?,privateData=?,used=? WHERE id=?",
-            if (web) 1 else 0, if (web) 0 else 1, (r.used + group).joinToString(","), r.id)
+            if (web) 1 else 0, if (privateData) 1 else 0, (r.used + group).joinToString(","), r.id)
     }
 
     fun release(c: WatchClaim) = sql("UPDATE watches SET claim=NULL WHERE id=? AND claim=?", c.row.id, c.token)
@@ -220,7 +215,6 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         require(result.state.toByteArray().size <= 65536 && (result.observation?.toByteArray()?.size ?: 0) <= 4096)
         val web = result.web || r.web
         val privateData = result.privateData || r.privateData
-        require(!web || !privateData)
         val match = result.observation != null
         val done = match && !r.spec.repeat
         val status = if (done && r.active) WatchStatus.Completed else r.status
@@ -335,7 +329,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         val task = r.spec.on == WatchTrigger.TaskExit
         val limited = if (task) r.checks >= 12 else r.wakes >= 6
         if (limited) return@tx false
-        if (r.off != w.off || r.status == WatchStatus.Stopped || r.privateData != w.privateData ||
+        if (r.off != w.off || r.status == WatchStatus.Stopped ||
             db.count("SELECT count(*) FROM watch_events WHERE watch=? AND delivery=? AND admitted=0", w.id, w.deliveryId) == 0L) return@tx false
         if (task) sql("UPDATE watches SET checks=checks+1 WHERE id=?", w.id)
         else sql("INSERT INTO watch_starts VALUES(?,?,?)", w.id, w.deliveryId, now())

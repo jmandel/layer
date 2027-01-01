@@ -47,26 +47,27 @@ class SideChatDbTest {
         assertEquals(root, db.read("root")!!.copy(seenAt = 0))
     }
 
-    @Test fun lookupAndSearchSeeOnlyMain() {
+    @Test fun lookupCanReadSideChatsAndBrowserTabsWhileSyncExcludesSideChats() {
         db.write(null, root)
         db.saveSide(thread)
         assertEquals(0L, db.db { count("select count(*) from entries_fts where entries_fts match 'sidequestion'") })
         assertEquals(listOf(root.head), db.heads())
         for (name in listOf("SIDE_THREADS", "side_messages", "Browser_Tabs", "tab_cards")) {
             val result = Lookup.answer(file, "select * from main.[$name]", JSONArray())
-            assertTrue(JSONObject(result).has("error"))
+            assertFalse(name, JSONObject(result).has("error"))
         }
         assertFalse(Sync.shared(db.read("root")!!).contains("sidequestion"))
         val copy = File(dir, "one.db")
         db.only(root.id, copy)
         SQLiteDatabase.openOrCreateDatabase(copy, null).use {
-            assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'side_%'"))
+            assertEquals(1L, it.count("select count(*) from side_threads where chat_id='root'"))
+            assertEquals(2L, it.count("select count(*) from side_messages where chat_id='root'"))
             it.version = 8
         }
         db.only(root.id, copy)
         SQLiteDatabase.openDatabase(copy.path, null, SQLiteDatabase.OPEN_READONLY).use {
             assertEquals(18, it.version)
-            assertEquals(0L, it.count("select count(*) from sqlite_master where name like 'side_%'"))
+            assertEquals(1L, it.count("select count(*) from side_threads where chat_id='root'"))
         }
     }
 

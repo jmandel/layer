@@ -119,14 +119,14 @@ class AgentRuntimeTest : World {
         assertTrue(store.runs.value.isEmpty())
     }
 
-    @Test fun privateWatchLimitsSurviveReopeningTheBoard() {
+    @Test fun privateWatchLimitsDoNotStickAcrossSessions() {
         store.swarm.restrict(root, Restrictions(setOf(Tools.Group.PHONE), true))
-        store.swarm.restrict(root, Restrictions(emptySet(), false))
         val reopened = Chats(object : ContextWrapper(null) { override fun getFilesDir() = dir }).db
         try {
             val limits = SwarmStore(reopened).limits(root)
-            assertTrue(limits.privateData)
-            assertEquals(Tools.Group.entries.toSet() - Tools.Group.APPS, limits.effective)
+            assertFalse(limits.privateData)
+            assertTrue(limits.effective.isEmpty())
+            assertFalse(SwarmStore(reopened).restricted(root))
         } finally { reopened.close() }
     }
 

@@ -116,6 +116,38 @@ internal fun SideThread.toSharedJson(maxBytes: Int = 65_536): JSONObject {
         .put("truncated", truncated)
 }
 
+internal fun ChatDb.sideThreadById(sideId: String): SideThread? = db {
+    transact {
+        val thread = large("""select chat_id,side_id,title,archived_at,draft,draft_anchor,unread,generation,created_at,
+            updated_at,handoff,usage from side_threads where side_id=? order by updated_at desc limit 1""", sideId) {
+            SideThread(getString(0), getString(1), getString(2), if (isNull(3)) null else getLong(3),
+                getString(4), anchor(getString(5)), getInt(6) != 0, getLong(7), getLong(8), getLong(9),
+                getString(10), usage(getString(11)))
+        }.singleOrNull() ?: return@transact null
+        val messages = large("""select id,owner,text,created_at,anchor,snapshot_leaf,status
+            from side_messages where chat_id=? and side_id=? order by ordinal""", thread.chatId, sideId) {
+            SideMessage(getString(0), getInt(1) != 0, getString(2), getLong(3),
+                anchor(getString(4)), getString(5), getString(6))
+        }
+        thread.copy(messages = messages)
+    }
+}
+
+internal fun ChatDb.listSideThreads(chatId: String? = null, limit: Int = 50): List<SideThread> = db {
+    val sql = if (chatId != null)
+        """select chat_id,side_id,title,archived_at,draft,draft_anchor,unread,generation,created_at,
+            updated_at,handoff,usage from side_threads where chat_id=? order by updated_at desc limit ?"""
+    else
+        """select chat_id,side_id,title,archived_at,draft,draft_anchor,unread,generation,created_at,
+            updated_at,handoff,usage from side_threads order by updated_at desc limit ?"""
+    val args = if (chatId != null) arrayOf(chatId, limit.toString()) else arrayOf(limit.toString())
+    large(sql, *args) {
+        SideThread(getString(0), getString(1), getString(2), if (isNull(3)) null else getLong(3),
+            getString(4), anchor(getString(5)), getInt(6) != 0, getLong(7), getLong(8), getLong(9),
+            getString(10), usage(getString(11)))
+    }
+}
+
 internal fun ChatDb.deleteSide(chatId: String, sideId: String) = db {
     transact {
         for (table in listOf("side_messages", "side_threads"))

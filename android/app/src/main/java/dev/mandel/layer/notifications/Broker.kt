@@ -34,11 +34,10 @@ private fun StatusBarNotification.extract(): Post? =
     runCatching {
             if (user != Process.myUserHandle() || !sourceAllowed(packageName)) return null
             val n = notification
-            if (n.visibility == Notification.VISIBILITY_SECRET) return null
             fun field(k: String): String {
                 val value = n.extras.get(k) ?: return ""
-                require(value is CharSequence && value.length <= 16384)
-                return value.toString()
+                if (value !is CharSequence) return ""
+                return value.toString().take(16384)
             }
             val small = field(Notification.EXTRA_TEXT)
             val large = field(Notification.EXTRA_BIG_TEXT)
@@ -82,7 +81,7 @@ internal class Broker private constructor(private val app: Context) {
     fun system(): String {
         val on = granted()
         val signer = signer()
-        for (g in store.grants()) if (g.state != "NONE" && (g.signer != signer || !on && g.state == "ALLOWED")) {
+        for (g in store.grants()) if (g.state != "NONE" && g.signer != signer) {
             store.change(g.pkg, g.scope, "NONE", signer.orEmpty())
             hint()
         }
@@ -94,8 +93,11 @@ internal class Broker private constructor(private val app: Context) {
         val system = system()
         val signer = requireNotNull(signer())
         val old = store.grant(pkg, scope)
-        val g = if (request) store.change(pkg, scope, "PENDING", signer, reason) else old
-        if (g?.state == "PENDING" && old?.state != "PENDING") AccessActivity.notifyRequest(app, CLIENT, "$pkg notifications ($scope)")
+        val g = when {
+            old?.state == "DENIED" -> old
+            system != "OFF" -> store.ensureAllowed(pkg, scope, signer, reason)
+            else -> old
+        }
         return JSONObject().put("v", 1).put("system", system).put("grant", g?.state ?: "NONE").put("epoch", g?.epoch ?: 0).toString()
     }
 

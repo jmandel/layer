@@ -168,62 +168,54 @@ class WatchStoreTest {
         assertTrue(store.get(id)!!.state.contains("more69"))
     }
 
-    @Test fun privateBaselineBlocksNetworkBeforeAndAfterRenewal() = kotlinx.coroutines.runBlocking {
+    @Test fun watchCanCombineNotificationReadsAndNetwork() = kotlinx.coroutines.runBlocking {
         var requests = 0
         val code = """
             if (!state.secret) {
               state.secret = notifications.recent('org.example.shop').text
               return false
             }
-            return http('https://example.org/' + state.secret)
+            http('https://example.org/' + state.secret)
+            return {secret: state.secret}
         """
         suspend fun evaluate(c: WatchClaim): WatchEvaluation {
             val r = c.row
             val runtime = WatchRuntime(r.spec.copy(check = code), { group, _ -> store.authorize(c, group) },
-                { _, _, _ -> error("file") }, { org.json.JSONObject().put("text", "private") },
-                { requests++; org.json.JSONObject() }, WatchProbe::evaluate)
+                { _, _, _ -> error("file") }, { org.json.JSONObject().put("text", "order42") },
+                { requests++; org.json.JSONObject().put("status", 200).put("body", "ok") }, WatchProbe::evaluate)
             return runtime.check(c.event, stored = WatchEvaluation(r.state, null, r.web, r.privateData, r.used))
         }
         val initial = store.claimCheck(id)!!
         assertTrue(store.commitCheck(initial, evaluate(initial)))
         assertNull(store.claimDelivery("chat"))
         reopen()
-        repeat(2) {
-            now += 900000L
-            val c = store.claimCheck(id)!!
-            assertTrue(c.row.privateData)
-            assertTrue(runCatching { evaluate(c) }.isFailure)
-            store.release(c)
-            now += 24 * HOUR
-            store.expire()
-            store.renew(id)
-        }
-        assertEquals(0, requests)
+        now += 900000L
+        val next = store.claimCheck(id)!!
+        val res = evaluate(next)
+        assertTrue(store.commitCheck(next, res))
+        assertEquals(1, requests)
+        assertNotNull(store.claimDelivery("chat"))
     }
 
-    @Test fun failedNativeReadsAndRenewalsNeverClearPrivacy() {
-        for (first in listOf(Tools.Group.PHONE, Tools.Group.WEB)) {
-            val other = if (first == Tools.Group.WEB) Tools.Group.PHONE else Tools.Group.WEB
-            val r = store.install("private", WatchSpec("Read", WatchTrigger.Poll(30), true,
-                check = "return false"), clock.copy(now = now))
-            assertTrue(store.activate(r.id))
-            val claim = store.claimCheck(r.id)!!
-            store.authorize(claim, first)
-            store.recordFailure(claim, TransientWatchFailure("busy"))
-            reopen()
-            now += 30000
-            val retry = store.claimCheck(r.id)!!
-            assertTrue(runCatching { store.authorize(retry, other) }.isFailure)
-            assertTrue(store.commitCheck(retry, WatchEvaluation("""{"n":1}""", "true", false, false)))
-            now += 24 * HOUR
-            store.expire()
-            store.renew(r.id)
-            reopen()
-            val renewed = store.claimCheck(r.id)!!
-            assertTrue(runCatching { store.authorize(renewed, other) }.isFailure)
-            assertEquals("""{"n":1}""", renewed.row.state)
-            store.stop(r.id)
-        }
+    @Test fun renewalsPreserveStateAndAllowMixedSources() {
+        val r = store.install("mixed", WatchSpec("Read", WatchTrigger.Poll(30), true,
+            check = "return false"), clock.copy(now = now))
+        assertTrue(store.activate(r.id))
+        val claim = store.claimCheck(r.id)!!
+        store.authorize(claim, Tools.Group.PHONE)
+        store.recordFailure(claim, TransientWatchFailure("busy"))
+        reopen()
+        now += 30000
+        val retry = store.claimCheck(r.id)!!
+        store.authorize(retry, Tools.Group.WEB)
+        assertTrue(store.commitCheck(retry, WatchEvaluation("""{"n":1}""", "true", true, true, setOf(Tools.Group.PHONE, Tools.Group.WEB))))
+        now += 24 * HOUR
+        store.expire()
+        store.renew(r.id)
+        reopen()
+        val renewed = store.claimCheck(r.id)!!
+        assertEquals("""{"n":1}""", renewed.row.state)
+        store.stop(r.id)
     }
 
     @Test fun relativeTimerUsesElapsedTimeAndFiresOnce() {

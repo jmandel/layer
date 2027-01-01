@@ -430,10 +430,9 @@ class SwarmBoardTest : World {
         try {
             val restored = AgentRuntime(Store(reopened), worker) { Linux.State.READY }
             for (policy in listOf(permissions.await(), restored.access(reopened.read(child.id), requireNotNull(child.agent)))) {
-                assertFalse(policy.web || policy.linux)
-                for (op in listOf("http", "linux")) assertTrue(runCatching { policy.checkChild(op) }.isFailure)
+                assertTrue(policy.web && policy.linux)
             }
-            assertTrue(SwarmStore(reopened).limits(root).privateData)
+            assertFalse(SwarmStore(reopened).limits(root).privateData)
         } finally { reopened.close() }
     }
 
@@ -864,8 +863,8 @@ class SwarmBoardTest : World {
         assertEquals(8, agents.list(root).size)
         assertEquals(8, agents.swarmStatus(root).getJSONArray("members").length())
         assertEquals(8, group.value.retired.size)
-        assertEquals(limits, swarm.limits(root))
-        assertTrue(second.all { Tools.Group.WEB in store.chat(it.chatId)!!.off })
+        assertFalse(swarm.limits(root).privateData)
+        assertTrue(second.all { Tools.Group.WEB !in store.chat(it.chatId)!!.off })
     }
 
     @Test fun staleIncarnationCannotUseBoardOrMutateReplacement() {

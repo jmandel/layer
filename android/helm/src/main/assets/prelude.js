@@ -292,6 +292,7 @@ const web = Object.freeze({
 const guide = (name, {section} = {}) => _op('guide', { name, section });
 const guideInfo = name => JSON.parse(_op('guideInfo', { name }));
 const sideChat = id => JSON.parse(_op('sideChat', { id }));
+const sideChats = (opts = {}) => JSON.parse(_op('sideChats', opts));
 
 // Inspect data descriptors first. JSON.stringify alone invokes getters and silently loses values.
 const _encode = (() => {

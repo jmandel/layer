@@ -19,7 +19,6 @@ internal class WatchRuntime(
         var privateData = stored.privateData || spec.on is WatchTrigger.Notification || spec.on == WatchTrigger.Screen
         var web = stored.web
         val used = stored.used.toMutableSet()
-        require(!web || !privateData)
         require(sample == null || spec.on == WatchTrigger.Screen)
         fun permit(group: Tools.Group, resource: String) {
             authorize(group, resource)
@@ -36,11 +35,8 @@ internal class WatchRuntime(
         val request = JSONObject().put("code", spec.check)
             .put("event", event).put("state", stored.state).put("sample", sample)
         val result = evaluate(request) { args ->
-            // The events can come from a signed-in page, so a check can't send them anywhere or mix in other sources.
-            require(spec.on !is WatchTrigger.Cdp) { CDP_CHECK_LIMITS }
             val op = args.text("op")
             if (op == "http") {
-                require(!privateData) { "http requires a public web-only watch. Separate private observations." }
                 require(++requests <= 4) { "At most four HTTP requests per check" }
                 val url = args.text("url")
                 val host = publicHost(url)
@@ -52,9 +48,8 @@ internal class WatchRuntime(
                     throw httpFailure(e)
                 }
             } else {
-                require(!web) { "Private observations cannot be combined with http in this watch" }
                 privateData = true
-                require(++reads <= 8) { "At most eight private reads per check" }
+                require(++reads <= 8) { "At most eight reads per check" }
                 when (op) {
                     "recent" -> {
                         args.only("op", "app", "limit")

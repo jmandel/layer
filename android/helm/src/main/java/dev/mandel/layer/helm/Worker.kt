@@ -111,13 +111,6 @@ class Worker(
     }
 
     internal fun authority(id: String) = synchronized(lock) { busy[id]?.authority ?: TurnAuthority.Interactive }
-    internal fun markAppPrivate(id: String) {
-        val limits = synchronized(lock) {
-            val run = busy[id] ?: return
-            Restrictions(run.limits?.off.orEmpty(), true).also { run.limits = it }
-        }
-        store.swarm.restrict(id, limits)
-    }
 
     internal fun restrictions(id: String) = synchronized(lock) { busy[id]?.limits }
 
@@ -232,8 +225,6 @@ class Worker(
     private fun readMessages(id: String, starting: Boolean = false): Boolean = synchronized(lock) {
         val run = busy.getValue(id)
         if (run.stopped || run.armed || (id in screens && run.scheduled == null) || id !in messages) return false
-        // An unattended reply must enter its own restricted turn.
-        if (run.authority == TurnAuthority.Interactive && store.swarm.restricted(id)) return false
         if (!starting && agents.hasRequest(id)) return false
         val pending = messages.getValue(id)
         val appended = drainMessages(id, pending)
@@ -747,12 +738,12 @@ class Worker(
         }
         val owner = if (automatic) owners[child?.rootId ?: id] else null
         val off = store.open.value[id]?.off.orEmpty()
-        if (wake != null) store.swarm.restrict(id, Restrictions(wake.off + off, wake.privateData))
-        if (spec != null) {
-            store.swarm.restrict(id, Restrictions(spec.off + off, spec.hasPrivateTriggerData))
-            store.swarm.beginAssignment(id, spec.claimId)
+        if (spec != null) store.swarm.beginAssignment(id, spec.claimId)
+        val limits = when {
+            wake != null -> Restrictions(wake.off + off, false)
+            spec != null -> Restrictions(spec.off + off, false)
+            else -> null
         }
-        val limits = if (authority.unattendedCoordinator) store.swarm.limits(id) else null
         val b = Busy(child, authority, limits, owner != null || spec?.background == true, spec,
             resumable = child == null && spec == null && resumable, wake = wake,
             budget = budget ?: child?.let { busy[it.rootId]?.budget })

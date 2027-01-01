@@ -20,12 +20,16 @@ class AppApiPolicyTest {
         normal.copy(authority = TurnAuthority.Routine, routine = true).checkMethod(CHANGE, true, true)
     }
 
-    @Test fun privateWakeAndDryRunPermitOnlyLocalReads() {
+    @Test fun dryRunBlocksMutationsWhileWakesAllowGrantedChanges() {
+        val dry = normal.copy(dryRun = true)
+        dry.checkMethod(VIEW, false, false)
+        assertThrows(IllegalStateException::class.java) { dry.checkMethod(CHANGE, true, false) }
+        assertThrows(IllegalStateException::class.java) { dry.checkMethod(CHANGE, false, true) }
         for (policy in listOf(normal.copy(privateData = true), normal.copy(wake = true),
-            normal.copy(authority = TurnAuthority.Resumption), normal.copy(dryRun = true))) {
+            normal.copy(authority = TurnAuthority.Resumption))) {
             policy.checkMethod(VIEW, false, false)
-            assertThrows(IllegalStateException::class.java) { policy.checkMethod(CHANGE, true, false) }
-            assertThrows(IllegalStateException::class.java) { policy.checkMethod(CHANGE, false, true) }
+            policy.checkMethod(CHANGE, true, false)
+            policy.checkMethod(CHANGE, false, true)
         }
     }
 

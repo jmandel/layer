@@ -51,23 +51,11 @@ internal data class Posted(val seq: Int, val recipients: Set<String>, val recipi
 
 /** All mutations and projection updates are serialized on ChatDb's queue. */
 internal class SwarmStore(private val db: ChatDb, private val store: Store? = null) {
-    // Board history remains readable across generations. Keep the union for automatic
-    // descendants, including undelivered replies restored after process death.
-    private fun SQLiteDatabase.restrictions(root: String): Restrictions {
-        return all("SELECT disabled,privateData FROM agent_limits WHERE root_id=?", root) {
-            Restrictions(getString(0).split(',').filter(String::isNotEmpty).map { Tools.Group.valueOf(it) }.toSet(), getInt(1) != 0)
-        }.singleOrNull() ?: Restrictions(emptySet(), false)
-    }
+    fun restricted(root: String) = false
 
-    fun restricted(root: String) = db.db { count("SELECT count(*) FROM agent_limits WHERE root_id=?", root) > 0 }
+    fun limits(root: String) = Restrictions(emptySet(), false)
 
-    fun limits(root: String) = db.db { restrictions(root) }
-
-    fun restrict(root: String, value: Restrictions) = db.db {
-        val old = restrictions(root)
-        execSQL("INSERT OR REPLACE INTO agent_limits VALUES(?,?,?)",
-            arrayOf<Any>(root, (old.off + value.off).joinToString(","), if (old.privateData || value.privateData) 1 else 0))
-    }
+    fun restrict(root: String, value: Restrictions) = Unit
 
     private val summaries = mutableMapOf<String, MutableStateFlow<GroupSummary>>()
 

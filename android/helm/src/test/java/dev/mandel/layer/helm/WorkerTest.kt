@@ -151,7 +151,7 @@ class WorkerTest {
         assertEquals(listOf("new" to "last"), h.notices)
     }
 
-    @Test fun onlyPublicResumptionsCanQueueNotices() = test {
+    @Test fun allWatchResumptionsCanQueueNotices() = test {
         for (privateData in listOf(false, true)) {
             val h = Helm()
             h.store.add(Chat(C, "Watch"))
@@ -163,10 +163,10 @@ class WorkerTest {
             val wake = WatchWake(C, "w", "Report", "match", privateData = privateData)
             withTimeout(5000) {
                 assertTrue(h.worker.admitWatch(wake, false) { true })
-                assertEquals(!privateData, accepted.await())
-                assertEquals(!privateData, h.completion.await())
+                assertTrue(accepted.await())
+                assertTrue(h.completion.await())
             }
-            assertEquals(privateData, h.notices.isEmpty())
+            assertFalse(h.notices.isEmpty())
         }
     }
 

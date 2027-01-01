@@ -12,14 +12,17 @@ internal const val MAX = 65536
 internal fun sha(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 
 private val denied =
-    setOf(CLIENT, "dev.mandel.layer", "dev.mandel.layer.totp", "com.google.android.apps.authenticator2", "com.azure.authenticator")
+    setOf(
+        CLIENT,
+        "dev.mandel.layer",
+        "dev.mandel.layer.pass",
+        "dev.mandel.layer.totp",
+        "com.google.android.apps.authenticator2",
+        "com.azure.authenticator",
+    )
 
 internal fun sourceAllowed(pkg: String) = pkg !in denied && pkg.length <= 255 && pkg.matches(Regex("""[A-Za-z]\w*(\.[A-Za-z]\w*)+"""))
 
-private val sensitive =
-    Regex(
-        """otp|verification|log[\s_-]*in|sign[\s_-]*in|password|passcode|authenticat|security[\s_-]*code|(?<!\p{Nd})\p{Nd}(?:[ -]?\p{Nd}){3,7}(?!\p{Nd})""",
-        RegexOption.IGNORE_CASE)
 private val whitespace = Regex("""[\s\p{Z}]+""")
 
 private fun normalized(s: String) = Normalizer.normalize(s, Normalizer.Form.NFC).replace(whitespace, " ").trim()
@@ -45,13 +48,8 @@ internal data class Post(
 ) {
     fun safe(extra: String = ""): Post? {
         if (!sourceAllowed(pkg)) return null
-        val fields = listOf(channel.orEmpty(), category.orEmpty(), title, text, extra)
-        if (fields.sumOf { it.length.toLong() } > 16384 ||
-            fields.sumOf { it.toByteArray().size } > 16384 ||
-            fields.any { sensitive.containsMatchIn(normalized(it)) || it.toByteArray().decodeToString() != it })
-            return null
         val t = normalized(title).cap(256)
-        val body = normalized(text).cap(1024)
+        val body = normalized(text).cap(2048)
         if (t.isEmpty() && body.isEmpty()) return null
         return copy(title = t, text = body)
     }

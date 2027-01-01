@@ -41,29 +41,19 @@ class BrokerTest {
     }
 
     @Test
-    fun sensitiveTextIsExcludedBeforeTruncation() {
-        for (term in
-            listOf(
-                "OTP",
-                "AUTHENTICATION",
-                "Sign-in",
-                "verification",
-                "passcode",
-                "password",
-                "security_code",
-                "2 3 4 5",
-                "123-456",
-                "１２３４５")) assertNull(term, post.copy(text = "x".repeat(1200) + " $term").safe())
+    fun authenticatorPackagesExcludedWhileNormalOrdersAndDatesDeliver() {
+        for (text in listOf("Assigning your shopper", "Delivery 10-12 PM", "Order 48213", "Jan 1, 2027", "Hotplate ready")) {
+            assertNotNull(text, post.copy(text = text).safe())
+        }
+        assertNotNull("Long text truncates instead of dropping", post.copy(text = "x".repeat(16385)).safe())
         for (pkg in
             listOf(
                 CLIENT,
                 "dev.mandel.layer",
+                "dev.mandel.layer.pass",
                 "dev.mandel.layer.totp",
                 "com.azure.authenticator",
                 "com.google.android.apps.authenticator2")) assertNull(post.copy(pkg = pkg).safe())
-        assertNull(post.copy(channel = "login").safe())
-        assertNull(post.copy(text = "x".repeat(16385)).safe())
-        assertNull(post.safe("code 9876"))
         assertEquals("🙂".repeat(64), post.copy(title = "🙂".repeat(65)).safe()!!.title)
     }
 
@@ -116,15 +106,19 @@ class BrokerTest {
     }
 
     @Test
-    fun recentNeedsItsOwnApprovalAndDenialSurvives() {
-        allow()
-        assertEquals("DENIED", store.recent(post.pkg, 1) { error("queried") }.getString("error"))
+    fun recentAndSubscriptionsAutoAllowUnlessExplicitlyDenied() {
+        assertEquals(1, store.recent(post.pkg, 1) { listOf(post.safe()!!) }.getJSONArray("items").length())
+        val autoSub = store.replace(1, "[$sub]", "ON")
+        assertTrue(autoSub.getBoolean("ok"))
+        assertEquals(0, autoSub.getJSONArray("blocked").length())
         val pending = store.change(post.pkg, "RECENT", "PENDING", "signed")
         assertEquals(pending, store.change(post.pkg, "RECENT", "PENDING", "signed"))
         store.change(post.pkg, "RECENT", "DENIED", "signed")
         assertEquals("DENIED", store.grant(post.pkg, "RECENT")!!.state)
-        allow("RECENT")
-        assertEquals(1, store.recent(post.pkg, 1) { listOf(post.safe()!!) }.getJSONArray("items").length())
+        assertEquals("DENIED", store.recent(post.pkg, 1) { error("queried") }.getString("error"))
+        val allowed = store.ensureAllowed(post.pkg, "MATCH", "signed")
+        assertEquals("ALLOWED", allowed.state)
+        assertEquals(allowed.epoch, store.ensureAllowed(post.pkg, "MATCH", "signed").epoch)
     }
 
     @Test

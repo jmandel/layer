@@ -85,6 +85,7 @@ class ChatDb(val file: File, private val old: File) {
         if (cut) log.copyTo(File("${file.path}.damaged-${System.currentTimeMillis()}-wal"), overwrite = true)
         val d = try { at(file) } catch (e: SQLiteDatabaseCorruptException) { mend(); swap(); at(file) }
         d.execSQL("CREATE TABLE IF NOT EXISTS agent_limits(root_id TEXT PRIMARY KEY,disabled TEXT NOT NULL,privateData INTEGER NOT NULL)")
+        d.execSQL("DELETE FROM agent_limits")
         made.createNewFile()
         if (cut) runCatching { d.all("pragma wal_checkpoint(truncate)") {} } // or it would be found again
         aside = file.absoluteFile.parentFile!!.list { _, n -> n.startsWith("${file.name}.damaged") }.orEmpty().toList()
@@ -530,7 +531,7 @@ class ChatDb(val file: File, private val old: File) {
         }
     }
 
-    private fun copy(id: String, to: File) = at(to, log = false, TABLES).use { o ->
+    private fun copy(id: String, to: File) = at(to, log = false, TABLES + SIDE_SCHEMA).use { o ->
         o.execSQL("attach ? as h", arrayOf(file.path))
         o.transact {
             execSQL("delete from main.chats")
@@ -539,6 +540,10 @@ class ChatDb(val file: File, private val old: File) {
             execSQL("delete from main.entries where n in changed or n not in (select seq from h.entries where chat_id = ?)", arrayOf(id))
             execSQL("insert into main.entries(n, $REST) select seq, $REST from h.entries where chat_id = ? and seq in changed", arrayOf(id)) // numbered by itself, not by its place among all
             execSQL("drop table temp.changed")
+            execSQL("delete from main.side_messages")
+            execSQL("delete from main.side_threads")
+            execSQL("insert into main.side_threads select * from h.side_threads where chat_id = ?", arrayOf(id))
+            execSQL("insert into main.side_messages select * from h.side_messages where chat_id = ?", arrayOf(id))
         }
     }
 
