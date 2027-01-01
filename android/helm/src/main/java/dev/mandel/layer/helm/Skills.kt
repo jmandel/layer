@@ -183,8 +183,13 @@ class Skills internal constructor(
             else -> builtin(name)?.let {
                 SkillDetail(name, it, it, SkillSource.BUILT_IN, "null:${Sync.hash(it)}:BUILT_IN")
             }
-        } ?: return "error: there's no guide called $name"
+        }
+        if (d == null) {
+            return if (info) JSONObject().put("exists", false).put("name", clean(name)).toString()
+            else "error: there's no guide called $name"
+        }
         if (info) return JSONObject()
+            .put("exists", true)
             .put("revision", d.revision)
             .put("source", d.source.name)
             .put("about", first(d.text))

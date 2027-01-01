@@ -312,4 +312,25 @@ class WebPageTest {
         assertTrue(hung is TimeoutCancellationException)
         assertTrue("Runtime.terminateExecution" in fake.methods)
     }
+
+    @Test fun clickRetriesTransientNoNodeFoundAtLocationForQueriesAndTranslatesError() = runBlocking {
+        var hitCalls = 0
+        fake.before = {
+            if (it == "DOM.getNodeForLocation" && ++hitCalls == 1) {
+                throw CdpError("""{"code":-32000,"message":"No node found at given location"}""")
+            }
+        }
+        val ok = page.click("Go")
+        assertEquals(2, hitCalls)
+        assertTrue(ok.has("url"))
+
+        fake.before = {
+            if (it == "DOM.getNodeForLocation") {
+                throw CdpError("""{"code":-32000,"message":"No node found at given location"}""")
+            }
+        }
+        val err = runCatching { page.click("Go") }.exceptionOrNull()
+        assertTrue(err is IllegalStateException)
+        assertTrue("Element detached" in err!!.message!!)
+    }
 }

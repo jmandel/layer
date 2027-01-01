@@ -204,6 +204,30 @@ class JsSessionTest {
         } finally { engine.close() }
     }
 
+    @Test fun uiFindAcceptsNumbersAndBareIdsAndTapRetriesStaleQueries() = runBlocking {
+        var actCalls = 0
+        val engine = JsSession({ File("src/main/assets/prelude.js").readText() }) { op, args ->
+            when (op) {
+                "item" -> if (args.getInt("item") == 7) """{"ref":7,"text":"Details","can":"tap","at":[0,0,10,10]}""" else "error: no item"
+                "nodes" -> """[{"ref":1,"text":"Details","can":"tap","at":[0,0,10,10]},{"ref":2,"id":"search_box_test_tag","edit":true,"at":[0,20,100,40]}]"""
+                "act" -> if (++actCalls == 1) "error: that's gone; see the screen again" else "ok"
+                else -> "{}"
+            }
+        }
+        try {
+            val out = engine.run("""
+                const byNum = ui.find(7);
+                const missing = ui.find(99);
+                const byId = ui.find("search_box_test_tag");
+                ui.tap("Details");
+                print(byNum?.label, missing, byId?.id);
+            """.trimIndent(), 5000) {}
+            assertFalse(out, engine.failed)
+            assertEquals("Details null search_box_test_tag", out.trim())
+            assertEquals(2, actCalls)
+        } finally { engine.close() }
+    }
+
     @Test
     fun probeCannotReachNormalBridgeOrReturnLossyData() = runBlocking {
         suspend fun evaluate(body: String) =

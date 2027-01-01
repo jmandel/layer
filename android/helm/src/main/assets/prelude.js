@@ -665,11 +665,19 @@ const ui = (() => {
     }
     return [...snippets, footer(snippets.length)].join('\n').slice(0, maxChars);
   };
-  const test = q => typeof q === 'function' ? q : q instanceof RegExp ? e => q.test(e.label) || q.test(clean(e.text)) : q.startsWith('id:') ? e => e.id === q.slice(3) : e => low(e.label).includes(low(q));
-  const findAll = q => { const t = test(q); return all().filter(e => t(e)); };
-  // The likeliest one: an exact match before a partial one, then what can be used, then what's on the screen, then the one that says least besides.
+  const isQuery = q => typeof q === 'string' || q instanceof RegExp || typeof q === 'function';
+  const test = q => typeof q === 'function' ? q : q instanceof RegExp ? e => q.test(e.label) || q.test(clean(e.text)) : q.startsWith('id:') ? e => e.id === q.slice(3) : e => low(e.label).includes(low(q)) || (!/\s/.test(q) && e.id === q);
+  const findAll = q => {
+    if (typeof q === 'number') { const e = find(q); return e ? [e] : []; }
+    const t = test(q);
+    return all().filter(e => t(e));
+  };
+  // The likeliest one: an exact match before an exact id before a partial one, then what can be used, then what's on the screen, then the one that says least besides.
   const find = q => {
-    const rank = e => (typeof q === 'string' && low(e.label) === low(q) ? 0 : 4) + (e.usable ? 0 : 2) + (e.place ? 1 : 0);
+    if (typeof q === 'number') {
+      try { return new El(JSON.parse(_op('item', { item: q }))); } catch (_) { return null; }
+    }
+    const rank = e => (typeof q === 'string' && low(e.label) === low(q) ? 0 : typeof q === 'string' && !/\s/.test(q) && e.id === q ? 1 : 4) + (e.usable ? 0 : 2) + (e.place ? 1 : 0);
     return findAll(q).sort((a, b) => rank(a) - rank(b) || a.label.length - b.label.length)[0] ?? null;
   };
   const wait = (q, seconds = 10) => {
@@ -683,6 +691,15 @@ const ui = (() => {
   };
   // Anything with a place will do, such as a line from ocr.
   const el = q => q instanceof El ? q : Array.isArray(q?.at) ? new El({ ref: q.ref, at: q.at }) : typeof q === 'number' ? new El(JSON.parse(_op('item', { item: q }))) : wait(q, 6);
+  // A query target can go stale between wait() and act() during a layout pass; re-find and retry twice.
+  const actOn = (q, fn) => {
+    for (let tries = 0; ; tries++) {
+      try { return fn(); } catch (e) {
+        if (!isQuery(q) || tries >= 2 || !String(e?.message ?? e).includes("that's gone")) throw e;
+        _sleep(120);
+      }
+    }
+  };
   const ocr = at => JSON.parse(_op('ocr', at ? { at } : {}));
   const mid = at => [(at[0] + at[2]) / 2, (at[1] + at[3]) / 2];
   const area = e => (e.at[2] - e.at[0]) * (e.at[3] - e.at[1]);
@@ -711,10 +728,10 @@ const ui = (() => {
       return JSON.parse(_op("capture", request));
     },
     report: mode => { _op('report', {mode}); },
-    setText: (q, text, options = {}) => {
+    setText: (q, text, options = {}) => actOn(q, () => {
       const field = (typeof q === 'string' && findAll(q).find(e => e.edit)) || el(q);
       return _op('setText', {ref:field.ref, text, mode:options.mode, verify:options.verify});
-    },
+    }),
     paste: options => {
       if ('image' in options) throw new Error("Image paste is unsupported. Share with ui.open or edit the document in Linux.");
       return _op('paste', {text:options.text, html:options.html});
@@ -724,10 +741,10 @@ const ui = (() => {
     look: q => { const note = _op('look', q == null ? {} : { at: el(q).at }); if (note) print(note); },
     ocr: q => ocr(q == null ? null : Array.isArray(q) ? q : el(q).at),
     all, find, findAll, wait,
-    tap: (q, y) => { if (y != null) _op('tapAt', { x: q, y }); else el(q).tap(); },
-    hold: q => { el(q).hold(); },
+    tap: (q, y) => { if (y != null) _op('tapAt', { x: q, y }); else actOn(q, () => el(q).tap()); },
+    hold: q => { actOn(q, () => el(q).hold()); },
     // A field before a button of the same name, though a button may open one.
-    type: (q, text, enter = false) => { ((typeof q === 'string' && findAll(q).find(e => e.edit)) || el(q)).type(text, enter); },
+    type: (q, text, enter = false) => { actOn(q, () => ((typeof q === 'string' && findAll(q).find(e => e.edit)) || el(q)).type(text, enter)); },
     keys: text => { _op('keys', { text: String(text) }); },
     key: name => { _op('key', { name }); },
     // Two numbers are a spot in the last picture, which may be smaller than the screen.
@@ -736,7 +753,7 @@ const ui = (() => {
       const [x1, y1] = spot(from), [x2, y2] = spot(to);
       _op('drag', { x1, y1, x2, y2, seconds });
     },
-    set: (q, on = true) => { el(q).set(on); },
+    set: (q, on = true) => { actOn(q, () => el(q).set(on)); },
     back: () => { _op('back'); },
     // The largest list, or the page where there's none: what's behind a list, such as a map, would move for ever.
     scroll: (way = 'down') => { const l = lists()[0]; return l ? l.scroll(way) : _op('scroll', { direction: way }) !== 'end'; },

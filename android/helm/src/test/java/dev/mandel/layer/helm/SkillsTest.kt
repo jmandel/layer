@@ -165,9 +165,10 @@ class SkillsTest {
         assertFalse(JSONObject(original).getBoolean("agentEditable"))
         assertEquals("error: no such section in web", skills.childGuide(access, "web", false, "Secret"))
         for (name in listOf("Scheduled Jobs", "SCHEDULED--jobs!", "private-guide", "Private Guide", "future", "Linux", "absent")) {
-            for (info in listOf(true, false)) {
-                assertEquals("error: there's no guide called $name", skills.childGuide(access, name, info, "Secret"))
-            }
+            assertEquals("error: there's no guide called $name", skills.childGuide(access, name, false, "Secret"))
+            val missing = JSONObject(skills.childGuide(access, name, true, "Secret"))
+            assertFalse(missing.getBoolean("exists"))
+            assertEquals(Skills.clean(name), missing.getString("name"))
         }
         assertTrue("Private customization" in skills.index())
         assertTrue("private-guide" in skills.names())
@@ -257,7 +258,9 @@ class SkillsTest {
                         assertFalse("Private model" in info)
                     } else {
                         assertEquals("error: there's no guide called $name", body)
-                        assertEquals(body, info)
+                        val missing = JSONObject(info)
+                        assertFalse(missing.getBoolean("exists"))
+                        assertEquals(Skills.clean(name), missing.getString("name"))
                     }
                 }
                 val role = if (direct) "Private child" else "Swarm worker"
@@ -278,7 +281,7 @@ class SkillsTest {
         assertTrue(skills.guide("web", true, false, "One").startsWith("error:"))
         create("mine", "Personal\nDocs\n- foo\n\nSheets\n- bar")
         assertEquals("Docs\n- foo", skills.guide("mine", false, false, "Docs"))
-        assertTrue(skills.guide("mine", true, true).startsWith("error:"))
+        assertFalse(JSONObject(skills.guide("mine", true, true)).getBoolean("exists"))
     }
 
     @Test fun canonicalNamesAndLimitsAreSharedAcrossMutations() {

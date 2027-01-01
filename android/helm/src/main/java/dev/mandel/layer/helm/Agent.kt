@@ -3218,8 +3218,13 @@ class Agent(private val app: Context) {
                 launchOnDisplay(id,server,display,args,pkg)
             }
         }
+        fun noApp(name: String): String {
+            val closest = Apps.find(app, name).take(8)
+            return if (closest.isEmpty()) "error: no installed app matches $name (call apps() to list installed apps)"
+            else "error: no app is called $name. Closest:\n" + closest.joinToString("\n")
+        }
         val app0 = a.optString("app").trim()
-        val named = app0.takeIf { it.isNotEmpty() }?.let { Apps.component(app, it) ?: return "error: no app is called $it. Closest:\n" + Apps.find(app, it).take(8).joinToString("\n") }
+        val named = app0.takeIf { it.isNotEmpty() }?.let { Apps.component(app, it) ?: return noApp(it) }
         var pkg = named?.substringBefore('/')
         val args = ArrayList<String>()
         var action = a.optString("action")
@@ -3242,7 +3247,7 @@ class Agent(private val app: Context) {
             Regex("^[\\w.]+/[\\w.$]+$").matches(target) -> { pkg = target.substringBefore('/'); args += listOf("-n", target) }
             Regex("^\\w+(\\.\\w+)*\\.[A-Z0-9_]{3,}$").matches(target) -> action = target
             target.isNotEmpty() -> {
-                val c = Apps.component(app, target) ?: return "error: no app is called $target. Closest:\n" + Apps.find(app, target).take(8).joinToString("\n")
+                val c = Apps.component(app, target) ?: return noApp(target)
                 pkg = c.substringBefore('/')
                 args += if (action.isEmpty()) listOf("-a", Intent.ACTION_MAIN, "-c", Intent.CATEGORY_LAUNCHER, "-n", c) else listOf("-p", pkg)
             }

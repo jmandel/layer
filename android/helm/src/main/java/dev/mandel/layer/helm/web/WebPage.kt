@@ -151,7 +151,8 @@ internal class WebPage(private val session: CdpSession) {
 
     private fun isTransient(message: String): Boolean =
         !message.contains("selector", true) && listOf("Cannot find context", "Execution context",
-            "context destroyed", "No node with given id", "Could not find node", "Frame", "detached",
+            "context destroyed", "No node with given id", "No node found at given location",
+            "Could not find node", "Frame", "detached",
             "Inspected target navigated", "Page changed during snapshot").any { message.contains(it, true) }
 
     suspend fun wait(query: Any, seconds: Double = 10.0): JSONArray =
@@ -193,29 +194,37 @@ internal class WebPage(private val session: CdpSession) {
     }
 
     private suspend fun center(target: Any, checkHit: Boolean): WebTarget.Point {
-        val resolved = tree(target).resolve(target, generation)
-        if (resolved is WebTarget.Point) return resolved
-        val id = backend(resolved)
-        val params = json("backendNodeId" to id)
-        try {
-            session.call("DOM.scrollIntoViewIfNeeded", params)
-        } catch (e: CdpError) {
-            if (isTransient(e.message.orEmpty())) error("Element detached — call web.see(tab) for fresh refs")
-            throw e
-        }
-        val quad = try {
-            session.call("DOM.getContentQuads", params).optJSONArray("quads")?.optJSONArray(0)
-        } catch (_: CdpError) { null }
-            ?: session.call("DOM.getBoxModel", params).getJSONObject("model").getJSONArray("content")
-        fun axis(i: Int) = (0..3).sumOf { quad.getDouble(i + it * 2) } / 4
-        val point = WebTarget.Point(axis(0), axis(1))
-        if (checkHit) {
-            val actual = hit(point)
-            if (actual != id || session.call("DOM.describeNode", params).getJSONObject("node").optInt("nodeType") == 3) {
-                check(related(id, actual)) { "Target covered by another element — check for an overlay or banner" }
+        val canRetry = webRef(target) == null
+        var attempts = 0
+        while (true) {
+            try {
+                val resolved = tree(target).resolve(target, generation)
+                if (resolved is WebTarget.Point) return resolved
+                val id = backend(resolved)
+                val params = json("backendNodeId" to id)
+                session.call("DOM.scrollIntoViewIfNeeded", params)
+                val quad = try {
+                    session.call("DOM.getContentQuads", params).optJSONArray("quads")?.optJSONArray(0)
+                } catch (_: CdpError) { null }
+                    ?: session.call("DOM.getBoxModel", params).getJSONObject("model").getJSONArray("content")
+                fun axis(i: Int) = (0..3).sumOf { quad.getDouble(i + it * 2) } / 4
+                val point = WebTarget.Point(axis(0), axis(1))
+                if (checkHit) {
+                    val actual = hit(point)
+                    if (actual != id || session.call("DOM.describeNode", params).getJSONObject("node").optInt("nodeType") == 3) {
+                        check(related(id, actual)) { "Target covered by another element — check for an overlay or banner" }
+                    }
+                }
+                return point
+            } catch (e: CdpError) {
+                if (!isTransient(e.message.orEmpty())) throw e
+                if (canRetry && ++attempts <= 1) {
+                    delay(80)
+                    continue
+                }
+                error("Element detached — call web.see(tab) for fresh refs")
             }
         }
-        return point
     }
 
     private suspend fun related(target: Int, hit: Int): Boolean {
