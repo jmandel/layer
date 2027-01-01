@@ -32,13 +32,19 @@ class LeafAppApiServiceTest {
             assertTrue(api["update"].handler(args.put("finished", true), null).data.getBoolean("finished"))
             assertTrue(api["book"].handler(args, null).data.has("marks"))
             assertEquals(2, api["toc"].handler(args, null).data.getJSONArray("items").length())
-            assertTrue(api["excerpt"].handler(args, null).data.getString("text").contains("Nell"))
+            val ex1 = api["excerpt"].handler(JSONObject().put("id", id).put("maxChars", 4), null).data
+            assertTrue(ex1.getBoolean("truncated"))
+            val ex2 = api["excerpt"].handler(JSONObject().put("id", id).put("maxChars", 100).put("cursor", ex1.getString("nextCursor")), null).data
+            assertTrue((ex1.getString("text") + ex2.getString("text")).contains("Nell"))
             args.put("query", "Nell")
             suspend fun search() = api["search"].handler(args, null).data.getJSONArray("items")
-            assertEquals(0, search().length())
-            args.put("scope", "wholeBook")
             suspend fun errorCode() = (runCatching { search() }.exceptionOrNull() as AppApiError).code
+            // Default scope is wholeBook; unindexed book reports INDEX_INCOMPLETE.
             assertEquals("INDEX_INCOMPLETE", errorCode())
+            // Explicit readSoFar with no saved place returns 0 hits.
+            args.put("scope", "readSoFar")
+            assertEquals(0, search().length())
+            args.remove("scope")
             val index = Index(controller.db, id)
             index.save(0, listOf(""))
             index.save(1, listOf(""))

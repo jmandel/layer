@@ -72,17 +72,22 @@ internal class LeafApi(private val controller: LeafController) {
             AppApiResult(listBooks(db.library(), a))
         }
         method("book", "Book details, saved place, highlights and bookmarks", sensitivity = "private",
-            inputSchema = byId()) { a, _ ->
+            inputSchema = byId("markLimit" to "integer", "markCursor" to "string")) { a, _ ->
             val book = find(a)
             val marks = db.marks(book.id)
+            val markOffset = a.optString("markCursor", "0").toInt().also { require(it >= 0) }
+            val markLimit = a.optInt("markLimit", MAX_LIST_LIMIT).coerceIn(1, MAX_LIST_LIMIT)
+            val slice = marks.drop(markOffset).take(markLimit + 1)
             AppApiResult(book.metadata().put("source", book.source)
                 .put("language", db.get(Key(BOOK, book.id))?.fields?.get("language"))
                 .put("locator", book.current?.let { JSONObject(it.value) })
-                .put("marks", JSONArray(marks.take(MAX_LIST_LIMIT).map {
+                .put("marks", JSONArray(slice.take(markLimit).map {
                     JSONObject().put("id", it.id).put("unit", it.unit).put("locator", JSONObject(it.locator))
-                        .put("label", it.label).put("quote", it.quote.take(512)).put("bookmark", it.ink == -1)
-                        .put("notes", JSONArray(it.notes.map { note -> note.value.take(512) }))
-                })).put("markCount", marks.size))
+                        .put("label", it.label).put("quote", it.quote.take(4096)).put("bookmark", it.ink == -1)
+                        .put("notes", JSONArray(it.notes.map { note -> note.value.take(4096) }))
+                })).put("markCount", marks.size).apply {
+                    if (slice.size > markLimit) put("nextMarkCursor", (markOffset + markLimit).toString())
+                })
         }
         method("toc", "Local table of contents", inputSchema = byId()) { a, _ ->
             local(a) { _, copy ->
@@ -101,17 +106,17 @@ internal class LeafApi(private val controller: LeafController) {
                 JSONObject().put("items", entries)
             }
         }
-        method("search", "Search indexed text. Default readSoFar excludes the current unit. Use wholeBook for all units.",
+        method("search", "Search indexed text. Default wholeBook searches all indexed units; pass scope='readSoFar' to stay before your saved place.",
             sensitivity = "private", inputSchema = inputSchema(id, query, "scope" to "string", limit, cursor,
                 required = listOf("id", "query"))) { a, _ ->
             local(a) { book, copy ->
-                val scope = a.optString("scope", "readSoFar")
+                val scope = a.optString("scope", "wholeBook")
                 val end = searchEnd(scope, copy.units, if (scope == "readSoFar") copy.savedUnit(book) else null)
                 search(book.id, a, end)
             }
         }
-        method("excerpt", "Excerpt from a zero-based unit or locator, default saved place", sensitivity = "private",
-            inputSchema = byId("locator" to "object", "unit" to "integer", "maxChars" to "integer")) { a, _ ->
+        method("excerpt", "Excerpt from a zero-based unit or locator (default saved place). Pass cursor (char offset) to continue.", sensitivity = "private",
+            inputSchema = byId("locator" to "object", "unit" to "integer", "maxChars" to "integer", cursor)) { a, _ ->
             local(a) { book, copy -> copy.excerpt(book, a) }
         }
         method("catalog", "Search a configured OPDS catalog", network = true,
@@ -137,6 +142,20 @@ internal class LeafApi(private val controller: LeafController) {
             network = true, acceptsInputFd = true, inputSchema = inputSchema("name" to "string", labels,
                 "url" to "string", "expectedSha256" to "string")) { a, fd ->
             ready.await()
+            val requestedLabels = a.labels()
+            val hash = try { add(a, fd) } catch (_: EditionMismatch) {
+                throw AppApiError("HASH_MISMATCH", "The file does not match expectedSha256")
+            }
+            val book = book(hash)
+            if (requestedLabels != null) db.metadata(book, book.title, book.author, book.labels + requestedLabels, book.finished)
+            controller.sync.resume()
+            AppApiResult(book(hash).metadata())
+        }
+        method("importFile", "Import a local EPUB or PDF from a file descriptor (offline-safe, no network)", mutating = true,
+            network = false, acceptsInputFd = true, inputSchema = inputSchema("name" to "string", labels,
+                "expectedSha256" to "string")) { a, fd ->
+            ready.await()
+            require(fd != null) { "Input file descriptor required" }
             val requestedLabels = a.labels()
             val hash = try { add(a, fd) } catch (_: EditionMismatch) {
                 throw AppApiError("HASH_MISMATCH", "The file does not match expectedSha256")
@@ -203,22 +222,34 @@ internal class LeafApi(private val controller: LeafController) {
 
     private suspend fun OpenBook.excerpt(book: Book, args: JSONObject): JSONObject {
         val max = args.optInt("maxChars", 2000).coerceIn(1, 12000)
+        val offset = args.offset()
+        val need = offset + max + 1
         val locator = args.optJSONObject("locator") ?: book.current?.let { JSONObject(it.value) }
         val index = if (args.has("unit")) args.getInt("unit") else locator?.let { unit(it) } ?: 0
         require(index in 0 until units)
-        val text = pdf?.text(index) ?: buildString {
+        val full = pdf?.text(index) ?: buildString {
             val start = if (!args.has("unit") && locator != null) requireNotNull(Locator.fromJSON(locator))
                 else requireNotNull(publication.locatorFromLink(publication.readingOrder[index]))
             val content = publication.content(start)?.iterator() ?: return@buildString
-            while (length < max) {
+            while (length < need) {
                 currentCoroutineContext().ensureActive()
                 val item = content.nextOrNull() ?: break
                 if (item.locator.href.removeFragment() != start.href.removeFragment()) break
                 if (item is Content.TextElement) appendLine(item.text)
             }
         }
-        if (text.isBlank()) noText()
-        return JSONObject().put("unit", index).put("text", text.take(max))
+        if (full.isBlank()) noText()
+        if (offset >= full.length) {
+            return JSONObject().put("unit", index).put("totalUnits", units).put("text", "").put("truncated", false)
+        }
+        val slice = full.substring(offset)
+        val truncated = slice.length > max
+        val endIdx = if (truncated && slice[max - 1].isHighSurrogate()) max - 1 else minOf(max, slice.length)
+        return JSONObject().put("unit", index).put("totalUnits", units)
+            .put("text", slice.substring(0, endIdx))
+            .put("truncated", truncated).apply {
+                if (truncated) put("nextCursor", (offset + endIdx).toString())
+            }
     }
 
     private fun noText(): Nothing = throw AppApiError("NO_EXTRACTABLE_TEXT", "No extractable text in this range")
@@ -229,9 +260,11 @@ internal class LeafApi(private val controller: LeafController) {
         if (end == 0) return page(emptyList(), args)
         val sql = db.readableDatabase
         val range = arrayOf(id, end.toString())
+        var indexed = 0
         sql.rawQuery("SELECT count(DISTINCT unit),max(length(trim(body))) FROM block WHERE book=? AND unit<?", range).use {
             it.moveToFirst()
-            if (it.getInt(0) != end) throw AppApiError("INDEX_INCOMPLETE", "Leaf has not indexed this range")
+            indexed = it.getInt(0)
+            if (indexed == 0) throw AppApiError("INDEX_INCOMPLETE", "Leaf has not indexed this range")
             if (it.getInt(1) == 0) noText()
         }
         val query = terms.joinToString(" ") { "\"$it\"" }
@@ -243,6 +276,12 @@ internal class LeafApi(private val controller: LeafController) {
             while (it.moveToNext()) hits += JSONObject().put("unit", it.getInt(0)).put("ordinal", it.getInt(1))
                 .put("snippet", it.getString(2).take(380))
         }
-        return page(hits, args)
+        return page(hits, args).apply {
+            if (indexed < end) {
+                put("partial", true)
+                put("indexedUnits", indexed)
+                put("totalUnits", end)
+            }
+        }
     }
 }

@@ -82,6 +82,10 @@ class LayerProvider : ContentProvider() {
                 } }.onSuccess { putString("json",it) }.onFailure { putString("error","INVALID") }
             }
         }
+        if (method.startsWith("personal_")) {
+            context!!.verifyCaller()
+            return handlePersonalRead(method, arg, extras ?: Bundle.EMPTY)
+        }
         val acl = Layer.access
         try {
             Layer.declareFrom(who)
@@ -219,6 +223,124 @@ class LayerProvider : ContentProvider() {
         return out
     }
 
+    private fun handlePersonalRead(method: String, arg: String?, extras: Bundle): Bundle {
+        val out = Bundle()
+        try {
+            val node = Layer.node()
+            fun allReadableCollections(): List<String> {
+                val arr = org.json.JSONArray(node.collections())
+                return (0 until arr.length()).map(arr::getString).filter(::isPersonalReadAllowed).sorted()
+            }
+            val reply = when (method) {
+                "personal_collections" -> {
+                    val colls = allReadableCollections()
+                    val items = org.json.JSONArray()
+                    for (c in colls) {
+                        val ids = org.json.JSONArray(node.iDs(c))
+                        val meta = node.get("_meta.coll", c).takeIf { it.isNotEmpty() }?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+                        items.put(org.json.JSONObject().put("name", c).put("count", ids.length()).apply {
+                            meta?.optString("description")?.takeIf { it.isNotBlank() }?.let { put("description", it) }
+                        })
+                    }
+                    org.json.JSONObject().put("ok", true).put("collections", org.json.JSONArray(colls)).put("details", items)
+                }
+                "personal_schema" -> {
+                    val coll = arg?.trim().orEmpty()
+                    require(coll.isNotEmpty() && isPersonalReadAllowed(coll)) { "collection not readable: $coll" }
+                    val meta = node.get("_meta.coll", coll).takeIf { it.isNotEmpty() }?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+                    val ids = org.json.JSONArray(node.iDs(coll))
+                    val sampleFields = linkedSetOf<String>()
+                    for (i in 0 until minOf(ids.length(), 10)) {
+                        val raw = node.get(coll, ids.getString(i))
+                        if (raw.isNotEmpty()) {
+                            runCatching { org.json.JSONObject(raw) }.getOrNull()?.keys()?.forEach { sampleFields += it }
+                        }
+                    }
+                    org.json.JSONObject().put("ok", true).put("collection", coll).put("count", ids.length())
+                        .put("meta", meta ?: org.json.JSONObject.NULL)
+                        .put("sampleFields", org.json.JSONArray(sampleFields.toList().sorted()))
+                }
+                "personal_list" -> {
+                    val coll = arg?.trim().orEmpty()
+                    require(coll.isNotEmpty() && isPersonalReadAllowed(coll)) { "collection not readable: $coll" }
+                    val afterId = extras.getString("afterId")?.takeIf { it.isNotEmpty() }
+                    val limit = extras.getInt("limit", 50).coerceIn(1, 200)
+                    val ids = org.json.JSONArray(node.iDs(coll))
+                    val sorted = (0 until ids.length()).map(ids::getString).sorted()
+                        .filter { afterId == null || it > afterId }
+                    val items = org.json.JSONArray()
+                    var lastId: String? = null
+                    var bytes = 0
+                    var hasMore = false
+                    for (id in sorted) {
+                        if (items.length() >= limit) {
+                            hasMore = true
+                            break
+                        }
+                        val raw = node.get(coll, id)
+                        if (raw.isEmpty()) continue
+                        val entryBytes = id.length + raw.length + 16
+                        if (items.length() > 0 && bytes + entryBytes > DEFAULT_LIST_PAGE_BYTES) {
+                            hasMore = true
+                            break
+                        }
+                        items.put(org.json.JSONObject().put("id", id).put("fields", org.json.JSONObject(raw)))
+                        bytes += entryBytes
+                        lastId = id
+                    }
+                    org.json.JSONObject().put("ok", true).put("collection", coll).put("items", items)
+                        .put("hasMore", hasMore).apply {
+                            if (hasMore && lastId != null) put("nextAfterId", lastId)
+                        }
+                }
+                "personal_get" -> {
+                    val (coll, id) = split(arg)
+                    require(isPersonalReadAllowed(coll)) { "collection not readable: $coll" }
+                    val raw = node.get(coll, id)
+                    if (raw.isEmpty()) org.json.JSONObject().put("ok", true).put("found", false)
+                    else org.json.JSONObject().put("ok", true).put("found", true).put("collection", coll)
+                        .put("id", id).put("fields", org.json.JSONObject(raw))
+                }
+                "personal_search" -> {
+                    val q = extras.getString("query")?.trim().orEmpty()
+                    require(q.isNotEmpty()) { "query required" }
+                    val limit = extras.getInt("limit", 50).coerceIn(1, 200)
+                    val targetColl = arg?.trim()?.takeIf { it.isNotEmpty() }
+                    val colls = if (targetColl != null) {
+                        require(isPersonalReadAllowed(targetColl)) { "collection not readable: $targetColl" }
+                        listOf(targetColl)
+                    } else allReadableCollections()
+                    val terms = q.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                    val hits = org.json.JSONArray()
+                    var truncated = false
+                    outer@ for (c in colls) {
+                        val ids = org.json.JSONArray(node.iDs(c))
+                        for (i in 0 until ids.length()) {
+                            val id = ids.getString(i)
+                            val raw = node.get(c, id)
+                            if (raw.isEmpty()) continue
+                            val hay = "$c $id $raw".lowercase()
+                            if (terms.all { it in hay }) {
+                                if (hits.length() >= limit) {
+                                    truncated = true
+                                    break@outer
+                                }
+                                hits.put(org.json.JSONObject().put("collection", c).put("id", id)
+                                    .put("fields", org.json.JSONObject(raw)))
+                            }
+                        }
+                    }
+                    org.json.JSONObject().put("ok", true).put("items", hits).put("truncated", truncated)
+                }
+                else -> org.json.JSONObject().put("ok", false).put("error", "unknown method $method")
+            }
+            out.putString("json", reply.toString())
+        } catch (e: Exception) {
+            out.putString("error", e.message ?: e.toString())
+        }
+        return out
+    }
+
     /** A collection the caller may see at least part of; refused otherwise (listings never leak names). */
     private fun visible(who: String, arg: String?): String {
         val coll = arg ?: error("collection required")
@@ -258,6 +380,22 @@ class LayerProvider : ContentProvider() {
     companion object {
         internal const val DEFAULT_LIST_PAGE_BYTES = 256 * 1024
         internal const val MAX_LIST_PAGE_BYTES = 384 * 1024
+
+        private val EXCLUDED_PREFIXES = setOf("pass", "totp", "vault", "secret", "secrets", "auth", "cred", "creds")
+        private val EXCLUDED_SEGMENTS = setOf("wrap", "member", "key", "keys", "secret", "secrets", "vault", "vaults", "token", "tokens", "password", "passwords", "credential", "credentials", "private_key")
+
+        /**
+         * Ordinary synced Layer collections are readable by same-signature personal agents (Helm).
+         * Internal metadata (`_*`), Pass, Codes/TOTP, and any vault/key/secret collections are always excluded.
+         */
+        internal fun isPersonalReadAllowed(collection: String): Boolean {
+            val c = collection.trim().lowercase()
+            if (c.isEmpty() || c.startsWith("_")) return false
+            val segments = c.split('.', '/', '-', ':').filter { it.isNotEmpty() }
+            if (segments.isEmpty()) return false
+            if (segments.first() in EXCLUDED_PREFIXES) return false
+            return segments.none { it in EXCLUDED_SEGMENTS }
+        }
 
         internal fun buildListPage(
             ids: List<String>,
