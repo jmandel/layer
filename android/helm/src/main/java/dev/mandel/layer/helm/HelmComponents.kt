@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -48,6 +49,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -169,20 +171,24 @@ internal fun DisclosureRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // The title keeps its width on one line. Only the summary gives way.
         Text(
             title,
-            Modifier.weight(1f),
             style = MaterialTheme.typography.labelLarge.tabular,
             color = scheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
         )
-        if (!summary.isNullOrBlank()) {
-            Text(
-                summary,
-                style = MaterialTheme.typography.labelSmall.tabular,
-                color = LocalLayerSignals.current.ink3,
-                maxLines = 1,
-            )
-        }
+        if (summary.isNullOrBlank()) Spacer(Modifier.weight(1f))
+        else Text(
+            summary,
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.labelSmall.tabular,
+            color = LocalLayerSignals.current.ink3,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+        )
         Chevron(Modifier.rotate(if (expanded) -90f else 90f))
     }
 }

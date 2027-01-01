@@ -1,5 +1,7 @@
 package dev.mandel.layer.helm
 
+import java.time.ZoneId
+
 internal val JobState.label get() = when (this) {
     JobState.Claimed -> "Running"
     JobState.Finished -> "Ended"
@@ -25,14 +27,51 @@ internal fun Plan.chatDestination(knownChats: Set<String>? = null): ChatDestinat
         ?.let { ChatDestination(it, if (spec.chatId == it) ChatLinkKind.Bound else ChatLinkKind.Source) }
 }
 
-/** Suppresses duplicate record-level "Open chat" links when they point to the header's destination. */
-internal fun distinctRecordChat(recordChat: String?, headerDestination: ChatDestination?): String? =
-    recordChat?.takeIf { it.isNotBlank() && it != headerDestination?.id }
-
-internal fun runLogSummary(records: List<Record>): String {
-    val total = pluralize(records.size, "run")
-    val failed = records.count { it.result.kind == ResultKind.Failed }
+internal fun runLogSummary(runs: List<RoutineRun>): String {
+    val total = pluralize(runs.size, "run")
+    val failed = runs.count { it.failed }
     return if (failed > 0) "$total · $failed failed" else total
+}
+
+/** When it runs next by itself, if that's known. */
+internal val Plan.nextDue: Long? get() = when {
+    spec.phased -> timeoutAt
+    notification != null -> null
+    else -> next
+}?.takeIf { it > 0 }
+
+/** Who has the screen in the runs that routines started, their agents' too. Every other handoff is its chat's to tell. */
+internal fun routineHandoffs(runs: Map<String, Run>): Map<String, ScreenOwnership> =
+    runs.filterValues { it.routineId != null || runs[it.rootId]?.routineId != null }.mapValues { it.value.ownership }
+
+/** A time in the middle of a line, where its own separator would be read as the line's. */
+private fun inlineTime(at: Long, now: Long, zone: ZoneId, is24Hour: Boolean) = formatHumanTime(at, now, zone, is24Hour)
+    .replace("Tomorrow", "tomorrow").replace("Yesterday", "yesterday").replace(" · ", " ")
+
+/** A routine that goes on: when it runs next, and what came of it last. How often it does is in its own pane. */
+internal fun activeLine(p: Plan, last: RoutineRun?, now: Long, zone: ZoneId = ZoneId.systemDefault(), is24Hour: Boolean = false): String {
+    if (p.spec.phased && p.armState != ArmState.Armed) return p.phaseStatus(now, is24Hour)
+    val due = p.nextDue
+    return listOfNotNull(when {
+        due != null -> "Next ${inlineTime(due, now, zone, is24Hour)}"
+        p.notification != null -> "On notification"
+        else -> formatCadence(p.spec, is24Hour = is24Hour)
+    }, last?.line).joinToString(" · ")
+}
+
+/** A routine that's over: since when, and what came of it. */
+internal fun endedLine(p: Plan, last: RoutineRun?, now: Long, zone: ZoneId = ZoneId.systemDefault(), is24Hour: Boolean = false): String =
+    if (last == null) listOfNotNull("Ended", p.reason?.let(::friendlyRoutineReason)).joinToString(" · ")
+    else "Ended ${formatHumanTime(last.at, now, zone, is24Hour).substringBefore(" · ").replace("Yesterday", "yesterday")} · ${last.line}"
+
+/** A routine that doesn't go on by itself: why, or else how often it did. */
+internal fun planStatus(p: Plan, issue: Attention?, access: Boolean, is24Hour: Boolean = false): String {
+    val reason = p.reason ?: issue?.reason ?: when {
+        p.active && p.requiresExactAlarm && !access -> "Grant alarm access"
+        p.state == JobState.Paused && p.failures >= 3 -> "Paused after ${p.failures} failures"
+        else -> null
+    } ?: return "${p.state.label} · ${formatCadence(p.spec, is24Hour = is24Hour)}"
+    return if (p.spec.phased && p.activePhase != null) "[${p.activePhase}] ${friendlyRoutineReason(reason)}" else friendlyRoutineReason(reason)
 }
 
 /** One line per outcome, however many runs in a row had it. [runs] go from newest to oldest. */
@@ -65,11 +104,24 @@ internal fun joinFailures(rows: List<Occurrence>, all: List<Occurrence>): List<R
 internal data class RoutineRun(
     val id: String, val at: Long, val outcome: String, val state: String, val presence: Presence,
     val trigger: Occurrence? = null, val record: Record? = null, val muted: Boolean = false,
-)
+) {
+    val job get() = trigger?.job ?: record?.job.orEmpty()
+    /** Its routine's, as it was then. */
+    val name get() = trigger?.name ?: record?.name ?: "Routine"
+    val line get() = if (state.isBlank()) outcome else "$state: $outcome"
+    /** It went wrong, whether or not the owner has dealt with that since. */
+    val failed get() = presence == Presence.Failed || record?.result?.kind == ResultKind.Failed
+    val missed get() = record?.result?.kind == ResultKind.Missed
+}
+
+/** The runs of one routine, with those in a row that failed the same way as one. */
+internal fun routineTimeline(triggers: List<Occurrence>, records: List<Record>): List<Repeated<RoutineRun>> =
+    routineRuns(triggers, records).joinRepeats { a, b -> a.presence == Presence.Failed && b.presence == a.presence && a.outcome == b.outcome }
 
 /** A trigger and the log of its run share an id. Together they're one line. Newest first. */
-internal fun routineTimeline(triggers: List<Occurrence>, records: List<Record>): List<Repeated<RoutineRun>> {
+internal fun routineRuns(triggers: List<Occurrence>, records: List<Record>): List<RoutineRun> {
     val logs = records.associateBy { it.id }
+    val triggered = triggers.mapTo(mutableSetOf()) { it.id }
     fun line(text: String) = text.lineSequence().map(String::trim).firstOrNull(String::isNotEmpty).orEmpty()
     val runs = triggers.map { t ->
         val log = logs[t.id]
@@ -77,7 +129,7 @@ internal fun routineTimeline(triggers: List<Occurrence>, records: List<Record>):
         RoutineRun(t.id, t.updated, said.ifEmpty { triggerStateLabel(t.state) },
             if (t.state == TriggerState.Resolved || said.isEmpty()) "" else triggerStateLabel(t.state),
             t.need ?: if (t.state.executing) Presence.Running else Presence.Idle, t, log, muted = t.state.closed && t.quiet)
-    } + records.filter { r -> triggers.none { it.id == r.id } }.map { r ->
+    } + records.filter { it.id !in triggered }.map { r ->
         val said = line(r.result.text)
         RoutineRun(r.id, r.at, said.ifEmpty { r.result.kind.label }, if (r.result.kind == ResultKind.Success || said.isEmpty()) "" else r.result.kind.label,
             when (r.result.kind) {
@@ -86,7 +138,7 @@ internal fun routineTimeline(triggers: List<Occurrence>, records: List<Record>):
                 else -> Presence.Idle
             }, record = r, muted = r.quiet)
     }
-    return runs.sortedByDescending { it.at }.joinRepeats { a, b -> a.presence == Presence.Failed && b.presence == a.presence && a.outcome == b.outcome }
+    return runs.sortedByDescending { it.at }
 }
 
 internal val ResultKind.label get() = when (this) {

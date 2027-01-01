@@ -108,7 +108,7 @@ class DeckTest {
         assertEquals("Return control or retry", deck(input).needs.single().detail)
         assertEquals("Which airport?", deck(input.copy(runs = emptyList())).needs.single().title)
         val noQuestion = input.copy(runs = emptyList(), inventory = listOf(head))
-        assertEquals(RoutineDetail.Trigger("t"), deck(noQuestion).needs.single().trigger)
+        assertEquals(ActiveDest.Result("job", "t"), deck(noQuestion).needs.single().dest)
         assertEquals(NeedTarget.Routines, deck(noQuestion.copy(jobs = input.jobs.copy(triggers = emptyList()))).needs.single().target)
         val expired = watch.copy(status = WatchStatus.Expired, repeat = true)
         val pending = base.copy(watches = listOf(expired.copy(pending = 1).watchFact()),
@@ -117,6 +117,23 @@ class DeckTest {
         val result = deck(base.copy(watches = listOf(expired.watchFact())))
         assertTrue(result.units.isEmpty())
         assertTrue(result.needs.single().detail.contains("expired"))
+        assertEquals(ActiveDest.Watch("a", "w"), result.needs.single().dest)
+        assertEquals("Review watch", result.needs.single().action)
+    }
+
+    @Test fun aStuckRoutineAndItsFailedRunAreOneNeed() {
+        val stuck = plan.copy(state = JobState.Paused, failures = 3)
+        val failed = trigger.copy(state = TriggerState.Failed, chat = null)
+        val need = deck(base.copy(jobs = jobs.copy(plans = listOf(stuck), triggers = listOf(failed)))).needs.single()
+        assertEquals("job/job", need.key)
+        assertNull(need.dest)
+        assertEquals(NeedTarget.Job, need.target)
+    }
+
+    @Test fun everyHandoffIsOnTheDeckWhetherOrNotARoutineCausedIt() {
+        val handoff = run.copy(ownership = ScreenOwnership.OnPhone("token", 2, "app"))
+        assertEquals("chat/a", deck(base.copy(runs = listOf(handoff))).needs.single().key)
+        assertEquals("chat/a", deck(base.copy(runs = listOf(handoff.copy(routineId = "job")))).needs.single().key)
     }
 
     @Test fun blockedAlarmsAndNotificationOnlyNeverInventTimes() {

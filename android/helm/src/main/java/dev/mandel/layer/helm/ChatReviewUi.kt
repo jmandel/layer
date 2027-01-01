@@ -261,7 +261,6 @@ internal fun ChatFiles(
     agent: Agent,
     chat: Chat,
     group: GroupSummary,
-    idle: Boolean,
     plans: List<Plan>,
     gutter: Dp,
     filesDetail: ChatDetail.Files,
@@ -306,7 +305,6 @@ internal fun ChatFiles(
     val calls = remember(allCalls, chat.id) { allCalls.filter { it.chatId == chat.id }.kept() }
     val is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current)
     val scope = rememberCoroutineScope()
-    var planning by remember(chat.id) { mutableStateOf(false) }
     var advanced by rememberSaveable(chat.id) { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<String?>(null) }
@@ -335,7 +333,7 @@ internal fun ChatFiles(
                 checklist?.let { plan ->
                     item {
                         ReviewRow("Plan", listOfNotNull("${plan.completed} of ${plan.steps.size}", plan.current?.text).joinToString(" · ")) {
-                            planning = true
+                            show(ChatDetail.Plan(chat.id, filesDetail))
                         }
                     }
                 }
@@ -405,9 +403,6 @@ internal fun ChatFiles(
             }
         }
     }
-    if (planning) checklist?.let { plan ->
-        ChecklistSheet(plan, idle, { agent.clearPlan(chat.id) }) { planning = false }
-    } ?: LaunchedEffect(Unit) { planning = false }
     if (clearing) ClearConfirmation({ clearing = false }) { agent.clearWorkingData(chat.id); revision += 1 }
     removing?.let { key ->
         ConfirmRemoval("Delete working value?", "Remove “$key” from every branch of this chat?", "Delete",

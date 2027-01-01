@@ -66,7 +66,7 @@ internal data class SkillLibrary(
 private fun skillTitle(name: String) = name.replace('-', ' ').replaceFirstChar { it.uppercase() }
 
 internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
-    data: SkillLibrary, query: String, onSelect: (String) -> Unit,
+    data: SkillLibrary, query: String, selected: String?, onSelect: (String) -> Unit,
     onForgetNote: (String) -> Unit, onResolveConflict: (SkillConflict, Boolean) -> Unit,
 ) {
     val term = query.trim()
@@ -100,7 +100,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.skillsListItems(
         items(group, key = { "skill:${it.name}" }) { skill ->
             HelmRow(skillTitle(skill.name), listOfNotNull(provenance(skill.source).takeIf { skill.source == SkillSource.CUSTOMIZED },
                 skill.about.lineSequence().firstOrNull(String::isNotBlank)?.trim()).joinToString(" · "),
-                Presence.Idle, null, selected = false, { onSelect(skill.name) }, null, gutter = 0.dp)
+                Presence.Idle, null, selected = skill.name == selected, { onSelect(skill.name) }, null, gutter = 0.dp)
         }
     }
 }

@@ -24,10 +24,16 @@ internal data class Nav(
     val open: Open? = null, // null = at rest (Dashboard on unfolded Fold)
 ) : Serializable
 
-/** Bounded single return target for cross-Active links (never an unbounded history). */
+/**
+ * Bounded single return target for cross-Active links (never an unbounded history). [entry] is the detail the owner
+ * went straight to from somewhere else. Back from it leaves [active], since what's above it was never on the way.
+ * [cameFromEntry] is the same for [cameFrom].
+ */
 internal data class Open(
     val active: ActiveDest,
     val cameFrom: ActiveDest? = null,
+    val entry: DetailDest? = null,
+    val cameFromEntry: DetailDest? = null,
 ) : Serializable
 
 internal sealed interface ActiveDest : Serializable {
@@ -40,6 +46,10 @@ internal sealed interface ActiveDest : Serializable {
     ) : ActiveDest
 
     data class Routine(val id: String, override val detail: RoutineDetail? = null) : ActiveDest
+    /** One of a chat's watches, by itself. Within the chat it's in [ChatDetail.Watches]. */
+    data class Watch(val chatId: String, val id: String) : ActiveDest { override val detail get() = null }
+    /** One run of a routine, by itself. Beside its routine it's [RoutineDetail.Trigger]. */
+    data class Result(val job: String, val id: String) : ActiveDest { override val detail get() = null }
     data class Skill(val slug: String) : ActiveDest { override val detail get() = null }
     data class NewSkill(val draftId: String) : ActiveDest { override val detail get() = null }
     data object Settings : ActiveDest { override val detail get() = null }
@@ -73,6 +83,8 @@ internal sealed interface ChatDetail : DetailDest {
         override val up: Files? = null,
     ) : ChatDetail
     data object Info : ChatDetail { override val up: ChatDetail? get() = null }
+    data class Watches(val sourceChatId: String) : ChatDetail { override val up: ChatDetail? get() = null }
+    data class Plan(val sourceChatId: String, override val up: Files? = null) : ChatDetail
     data class SideChats(val sourceChatId: String, override val up: Worker? = null) : OpensSide
     data class SideThread(
         val sourceChatId: String,
@@ -94,6 +106,7 @@ internal sealed interface ChatDetail : DetailDest {
 
 internal sealed interface RoutineDetail : DetailDest {
     override val up: RoutineDetail? get() = null
+    /** A run, by the id its trigger and its record share. Either may be all that's left of it. */
     data class Trigger(val id: String) : RoutineDetail
     data object Playbook : RoutineDetail
     data class File(val path: String) : RoutineDetail
@@ -101,16 +114,33 @@ internal sealed interface RoutineDetail : DetailDest {
 }
 
 internal fun Nav.selectHome(tab: HomeTab) = copy(home = tab)
-internal fun Nav.open(dest: ActiveDest) = copy(open = Open(dest))
+
+/** From a list. Back returns there at once, also from a detail. */
+internal fun Nav.open(dest: ActiveDest) = copy(open = Open(dest, entry = dest.detail))
+
+/** From outside Helm, where there's no list to return to. Back goes up through what the detail belongs to. */
+internal fun Nav.deepLink(dest: ActiveDest) = copy(open = Open(dest))
+
+/** What a routine's notification opens: its run, beside the routine. */
+internal fun routineLink(job: String, run: String?) = ActiveDest.Routine(job, run?.let { RoutineDetail.Trigger(it) })
+
+/** Sideways, to [dest] in place of what's open. Back goes where it would have gone before. */
+internal fun Nav.replace(dest: ActiveDest): Nav {
+    val current = open ?: return open(dest)
+    return copy(open = current.copy(active = dest, entry = dest.detail))
+}
 
 internal fun Nav.follow(dest: ActiveDest): Nav {
     val current = open ?: return open(dest)
     return when (dest.entityKey) {
         current.cameFrom?.entityKey -> open(dest)
-        current.active.entityKey -> copy(open = current.copy(active = dest))
-        else -> copy(open = Open(dest, current.active))
+        current.active.entityKey -> copy(open = current.at(dest))
+        else -> copy(open = Open(dest, current.active, dest.detail, current.entry))
     }
 }
+
+/** Deeper than [Open.entry], the way in is still on the way back. Once it's closed or swapped for another, it no longer is. */
+private fun Open.at(next: ActiveDest) = copy(active = next, entry = entry?.takeIf { it in next.chain })
 
 internal fun Nav.showDetail(detail: DetailDest?): Nav {
     val current = open ?: return this
@@ -128,21 +158,30 @@ internal fun Nav.showDetail(detail: DetailDest?): Nav {
             return this
         }
     }
-    return copy(open = current.copy(active = next))
+    return copy(open = current.at(next))
 }
 
 internal fun Nav.closeDetail() = showDetail(null)
 
+/** Out of what's open, whatever detail it has, to where it was opened from. */
+internal fun Nav.leave(): Nav {
+    val current = open ?: return this
+    return copy(open = current.cameFrom?.let { Open(it, entry = current.cameFromEntry) })
+}
+
+/** Whether Back goes to where the owner came from, and not to what's above the detail. */
+internal val Nav.backLeaves get() = open?.let { it.active.detail == null || it.active.detail == it.entry } == true
+
 internal fun Nav.back(): Nav? {
     val current = open ?: return null
-    val detail = current.active.detail
-    return if (detail != null) showDetail(detail.up)
-    else copy(open = current.cameFrom?.let { Open(it) })
+    return if (backLeaves) leave() else showDetail(current.active.detail?.up)
 }
 
 internal val ActiveDest.entityKey: String get() = when (this) {
     is ActiveDest.Chat -> "chat/$rootId"
     is ActiveDest.Routine -> "routine/$id"
+    is ActiveDest.Watch -> "watch/$chatId/$id"
+    is ActiveDest.Result -> "result/$job/$id"
     is ActiveDest.Skill -> "skill/$slug"
     is ActiveDest.NewSkill -> "new-skill/$draftId"
     ActiveDest.Settings -> "settings"
@@ -155,6 +194,8 @@ internal fun ChatDetail.source(root: String) = when (this) {
     is ChatDetail.SideThread -> sourceChatId
     is ChatDetail.Call -> sourceChatId
     is ChatDetail.Tasks -> sourceChatId
+    is ChatDetail.Watches -> sourceChatId
+    is ChatDetail.Plan -> sourceChatId
     is ChatDetail.Browser -> sourceChatId
     is ChatDetail.Screen -> sourceChatId
     is ChatDetail.Artifact -> target.chatId
@@ -171,6 +212,8 @@ internal fun DetailDest.entityKey(owner: ActiveDest): String {
         is ChatDetail.SideThread -> "side/$sourceChatId/$threadId"
         is ChatDetail.Call -> "call/$sourceChatId/$callId"
         is ChatDetail.Tasks -> "tasks/$sourceChatId/$focusedId"
+        is ChatDetail.Watches -> "watches/$sourceChatId"
+        is ChatDetail.Plan -> "plan/$sourceChatId"
         is ChatDetail.Browser -> "browser/$sourceChatId"
         is ChatDetail.Screen -> "screen/$sourceChatId/$sessionId"
         is ChatDetail.Artifact -> "artifact/${target.chatId}/$target"

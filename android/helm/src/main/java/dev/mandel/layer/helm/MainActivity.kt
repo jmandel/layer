@@ -186,6 +186,8 @@ class MainActivity : HelmActivity() {
     override fun feedbackScreen() = when (navigation.nav.open?.active) {
         is ActiveDest.Chat -> "chat"
         is ActiveDest.Routine -> "routine"
+        is ActiveDest.Watch -> "watch"
+        is ActiveDest.Result -> "result"
         is ActiveDest.Skill, is ActiveDest.NewSkill -> "skill"
         ActiveDest.Settings -> "settings"
         null -> "workspace"
@@ -218,7 +220,7 @@ class MainActivity : HelmActivity() {
             Phone.openedByOwner.collect { display ->
                 if (display != null && Phone.openedByOwner.compareAndSet(display, null)) {
                     agent.runs.value.values.firstOrNull { it.screen == display }?.let { run ->
-                        navigation.dispatch(navigation.nav.open(run.screenDestination()))
+                        navigation.dispatch(navigation.nav.deepLink(run.screenDestination()))
                     }
                 }
             }
@@ -303,13 +305,12 @@ class MainActivity : HelmActivity() {
                 val token = i.getStringExtra("handoffToken") ?: return
                 val run = agent.runs.value[id] ?: return
                 if (run.ownership.requestReturn(token) == null) return
-                navigation.dispatch(nav.open(run.screenDestination())) { agent.reclaimFromOwner(id, token) }
+                navigation.dispatch(nav.deepLink(run.screenDestination())) { agent.reclaimFromOwner(id, token) }
             }
             i.hasExtra(RunService.JOB) -> {
                 val job = i.getStringExtra(RunService.JOB) ?: return
-                val trigger = i.getStringExtra(RunService.TRIGGER)?.let { RoutineDetail.Trigger(it) }
                 val home = Nav(HomeTab.ROUTINES)
-                navigation.dispatch(if (job.isEmpty()) home else home.open(ActiveDest.Routine(job, trigger)))
+                navigation.dispatch(if (job.isEmpty()) home else home.deepLink(routineLink(job, i.getStringExtra(RunService.TRIGGER))))
             }
             i.hasExtra("screen") -> Phone.openedByOwner.value = i.getIntExtra("screen", -1)
             i.action == Intent.ACTION_SEND || i.action == Intent.ACTION_SEND_MULTIPLE -> navigation.dispatch(Nav()) {
@@ -319,7 +320,7 @@ class MainActivity : HelmActivity() {
                     IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, listOf(it)) }
                 } else IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { attach(null, it) }
             }
-            else -> navigation.dispatch(Nav().open(chatDestination(i, agent::rootFor) ?: return))
+            else -> navigation.dispatch(Nav().deepLink(chatDestination(i, agent::rootFor) ?: return))
         }
     }
 

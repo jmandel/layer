@@ -14,6 +14,7 @@ import dev.mandel.layer.helm.web.CdpWatchSource
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,6 +34,9 @@ internal class WatchManager(
     private val staged = ConcurrentHashMap<String, Pair<String, String>>()
     private val views = MutableStateFlow<Map<String, List<WatchView>>>(emptyMap())
     val watches = views.asStateFlow()
+    private val read = MutableStateFlow(false)
+    /** Until the stored watches have been read, one that isn't in [watches] may only be yet to come. */
+    val loaded: StateFlow<Boolean> = read.asStateFlow()
     private val lease = MutableStateFlow<LiveLease?>(null)
     val liveLease = lease.asStateFlow()
     private val foregroundWatch = MutableStateFlow<WatchView?>(null)
@@ -326,6 +330,7 @@ internal class WatchManager(
                 .copy(powerLimited = !powered && active?.watchId == row.id)
         } + screen.watches.value.values
         views.value = items.groupBy { it.chatId }
+        read.value = true
         // A tab's events only come while the process lives. One that waits behind the owner holds on no longer than it was armed for.
         foregroundWatch.value = items.firstOrNull { it.mode == WatchMode.Live } ?: screen.watches.value.values.firstOrNull()
             ?: items.firstOrNull { it.mode == WatchMode.Cdp && now < it.expiresAt }

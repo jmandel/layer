@@ -37,21 +37,15 @@ class RoutinePresentationTest {
     }
 
     @Test
-    fun distinctRecordChatSuppressesDuplicatesOfHeaderDestination() {
-        val header = ChatDestination("src-chat", ChatLinkKind.Bound)
-        assertNull(distinctRecordChat("src-chat", header))
-        assertNull(distinctRecordChat(null, header))
-        assertNull(distinctRecordChat("", header))
-        assertEquals("other-chat", distinctRecordChat("other-chat", header))
-        assertEquals("run-chat", distinctRecordChat("run-chat", null))
-    }
-
-    @Test
     fun runLogSummaryAndLabelsAreConsistent() {
         val ok = Record("r1", "job-1", 1, Outcome(ResultKind.Success, "ok"))
         val fail = Record("r2", "job-1", 2, Outcome(ResultKind.Failed, "err"))
-        assertEquals("1 run", runLogSummary(listOf(ok)))
-        assertEquals("2 runs · 1 failed", runLogSummary(listOf(ok, fail)))
+        fun summary(triggers: List<Occurrence>, records: List<Record>) = runLogSummary(routineRuns(triggers, records))
+        assertEquals("1 run", summary(emptyList(), listOf(ok)))
+        assertEquals("2 runs · 1 failed", summary(emptyList(), listOf(ok, fail)))
+        // A trigger and its record are one run, and a failure stays one once it's dismissed.
+        assertEquals("3 runs · 1 failed", summary(
+            listOf(trigger("r2", 2, TriggerState.Dismissed), trigger("r3", 3, TriggerState.Resolved)), listOf(ok, fail)))
 
         assertEquals("Needs you", triggerStateLabel(TriggerState.NeedsOwner))
         assertEquals("Checking", triggerStateLabel(TriggerState.Triaging))
@@ -123,5 +117,43 @@ class RoutinePresentationTest {
         assertEquals(records[0], runs[0].latest.record)
         val twice = routineTimeline(emptyList(), listOf(records[0], records[0].copy(id = "r0", at = 5)))
         assertEquals(2, twice.single().count)
+        assertEquals("Failed: Timed out", runs[0].latest.line)
+        assertEquals("Done", runs[2].latest.line)
+        assertEquals("job-1" to "Routine", runs[2].latest.job to runs[2].latest.name)
+    }
+
+    private val utc = java.time.ZoneId.of("UTC")
+    private val noon = java.time.Instant.parse("2027-03-10T12:00:00Z").toEpochMilli()
+
+    private fun inEnglish(block: () -> Unit) {
+        val before = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.US)
+        try { block() } finally { java.util.Locale.setDefault(before) }
+    }
+
+    @Test
+    fun anActiveRoutineSaysWhenItRunsNextAndWhatCameOfItLast() = inEnglish {
+        val p = makePlan(""""threadMode":"NEW_CHAT"""").copy(next = noon + HOUR)
+        val last = routineRuns(listOf(trigger("t", noon - HOUR, TriggerState.Resolved, "Two rides found")), emptyList()).single()
+        assertEquals("Next 13:00 · Two rides found", activeLine(p, last, noon, utc, true))
+        assertEquals("Next 13:00", activeLine(p, null, noon, utc, true))
+        assertEquals("Next tomorrow 12:00", activeLine(p.copy(next = noon + 24 * HOUR), null, noon, utc, true))
+        val listening = p.copy(next = 7, spec = JobSpec.parse(
+            JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""), source = "src-chat"))
+        assertNull(listening.nextDue)
+        assertEquals("On notification · Two rides found", activeLine(listening, last, noon, utc, true))
+    }
+
+    @Test
+    fun whatNoLongerRunsSaysWhyOrSinceWhen() = inEnglish {
+        val p = makePlan(""""threadMode":"NEW_CHAT"""").copy(state = JobState.Paused)
+        assertEquals("Paused · Every hour", planStatus(p, null, true))
+        assertEquals("Paused after 3 failures", planStatus(p.copy(failures = 3), null, true))
+        assertEquals("Review chat settings", planStatus(p.copy(reason = "Review conversation mode"), null, true))
+        assertEquals("Timed out", planStatus(p, Attention(p.id, "src-chat", "Timed out"), true))
+        val ended = p.copy(state = JobState.Finished)
+        val last = routineRuns(listOf(trigger("t", noon - 24 * HOUR, TriggerState.Dismissed, "Timed out")), emptyList()).single()
+        assertEquals("Ended yesterday · Dismissed: Timed out", endedLine(ended, last, noon, utc, true))
+        assertEquals("Ended · Stopped by owner", endedLine(ended.copy(reason = OWNER_STOPPED), null, noon, utc, true))
     }
 }

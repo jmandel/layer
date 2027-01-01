@@ -36,8 +36,74 @@ class DashboardTest {
         assertEquals(listOf(watch), result.watching)
         assertEquals(listOf(plan), result.active)
         assertEquals("paused", result.paused.single().id)
-        assertEquals(2, result.runs.single().size)
+        assertTrue("The run log is only for a search", result.results.isEmpty())
         assertEquals("token", result.proposals.single().token)
+    }
+
+    private fun occurrence(id: String, state: TriggerState, job: String = plan.id, at: Long = 1000, summary: String = "", name: String = "Test") =
+        Occurrence(id, job, 1, id, 0, at, state, null, 1, name, summary)
+
+    @Test fun onlyHandoffsThatRoutinesCausedBelongHere() {
+        val own = Run("chat", 0, "Working", statusAt = 0, ownership = ScreenOwnership.OnPhone("token", 2, "app"))
+        val routine = own.copy(chatId = "routine-chat", rootId = "routine-chat", routineId = plan.id)
+        val agent = own.copy(chatId = "agent", rootId = "routine-chat")
+        val runs = listOf(own, routine, agent).associateBy { it.chatId }
+        assertEquals(setOf("routine-chat", "agent"), routineHandoffs(runs).keys)
+    }
+
+    @Test fun watchesThatAreOverNeedTheOwnerAndTheRestRunOutSoonestFirst() {
+        val late = watch.copy(id = "late", expiresAt = 9000)
+        val failed = watch.copy(id = "failed", status = WatchStatus.Failed)
+        val expired = watch.copy(id = "expired", status = WatchStatus.Expired, repeat = true, expired = true)
+        val d = dashboard(JobList(), emptyList(), emptyMap(), true, "", 0, watches = listOf(late, failed, watch, expired))
+        assertEquals(listOf("w-id", "late"), d.watching.map { it.id })
+        assertEquals(listOf("failed", "expired"), d.watchIssues.map { it.id })
+        assertTrue(d.needsAttention)
+    }
+
+    @Test fun whatRunsIsFirstThenWhatIsDueThenWhatListens() {
+        val every = plan.copy(spec = spec("""{"everySeconds":3600}"""))
+        val listens = every.copy(id = "listens", next = 0, spec = JobSpec.parse(org.json.JSONObject(
+            """{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""), source = "source"))
+        val plans = listOf(listens, every.copy(id = "later", next = 9000), every.copy(id = "soon", next = 5000), every.copy(id = "now", next = 99_000))
+        val d = dashboard(JobList(plans = plans, triggers = listOf(occurrence("t", TriggerState.Working, "now"))), emptyList(), emptyMap(), true, "", 0)
+        assertEquals(listOf("now", "soon", "later", "listens"), d.active.map { it.id })
+        assertTrue("A run that isn't over has no outcome yet", d.lately.isEmpty())
+    }
+
+    @Test fun aFailedOneTimeRoutineEndsOnceItsFailureIsDismissed() {
+        val done = plan.copy(state = JobState.Failed, failures = 1, reason = "Timed out")
+        fun show(state: TriggerState) = dashboard(JobList(plans = listOf(done), triggers = listOf(occurrence("run", state))),
+            emptyList(), emptyMap(), true, "", 0)
+        with(show(TriggerState.Failed)) {
+            assertEquals(listOf("run"), needsOwner.map { it.id })
+            assertTrue(attention.isEmpty() && ended.isEmpty())
+        }
+        with(show(TriggerState.Dismissed)) {
+            assertFalse(needsAttention)
+            assertEquals(listOf(done), ended)
+        }
+    }
+
+    @Test fun endedRoutinesAreNewestFirst() {
+        val done = plan.copy(state = JobState.Finished)
+        val d = dashboard(JobList(plans = listOf(done.copy(id = "old"), done.copy(id = "new")), triggers = listOf(
+            occurrence("b", TriggerState.Resolved, "new", 20), occurrence("a", TriggerState.Resolved, "old", 10))),
+            emptyList(), emptyMap(), true, "", 0)
+        assertEquals(listOf("new", "old"), d.ended.map { it.id })
+    }
+
+    @Test fun aSearchFindsRunsOfEveryRoutineEvenOneThatIsDeleted() {
+        val triggers = listOf(occurrence("both", TriggerState.Resolved, at = 30, summary = "Shipping fee"),
+            occurrence("output", TriggerState.Resolved, at = 20), occurrence("neither", TriggerState.Resolved, "other", at = 10))
+        val feed = listOf(
+            Record("both", plan.id, 29, Outcome(ResultKind.Success, "Shipping fee")),
+            Record("output", plan.id, 19, Outcome(ResultKind.Success, "Shipping is late")),
+            Record("gone", "deleted", 5, Outcome(ResultKind.Failed, "Shipping site down"), name = "Parcel"))
+        val d = dashboard(JobList(triggers = triggers), emptyList(), emptyMap(), true, "shipping", 0, feed)
+        assertEquals(listOf("both", "output", "gone"), d.results.map { it.id })
+        assertEquals("deleted" to "Parcel", d.results.last().job to d.results.last().name)
+        assertFalse(d.empty)
     }
 
     @Test fun expiredWatchIsSearchableByPurposeAndOwningChat() {
@@ -47,8 +113,9 @@ class DashboardTest {
             val result = dashboard(JobList(), listOf(owner), emptyMap(), true, term, 0, watches = listOf(expired))
             assertEquals(term == "unrelated", result.empty)
             if (!result.empty) {
-                assertTrue(result.watching.single().renewable)
-                assertEquals(owner.id, result.watching.single().chatId)
+                assertTrue(result.watching.isEmpty())
+                assertTrue(result.watchIssues.single().renewable)
+                assertEquals(owner.id, result.watchIssues.single().chatId)
             }
         }
     }
@@ -68,31 +135,17 @@ class DashboardTest {
         val list = JobList(plans = listOf(plan), triggers = listOf(trigger), issues = listOf(Attention(plan.id, plan.source, "Review")))
         assertEquals("claim", list.running[plan.id])
         val result = dashboard(list, emptyList(), emptyMap(), false, "", 0)
-        assertEquals(listOf(plan), result.running)
-        assertTrue(result.active.isEmpty())
+        assertEquals(listOf(plan), result.active)
         assertFalse(result.needsAttention)
     }
 
     @Test
-    fun outcomesAreGroupedByRoutineAndLocalDay() {
-        fun occurrence(id: String, state: TriggerState, job: String = "routine", day: Long = 0) =
-            Occurrence(id, job, 1, id, 0, day * 86400000, state, null, 1, "Shipping")
-        val items =
-            listOf(
-                occurrence("a", TriggerState.NeedsOwner),
-                occurrence("b", TriggerState.Failed),
-                occurrence("c", TriggerState.Unresolved),
-                occurrence("d", TriggerState.Working),
-                occurrence("e", TriggerState.Waiting),
-                occurrence("f", TriggerState.Resolved),
-                occurrence("g", TriggerState.Resolved, "other"),
-                occurrence("h", TriggerState.Resolved),
-                occurrence("i", TriggerState.Resolved, day = 2))
-        val d = dashboard(JobList(triggers = items), emptyList(), emptyMap(), true, "", 0)
+    fun onlyQuestionsAndFailuresWaitForTheOwner() {
+        val states = TriggerState.entries.map { occurrence(it.name, it) }
+        val d = dashboard(JobList(triggers = states), emptyList(), emptyMap(), true, "", 0)
         assertTrue(d.needsAttention)
-        assertEquals(listOf("a", "b", "c"), d.needsOwner.map { it.id })
-        assertEquals(listOf("d", "e"), d.open.map { it.id })
-        assertEquals(listOf(2, 1, 1), d.recent.map { it.size })
+        assertEquals(listOf("NeedsOwner", "Unresolved", "Failed"), d.needsOwner.map { it.id })
+        assertTrue(d.results.isEmpty())
     }
 
     @Test
@@ -119,8 +172,10 @@ class DashboardTest {
         val autoPaused = plan.copy(id = "paused3", state = JobState.Paused, failures = 3)
         val manualPaused = plan.copy(id = "paused1", state = JobState.Paused, failures = 1)
         val failed = Occurrence("run", plan.id, plan.revision, "slot", 0, 1000, TriggerState.Failed, null, 1, plan.spec.name)
-        val d = dashboard(JobList(plans = listOf(plan, autoPaused, manualPaused), triggers = listOf(failed)), emptyList(), emptyMap(), false, "", 0)
-        assertEquals(listOf(failed), d.needsOwner)
+        val asked = failed.copy(id = "asked", state = TriggerState.NeedsOwner)
+        val d = dashboard(JobList(plans = listOf(plan, autoPaused, manualPaused), triggers = listOf(failed, asked)), emptyList(), emptyMap(), false, "", 0)
+        // The routine's own row covers its failure, but not its question.
+        assertEquals(listOf(asked), d.needsOwner)
         assertEquals(setOf(plan.id, autoPaused.id), d.attention.map { it.id }.toSet())
         assertEquals(listOf(manualPaused), d.paused)
     }
@@ -133,21 +188,5 @@ class DashboardTest {
         assertEquals(listOf(failed), d.needsOwner)
         assertTrue(d.attention.isEmpty())
         assertTrue(d.active.isEmpty())
-    }
-
-    @Test
-    fun planStatusPreservesNextScheduleAndNotificationCadence() {
-        val interval = plan.copy(spec = spec("""{"everySeconds":3600}"""), failures = 1, next = 3_600_000L)
-        val failedRec = Record("r1", interval.id, 1000, Outcome(ResultKind.Failed, "timeout"))
-        val stoppedRec = Record("r2", interval.id, 2000, Outcome(ResultKind.Stopped, "Interrupted"))
-        assertTrue(planStatus(interval, failedRec, null, false).startsWith("Last run failed · next "))
-        assertTrue(planStatus(interval, stoppedRec, null, false).startsWith("Previous run failed · next "))
-        val notifSpec = JobSpec.parse(
-            org.json.JSONObject("""{"name":"Ship","trigger":{"notification":{"packageName":"com.example.shop"}},"ask":{"prompt":"Check"}}"""), source = "source",
-        )
-        val notifPlan = plan.copy(spec = notifSpec, failures = 1, next = 0, matches = 4)
-        val notifStatus = planStatus(notifPlan, failedRec, null, false)
-        assertEquals("Last run failed · On com.example.shop notification · 4 matches", notifStatus)
-        assertFalse(notifStatus.contains("next"))
     }
 }

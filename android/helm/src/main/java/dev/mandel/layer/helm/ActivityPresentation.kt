@@ -10,12 +10,6 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 
-internal sealed interface ActivityDetail {
-    data object Notice : ActivityDetail
-    data object Plan : ActivityDetail
-    data object Watches : ActivityDetail
-}
-
 /** In the order they're shown where nothing else sets them apart. */
 internal enum class ActivityKind { Call, Alert, Browser, Screen, Board, Tasks, Watch, Plan }
 
@@ -64,6 +58,8 @@ internal data class WatchNotice(val message: String, val kind: Kind) {
         if (kind == Kind.Held) Presence.NeedsYou else Presence.Failed, detail = message)
 }
 
+/** It still watches. One that's failed or over is only there for what the owner can do about it. */
+internal val WatchView.healthy get() = !expired && (status == WatchStatus.Watching || status == WatchStatus.Installing)
 internal val WatchView.canPreview get() = on == WatchTrigger.Screen && display != null && !expired
 internal fun WatchView.canAccelerateAt(now: Long = System.currentTimeMillis()) =
     mode == WatchMode.Coasting && status == WatchStatus.Watching && !waiting(now)
@@ -245,6 +241,7 @@ internal fun activitySegments(
     browserTabs: List<BrowserTabSummary> = emptyList(), browserSelected: Boolean = false,
     call: ActivitySegment? = null, notice: WatchNotice? = null,
     queued: Set<String> = emptySet(), runs: Map<String, Run> = emptyMap(), held: ActivityKind? = null,
+    watchesSelected: Boolean = false, planSelected: Boolean = false,
 ): List<ActivitySegment> = buildList {
     if (call != null) add(call)
     if (notice != null) add(notice.segment())
@@ -291,16 +288,20 @@ internal fun activitySegments(
         add(ActivitySegment(ActivityKind.Tasks, "Open or stop tasks, $label", label, presence, tasksSelected,
             spoken = if (presence == Presence.Armed) "Live" else presence.spoken))
     }
-    if (watches.size == 1) add(watches.single().watchSegment(now, is24Hour, zone))
+    if (watches.size == 1) add(watches.single().watchSegment(now, is24Hour, zone).copy(selected = watchesSelected))
     else if (watches.isNotEmpty()) {
         val each = watches.map { it.watchSegment(now, is24Hour, zone) }
         val label = "${watches.size} watches"
         add(ActivitySegment(ActivityKind.Watch, "$label, " + each.joinToString { it.description }, label,
-            each.minOf { it.presence }, wait = watches.firstOrNull { it.mode == WatchMode.Live }?.waitAt(now)))
-    }
-    checklist?.current?.let { step ->
+            each.minOf { it.presence }, watchesSelected, wait = watches.firstOrNull { it.mode == WatchMode.Live }?.waitAt(now)))
+    } else if (watchesSelected) add(ActivitySegment(ActivityKind.Watch, "Watch ended", "Watch ended", Presence.Idle, selected = true))
+    val step = checklist?.current
+    if (checklist != null && step != null) {
         val label = "${checklist.progress} · ${step.text}"
-        add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, if (idle) Presence.Idle else Presence.Armed))
+        add(ActivitySegment(ActivityKind.Plan, "Plan, $label", label, if (idle) Presence.Idle else Presence.Armed, planSelected))
+    } else if (planSelected) {
+        val label = if (checklist == null) "Plan cleared" else "Plan · Done"
+        add(ActivitySegment(ActivityKind.Plan, label, label, Presence.Idle, selected = true))
     }
 }.filter {
     // Pages stay within reach for as long as the chat has any. Whatever else is over makes room.

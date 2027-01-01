@@ -13,12 +13,14 @@ class NavTest {
     private val thread = ChatDetail.SideThread("worker", "thread", sides)
     private val artifact = ChatDetail.Artifact(ArtifactTarget.Chart("worker", "entry", 1), thread)
     private val folder = ChatDetail.Files("a/b")
-    private val trigger = ActiveDest.Routine("job", RoutineDetail.Trigger("trigger"))
-    private val start = Nav(HomeTab.ROUTINES).open(trigger)
+    private val trigger = routineLink("job", "trigger")
+    /** From its notification, so Back goes through the routine. */
+    private val start = Nav(HomeTab.ROUTINES).deepLink(trigger)
     private val destinations = listOf(
         chat, trigger, ActiveDest.Routine("job"), ActiveDest.Skill("new"),
-        ActiveDest.NewSkill("new"), ActiveDest.Settings,
+        ActiveDest.NewSkill("new"), ActiveDest.Settings, ActiveDest.Watch("root", "watch"), ActiveDest.Result("job", "run"),
     ) + listOf(
+        ChatDetail.Watches("root"), ChatDetail.Plan("root"), ChatDetail.Plan("root", ChatDetail.Files()),
         ChatDetail.Board, worker, folder, ChatDetail.Files(), ChatDetail.Files(""),
         ChatDetail.Tasks("root", "preview", folder), ChatDetail.Tasks("root"),
         ChatDetail.Info, sides, thread, ChatDetail.SideThread("worker", "quote", worker),
@@ -44,10 +46,69 @@ class NavTest {
     @Test fun whatWasOpenedFromFilesGoesBackThere() {
         val chatOnly = Nav().open(chat)
         val files = ChatDetail.Files()
-        for (dest in listOf(ChatDetail.Call("root", "call", files), ChatDetail.Browser("root", files))) {
+        for (dest in listOf(ChatDetail.Call("root", "call", files), ChatDetail.Browser("root", files), ChatDetail.Plan("root", files))) {
             assertEquals(chatOnly.showDetail(files), chatOnly.showDetail(dest).back())
         }
         assertEquals(chatOnly, chatOnly.showDetail(ChatDetail.Call("root", "call")).back())
+    }
+
+    /** Whatever a row in Home or on the Deck opens, however deep, one Back is enough to be at the row again. */
+    @Test fun oneBackReturnsToTheRowThatWasTapped() {
+        for (tab in HomeTab.entries) for (dest in destinations) {
+            val list = Nav(tab)
+            assertEquals(dest.toString(), list, list.open(dest).back())
+            // From beside something else that was open, too.
+            assertEquals(dest.toString(), list, list.open(ActiveDest.Settings).open(dest).back())
+        }
+    }
+
+    @Test fun oneBackReturnsToWhereALinkWasFollowedFrom() {
+        for (from in destinations) for (to in destinations) {
+            if (from.entityKey == to.entityKey) continue
+            val before = Nav().open(from)
+            val there = before.follow(to)
+            assertEquals("$from to $to", before, there.back())
+            assertEquals("And from there, again in one", Nav(), there.back()!!.back())
+        }
+    }
+
+    @Test fun aNotificationStepsUpThroughWhatItsPageBelongsTo() {
+        val list = Nav(HomeTab.ROUTINES)
+        assertEquals(list.open(ActiveDest.Routine("job")), start.back())
+        assertEquals(list, start.back()!!.back())
+        val linked = Nav().deepLink(chat.copy(detail = worker))
+        assertEquals(ChatDetail.Board, linked.back()!!.open!!.active.detail)
+        assertEquals(chat, linked.back()!!.back()!!.open!!.active)
+        assertEquals(Nav(), linked.back()!!.back()!!.back())
+        assertEquals(ActiveDest.Routine("job"), routineLink("job", null))
+    }
+
+    @Test fun whatIsOpenedDeeperGoesBackToTheWayInAndOnlyThenLeaves() {
+        val board = Nav().open(chat.copy(detail = ChatDetail.Board))
+        val deeper = board.showDetail(worker)
+        assertEquals(board, deeper.back())
+        assertEquals(Nav(), deeper.back()!!.back())
+        // Closed, or swapped for something else beside the chat, the chat is what's left to go back to.
+        for (next in listOf(board.closeDetail().showDetail(ChatDetail.Board), board.showDetail(ChatDetail.Info).showDetail(ChatDetail.Board))) {
+            assertEquals(chat, next.back()!!.open!!.active)
+            assertEquals(Nav(), next.back()!!.back())
+        }
+    }
+
+    @Test fun replacingKeepsWhereBackGoes() {
+        val from = Nav(HomeTab.SKILLS).open(ActiveDest.Routine("job"))
+        val saved = from.follow(ActiveDest.NewSkill("draft")).replace(ActiveDest.Skill("slug"))
+        assertEquals(ActiveDest.Skill("slug"), saved.open!!.active)
+        assertEquals(from, saved.back())
+        assertEquals(Nav(HomeTab.SKILLS), Nav(HomeTab.SKILLS).replace(ActiveDest.Skill("slug")).back())
+    }
+
+    @Test fun leavingSkipsTheDetail() {
+        val beside = Nav(HomeTab.ROUTINES).open(ActiveDest.Routine("job")).showDetail(RoutineDetail.Playbook)
+        assertEquals(Nav(HomeTab.ROUTINES), beside.leave())
+        val from = Nav().open(chat)
+        assertEquals(from, from.follow(ActiveDest.Routine("job")).showDetail(RoutineDetail.Trigger("run")).leave())
+        assertEquals(Nav(), Nav().leave())
     }
 
     @Test fun triggerContinuationRestoresItsExactParent() {

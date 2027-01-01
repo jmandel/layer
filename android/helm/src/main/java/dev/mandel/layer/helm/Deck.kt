@@ -78,12 +78,14 @@ internal data class WorkUnit(
     val routineId = routine?.id ?: coordinator?.routineId
 }
 
-internal enum class NeedTarget { Chat, Job, Routines, Phone, Model, Settings }
+internal enum class NeedTarget { Chat, Job, Watch, Routines, Phone, Model, Settings }
 internal data class Need(val key: String, val title: String, val detail: String, val target: NeedTarget, val id: String = "",
-    val trigger: RoutineDetail.Trigger? = null, val presence: Presence = Presence.NeedsYou,
+    /** The one thing it's about, when that has a page of its own. */
+    val dest: ActiveDest? = null, val presence: Presence = Presence.NeedsYou,
     /** What its button says. */
     val action: String = when (target) {
         NeedTarget.Chat -> "Open chat"
+        NeedTarget.Watch -> "Review watch"
         NeedTarget.Job, NeedTarget.Routines -> "Review"
         NeedTarget.Phone, NeedTarget.Model, NeedTarget.Settings -> "Fix this"
     })
@@ -132,19 +134,21 @@ internal data class Deck(
 private fun DeckInput.attention(data: Dashboard): List<Need> {
     val needs = linkedMapOf<String, Need>()
     fun add(key: String, title: String, detail: String, target: NeedTarget, id: String = "",
-        trigger: RoutineDetail.Trigger? = null, presence: Presence = Presence.NeedsYou, action: String? = null) {
-        needs.putIfAbsent(key, Need(key, title, detail, target, id, trigger, presence).let { if (action == null) it else it.copy(action = action) })
+        dest: ActiveDest? = null, presence: Presence = Presence.NeedsYou, action: String? = null) {
+        needs.putIfAbsent(key, Need(key, title, detail, target, id, dest, presence).let { if (action == null) it else it.copy(action = action) })
     }
     fun chat(id: String, detail: String, presence: Presence = Presence.NeedsYou, action: String? = null) =
         add("chat/$id", data.titles[id] ?: "Chat", detail, NeedTarget.Chat, id, presence = presence, action = action)
     fun trigger(t: Occurrence) = add(t.chat?.let { "chat/$it" } ?: "trigger/${t.id}", t.name, t.needDetail,
-        NeedTarget.Job, t.job, RoutineDetail.Trigger(t.id), t.need ?: Presence.NeedsYou)
+        NeedTarget.Job, t.job, ActiveDest.Result(t.job, t.id), t.need ?: Presence.NeedsYou)
+    fun watch(w: WatchView, detail: String) = add("chat/${w.chatId}", data.titles[w.chatId] ?: "Chat", detail,
+        NeedTarget.Watch, w.id, ActiveDest.Watch(w.chatId, w.id))
 
     // All that waits for the owner goes before all that failed, so a chat with both is under the first, as in Home.
 
     for (call in calls) if (call.state == CallState.AWAITING_OWNER)
         chat(call.chatId, "Approve call · ${call.displayLabel}", action = "Review call")
-    data.handoffs.forEach { chat(it, HANDOFF_DETAIL) }
+    for (run in runs) if (run.ownership.awaitsOwner) chat(run.chatId, HANDOFF_DETAIL)
     for (head in inventory.orEmpty()) if (head.asks) {
         val question = head.summary.removePrefix("Question · ").ifBlank { "Question for you" }
         add("chat/${head.id}", question, "${head.title} · Question", NeedTarget.Chat, head.id, action = "Answer")
@@ -162,9 +166,9 @@ private fun DeckInput.attention(data: Dashboard): List<Need> {
     }
     for (p in data.attention) if (p.active && p.requiresExactAlarm && !alarmAccess)
         add("job/${p.id}", p.spec.name, "Grant alarm access", NeedTarget.Job, p.id)
-    for ((w) in watches) if (w.pending > 0) chat(w.chatId, "${w.purpose} · Update ready")
+    for ((w) in watches) if (w.pending > 0) watch(w, "${w.purpose} · Update ready")
     data.needsOwner.filter { it.state == TriggerState.Unresolved }.forEach(::trigger)
-    for (w in watches) if (w.view.renewable) chat(w.view.chatId, w.renewDetail())
+    for (w in watches) if (w.view.renewable) watch(w.view, w.renewDetail())
     data.needsOwner.filter { it.need == Presence.Failed }.forEach(::trigger)
     for (issue in data.issues) {
         if (issue.source.isNotEmpty()) chat(issue.source, friendlyRoutineReason(issue.reason), Presence.Failed)
@@ -181,19 +185,17 @@ private fun DeckInput.attention(data: Dashboard): List<Need> {
 internal fun deck(input: DeckInput): Deck = with(input) {
     val heads = inventory ?: return Deck()
     if (!jobs.loaded) return Deck()
-    val data = dashboard(jobs, heads, runs.associate { it.chatId to it.ownership }, alarmAccess, "", now)
+    val data = dashboard(jobs, heads, emptyMap(), alarmAccess, "", now)
     val byRoot = runs.groupBy { it.rootId }
     val groups = workers.filter { it.state.active || it.queued }.groupBy { it.rootId }
     val activeCalls = calls.filter { it.state != CallState.ENDED }.groupBy { it.chatId }
     val activeTasks = tasks.filter { it.active }.groupBy { it.chatId }
     val ports = previews.groupBy { it.chatId }
-    val watching = watches.filter {
-        !it.view.expired && (it.view.status == WatchStatus.Watching || it.view.status == WatchStatus.Installing)
-    }.groupBy { it.view.chatId }
+    val watching = watches.filter { it.view.healthy }.groupBy { it.view.chatId }
     val plans = jobs.plans.associateBy { it.id }
     // The claim exists before admission and between script and chat execution.
     val attached = runs.mapNotNullTo(mutableSetOf()) { it.routineId }
-    val pending = data.running.filter { it.id !in attached }.associateBy { "routine/${it.id}" }
+    val pending = jobs.plans.filter { it.id in jobs.running && it.id !in attached }.associateBy { "routine/${it.id}" }
     val units = (pending.keys + byRoot.keys + groups.keys + ports.keys + watching.keys + activeTasks.keys + activeCalls.keys).map { id ->
         val live = byRoot[id].orEmpty()
         val root = live.find { it.chatId == id }
@@ -204,13 +206,11 @@ internal fun deck(input: DeckInput): Deck = with(input) {
             plan, claim, claim?.let { key -> jobs.history.find { it.id == key }?.at }, activeTasks[id].orEmpty(), activeCalls[id].orEmpty())
     }.sortedWith(compareBy<WorkUnit> { it.startedAt ?: Long.MAX_VALUE }.thenBy { it.id })
 
-    val armed = (data.active + data.running).filter { it.wakeable }
+    val armed = data.active.filter { it.wakeable }
     val wakes = armed.mapNotNull { p ->
         p.alarmDue?.takeIf { it > 0 }?.let { Deck.Wake(p.id, p.spec.name, it) }
     }.sortedBy { it.at }
-    val upcoming = armed.filter { it.spec.phased || it.notification == null }.mapNotNull { p ->
-        (if (p.spec.phased) p.timeoutAt else p.next)?.takeIf { it > 0 }?.let { Deck.Wake(p.id, p.spec.name, it) }
-    }.sortedBy { it.at }
+    val upcoming = armed.mapNotNull { p -> p.nextDue?.let { Deck.Wake(p.id, p.spec.name, it) } }.sortedBy { it.at }
     val needs = attention(data)
     val recent = routines.runs24h
     val lanes = (recent.keys.mapNotNull(plans::get) + wakes.mapNotNull { plans[it.job] } + armed)
@@ -346,9 +346,7 @@ internal fun chatLiveStates(
             val workingAgents = chatWorkers.count { it.state == MemberState.Working && !it.queued }
             val queuedAgents = chatWorkers.count { it.queued }
             val chatWatches = watchesByChat[id].orEmpty()
-            val activeWatches = chatWatches.count {
-                !it.view.expired && (it.view.status == WatchStatus.Watching || it.view.status == WatchStatus.Installing)
-            }
+            val activeWatches = chatWatches.count { it.view.healthy }
             val watchAttention = chatWatches.any { it.view.pending > 0 || it.view.renewable }
             val ports = previewsByChat[id].orEmpty().map { it.port }.distinct().sorted()
             val hasScreen = chatRuns.any { it.screen != null }

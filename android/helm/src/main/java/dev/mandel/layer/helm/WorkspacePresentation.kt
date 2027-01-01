@@ -31,7 +31,7 @@ internal fun Nav.slidesTo(next: Nav): Boolean {
 }
 
 /** Whether Back would close the detail, rather than go up inside it or leave what's open. */
-internal val Nav.backClosesDetail get() = open?.active?.detail?.let { it.up == null } == true
+internal val Nav.backClosesDetail get() = open?.active?.detail?.let { it.up == null } == true && !backLeaves
 
 /** A pane to draw, and the navigation it's drawn from. One that isn't [live] is only seen, on its way in or out. */
 internal data class PaneSlot(val pane: Pane, val nav: Nav, val rect: PaneRect, val primary: Boolean, val live: Boolean = true)

@@ -128,7 +128,7 @@ private fun rememberDeck(agent: Agent, jobs: JobAlarms): Pair<Deck, Long> {
 @Composable
 internal fun HelmDeck(
     host: Host, jobs: JobAlarms, modifier: Modifier, onChat: (String) -> Unit, openScreen: (String) -> Unit,
-    onOpenBoard: (String) -> Unit, onRoutine: (ActiveDest.Routine) -> Unit, onOpenTab: (HomeTab) -> Unit,
+    onOpenBoard: (String) -> Unit, onOpen: (ActiveDest) -> Unit, onOpenTab: (HomeTab) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -138,16 +138,16 @@ internal fun HelmDeck(
     val clock = DateFormat.is24HourFormat(context)
     var runtime by rememberSaveable { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val onOpenJob: (String) -> Unit = { onRoutine(ActiveDest.Routine(it)) }
+    val onOpenJob: (String) -> Unit = { onOpen(ActiveDest.Routine(it)) }
     val routines = { onOpenTab(HomeTab.ROUTINES) }
     val stop = {
         deck.running.filter { it.routineId != null }.forEach { jobs.stopUnit(it) }
         agent.stopAllRunning(deck.running.filter { it.routineId == null }.map { it.id })
     }
-    fun open(need: Need) = when (need.target) {
+    fun open(need: Need) = if (need.dest != null) onOpen(need.dest) else when (need.target) {
         NeedTarget.Chat -> onChat(need.id)
-        NeedTarget.Job -> onRoutine(ActiveDest.Routine(need.id, need.trigger))
-        NeedTarget.Routines -> routines()
+        NeedTarget.Job -> onOpenJob(need.id)
+        NeedTarget.Watch, NeedTarget.Routines -> routines()
         NeedTarget.Phone -> host.startControl()
         NeedTarget.Model -> host.allowModels()
         NeedTarget.Settings -> onOpenSettings()
@@ -178,7 +178,7 @@ internal fun HelmDeck(
                 if (deck.running.isNotEmpty()) item("now") { SectionHeader("Running", deck.running.size.toString()) }
                 items(deck.running, key = { "unit/${it.id}" }) { unit ->
                     Surface(shape = TileShape, color = MaterialTheme.colorScheme.surfaceContainer) {
-                        UnitRow(unit, tier, now, clock, onChat, openScreen, onOpenBoard, onOpenJob)
+                        UnitRow(unit, tier, now, clock, onChat, openScreen, onOpenBoard, onOpen)
                     }
                 }
                 if (deck.firstRun) item("ready") {
@@ -203,7 +203,7 @@ internal fun HelmDeck(
                     val resources = deck.units.filterNot { it.running }
                     if (resources.isNotEmpty()) item("resources") { SectionHeader("Also on") }
                     items(resources, key = { "unit/${it.id}" }) { unit ->
-                        UnitRow(unit, tier, now, clock, onChat, openScreen, onOpenBoard, onOpenJob)
+                        UnitRow(unit, tier, now, clock, onChat, openScreen, onOpenBoard, onOpen)
                     }
                     // How it's been going is for when nothing else is.
                     if (deck.quiet) {
@@ -263,7 +263,7 @@ private fun JobAlarms.stopUnit(unit: WorkUnit) {
 @Composable
 private fun UnitRow(
     unit: WorkUnit, tier: DeckWidthTier, now: Long, clock: Boolean,
-    onChat: (String) -> Unit, openScreen: (String) -> Unit, onOpenBoard: (String) -> Unit, onOpenJob: (String) -> Unit,
+    onChat: (String) -> Unit, openScreen: (String) -> Unit, onOpenBoard: (String) -> Unit, onOpen: (ActiveDest) -> Unit,
 ) {
     val context = LocalContext.current
     val agent = context.agent
@@ -276,7 +276,7 @@ private fun UnitRow(
     }
     Column(Modifier.fillMaxWidth().padding(if (unit.running) 12.dp else 0.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable { unit.routineId?.let(onOpenJob) ?: onChat(unit.id) }
+            Column(Modifier.weight(1f).clickable { if (routineId != null) onOpen(ActiveDest.Routine(routineId)) else onChat(unit.id) }
                 .heightIn(min = TouchMin), verticalArrangement = Arrangement.Center) {
                 Text(unit.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val status = unit.coordinator?.status?.takeUnless { it == unit.title }
@@ -343,7 +343,7 @@ private fun UnitRow(
         for ((watch) in unit.watches) key(watch.id) {
             val close: () -> Unit = { agent.stopWatching(watch.chatId, watch.id) }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f).clickable { onChat(watch.chatId) }.heightIn(min = TouchMin),
+                Box(Modifier.weight(1f).clickable { onOpen(ActiveDest.Watch(watch.chatId, watch.id)) }.heightIn(min = TouchMin),
                     contentAlignment = Alignment.CenterStart) {
                     DeckDetail(watch.watchSegment(now, clock).full)
                 }

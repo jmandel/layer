@@ -8,8 +8,11 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.mutableStateOf
@@ -54,12 +57,10 @@ class WatchFixture : Activity() {
 class WatchComposerTest {
     @get:Rule val compose = createComposeRule()
 
-    /** The dock as the chat has it, with its sheets left to the test. */
+    /** The dock as the chat has it, with what it opens beside the chat left to the test. */
     @Composable
     private fun Dock(segments: List<ActivitySegment>, onOpen: (ActivitySegment) -> Unit) =
         LiveDock(segments, onOpen, newest = { null }, Modifier.padding(horizontal = 16.dp))
-
-    private fun ActivitySegment.sheet() = if (kind == ActivityKind.Plan) ActivityDetail.Plan else ActivityDetail.Watches
 
     private val watch = WatchView("root", "watch", "News", WatchTrigger.Poll(30), "return false", Long.MAX_VALUE)
     private val member = AgentMember("root", "child", "root", "agent", AgentKind.SWARM, "read", MemberState.Working, 1, null, true)
@@ -133,14 +134,13 @@ class WatchComposerTest {
     }
 
     @Test fun checklistStaysOpenOnCompletionAndClearRequiresIdle() {
-        val app = InstrumentationRegistry.getInstrumentation().targetContext
         val plan = mutableStateOf<Checklist?>(Checklist(listOf(Checklist.Step("Find flights"))))
         val idle = mutableStateOf(false)
-        val detail = mutableStateOf<ActivityDetail?>(null)
+        val opened = mutableStateOf<ActivityKind?>(null)
         compose.setContent {
-            Dock(activitySegments(emptyList(), GroupSummary(), checklist = plan.value, idle = idle.value)) { detail.value = it.sheet() }
-            ActivitySheets(detail.value, app.agent, emptyList(), plan.value, idle.value, { plan.value = null }) {
-                detail.value = null
+            Column {
+                Dock(activitySegments(emptyList(), GroupSummary(), checklist = plan.value, idle = idle.value)) { opened.value = it.kind }
+                plan.value?.takeIf { opened.value == ActivityKind.Plan }?.let { ChecklistSteps(it, idle.value) { plan.value = null } }
             }
         }
         compose.onNodeWithContentDescription("Plan, 0/1 · Find flights").performClick()
@@ -159,24 +159,25 @@ class WatchComposerTest {
         compose.onNodeWithText("Clear").assertDoesNotExist()
         compose.runOnIdle { idle.value = true }
         compose.onNodeWithText("Clear").assertIsEnabled().performClick()
-        compose.runOnIdle { assertNull(detail.value) }
+        compose.runOnIdle { assertNull(plan.value) }
+        step.assertDoesNotExist()
     }
 
-    @Test fun sheetTracksLiveCoastAndIndependentStops() {
+    @Test fun watchesTrackLiveCoastAndIndependentStops() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val poll = WatchView(newId(), newId(), "News", WatchTrigger.Poll(30), "return false",
             System.currentTimeMillis() + HOUR, liveUntil = System.currentTimeMillis() + 900000)
         val screen = poll.copy(id = newId(), purpose = "Reader", on = WatchTrigger.Screen,
             app = "Reader", display = 7, liveUntil = null)
         val watches = mutableStateOf(listOf(poll, screen))
-        val detail = mutableStateOf<ActivityDetail?>(null)
+        val opened = mutableStateOf<ActivityKind?>(null)
         compose.setContent {
-            Dock(activitySegments(watches.value, GroupSummary())) { detail.value = it.sheet() }
-            if (detail.value != null && watches.value.isNotEmpty()) {
-                WatchSheet(app.agent, watches.value, { detail.value = null }) { w ->
+            Column {
+                Dock(activitySegments(watches.value, GroupSummary())) { opened.value = it.kind }
+                if (opened.value == ActivityKind.Watch) WatchList(app.agent, watches.value, Modifier.verticalScroll(rememberScrollState())) { w ->
                     watches.value = watches.value.filterNot { it.id == w.id }
                 }
-            } else ActivitySheets(detail.value, app.agent, watches.value, null, true, {}) { detail.value = null }
+            }
         }
         compose.onNodeWithContentDescription("2 watches", substring = true).performClick()
         compose.onNodeWithText("Live for", substring = true).assertExists()
@@ -190,7 +191,7 @@ class WatchComposerTest {
         compose.onNodeWithText("Screen closed. Update saved for this chat.").assertExists()
         compose.onNodeWithText("Cancel pending update").performScrollTo().performClick()
         compose.onNodeWithText("Technical details").assertDoesNotExist()
-        compose.runOnIdle { assertNull(detail.value) }
+        compose.runOnIdle { assertTrue(watches.value.isEmpty()) }
     }
 
     @Test fun idleWatchKeepsComposerEnabledAndStopsAreIndependent() {
@@ -199,15 +200,15 @@ class WatchComposerTest {
         val chat = newId()
         val answering = mutableStateOf(false)
         val watching = mutableStateOf(true)
-        val detail = mutableStateOf<ActivityDetail?>(null)
+        val opened = mutableStateOf<ActivityKind?>(null)
         val view = WatchView(chat, newId(), "Waiting for completion", WatchTrigger.Screen,
             "return false", System.currentTimeMillis() + 300000, app = "Example", display = 7)
         compose.setContent {
             Column {
                 val watch = view.takeIf { watching.value }
-                Dock(activitySegments(listOfNotNull(watch), GroupSummary())) { detail.value = it.sheet() }
-                if (watch != null && detail.value == ActivityDetail.Watches) {
-                    WatchSheet(app.agent, listOf(watch), { detail.value = null }) { watching.value = false }
+                Dock(activitySegments(listOfNotNull(watch), GroupSummary())) { opened.value = it.kind }
+                if (watch != null && opened.value == ActivityKind.Watch) {
+                    WatchList(app.agent, listOf(watch), Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) { watching.value = false }
                 }
                 Composer(host, chat, "Message", onStop = if (answering.value) ({ answering.value = false }) else null) { _, _ ->
                     answering.value = true

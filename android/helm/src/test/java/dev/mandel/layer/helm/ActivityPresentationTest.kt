@@ -336,6 +336,23 @@ class ActivityPresentationTest {
         assertTrue(expired.selected)
     }
 
+    @Test fun anOpenWatchOrPlanIsSelectedInTheDockAndStaysOnceItIsOver() {
+        fun show(watches: List<WatchView> = emptyList(), plan: Checklist? = null, held: ActivityKind? = null, watching: Boolean = false, planning: Boolean = false) =
+            activitySegments(watches, group(), now, true, zone, checklist = plan, held = held, watchesSelected = watching, planSelected = planning)
+        for (watches in listOf(listOf(watch), listOf(watch, watch.copy(id = "other")))) {
+            assertFalse(show(watches).single().selected)
+            assertTrue(show(watches, watching = true).single().selected)
+        }
+        val plan = Checklist(listOf(Checklist.Step("Find")))
+        assertFalse(show(plan = plan).single().selected)
+        assertTrue(show(plan = plan, planning = true).single().selected)
+        assertTrue(show(watching = true, planning = true).isEmpty())
+        assertEquals("Watch ended", show(held = ActivityKind.Watch, watching = true).single().full)
+        val done = Checklist(listOf(Checklist.Step("Find", true)))
+        assertEquals("Plan · Done", show(plan = done, held = ActivityKind.Plan, planning = true).single().full)
+        assertEquals("Plan cleared", show(held = ActivityKind.Plan, planning = true).single().full)
+    }
+
     @Test fun watchModesAndActions() {
         assertTrue(watch.canCheck && watch.canAccelerateAt(now))
         assertFalse(watch.copy(checking = true).canCheck)

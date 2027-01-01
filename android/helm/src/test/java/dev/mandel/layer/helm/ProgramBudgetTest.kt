@@ -96,8 +96,8 @@ class ProgramBudgetTest {
             assertFalse("linux" in tools(Tools.capabilities(emptySet(), true, Linux.State.SETTING_UP)))
             assertFalse("schedule.add" in tools(Tools.capabilities(emptySet(), true, Linux.State.READY, guest = true)))
             val last = Tools.capabilities(emptySet(), true, Linux.State.READY, authority = TurnAuthority.Resumption)
-            assertTrue("watch.list" in tools(last) && tools(last).containsAll(listOf("swarm.spawn", "swarm.spawnMany")))
-            assertFalse("watch" in tools(last) || "schedule.add" in tools(last))
+            assertTrue("watch" in tools(last) && "watch.list" in tools(last) && tools(last).containsAll(listOf("swarm.spawn", "swarm.spawnMany")))
+            assertFalse("schedule.add" in tools(last))
             val script = Tools.capabilities(setOf(Tools.Group.MEMORY), true, Linux.State.READY,
                 job = spec("""{"inSeconds":60}"""), script = true)
             assertTrue("notify" in tools(script) && "db" !in tools(script) && "watch" !in tools(script))

@@ -193,7 +193,20 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
         retained.clear()
         retained.addAll(keys.filterNot { it.startsWith("chat/") })
     }
-    fun go(next: Nav) = navigation.dispatch(next) { focus.clearFocus() }
+    var focusNewChat by remember { mutableIntStateOf(0) }
+    // The composer asks for a routine until the owner goes anywhere else.
+    var wantsRoutine by rememberSaveable { mutableStateOf(false) }
+    fun go(next: Nav) = navigation.dispatch(next) { wantsRoutine = false; focus.clearFocus() }
+    fun newRoutine() = navigation.dispatch(nav.copy(home = HomeTab.CHATS, open = null)) {
+        focus.clearFocus()
+        wantsRoutine = true
+        focusNewChat++
+    }
+    /** What's open of it goes with it, its editor too. */
+    fun delete(plan: Plan) {
+        val open = (nav.open?.active as? ActiveDest.Routine)?.id == plan.id
+        navigation.dispatch(if (open) nav.leave() else nav) { focus.clearFocus(); jobs.changeRoutine(plan, "remove") }
+    }
     fun open(dest: ActiveDest) = go(nav.open(dest))
     fun follow(dest: ActiveDest) = go(nav.follow(dest))
     fun show(dest: DetailDest) = go(nav.showDetail(dest))
@@ -201,10 +214,12 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
     /** It has been pushed out of sight already, so there's nothing left to slide. */
     fun closeDraggedDetail() = navigation.dispatch(navigation.nav.closeDetail()) { motion.skipTo(navigation.nav); focus.clearFocus() }
     fun back() { navigation.nav.back()?.let(::go) }
-    fun openChat(id: String) {
+    fun chat(id: String): ActiveDest {
         val root = agent.rootFor(id)
-        open(ActiveDest.Chat(root, if (root == id) null else ChatDetail.Worker(id)))
+        return ActiveDest.Chat(root, if (root == id) null else ChatDetail.Worker(id))
     }
+    fun openChat(id: String) = open(chat(id))
+    fun followRunChat(id: String, reply: String?) = follow(ActiveDest.Chat(id, replyToTriggerId = reply))
     fun openScreen(id: String) {
         runs[id]?.takeIf { it.screen != null }?.let { open(it.screenDestination()) }
     }
@@ -253,7 +268,6 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                 ?: if (divider.active) divider.arrange(layout, projection, density.density, pushed)
                 else layout.arrange(projection, density.density, raised)
         }
-        var focusNewChat by remember { mutableIntStateOf(0) }
         // The status bar over Home is part of it.
         val quiet = MaterialTheme.colorScheme.surfaceContainerLow
         if (layout.split && !layout.tabletop) Box(Modifier.fillMaxSize().drawBehind {
@@ -269,8 +283,9 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                     when (pane) {
                         Pane.Home -> Home(host, list, runs, nav.home, { go(nav.selectHome(it)) },
                             gutter, fill, split = layout.split, openChat = openChatId, held = heldUnread,
-                            query = homeQuery, onQuery = { homeQuery = it }, onChat = ::openChat,
-                            onOpenJob = ::open, onOpenSkill = ::open, onOpenSettings = { open(ActiveDest.Settings) },
+                            selected = active.takeIf { layout.split },
+                            query = homeQuery, onQuery = { homeQuery = it }, onChat = ::openChat, onOpen = ::open,
+                            onDeleteRoutine = ::delete, onNewRoutine = ::newRoutine, wantsRoutine = wantsRoutine,
                             onNewChat = if (layout.split && active is ActiveDest.Chat) ({
                                 go(nav.copy(open = null))
                                 focusNewChat++
@@ -278,30 +293,31 @@ internal fun HelmUi(host: Host, drafts: BoardDrafts, posture: Posture?, navigati
                             focusComposer = focusNewChat)
                         Pane.Dashboard -> HelmDeck(host, jobs, fill, ::openChat, ::openScreen,
                             onOpenBoard = { open(ActiveDest.Chat(it, ChatDetail.Board)) },
-                            onRoutine = ::open, onOpenTab = { homeQuery = ""; go(nav.selectHome(it)) },
+                            onOpen = ::open, onOpenTab = { homeQuery = ""; go(nav.selectHome(it)) },
                             onOpenSettings = { open(ActiveDest.Settings) })
                         // A detail on its way out is still the one its owner had.
                         Pane.Active, Pane.Detail -> when (val owner = slot.nav.open?.active) {
                             is ActiveDest.Chat -> ChatColumn(host, drafts, owner, pane == Pane.Detail,
                                 gutter, slot.rect, width, reveals, { viewing = it }, expanded, { grownFrom = it; expanded = true })
                             is ActiveDest.Routine -> if (pane == Pane.Detail) {
-                                val inspector = requireNotNull(owner.detail)
-                                RoutineInspector(owner.id, inspector, gutter, fill, ::back,
-                                    { follow(ActiveDest.Chat(it, replyToTriggerId = (inspector as? RoutineDetail.Trigger)?.id)) },
-                                    ::show)
+                                RoutineInspector(owner.id, requireNotNull(owner.detail), gutter, fill, ::back, ::followRunChat)
                             } else RoutinePane(owner.id, gutter, fill, ::back, ::show,
-                                { follow(ActiveDest.Chat(it)) }) { name, body ->
+                                { follow(ActiveDest.Chat(it)) }, ::delete) { name, body ->
                                 if (navigation.nav == nav) {
                                     val draft = newId()
                                     navigation.prefills[draft] = name to body
                                     follow(ActiveDest.NewSkill(draft))
                                 }
                             }
+                            is ActiveDest.Watch -> WatchPane(agent, owner, gutter, fill, ::back) { follow(chat(it)) }
+                            is ActiveDest.Result -> RunPane(owner.job, owner.id, gutter, fill, ::back, ::followRunChat) {
+                                follow(ActiveDest.Routine(owner.job))
+                            }
                             is ActiveDest.Skill, is ActiveDest.NewSkill -> {
                                 val prefill = (owner as? ActiveDest.NewSkill)?.let { navigation.prefills[it.draftId] }
                                 SkillDetailScreen((owner as? ActiveDest.Skill)?.slug, gutter, fill,
                                     prefill?.first.orEmpty(), prefill?.second.orEmpty(), host.copy,
-                                    onSaved = { go(nav.copy(open = Open(ActiveDest.Skill(it), nav.open?.cameFrom))) },
+                                    onSaved = { go(nav.replace(ActiveDest.Skill(it))) },
                                     onBack = ::back)
                             }
                             ActiveDest.Settings -> SettingsScreen(host, gutter, fill, ::back)
@@ -392,15 +408,17 @@ private fun ChatColumn(
             detail is ChatDetail.Browser -> BrowserPane(agent, detail, gutter, width >= 600f, ::back)
             detail is ChatDetail.Call -> CallPane(agent, detail, gutter, left, right, ::back)
             detail is ChatDetail.Tasks -> TasksPane(agent, detail, gutter, ::back)
+            detail is ChatDetail.Watches -> WatchesPane(agent, detail, gutter, fill, ::back)
             source != root && summary != null && group.members.none { it.chatId == source } ->
                 Column { DetailBar("Agent", gutter, "No longer available", ::back) }
             chat == null -> Unread(source in lost, gutter, fill, ::back)
             detail is ChatDetail.Artifact -> ArtifactDestination(agent, host, chat, detail.target, gutter, width >= 600f, fill, view, ::back)
             detail is ChatDetail.Files -> {
                 val jobs by LocalContext.current.jobs.list.collectAsState()
-                ChatFiles(agent, chat, group, run == null, jobs.plans, gutter, detail, ::show, fill, view, ::artifact,
+                ChatFiles(agent, chat, group, jobs.plans, gutter, detail, ::show, fill, view, ::artifact,
                     { go(nav.follow(ActiveDest.Routine(it))) }, host.copy, ::back)
             }
+            detail is ChatDetail.Plan -> PlanPane(agent, chat, idle = run == null, gutter, fill, ::back)
             detail == ChatDetail.Info -> ChatDetails(host, agent, chat, gutter, fill, ::back)
             detail is ChatDetail.SideChats || detail is ChatDetail.SideThread -> {
                 val thread = detail as? ChatDetail.SideThread
@@ -670,14 +688,19 @@ private fun Ideas(modifier: Modifier = Modifier, onPick: (String) -> Unit) = Col
 
 // ---- home ----
 
+/** How many more runs a search of Routines shows at a time. */
+private const val RESULTS_PAGE = 20
+
 internal fun restoredTab(name:String)=if(name=="SCHEDULED")HomeTab.ROUTINES else HomeTab.entries.find{it.name==name}?:HomeTab.CHATS
 
 @Composable
 private fun Home(
     host: Host, inventory: List<Head>?, runs: Map<String, Run>, tab: HomeTab, onTab: (HomeTab) -> Unit,
     gutter: Dp, modifier: Modifier, split: Boolean, openChat: String?, held: String?,
-    query: String, onQuery: (String) -> Unit, onChat: (String) -> Unit, onOpenJob: (ActiveDest.Routine) -> Unit,
-    onOpenSkill: (ActiveDest) -> Unit, onOpenSettings: () -> Unit,
+    /** What's open beside the list. Null when only one of them can be seen. */
+    selected: ActiveDest?,
+    query: String, onQuery: (String) -> Unit, onChat: (String) -> Unit, onOpen: (ActiveDest) -> Unit,
+    onDeleteRoutine: (Plan) -> Unit, onNewRoutine: () -> Unit, wantsRoutine: Boolean,
     onNewChat: (() -> Unit)? = null, focusComposer: Int = 0,
 ) {
     val ctx = LocalContext.current
@@ -768,26 +791,6 @@ private fun Home(
     val is24Hour = DateFormat.is24HourFormat(ctx)
     val zone = ZoneId.systemDefault()
     val watching by agent.watchViews.collectAsState()
-    // The watch whose details are open. It's kept here since its row may be scrolled away or searched out.
-    var selectedWatchChat by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectedWatchId by rememberSaveable { mutableStateOf<String?>(null) }
-    fun closeWatch() {
-        selectedWatchChat = null
-        selectedWatchId = null
-    }
-    val openWatch = selectedWatchId?.let { id -> watching[selectedWatchChat]?.find { it.id == id } }
-    var sawSelectedWatch by remember(selectedWatchId) { mutableStateOf(false) }
-    LaunchedEffect(tab, selectedWatchId, watching) {
-        if (tab != HomeTab.ROUTINES) closeWatch()
-        else if (openWatch != null) sawSelectedWatch = true
-        // Right after a restart the watches may only be yet to come.
-        else if (sawSelectedWatch || watching.isNotEmpty()) closeWatch()
-    }
-    if (tab == HomeTab.ROUTINES && openWatch != null) key(openWatch.id) {
-        WatchSheet(agent, listOf(openWatch), dismiss = { closeWatch() },
-            onStop = { agent.stopWatching(it.chatId, it.id); closeWatch() },
-            onOpenChat = { id -> closeWatch(); onChat(id) })
-    }
     val calls by agent.calls.allCalls.collectAsState()
     val statuses = remember(results, liveStates, runs, jobList, now, zone, is24Hour, watching, calls, openChat) {
         val callsByChat = calls.groupBy { it.chatId }
@@ -819,24 +822,42 @@ private fun Home(
     val activeJobs = remember(jobList.plans) { jobList.plans.count { it.active } }
     val skillConflicts = library?.conflicts?.size ?: 0
     val undo by jobs.undo.collectAsState()
-    var limit by rememberSaveable(term){ mutableIntStateOf(60) }
-    var runsOpen by rememberSaveable(term){mutableStateOf(term.isNotEmpty())}
-    var endedOpen by rememberSaveable(term) { mutableStateOf(false) }
-    val page = remember(term, jobList) { mutableStateOf(emptyList<Record>()) }
-    val ownership = runs.mapValues { it.value.ownership }
-    LaunchedEffect(tab, page, limit) {
-        if (tab == HomeTab.ROUTINES && jobList.loaded) {
-            val prior = page.value
-            if (prior.size < limit) page.value = prior + withContext(Dispatchers.IO) {
-                jobs.feed(term, limit - prior.size, prior.lastOrNull())
-            }
-        }
+    // Only a search reads the run log, as far back as its results are shown.
+    var limit by rememberSaveable(term) { mutableIntStateOf(RESULTS_PAGE) }
+    val log by produceState<Pair<String, List<Record>>?>(null, tab, term, jobList, limit) {
+        value = if (tab == HomeTab.ROUTINES && jobList.loaded && term.isNotEmpty())
+            term to withContext(Dispatchers.IO) { jobs.feed(term, limit, null) } else null
     }
+    val page = log?.takeIf { it.first == term }?.second
+    val handoffs = routineHandoffs(runs)
     val projection = if (tab == HomeTab.ROUTINES && jobList.loaded && inventory != null) {
-        remember(jobList, inventory, ownership, alarmAccess, term, page.value, watching) {
-            dashboard(jobList, inventory, ownership, alarmAccess, term, System.currentTimeMillis(), page.value, watching.values.flatten())
+        remember(jobList, inventory, handoffs, alarmAccess, term, page, watching) {
+            dashboard(jobList, inventory, handoffs, alarmAccess, term, System.currentTimeMillis(), page.orEmpty(), watching.values.flatten())
         }
     } else null
+    // With nothing going on above them, the paused ones are what there is to see, as after Pause all.
+    val lonely = projection != null && projection.active.isEmpty() && projection.watching.isEmpty()
+    var pausedToggled by rememberSaveable(term, lonely) { mutableStateOf<Boolean?>(null) }
+    var endedToggled by rememberSaveable(term) { mutableStateOf<Boolean?>(null) }
+    val pausedOpen = pausedToggled ?: (lonely || term.isNotEmpty())
+    val endedOpen = endedToggled ?: term.isNotEmpty()
+    fun newRoutine() {
+        closeSearch()
+        onNewRoutine()
+    }
+    var pausingAll by remember { mutableStateOf(false) }
+    if (pausingAll) AlertDialog(
+        onDismissRequest = { pausingAll = false },
+        title = { Text("Pause all routines?") },
+        text = { Text("Pauses every active routine and stops the ones running now. Routine proposals you haven't answered and notifications waiting to be handled are discarded.") },
+        confirmButton = {
+            TextButton({
+                pausingAll = false
+                jobs.scope.launch { runCatching { jobs.pauseAll() }.onFailure(jobs::failed) }
+            }) { Text("Pause all") }
+        },
+        dismissButton = { TextButton({ pausingAll = false }) { Text("Cancel") } },
+    )
 
     Column(modifier.navigationBarsPadding().imePadding()) {
         ScrollAwayScaffold(state, Modifier.weight(1f), pinned = searchOpen, header = {
@@ -848,7 +869,7 @@ private fun Home(
                 }
             } else {
                 HomeHeader(tab, ::select, mapOf(HomeTab.ROUTINES to activeJobs, HomeTab.SKILLS to skillConflicts), gutter,
-                    onSearch = { searching = true; beginSearch = true }, onSettings = onOpenSettings)
+                    onSearch = { searching = true; beginSearch = true }, onSettings = { onOpen(ActiveDest.Settings) })
             }
         }) { top ->
             Box(Modifier.fillMaxSize()) {
@@ -925,17 +946,18 @@ private fun Home(
                             if (!split && !narrowed && list?.isEmpty() == true) item("ideas") { Ideas(rail.padding(top = 8.dp)) { onChat(agent.send(null, it)) } }
                         }
                         HomeTab.ROUTINES -> {
-                            routineItems(projection, jobList, term, runsOpen, { runsOpen = !runsOpen },
-                                endedOpen, { endedOpen = !endedOpen }, onOpenJob,
-                                { selectedWatchChat = it.chatId; selectedWatchId = it.id }, onChat, { select(HomeTab.CHATS) },
-                                if((projection?.runs?.sumOf{it.size}?:0)>=limit)({limit+=60})else null)
+                            val more = (projection?.results?.size ?: 0) > limit || (page?.size ?: 0) >= limit
+                            routineItems(projection, jobList, term, searching = term.isNotEmpty() && page == null, selected, now,
+                                pausedOpen, { pausedToggled = !pausedOpen }, endedOpen, { endedToggled = !endedOpen },
+                                shownResults = limit, moreResults = if (more) ({ limit += RESULTS_PAGE }) else null,
+                                open = onOpen, chat = onChat, newRoutine = ::newRoutine, delete = onDeleteRoutine)
                         }
                         HomeTab.SKILLS -> {
                             val data = library
                             if (data != null) {
                                 skillsListItems(
-                                    data.copy(notes = data.notes - gone), query,
-                                    onSelect = { onOpenSkill(ActiveDest.Skill(it)) },
+                                    data.copy(notes = data.notes - gone), query, (selected as? ActiveDest.Skill)?.slug,
+                                    onSelect = { onOpen(ActiveDest.Skill(it)) },
                                     onForgetNote = { note -> gone = gone + note; forgetting = note },
                                     onResolveConflict = { conflict, keep -> mutateSkills { agent.resolveSkill(conflict, keep) } },
                                 )
@@ -998,19 +1020,18 @@ private fun Home(
                     var picking by remember { mutableStateOf(false) }
                     if (picking) ModelSheet(model, "Model", { picking = false }) { picking = false; agent.choose(it, null) }
                     Composer(
-                        host, null, "What do you want done?", Modifier.fillMaxWidth(),
+                        host, null, if (wantsRoutine) "What should Helm do, and when?" else "What do you want done?", Modifier.fillMaxWidth(),
                         model = model.label, onModel = { picking = true }, off = off, onAllow = { g, on -> agent.allow(g, on, null) },
                         focus = if (focusComposer == focusGiven) 0 else focusComposer,
                     ) { d, _ -> onChat(agent.send(null, d.text.trim(), files = d.files)) }
                     LaunchedEffect(focusComposer) { focusGiven = focusComposer }
                 }
-                HomeTab.ROUTINES -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    DockMenu("More routines options", listOf("Pause all routines" to {
-                        jobs.scope.launch { runCatching { jobs.pauseAll() }.onFailure(jobs::failed) }
-                    }))
+                HomeTab.ROUTINES -> Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                    DockPill(LayerIcons.Add, "New routine", ::newRoutine)
+                    DockMenu("More routines options", listOf("Pause all routines" to { pausingAll = true }))
                 }
                 HomeTab.SKILLS -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    DockPill(LayerIcons.Add, "New skill") { onOpenSkill(ActiveDest.NewSkill(newId())) }
+                    DockPill(LayerIcons.Add, "New skill") { onOpen(ActiveDest.NewSkill(newId())) }
                 }
             }
         }

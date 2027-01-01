@@ -50,6 +50,7 @@ import dev.mandel.layer.design.TileShape
 import dev.mandel.layer.design.TouchMin
 import dev.mandel.layer.helm.call.APPROVAL_EXPIRED
 import dev.mandel.layer.helm.call.CallState
+import kotlinx.coroutines.flow.map
 
 internal val ActivityKind.icon get() = when (this) {
     ActivityKind.Call -> R.drawable.ic_helm_mic
@@ -74,7 +75,7 @@ internal fun ChatDock(
     agent: Agent, chat: Chat, idle: Boolean, summary: GroupSummary, selected: DetailDest?, screens: List<Run>, gutter: Dp,
     newest: () -> (() -> Unit)?, onDetail: (ChatDetail?) -> Unit, onAsk: (String) -> Unit,
 ) {
-    var detail by remember { mutableStateOf<ActivityDetail?>(null) }
+    var noticing by remember { mutableStateOf(false) }
     val worker = chat.agent != null
     val notices by agent.watches.notices.collectAsState()
     val notice = notices[chat.id]
@@ -118,15 +119,16 @@ internal fun ChatDock(
         browserTabs = tabs, browserSelected = selected is ChatDetail.Browser,
         call = dockCall?.let { callSegment(it, selectedCall == it.id) }, notice = notice,
         queued = queued, runs = runs, held = held,
+        watchesSelected = selected is ChatDetail.Watches, planSelected = selected is ChatDetail.Plan,
     )
     segments.firstOrNull { it.selected && it.presence != Presence.Idle }?.let { SideEffect { held = it.kind } }
     /** Goes there, or back when it's already beside the chat. */
     fun open(item: ActivitySegment) {
         fun toggle(to: ChatDetail?) = onDetail(if (item.selected) null else to)
         when (item.kind) {
-            ActivityKind.Alert -> detail = ActivityDetail.Notice
-            ActivityKind.Plan -> detail = ActivityDetail.Plan
-            ActivityKind.Watch -> detail = ActivityDetail.Watches
+            ActivityKind.Alert -> noticing = true
+            ActivityKind.Plan -> toggle(ChatDetail.Plan(chat.id))
+            ActivityKind.Watch -> toggle(ChatDetail.Watches(chat.id))
             ActivityKind.Call -> toggle(dockCall?.let { ChatDetail.Call(chat.id, it.id) })
             ActivityKind.Board -> toggle(ChatDetail.Board)
             ActivityKind.Tasks -> toggle(ChatDetail.Tasks(chat.id, (live.map { it.id } + mine.filter { it.active }.map { it.id }).singleOrNull()))
@@ -135,11 +137,10 @@ internal fun ChatDock(
         }
     }
     LiveDock(segments, ::open, newest, Modifier.padding(horizontal = gutter).reading())
-    if (detail == ActivityDetail.Notice) NoticeSheet(notice, onRestart = {
+    if (noticing) NoticeSheet(notice, onRestart = {
         agent.watches.dismissNotice(chat.id)
         onAsk("The watch stopped: ${notice?.message.orEmpty()} Start it again.")
-    }, onDismissNotice = { agent.watches.dismissNotice(chat.id) }) { detail = null }
-    else ActivitySheets(detail, agent, watch, checklist, idle, { agent.clearPlan(chat.id) }) { detail = null }
+    }, onDismissNotice = { agent.watches.dismissNotice(chat.id) }) { noticing = false }
 }
 
 /**
@@ -341,46 +342,39 @@ private fun NoticeSheet(notice: WatchNotice?, onRestart: () -> Unit, onDismissNo
     }
 }
 
+/** The chat's plan beside it, from the dock or from its Files. */
 @Composable
-internal fun ActivitySheets(
-    detail: ActivityDetail?, agent: Agent, watches: List<WatchView>, checklist: Checklist?,
-    idle: Boolean, onClear: () -> Unit, dismiss: () -> Unit,
-) {
-    when (detail) {
-        ActivityDetail.Watches -> if (watches.isEmpty()) LaunchedEffect(detail) { dismiss() }
-            else WatchSheet(agent, watches, dismiss)
-        ActivityDetail.Plan -> if (checklist == null) LaunchedEffect(detail) { dismiss() }
-            else ChecklistSheet(checklist, idle, onClear, dismiss)
-        ActivityDetail.Notice, null -> Unit
+internal fun PlanPane(agent: Agent, chat: Chat, idle: Boolean, gutter: Dp, modifier: Modifier, back: () -> Unit) {
+    // Null until it's been looked for, and then the plan there is, if any.
+    val found by remember(agent, chat.id, chat.leaf) { agent.observeChecklist(chat).map { listOfNotNull(it) } }.collectAsState(null)
+    val checklist = found?.firstOrNull()
+    val scroll = rememberScrollState()
+    Column(modifier.navigationBarsPadding()) {
+        DetailBar("Plan", gutter, if (checklist != null) null else if (found == null) "Loading…" else "No plan now", back,
+            scrolled = { scroll.canScrollBackward })
+        if (checklist != null) Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(start = gutter, end = gutter, bottom = 24.dp)) {
+            ChecklistSteps(checklist, idle) { back(); agent.clearPlan(chat.id) }
+        }
     }
 }
 
-/** The chat's plan, step by step. It can be cleared only while [idle], since a running Helm is still working from it. */
-@OptIn(ExperimentalMaterial3Api::class)
+/** A plan step by step. It can be cleared only while [idle], since a running Helm is still working from it. */
 @Composable
-internal fun ChecklistSheet(checklist: Checklist, idle: Boolean, onClear: () -> Unit, dismiss: () -> Unit) {
+internal fun ChecklistSteps(checklist: Checklist, idle: Boolean, onClear: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.surfaceContainerLow) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
-            .padding(start = 24.dp, end = 24.dp, bottom = 12.dp)) {
-            Row(Modifier.fillMaxWidth().padding(bottom = 4.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f), Arrangement.spacedBy(8.dp)) {
-                    Text("Plan", Modifier.alignByBaseline().semantics { heading() },
-                        style = MaterialTheme.typography.titleLarge, color = colors.onSurface)
-                    Text("${checklist.completed} of ${checklist.steps.size} complete",
-                        Modifier.weight(1f).alignByBaseline().semantics { liveRegion = LiveRegionMode.Polite },
-                        style = HelmText.rowMeta.tabular, color = HelmTheme.signals.ink3)
-                }
-                // Moved over by its own padding, so the word ends on the rail.
-                if (idle) TextButton(onClear, Modifier.offset(x = 12.dp).heightIn(min = TouchMin)) {
-                    Text("Clear", color = colors.onSurfaceVariant)
-                }
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp).heightIn(min = TouchMin), verticalAlignment = Alignment.CenterVertically) {
+            Text("${checklist.completed} of ${checklist.steps.size} complete",
+                Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                style = HelmText.rowMeta.tabular, color = HelmTheme.signals.ink3)
+            // Moved over by its own padding, so the word ends on the rail.
+            if (idle) TextButton(onClear, Modifier.offset(x = 12.dp).heightIn(min = TouchMin)) {
+                Text("Clear", color = colors.onSurfaceVariant)
             }
-            Column(Modifier.fillMaxWidth().semantics { collectionInfo = CollectionInfo(checklist.steps.size, 1) }) {
-                checklist.steps.forEachIndexed { index, step ->
-                    ChecklistRow(index, step, current = index == checklist.currentIndex, idle = idle)
-                }
+        }
+        Column(Modifier.fillMaxWidth().semantics { collectionInfo = CollectionInfo(checklist.steps.size, 1) }) {
+            checklist.steps.forEachIndexed { index, step ->
+                ChecklistRow(index, step, current = index == checklist.currentIndex, idle = idle)
             }
         }
     }

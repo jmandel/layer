@@ -343,7 +343,7 @@ class BridgeTest {
             "{}"
         }
         try {
-            assertEquals("function function function undefined undefined undefined object",
+            assertEquals("function function function undefined undefined undefined function",
                 js.run("print(typeof swarm.spawn, typeof board.post, typeof board.read, typeof board.wait, typeof schedule.add, typeof schedule.workspace, typeof watch)", 3000) {})
             for (action in listOf("add","workspace","remove")) {
                 js.run("""_op("schedule",{action:"$action"})""", 3000) {}

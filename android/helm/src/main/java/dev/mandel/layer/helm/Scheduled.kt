@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -64,6 +65,7 @@ import dev.mandel.layer.client.LayerClient
 import dev.mandel.layer.client.notifications.LayerNotifications.Scope
 import dev.mandel.layer.design.LayerIconButton
 import dev.mandel.layer.design.LocalLayerSignals
+import dev.mandel.layer.design.TouchMin
 import java.time.ZoneId
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -118,15 +120,15 @@ private fun JobSpec.rhythm(is24Hour: Boolean): String = listOfNotNull(formatCade
     else -> null
 }).joinToString(" · ")
 
-private val JobSpec.modelLine: String get() {
-    val name = model.label.ifBlank { model.modelId ?: "Auto" }
-    return if (triage) "Script + $name" else if (code != null) "Script · $name" else name
-}
+private val JobSpec.modelName: String get() = model.label.ifBlank { model.modelId ?: "Auto" }
+
+private val JobSpec.modelLine: String get() = if (triage) "Script + $modelName" else if (code != null) "Script · $modelName" else modelName
 
 /** What it runs with. */
 @Composable
 private fun SetupDetails(
     spec: JobSpec, preview: Boolean = false, inOriginChat: Boolean = false,
+    /** The chat it belongs to, where nothing else around this opens it. */
     destination: ChatDestination? = null, openChat: ((String) -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
@@ -134,7 +136,7 @@ private fun SetupDetails(
     var expanded by rememberSaveable(spec) { mutableStateOf(false) }
     if (spec.phased) {
         var showing by rememberSaveable(spec) { mutableStateOf(preview) }
-        DisclosureRow(title = "Phases · starts in ${spec.initialPhase}", expanded = showing, onToggle = { showing = !showing })
+        DisclosureRow("Phases", showing, { showing = !showing }, summary = "Starts in ${spec.initialPhase}")
         if (showing && spec.phases.values.any { (it.afterSeconds ?: 900) < 900 })
             Detail("Delays under 15 minutes share a limit of two timed checks per 15 minutes. The next check includes any delay.")
         if (showing) spec.phases.forEach { (name, phase) ->
@@ -281,72 +283,45 @@ internal fun JobCard(request: Proposal, openChat: ((String) -> Unit)? = null) {
     }
 }
 
-@Composable
-private fun WorkRow(title: String, detail: String, open: () -> Unit) =
-    HelmRow(title, detail, Presence.Idle, null, selected = false, open, null, gutter = 0.dp)
+// ---- Home's Routines ----
 
 /** The last few runs, oldest first. Only what went wrong stands out. */
 @Composable
-private fun RunTicks(runs: List<Record>) {
+private fun RunTicks(runs: List<RoutineRun>) {
     val scheme = MaterialTheme.colorScheme
-    val failed = runs.count { it.result.kind == ResultKind.Failed || it.result.kind == ResultKind.Missed }
+    val bad = runs.count { it.failed || it.missed }
     Canvas(Modifier.width((runs.size * 5).dp).height(14.dp).semantics {
-        contentDescription = "Last ${pluralize(runs.size, "run")}" + if (failed > 0) ", $failed failed" else ""
+        contentDescription = "Last ${pluralize(runs.size, "run")}" + if (bad > 0) ", $bad failed or missed" else ""
     }) {
         val step = size.width / runs.size
         runs.forEachIndexed { i, run ->
-            val bad = run.result.kind == ResultKind.Failed || run.result.kind == ResultKind.Missed
+            val stands = run.failed || run.missed
             val x = step * (i + .5f)
-            val top = if (bad) 0f else size.height * .3f
-            drawLine(if (bad) scheme.error else scheme.outline, Offset(x, top), Offset(x, size.height - top), 2.dp.toPx(), StrokeCap.Round)
+            val top = if (stands) 0f else size.height * .3f
+            drawLine(if (stands) scheme.error else scheme.outline, Offset(x, top), Offset(x, size.height - top), 2.dp.toPx(), StrokeCap.Round)
         }
     }
 }
 
-internal fun planStatus(
-    p: Plan,
-    last: Record?,
-    issue: Attention?,
-    blocked: Boolean,
-    now: Long = System.currentTimeMillis(),
-    is24Hour: Boolean = false,
-): String {
-    if (p.spec.phased) {
-        val reason = p.reason ?: issue?.reason ?: "Grant alarm access".takeIf { blocked && p.active && p.requiresExactAlarm }
-        return if (reason != null) "[${p.activePhase}] ${friendlyRoutineReason(reason)}" else p.phaseStatus(now, is24Hour)
-    }
-    if (p.state == JobState.Claimed) return "Running"
-    if (p.state == JobState.Failed) return listOfNotNull("Failed", p.reason).joinToString(" · ")
-    if (p.outcome == "Cancelled") return "Stopped by owner"
-    p.reason?.let { return friendlyRoutineReason(it) }
-    issue?.let { return friendlyRoutineReason(it.reason) }
-    if (p.state == JobState.Paused && p.failures >= 3) return "Paused after ${p.failures} failures"
-    if (blocked && p.active && p.requiresExactAlarm) return "Grant alarm access"
-    val cadence = formatCadence(p.spec, is24Hour = is24Hour)
-    if (!p.active) return "${p.state.label} · $cadence"
-    val failureLabel = if (last == null || last.result.kind == ResultKind.Failed) "Last run failed" else "Previous run failed"
-    if (p.notification != null) {
-        val base = "$cadence · ${pluralize(p.matches, "match", "matches")}"
-        return if (p.failures > 0) "$failureLabel · $base" else base
-    }
-    val formatted = formatHumanTime(p.next, now, is24Hour = is24Hour)
-    val next = "next $formatted"
-    return if (p.failures > 0) "$failureLabel · $next" else "$cadence · $next"
-}
-
-internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
+/** [selected] is what's open beside the list, when both can be seen. Tapping any row opens that one thing. */
+internal fun LazyListScope.routineItems(
     data: Dashboard?,
     list: JobList,
     query: String,
-    runsOpen: Boolean,
-    toggleRuns: () -> Unit,
+    /** The run log is still being searched. */
+    searching: Boolean,
+    selected: ActiveDest?,
+    now: Long,
+    pausedOpen: Boolean,
+    togglePaused: () -> Unit,
     endedOpen: Boolean,
     toggleEnded: () -> Unit,
-    onOpen: (ActiveDest.Routine) -> Unit,
-    onOpenWatch: (WatchView) -> Unit,
+    shownResults: Int,
+    moreResults: (() -> Unit)?,
+    open: (ActiveDest) -> Unit,
     chat: (String) -> Unit,
-    newChat: () -> Unit,
-    more: (() -> Unit)?
+    newRoutine: () -> Unit,
+    delete: (Plan) -> Unit,
 ) {
     if (data == null) {
         item("loading") {
@@ -360,205 +335,180 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.routineItems(
         return
     }
     val titles = data.titles
-    val knownChats = titles.keys
-    fun section(label: String, summary: String? = null) =
-        item("section:$label") { SectionHeader(label, summary) }
-    val issuesById = list.issues.associateBy { it.id }
-    val attentionIds = data.attention.mapTo(mutableSetOf()) { it.id }
-    fun plans(rows: List<Plan>) {
+    fun section(label: String, count: Int? = null) =
+        item("section:$label") { SectionHeader(label, count?.toString()) }
+    fun plans(rows: List<Plan>, presence: (Plan, Boolean) -> Presence, line: (Plan, Boolean, Boolean) -> String) =
         items(rows, key = { "plan:${it.id}" }) { p ->
-            val ctx = LocalContext.current
-            val is24Hour = DateFormat.is24HourFormat(ctx)
-            val last = list.history.firstOrNull { it.job == p.id }
-            val claim = list.running[p.id]
-            val status = if (claim != null) "Running" else planStatus(p, last, issuesById[p.id], p.id in attentionIds, is24Hour = is24Hour)
-            val dest = p.chatDestination(knownChats)
-            val jobs = ctx.jobs
+            val jobs = LocalContext.current.jobs
             val access by jobs.access.collectAsState()
-            var menu by remember { mutableStateOf(false) }
-            var deleting by remember { mutableStateOf(false) }
-            val actions = buildList<MenuAction> {
-                if (dest != null) add(dest.actionLabel to { chat(dest.id) })
-                if (claim == null && p.wakeable && p.reason == null) add("Run now" to { jobs.changeRoutine(p, "runNow"); Unit })
-                if (p.canPause) add((if (claim != null) "Stop & pause" else "Pause") to { jobs.changeRoutine(p, "pause"); Unit })
-                if (!p.state.terminal) add("End routine" to { jobs.changeRoutine(p, "end"); Unit })
-            }
-            val recent = remember(list.history, p.id) { list.history.filter { it.job == p.id && it.result.kind != ResultKind.Running }.take(8).reversed() }
-            Box {
-                HelmRow(
-                    p.spec.name, status, p.presence(claim != null, issuesById[p.id], access), null, selected = false,
-                    { onOpen(ActiveDest.Routine(p.id)) }, { menu = true }, gutter = 0.dp, longClickLabel = "Routine options",
-                    customActions = actions.map { (label, act) -> CustomAccessibilityAction(label) { act(); true } },
-                    extra = if (claim != null) ({
-                        LayerIconButton(R.drawable.ic_helm_stop, "Stop run for ${p.spec.name}", { jobs.stopCurrentRun(p.id, claim) })
-                    }) else if (recent.isNotEmpty()) ({ RunTicks(recent) }) else null,
-                )
-                DropdownMenu(menu, { menu = false }) {
-                    actions.forEach { (label, act) -> DropdownMenuItem({ Text(label) }, { menu = false; act() }) }
-                    HorizontalDivider()
-                    DropdownMenuItem({ Text("Delete routine", color = MaterialTheme.colorScheme.error) }, { menu = false; deleting = true })
-                }
-            }
-            if (deleting) ConfirmDeleteRoutine(p, { deleting = false }) {}
+            val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
+            PlanRow(p, list.running[p.id], line(p, access, is24Hour), presence(p, access), data.lately[p.id].orEmpty(),
+                titles.keys, (selected as? ActiveDest.Routine)?.id == p.id, open, chat, delete)
         }
+    fun watches(rows: List<WatchView>) = items(rows, key = { "watch:${it.id}" }) { watch ->
+        WatchRow(watch, titles[watch.chatId], selected == ActiveDest.Watch(watch.chatId, watch.id), open, chat)
     }
-    if (data.empty)
+    if (data.empty && !searching)
         item("empty") {
             Column(Modifier.padding(vertical = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (query.isBlank()) {
                     Detail("Try asking Helm to check the weather every morning.")
-                    FilledTonalButton(newChat) { Text("New chat") }
+                    FilledTonalButton(newRoutine) { Text("New routine") }
                 } else Detail("No matching routines, chats or runs")
             }
         }
-    if (data.running.isNotEmpty()) {
-        section("Running", data.running.size.toString())
-        plans(data.running)
-    }
     if (data.needsAttention) {
+        val issues = list.issues.associateBy { it.id }
         val waiting = joinFailures(data.needsOwner, list.triggers)
-        val count = waiting.size + data.proposals.size + data.issues.size + data.handoffs.size + data.attention.size
-        section("Needs attention", count.toString())
+        section("Needs you", waiting.size + data.proposals.size + data.issues.size + data.handoffs.size + data.attention.size + data.watchIssues.size)
         items(waiting, key = { "trigger:${it.latest.id}" }) { group ->
-            val ctx = LocalContext.current
-            val t = group.latest
-            val open = { onOpen(ActiveDest.Routine(t.job, RoutineDetail.Trigger(t.id))) }
-            HelmRow(t.name, listOfNotNull(t.needDetail, pluralize(group.count, "run").takeIf { group.count > 1 },
-                formatHumanTime(t.updated, is24Hour = DateFormat.is24HourFormat(ctx))).joinToString(" · "),
-                t.need ?: Presence.NeedsYou, null, selected = false, open, null, gutter = 0.dp)
-            if (t.state == TriggerState.Failed) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                val plan = list.plans.find { it.id == t.job }
-                if (plan != null && plan.wakeable && plan.reason == null && plan.id !in list.running)
-                    InlineAction("Retry") { ctx.jobs.changeRoutine(plan, "runNow") }
-                InlineAction("Review", onClick = open)
-            }
+            NeedRow(group, list, selected is ActiveDest.Result && group.runs.any { it.id == selected.id }, open)
         }
         items(data.proposals, key = { "proposal:${it.token}" }) { JobCard(it, chat) }
         items(data.handoffs, key = { "handoff:$it" }) { id ->
-            WorkRow(titles[id] ?: "On your phone", "Return control or retry") { chat(id) }
+            HelmRow(titles[id] ?: "On your phone", HANDOFF_DETAIL, Presence.NeedsYou, null,
+                selected = (selected as? ActiveDest.Chat)?.rootId == id, { chat(id) }, null, gutter = 0.dp)
         }
+        plans(data.attention, { p, access -> p.presence(false, issues[p.id], access) },
+            { p, access, is24Hour -> planStatus(p, issues[p.id], access, is24Hour) })
+        watches(data.watchIssues)
         items(data.issues, key = { "issue:${it.id}" }) { issue ->
-            val jobs = LocalContext.current.jobs
-            WorkRow(titles[issue.source] ?: "Delivery", friendlyRoutineReason(issue.reason)) {
-                if (issue.source.isNotEmpty()) chat(issue.source) else jobs.change { jobs.acknowledge(issue.id) }
-            }
-        }
-        plans(data.attention)
-    }
-    if (data.open.isNotEmpty()) {
-        section("Open", data.open.size.toString())
-        items(data.open, key = { "trigger:${it.id}" }) { TriggerRow(it, onOpen) }
-    }
-    if (data.watching.isNotEmpty()) {
-        section("Watching", data.watching.size.toString())
-        items(data.watching, key = { "watch:${it.id}" }) { watch ->
-            val ctx = LocalContext.current
-            val agent = ctx.agent
-            val is24Hour = DateFormat.is24HourFormat(ctx)
-            val now by produceState(System.currentTimeMillis(), watch) {
-                while (true) {
-                    val at = System.currentTimeMillis()
-                    value = at
-                    // The row changes as its window opens, not up to a minute later.
-                    delay(watch.from?.minus(at)?.takeIf { it > 0 }?.coerceAtMost(60_000L) ?: 60_000L)
-                }
-            }
-            var menu by remember { mutableStateOf(false) }
-            val stop: MenuAction = watch.stopLabel to { agent.stopWatching(watch.chatId, watch.id); Unit }
-            val actions = buildList<MenuAction> {
-                add("Open chat" to { chat(watch.chatId) })
-                if (watch.canCheckAt(now)) add("Check now" to { agent.watches.checkNow(watch.id) })
-                if (watch.renewable) add("Renew" to { agent.watches.renew(watch.id) })
-            }
-            Box {
-                // The chat's title goes last, since a long one may be cut off.
-                HelmRow(
-                    watch.purpose, listOfNotNull(watch.watchStatusLine(now, is24Hour), titles[watch.chatId]).joinToString(" · "),
-                    watch.watchSegment(now, is24Hour).presence, null, selected = false,
-                    { onOpenWatch(watch) }, { menu = true }, gutter = 0.dp, longClickLabel = "Watch options",
-                    customActions = (actions + stop).map { (label, act) -> CustomAccessibilityAction(label) { act(); true } },
-                )
-                DropdownMenu(menu, { menu = false }) {
-                    actions.forEach { (label, act) -> DropdownMenuItem({ Text(label) }, { menu = false; act() }) }
-                    HorizontalDivider()
-                    DropdownMenuItem({ Text(stop.first, color = MaterialTheme.colorScheme.error) }, { menu = false; stop.second() })
+            val reason = friendlyRoutineReason(issue.reason)
+            if (issue.source.isNotEmpty()) HelmRow(titles[issue.source] ?: "Delivery", reason, Presence.Failed, null,
+                selected = (selected as? ActiveDest.Chat)?.rootId == issue.source, { chat(issue.source) }, null, gutter = 0.dp)
+            else {
+                // There's nowhere to go for more, so all there is to do is here.
+                val jobs = LocalContext.current.jobs
+                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Delivery", style = HelmText.row, color = MaterialTheme.colorScheme.onSurface)
+                        Text(reason, style = HelmText.rowMeta.tabular, color = Presence.Failed.metaColor)
+                    }
+                    TextButton({ jobs.change { jobs.acknowledge(issue.id) } }, Modifier.heightIn(min = TouchMin)) { Text("Dismiss") }
                 }
             }
         }
     }
     if (data.active.isNotEmpty()) {
-        section("Active routines", data.active.size.toString())
-        plans(data.active)
+        section("Active", data.active.size)
+        fun runs(p: Plan) = p.id in list.running || p.state == JobState.Claimed
+        plans(data.active, { p, _ -> if (runs(p)) Presence.Running else Presence.Idle }, { p, _, is24Hour ->
+            if (runs(p)) "Running" else activeLine(p, data.lately[p.id]?.firstOrNull(), now, is24Hour = is24Hour)
+        })
+    }
+    if (data.watching.isNotEmpty()) {
+        section("Watching for chats", data.watching.size)
+        watches(data.watching)
     }
     if (data.paused.isNotEmpty()) {
-        section("Paused", data.paused.size.toString())
-        plans(data.paused)
-    }
-    if (data.recent.isNotEmpty()) {
-        section("Recent", data.recent.sumOf { it.size }.toString())
-        items(data.recent, key = { "recent:${it.first().id}" }) { group ->
-            val first = group.first()
-            val ctx = LocalContext.current
-            val is24Hour = DateFormat.is24HourFormat(ctx)
-            var expanded by rememberSaveable(first.id) { mutableStateOf(false) }
-            if (group.size > 1) {
-                DisclosureRow(
-                    title = first.name,
-                    expanded = expanded,
-                    onToggle = { expanded = !expanded },
-                    summary = "${pluralize(group.size, "quiet resolution")} · ${formatAgo(first.updated, is24Hour = is24Hour)}",
-                )
-            }
-            if (group.size == 1 || expanded) group.forEach { TriggerRow(it, onOpen) }
+        item("paused") {
+            DisclosureRow("Paused", pausedOpen, togglePaused, Modifier.padding(top = 8.dp), data.paused.size.toString())
         }
-    }
-    if (data.runs.isNotEmpty()) {
-        section("History")
-        val allRuns = data.runs.flatten()
-        item("runsToggle") {
-            DisclosureRow(
-                title = "Run log",
-                expanded = runsOpen,
-                onToggle = toggleRuns,
-                summary = runLogSummary(allRuns),
-            )
-        }
-        if (runsOpen) {
-            item("retained") { Detail("Up to 30 completed runs per routine") }
-            items(data.runs, key = { "record:${it.first().id}" }) { group ->
-                var expanded by rememberSaveable(group.first().id) { mutableStateOf(false) }
-                if (group.size > 1) {
-                    DisclosureRow(
-                        title = pluralize(group.size, "quiet run"),
-                        expanded = expanded,
-                        onToggle = { expanded = !expanded },
-                    )
-                }
-                if (group.size == 1 || expanded)
-                    group.forEach { r ->
-                        key(r.id) {
-                            val ctx = LocalContext.current
-                            val is24Hour = DateFormat.is24HourFormat(ctx)
-                            var show by rememberSaveable(r.id) { mutableStateOf(false) }
-                            WorkRow(r.name, r.result.kind.label + " · " + formatAgo(r.at, is24Hour = is24Hour)) { show = !show }
-                            if (show) {
-                                Detail(r.result.text.ifBlank { "No output" })
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    r.result.chat?.takeIf { it in knownChats }?.let { id -> InlineAction("Open chat") { chat(id) } }
-                                    if (list.plans.any { it.id == r.job }) InlineAction("Open routine") { onOpen(ActiveDest.Routine(r.job)) }
-                                }
-                            }
-                        }
-                    }
-            }
-            if (more != null) item("more") { InlineAction("Load older runs", onClick = more) }
-        }
+        if (pausedOpen) plans(data.paused, { _, _ -> Presence.Idle }, { p, access, is24Hour -> planStatus(p, null, access, is24Hour) })
     }
     if (data.ended.isNotEmpty()) {
-        item("endedToggle") {
-            DisclosureRow("Ended", endedOpen, toggleEnded, summary = data.ended.size.toString())
+        item("ended") {
+            DisclosureRow("Ended", endedOpen, toggleEnded, Modifier.padding(top = 8.dp), data.ended.size.toString())
         }
-        if (endedOpen) plans(data.ended)
+        if (endedOpen) plans(data.ended, { _, _ -> Presence.Idle },
+            { p, _, is24Hour -> endedLine(p, data.lately[p.id]?.firstOrNull(), now, is24Hour = is24Hour) })
+    }
+    if (data.results.isNotEmpty()) {
+        section("Results")
+        items(data.results.take(shownResults), key = { "result:${it.id}" }) { run ->
+            val dest = ActiveDest.Result(run.job, run.id)
+            val time = formatAgo(run.at, now, is24Hour = DateFormat.is24HourFormat(LocalContext.current))
+            // A mark takes the place of the time.
+            HelmRow(run.name, if (run.presence == Presence.Idle) run.line else "${run.line} · $time", run.presence, time,
+                selected = selected == dest, { open(dest) }, null, gutter = 0.dp)
+        }
+        if (moreResults != null) item("more") { InlineAction("Show more results", onClick = moreResults) }
+    }
+}
+
+/** A question or a failure, by itself. Failures in a row are one. */
+@Composable
+private fun NeedRow(group: Repeated<Occurrence>, list: JobList, selected: Boolean, open: (ActiveDest) -> Unit) {
+    val ctx = LocalContext.current
+    val jobs = ctx.jobs
+    val t = group.latest
+    val plan = list.plans.find { it.id == t.job }
+    val retry = plan?.takeIf { t.state == TriggerState.Failed && it.wakeable && it.reason == null && it.id !in list.running }
+    HelmRow(t.name, listOfNotNull(t.needDetail, pluralize(group.count, "run").takeIf { group.count > 1 },
+        formatHumanTime(t.updated, is24Hour = DateFormat.is24HourFormat(ctx))).joinToString(" · "),
+        t.need ?: Presence.NeedsYou, null, selected, { open(ActiveDest.Result(t.job, t.id)) }, null, gutter = 0.dp,
+        extra = if (retry != null) ({
+            TextButton({ jobs.changeRoutine(retry, "runNow") }, Modifier.heightIn(min = TouchMin)) { Text("Retry") }
+        }) else null)
+}
+
+@Composable
+private fun PlanRow(
+    p: Plan, claim: String?, line: String, presence: Presence, lately: List<RoutineRun>, knownChats: Set<String>, selected: Boolean,
+    open: (ActiveDest) -> Unit, chat: (String) -> Unit, delete: (Plan) -> Unit,
+) {
+    val jobs = LocalContext.current.jobs
+    val dest = p.chatDestination(knownChats)
+    var menu by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+    val actions = buildList<MenuAction> {
+        if (dest != null) add(dest.actionLabel to { chat(dest.id) })
+        if (claim == null && p.wakeable && p.reason == null) add("Run now" to { jobs.changeRoutine(p, "runNow") })
+        if (p.canPause) add((if (claim != null) "Stop & pause" else "Pause") to { jobs.changeRoutine(p, "pause") })
+        if (!p.state.terminal) add("End routine" to { jobs.changeRoutine(p, "end") })
+    }
+    Box {
+        HelmRow(
+            p.spec.name, line, presence, null, selected,
+            { open(ActiveDest.Routine(p.id)) }, { menu = true }, gutter = 0.dp, longClickLabel = "Routine options",
+            customActions = actions.map { (label, act) -> CustomAccessibilityAction(label) { act(); true } },
+            extra = if (claim != null) ({
+                LayerIconButton(R.drawable.ic_helm_stop, "Stop run for ${p.spec.name}", { jobs.stopCurrentRun(p.id, claim) })
+            }) else if (lately.any { it.failed || it.missed }) ({ RunTicks(lately.reversed()) }) else null,
+        )
+        DropdownMenu(menu, { menu = false }) {
+            actions.forEach { (label, act) -> DropdownMenuItem({ Text(label) }, { menu = false; act() }) }
+            HorizontalDivider()
+            DropdownMenuItem({ Text("Delete routine", color = MaterialTheme.colorScheme.error) }, { menu = false; deleting = true })
+        }
+    }
+    if (deleting) ConfirmDeleteRoutine({ deleting = false }) { delete(p) }
+}
+
+@Composable
+private fun WatchRow(watch: WatchView, title: String?, selected: Boolean, open: (ActiveDest) -> Unit, chat: (String) -> Unit) {
+    val ctx = LocalContext.current
+    val agent = ctx.agent
+    val is24Hour = DateFormat.is24HourFormat(ctx)
+    val now by produceState(System.currentTimeMillis(), watch) {
+        while (true) {
+            val at = System.currentTimeMillis()
+            value = at
+            // The row changes as its window opens, not up to a minute later.
+            delay(watch.from?.minus(at)?.takeIf { it > 0 }?.coerceAtMost(60_000L) ?: 60_000L)
+        }
+    }
+    var menu by remember { mutableStateOf(false) }
+    val stop: MenuAction = watch.stopLabel to { agent.stopWatching(watch.chatId, watch.id); Unit }
+    val actions = buildList<MenuAction> {
+        add("Open chat" to { chat(watch.chatId) })
+        if (watch.canCheckAt(now)) add("Check now" to { agent.watches.checkNow(watch.id); Unit })
+        if (watch.renewable) add("Renew" to { agent.watches.renew(watch.id); Unit })
+    }
+    Box {
+        // The chat's title goes last, since a long one may be cut off.
+        HelmRow(
+            watch.purpose, listOfNotNull(watch.watchStatusLine(now, is24Hour), title).joinToString(" · "),
+            watch.watchSegment(now, is24Hour).presence, null, selected,
+            { open(ActiveDest.Watch(watch.chatId, watch.id)) }, { menu = true }, gutter = 0.dp, longClickLabel = "Watch options",
+            customActions = (actions + stop).map { (label, act) -> CustomAccessibilityAction(label) { act(); true } },
+        )
+        DropdownMenu(menu, { menu = false }) {
+            actions.forEach { (label, act) -> DropdownMenuItem({ Text(label) }, { menu = false; act() }) }
+            HorizontalDivider()
+            DropdownMenuItem({ Text(stop.first, color = MaterialTheme.colorScheme.error) }, { menu = false; stop.second() })
+        }
     }
 }
 
@@ -608,6 +558,12 @@ private fun AccessButton(p: Plan?, approve: @Composable () -> Unit) {
     }
 }
 
+// ---- one routine ----
+
+/** How many of a routine's runs show before the owner asks for the rest. */
+private const val RUNS_SHOWN = 5
+
+/** How it stands, what it did, and then what it's made of. One that's deleted still has the runs it left. */
 @Composable
 internal fun RoutinePane(
     selected: String,
@@ -616,6 +572,7 @@ internal fun RoutinePane(
     back: () -> Unit,
     show: (RoutineDetail) -> Unit,
     openChat: (String) -> Unit,
+    delete: (Plan) -> Unit,
     onPromoteSkill: (String, String) -> Unit = { _, _ -> },
 ) {
     val ctx = LocalContext.current
@@ -625,8 +582,9 @@ internal fun RoutinePane(
     val access by jobs.access.collectAsState()
     val heads by ctx.agent.list.collectAsState()
     val knownChats = remember(heads) { heads?.mapTo(mutableSetOf()) { it.id } }
+    // Null until they've been read.
     val records by
-        produceState(emptyList<Record>(), selected, list) {
+        produceState<List<Record>?>(null, selected, list) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.history(selected) }
         }
     val snapshot by
@@ -642,8 +600,10 @@ internal fun RoutinePane(
         }
     val p = list.plans.find { it.id == selected }
     val claim = list.running[selected]
-    val triggers = remember(list.triggers, p?.id) { if (p == null) emptyList() else list.triggers.filter { it.job == p.id } }
-    val timeline = remember(triggers, records) { routineTimeline(triggers, records) }
+    val timeline = remember(list.triggers, records, selected) {
+        routineTimeline(list.triggers.filter { it.job == selected }, records.orEmpty())
+    }
+    var allRuns by rememberSaveable(selected) { mutableStateOf(false) }
     var setupOpen by rememberSaveable(selected) { mutableStateOf(false) }
     var workspaceOpen by rememberSaveable(selected) { mutableStateOf(false) }
     var scratchOpen by rememberSaveable(selected) { mutableStateOf(false) }
@@ -688,11 +648,38 @@ internal fun RoutinePane(
         )
     }
     val state = rememberLazyListState()
+    val is24Hour = DateFormat.is24HourFormat(ctx)
     var deleting by remember(selected) { mutableStateOf(false) }
-    if (deleting && p != null) ConfirmDeleteRoutine(p, { deleting = false }, back)
+    if (deleting && p != null) ConfirmDeleteRoutine({ deleting = false }) { delete(p) }
+    fun LazyListScope.runs() {
+        item("runs-header") {
+            SectionHeader("Runs", runLogSummary(timeline.flatMap { it.runs }).takeIf { timeline.isNotEmpty() }, topPad = 24.dp)
+        }
+        if (timeline.isEmpty()) item("no-runs") {
+            Detail(if (claim != null) "The first run is on now" else if (records == null) "Loading…" else "No runs yet")
+        }
+        items(if (allRuns) timeline else timeline.take(RUNS_SHOWN), key = { "run:${it.latest.id}" }) { group ->
+            var open by rememberSaveable(group.latest.id) { mutableStateOf(false) }
+            val run = group.latest
+            OutcomeRow(run, group.count, formatHumanTime(run.at, is24Hour = is24Hour)) {
+                if (group.count == 1) show(RoutineDetail.Trigger(run.id)) else open = !open
+            }
+            if (open && group.count > 1) for (each in group.runs) key(each.id) {
+                OutcomeRow(each, 1, formatDiagnosticTime(each.at, is24Hour = is24Hour), Modifier.padding(start = 16.dp)) {
+                    show(RoutineDetail.Trigger(each.id))
+                }
+            }
+        }
+        if (!allRuns && timeline.size > RUNS_SHOWN) item("all-runs") { InlineAction("Show all") { allRuns = true } }
+    }
     Column(modifier.navigationBarsPadding()) {
-        DetailBar(p?.spec?.name ?: "Routine", gutter, null, back, scrolled = { state.canScrollBackward },
-            actions = p?.chatDestination(knownChats)?.let { listOf(it.actionLabel to { openChat(it.id) }) }.orEmpty(),
+        DetailBar(p?.spec?.name ?: timeline.firstOrNull()?.latest?.name ?: "Routine", gutter, null, back, scrolled = { state.canScrollBackward },
+            actions = buildList {
+                if (p != null) {
+                    p.chatDestination(knownChats)?.let { add(it.actionLabel to { openChat(it.id) }) }
+                    if (claim != null && p.canPause) add("Stop & pause" to { jobs.changeRoutine(p, "pause") })
+                }
+            },
             destructive = buildList {
                 if (p != null) {
                     if (p.spec.recurring && scratchEntries.isNotEmpty()) add("Clear working data" to { clearingScratch = true })
@@ -703,17 +690,20 @@ internal fun RoutinePane(
             })
         LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, 8.dp, gutter, 24.dp)) {
             if (p == null) {
-                if (list.loaded) item { Detail("Routine no longer available") }
+                if (!list.loaded) return@LazyColumn
+                if (timeline.isNotEmpty()) {
+                    item("deleted") { Detail("This routine was deleted. Its past runs are still here.") }
+                    runs()
+                } else if (records != null) item("gone") { Detail("Routine no longer available") }
             } else {
                 val destination = p.chatDestination(knownChats)
-                val is24Hour = DateFormat.is24HourFormat(ctx)
                 val stopped = p.active && claim == null &&
                     list.history.firstOrNull { it.job == p.id && it.revision == p.revision }?.result?.kind == ResultKind.Stopped
                 item("definition:${p.id}") {
                     val now by produceState(System.currentTimeMillis(), p.next) {
                         while (true) { value = System.currentTimeMillis(); delay(15_000) }
                     }
-                    val due = p.next.takeIf { p.active && !p.spec.phased && p.notification == null && it > 0 }
+                    val due = p.nextDue.takeIf { p.active && !p.spec.phased }
                     HelmCard {
                         Text(when {
                             claim != null -> p.activePhase?.let { "Running · $it" } ?: "Running"
@@ -731,13 +721,12 @@ internal fun RoutinePane(
                         Actions(p, claim, access, p.spec.chatId != null && destination == null) { deleting = true }
                     }
                 }
+                runs()
                 item("setup:${p.id}") {
-                    val tools = Tools.Group.entries.count { it !in p.spec.off }
-                    DisclosureRow("Setup", setupOpen, { setupOpen = !setupOpen }, Modifier.padding(top = 12.dp), summary = listOfNotNull(
-                        p.spec.modelLine, if (tools == 0) "no optional tools" else pluralize(tools, "tool"),
-                        routineThreadLabel(p.spec).takeIf(String::isNotBlank)?.replaceFirstChar(Char::lowercase)).joinToString(" · "))
+                    DisclosureRow("Setup", setupOpen, { setupOpen = !setupOpen }, Modifier.padding(top = 12.dp), summary = p.spec.modelName)
                     if (setupOpen) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SetupDetails(p.spec, destination = destination, openChat = openChat)
+                        // Its chat is in the bar above.
+                        SetupDetails(p.spec)
                         if (p.spec.code == null && workspace.triage != null) Detail("Automatic check · ${workspace.triage}")
                         if (p.spec.phased) {
                             val recent = list.transitions.filter { it.job == p.id }.take(5)
@@ -767,46 +756,19 @@ internal fun RoutinePane(
                         }
                     },
                 )
-                item("runs-header") { SectionHeader("Runs", runLogSummary(records).takeIf { records.isNotEmpty() }, topPad = 24.dp) }
-                if (timeline.isEmpty()) item("no-runs") { Detail(if (claim != null) "The first run is on now" else "No runs yet") }
-                items(timeline, key = { "run:${it.latest.id}" }) { group ->
-                    var open by rememberSaveable(group.latest.id) { mutableStateOf(false) }
-                    val run = group.latest
-                    OutcomeRow(run, group.count, formatHumanTime(run.at, is24Hour = is24Hour)) {
-                        run.trigger?.takeIf { group.count == 1 }?.let { show(RoutineDetail.Trigger(it.id)) } ?: run { open = !open }
-                    }
-                    if (open) for (each in group.runs) key(each.id) {
-                        if (group.count > 1 && each.trigger != null) OutcomeRow(each, 1, formatDiagnosticTime(each.at, is24Hour = is24Hour), Modifier.padding(start = 16.dp)) {
-                            show(RoutineDetail.Trigger(each.id))
-                        } else each.record?.let { r ->
-                            Column(Modifier.fillMaxWidth().padding(start = 16.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Detail(r.result.kind.label + " · " + formatDiagnosticTime(r.at, is24Hour = is24Hour))
-                                SelectionContainer { Text(r.result.text.ifBlank { "No output" }, style = MaterialTheme.typography.bodyMedium) }
-                                distinctRecordChat(r.result.chat, destination)?.takeIf { knownChats == null || it in knownChats }?.let { id ->
-                                    InlineAction("Open chat") { openChat(id) }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
     }
 }
 
 @Composable
-private fun ConfirmDeleteRoutine(plan: Plan, dismiss: () -> Unit, back: () -> Unit) {
-    val jobs = LocalContext.current.jobs
+private fun ConfirmDeleteRoutine(dismiss: () -> Unit, delete: () -> Unit) {
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text("Delete routine?") },
-        text = { Text("Stops this routine and removes its schedule. Chats and run history stay.") },
+        text = { Text("Stops this routine and removes its schedule. Its chats stay. Past results stay in search.") },
         confirmButton = {
-            TextButton({
-                dismiss()
-                jobs.changeRoutine(plan, "remove")
-                back()
-            }) {
+            TextButton({ dismiss(); delete() }) {
                 Text("Delete routine", color = MaterialTheme.colorScheme.error)
             }
         },
@@ -814,6 +776,7 @@ private fun ConfirmDeleteRoutine(plan: Plan, dismiss: () -> Unit, back: () -> Un
     )
 }
 
+/** While it runs, stopping the run is the one thing to do here. Pausing too is in the bar's menu. */
 @Composable
 private fun Actions(plan: Plan, claim: String?, access: Boolean, missingChat: Boolean, delete: () -> Unit) {
     val jobs = LocalContext.current.jobs
@@ -825,8 +788,11 @@ private fun Actions(plan: Plan, claim: String?, access: Boolean, missingChat: Bo
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (blocked && (plan.state.canRun || restart)) AlarmAccess()
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (claim != null) {
+                Button({ jobs.stopCurrentRun(plan.id, claim) }, Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Stop run") }
+                return@Row
+            }
             when {
-                claim != null -> Button({ jobs.stopCurrentRun(plan.id, claim) }, Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Stop run") }
                 (paused || restart) && linked && !blocked -> Box(Modifier.weight(1f)) {
                     AccessButton(plan) {
                         Button({ jobs.changeRoutine(plan, if (restart) "add" else "resume") }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
@@ -842,23 +808,12 @@ private fun Actions(plan: Plan, claim: String?, access: Boolean, missingChat: Bo
                     Button({ jobs.changeRoutine(plan, "runNow") }, Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Run now") }
             }
             when {
-                plan.canPause -> Button({ jobs.changeRoutine(plan, "pause") }, Modifier.weight(1f).heightIn(min = 48.dp), colors = neutralColors()) {
-                    Text(if (claim != null) "Stop & pause" else "Pause")
-                }
+                plan.canPause -> Button({ jobs.changeRoutine(plan, "pause") }, Modifier.weight(1f).heightIn(min = 48.dp), colors = neutralColors()) { Text("Pause") }
                 paused -> Button({ jobs.changeRoutine(plan, "end") }, Modifier.weight(1f).heightIn(min = 48.dp), colors = neutralColors()) { Text("End routine") }
                 ended -> Button(delete, Modifier.weight(1f).heightIn(min = 48.dp), colors = neutralColors()) { Text("Delete", color = MaterialTheme.colorScheme.error) }
             }
         }
     }
-}
-
-/** One thing that happened to a routine that has to be named, in a list of many. */
-@Composable
-private fun TriggerRow(t: Occurrence, open: (ActiveDest.Routine) -> Unit) {
-    val meta = listOf(if (t.state == TriggerState.Resolved) "" else triggerStateLabel(t.state), t.summary).filter(String::isNotBlank).joinToString(" · ")
-    HelmRow(t.name, meta, t.need ?: if (t.state.executing) Presence.Running else Presence.Idle,
-        formatAgo(t.updated, is24Hour = DateFormat.is24HourFormat(LocalContext.current)), selected = false,
-        { open(ActiveDest.Routine(t.job, RoutineDetail.Trigger(t.id))) }, null, gutter = 0.dp)
 }
 
 /** A run where its routine is known: what came of it goes first. */
@@ -879,18 +834,27 @@ private fun OutcomeRow(run: RoutineRun, count: Int, time: String, modifier: Modi
     }
 }
 
+// ---- one run ----
+
+/**
+ * What came of a run, beside its routine or by itself. By itself it has [openRoutine]. A run that's only in the log, of
+ * a deleted routine or from before triggers were kept, shows what the log has. [openChat] also gets the trigger that a
+ * reply there goes on with, if there is one.
+ */
 @Composable
-private fun TriggerDetail(
-    list: JobList,
+internal fun RunPane(
+    job: String,
     id: String,
     gutter: Dp,
     modifier: Modifier,
     back: () -> Unit,
-    openChat: (String) -> Unit,
-    openTrigger: (String) -> Unit = {},
+    openChat: (String, String?) -> Unit,
+    openRoutine: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val jobs = ctx.jobs
+    val list by jobs.list.collectAsState()
+    val heads by ctx.agent.list.collectAsState()
     val is24Hour = DateFormat.is24HourFormat(ctx)
     val t = list.triggers.find { it.id == id }
     val state = rememberLazyListState()
@@ -898,19 +862,14 @@ private fun TriggerDetail(
         produceState(emptyList<TriggerEvent>(), t?.version) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.timeline(id) }
         }
-    val runRecord by
-        produceState<Record?>(null, t?.id, t?.job, t?.version) {
-            value = t?.let { occ ->
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    jobs.history(occ.job).firstOrNull { it.id == occ.id }
-                }
-            }
+    // Null until the log has been read, and then what it has of this run, if anything.
+    val logged by
+        produceState<List<Record>?>(null, job, id, list) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { jobs.history(job).filter { it.id == id } }
         }
+    val record = logged?.firstOrNull()
     val findings = remember(events) { extractTriggerFindings(events) }
     val fullSummary = remember(t, events) { t?.let { triggerFullSummary(it, events) }.orEmpty() }
-    val siblingResults = remember(list.triggers, t?.job, t?.id) {
-        if (t == null) emptyList() else list.triggers.filter { it.job == t.job && it.id != t.id }.take(10)
-    }
     var technicalOpen by rememberSaveable(id) { mutableStateOf(false) }
     var closing by remember(t?.version) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var pendingLabel by remember { mutableStateOf("") }
@@ -927,14 +886,31 @@ private fun TriggerDetail(
     var reply by rememberSaveable { mutableStateOf("") }
     var composing by rememberSaveable { mutableStateOf(false) }
     BackHandler(composing && t?.chat == null) { composing = false }
+    val claim = list.running[job]
+    val loading = !list.loaded || t == null && logged == null
     Column(modifier.navigationBarsPadding()) {
-        DetailBar(t?.name ?: "Result", gutter, t?.let { triggerStateLabel(it.state) }, back, scrolled = { state.canScrollBackward })
+        DetailBar(t?.name ?: record?.name ?: "Result", gutter,
+            t?.let { triggerStateLabel(it.state) } ?: record?.result?.kind?.label ?: "Loading…".takeIf { loading }, back,
+            actions = if (openRoutine == null) emptyList() else listOf("Open routine" to openRoutine),
+            scrolled = { state.canScrollBackward })
         LazyColumn(Modifier.fillMaxWidth(), state, contentPadding = PaddingValues(gutter, 8.dp, gutter, 24.dp)) {
             if (t == null) {
-                if (list.loaded) item { Detail("Result no longer available") }
+                if (record != null) item("record") {
+                    HelmCard {
+                        SelectionContainer { Text(record.result.text.ifBlank { "No output" }, style = MaterialTheme.typography.bodyLarge) }
+                        Detail(formatHumanTime(record.at, is24Hour = is24Hour))
+                    }
+                    FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (record.result.kind == ResultKind.Running && claim != null)
+                            FilledTonalButton({ jobs.stopCurrentRun(job, claim) }) { Text("Stop run") }
+                        record.result.chat?.takeIf { chat -> heads?.any { it.id == chat } == true }?.let { chat ->
+                            OutlinedButton({ openChat(chat, null) }) { Text("Open chat") }
+                        }
+                    }
+                } else if (!loading) item("gone") { Detail("Result no longer available") }
                 return@LazyColumn
             }
-            val extraRecordText = runRecord?.result?.text?.trim()
+            val extraRecordText = record?.result?.text?.trim()
                 ?.takeIf { it.isNotBlank() && it != fullSummary && it != t.summary }
             item("summary") {
                 HelmCard {
@@ -960,13 +936,13 @@ private fun TriggerDetail(
                             }
                     } else {
                         val working = t.state.executing
-                        val claim = list.running[t.job]
                         if (working && claim != null) {
                             FilledTonalButton({ jobs.stopCurrentRun(t.job, claim) }) { Text("Stop run") }
                         }
                         val canReply = claim == null && list.plans.any { it.canContinue(t) }
-                        if (canReply && (!composing || t.chat != null)) FilledTonalButton({ t.chat?.let(openChat) ?: run { composing = true } }) { Text("Reply in chat") }
-                        else if (!canReply) t.chat?.let { OutlinedButton({ openChat(it) }) { Text("Open chat") } }
+                        if (canReply && (!composing || t.chat != null))
+                            FilledTonalButton({ t.chat?.let { openChat(it, t.id) } ?: run { composing = true } }) { Text("Reply in chat") }
+                        else if (!canReply) t.chat?.let { OutlinedButton({ openChat(it, t.id) }) { Text("Open chat") } }
                         if (!working && !t.state.closed) {
                             OutlinedButton({ close(t, TriggerState.Resolved) }) { Text("Resolve") }
                             TextButton({ close(t, TriggerState.Dismissed) }) { Text("Dismiss") }
@@ -1010,13 +986,6 @@ private fun TriggerDetail(
                     }
                 }
             }
-            if (siblingResults.isNotEmpty()) {
-                item("other-results-header") { SectionHeader("Recent results", siblingResults.size.toString(), topPad = 20.dp) }
-                items(siblingResults, key = { "sibling:${it.id}" }) { other ->
-                    OutcomeRow(routineTimeline(listOf(other), emptyList()).single().latest, 1,
-                        formatHumanTime(other.updated, is24Hour = is24Hour)) { openTrigger(other.id) }
-                }
-            }
             if (events.isNotEmpty()) {
                 item("technical-toggle") {
                     DisclosureRow(
@@ -1050,12 +1019,12 @@ private fun TriggerDetail(
 @Composable
 internal fun RoutineInspector(
     job: String, detail: RoutineDetail, gutter: Dp, modifier: Modifier, back: () -> Unit,
-    openChat: (String) -> Unit, show: (RoutineDetail) -> Unit,
+    openChat: (String, String?) -> Unit,
 ) {
     val jobs = LocalContext.current.jobs
     val list by jobs.list.collectAsState()
     if (detail is RoutineDetail.Trigger) {
-        TriggerDetail(list, detail.id, gutter, modifier, back, openChat) { show(RoutineDetail.Trigger(it)) }
+        RunPane(job, detail.id, gutter, modifier, back, openChat)
         return
     }
     val path = (detail as? RoutineDetail.File)?.path

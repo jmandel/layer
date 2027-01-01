@@ -187,6 +187,21 @@ class UiGrammarTest {
         assertTrue("BackHandler(LocalNavigation.current.nav.open == null && " in ui)
     }
 
+    /** What a row opens is a destination, so Back returns to the row. Sheets are for picking something and for a glance. */
+    @Test fun sheetsAreOnlyForPickersAndGlances() {
+        val allowed = setOf("CallVoiceSheet.kt", "ArtifactViewer.kt", "Composer.kt", "CallUi.kt", "DeckUi.kt", "ActivityUi.kt")
+        everySource { name, code -> if (name !in allowed) assertFalse(name, "ModalBottomSheet(" in code) }
+        // The dock's only one says why a watch stopped. Watches and the plan are beside the chat.
+        assertTrue(Regex("""ModalBottomSheet\(""").findAll(source("ActivityUi")).count() == 1)
+        everySource { name, code -> assertFalse(name, Regex("""\b(?:WatchSheet|ChecklistSheet|ActivitySheets)\b""").containsMatchIn(code)) }
+    }
+
+    /** With its run beside it, a routine takes two Backs to leave. Only a notification wants that, by routineLink. */
+    @Test fun aRunFromAListIsOpenedByItself() {
+        val pair = Regex("""ActiveDest\.Routine\([^)]*RoutineDetail\.Trigger""")
+        everySource { name, code -> if (name != "Nav.kt") assertFalse(name, pair.containsMatchIn(code)) }
+    }
+
     /** Two of them would register the same saved state twice, and lose the scroll and focus of what stays. */
     @Test fun theWorkspaceIsComposedOnce() {
         assertTrue(Regex("""\bWorkspacePanes\(""").findAll(source("Ui")).count() == 1)

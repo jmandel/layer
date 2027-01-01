@@ -348,6 +348,10 @@ class WorkspacePresentationTest {
         assertFalse(rest.backClosesDetail || Nav().backClosesDetail)
         assertEquals(rest, open.back())
         assertEquals(open, rest.showDetail(ChatDetail.Worker("w")).back())
+        // Entered at the board, Back leaves the chat, so there's no strip to slide.
+        val board = ActiveDest.Chat("a", ChatDetail.Board)
+        assertFalse(Nav().open(board).backClosesDetail)
+        assertTrue(Nav().deepLink(board).backClosesDetail)
     }
 
     // ---- the divider ----
