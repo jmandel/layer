@@ -2955,6 +2955,22 @@ class Agent(private val app: Context) {
             }
             lookup.ask(file, a.optString("sql"), a.optJSONArray("params") ?: JSONArray())
         }
+        "sideChat" -> {
+            if (trials.containsKey(id)) return "error: sideChat is disabled during a trial"
+            if (scripts.containsKey(id)) return "error: this script has no side chats"
+            val current = chat(id) ?: return "error: this chat was deleted"
+            val sideId = a.text("id")
+            // Only side chats whose id was explicitly shared into this branch can be read.
+            val shared = current.path.any {
+                (it.kind == Entry.Kind.OWNER || (current.agent != null && it.kind == Entry.Kind.MESSAGE)) &&
+                    sideId in it.text
+            }
+            val thread = if (shared) withContext(Dispatchers.IO) {
+                chats.db.on { /* flush pending side chat writes */ }
+                chats.db.sideThread(id, sideId)
+            } else null
+            thread?.toSharedJson()?.toString() ?: error("No shared side chat with id $sideId")
+        }
         "routine" -> {
             val run = execution(id)?.takeIf { !guests.containsKey(id) && it.spec.recurring }
                 ?: error("Routine workspace is only available inside a recurring routine")
@@ -3489,7 +3505,7 @@ class Agent(private val app: Context) {
         @Volatile private var packageReplaced = false
         internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
-        private val NO_PHONE = Tools.Group.APPS.calls + setOf("http", "web", "webSearch", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
+        private val NO_PHONE = Tools.Group.APPS.calls + setOf("http", "web", "webSearch", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "sideChat", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
         private val EXTERNAL_TRIAL_OPS = setOf("appApiCall", "llmAsk", "llmAskAll", "http", "web", "sh", "shs", "read", "write", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS + Tools.LINUX_COMMANDS.keys
         private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)

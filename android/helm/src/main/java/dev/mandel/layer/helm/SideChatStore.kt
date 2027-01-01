@@ -70,6 +70,52 @@ internal fun ChatDb.saveSide(thread: SideThread, before: SideThread? = null) = d
     }
 }
 
+internal fun ChatDb.sideThread(chatId: String, sideId: String): SideThread? = db {
+    transact {
+        val thread = large("""select side_id,title,archived_at,draft,draft_anchor,unread,generation,created_at,
+            updated_at,handoff,usage from side_threads where chat_id=? and side_id=?""", chatId, sideId) {
+            SideThread(chatId, getString(0), getString(1), if (isNull(2)) null else getLong(2),
+                getString(3), anchor(getString(4)), getInt(5) != 0, getLong(6), getLong(7), getLong(8),
+                getString(9), usage(getString(10)))
+        }.singleOrNull() ?: return@transact null
+        val messages = large("""select id,owner,text,created_at,anchor,snapshot_leaf,status
+            from side_messages where chat_id=? and side_id=? order by ordinal""", chatId, sideId) {
+            SideMessage(getString(0), getInt(1) != 0, getString(2), getLong(3),
+                anchor(getString(4)), getString(5), getString(6))
+        }
+        thread.copy(messages = messages)
+    }
+}
+
+/** Bounded JSON snapshot of one owner-shared side chat, excluding drafts and in-flight/failed replies. */
+internal fun SideThread.toSharedJson(maxBytes: Int = 65_536): JSONObject {
+    val settled = messages.filter { it.status == null }
+    val kept = mutableListOf<JSONObject>()
+    var used = 0
+    var truncated = false
+    for (m in settled.asReversed()) {
+        val item = JSONObject()
+            .put("role", if (m.owner) "owner" else "side")
+            .put("text", m.text)
+            .put("at", m.at)
+            .apply { m.anchor?.selectedText?.takeIf(String::isNotBlank)?.let { put("quote", it) } }
+        val size = item.toString().toByteArray().size + 2
+        if (kept.isNotEmpty() && used + size > maxBytes) {
+            truncated = true
+            break
+        }
+        kept += item
+        used += size
+    }
+    val arr = org.json.JSONArray()
+    for (item in kept.asReversed()) arr.put(item)
+    return JSONObject()
+        .put("id", sideId)
+        .put("title", title)
+        .put("messages", arr)
+        .put("truncated", truncated)
+}
+
 internal fun ChatDb.deleteSide(chatId: String, sideId: String) = db {
     transact {
         for (table in listOf("side_messages", "side_threads"))

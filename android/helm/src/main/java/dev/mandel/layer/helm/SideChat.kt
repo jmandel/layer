@@ -223,7 +223,7 @@ internal class SideChatManager(
                 put(current.copy(messages = updated, unread = done || current.unread,
                     busy = if (done) null else if (summarize) "Summarizing…" else "Answering…",
                     error = if (summarize) error else null,
-                    handoff = if (done && summarize && error == null) answer.toString() else current.handoff,
+                    handoff = if (done && summarize && error == null) formatSideHandoff(id, answer.toString()) else current.handoff,
                     usage = if (done) current.usage.record(route, usage, prompt?.estimate ?: 0, reason) else current.usage,
                 ), save = checkpoint)
             }

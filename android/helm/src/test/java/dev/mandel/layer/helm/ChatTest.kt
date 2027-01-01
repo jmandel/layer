@@ -267,7 +267,7 @@ class ChatTest {
         val told = Regex("(?<![.\\w])(ui\\.)?([a-z][A-Za-z]+)\\(").findAll(Tools.offered(emptySet()).single().description).map { it.groupValues[1] + it.groupValues[2] }.toSet()
         for (f in told) assertTrue(f, if (f.startsWith("ui.")) Regex("\\b${f.drop(3)}\\b[:,]").containsMatchIn(prelude) else "const $f =" in prelude || Regex("\\n    $f\\(").containsMatchIn(prelude))
         val calls = Regex("_op\\('(\\w+)'").findAll(prelude).map { it.groupValues[1] }.toSet()
-        assertEquals(setOf("apps", "db", "guide", "guideInfo", "scratch", "show", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities", "llmAsk", "llmAskAll", "agentSpawn", "agentSend", "agentAwait", "agentList", "agentCapacity", "agentInspect", "agentStop", "agentStopAll",
+        assertEquals(setOf("apps", "db", "sideChat", "guide", "guideInfo", "scratch", "show", "lookAt", "schedule", "testTriage", "trial", "routine", "notify", "ask", "capabilities", "llmAsk", "llmAskAll", "agentSpawn", "agentSend", "agentAwait", "agentList", "agentCapacity", "agentInspect", "agentStop", "agentStopAll",
             "swarmTitle", "swarmSpawn", "swarmSpawnMany", "swarmStatus", "swarmInspect", "swarmModel", "swarmKill", "swarmStopAll",
             "boardPost", "boardRead", "boardWait", "modelSearch", "modelAdd", "modelRemove", "watch", "watchList", "watchStop"), calls - Tools.Group.entries.flatMap { it.calls }.toSet())
     }
