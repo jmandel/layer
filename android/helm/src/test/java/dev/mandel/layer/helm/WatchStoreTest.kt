@@ -1,6 +1,7 @@
 package dev.mandel.layer.helm
 
 import java.nio.file.Files
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.After
@@ -236,6 +237,135 @@ class WatchStoreTest {
         assertTrue(store.commitCheck(store.claimCheck(r.id)!!, WatchEvaluation("{}", "true", false, false)))
         assertNull(store.claimCheck(r.id))
         assertEquals(r.id, store.claimDelivery("timer")!!.id)
+    }
+
+    private fun install(chat: String, spec: WatchSpec, epoch: Long? = null): WatchRecord {
+        val r = store.install(chat, spec, clock.copy(now = now), epoch = epoch)
+        assertTrue(store.activate(r.id))
+        return store.get(r.id)!!
+    }
+    private fun cdp(chat: String, check: String? = null) =
+        install(chat, WatchSpec("Export", WatchTrigger.Cdp("t1"), check = check, timeoutSeconds = 300))
+    private fun match(n: Long) = n to JSONObject().put("seq", n).put("method", "Network.loadingFinished")
+
+    @Test fun browserMatchBeforeTheDeadlineWinsOverIt() {
+        val r = cdp("tab")
+        assertEquals(now + 300_000, r.expiresAt)
+        assertEquals(r.expiresAt, r.alarmAt)
+        assertTrue(store.enqueueCdp(r.id, listOf(match(5)), r.expiresAt - 1))
+        now = r.expiresAt + 1_000
+        store.expire()
+        assertTrue("It still has to be judged", store.get(r.id)!!.active)
+        val claim = store.claimCheck(r.id, "cdp")!!
+        assertEquals("cdp", claim.event.getString("kind"))
+        assertEquals(5L, claim.event.getJSONObject("cdp").getLong("seq"))
+        assertTrue(store.commitCheck(claim, WatchEvaluation("{}", claim.event.getJSONObject("cdp").toString(), true, false)))
+        store.expire()
+        val wake = store.claimDelivery("tab")!!
+        assertEquals("match", wake.reason)
+        assertEquals(1, wake.observations.length())
+        assertEquals("t1", wake.watchedTabId)
+        assertFalse("Web stays on for the woken turn", wake.privateData)
+        assertEquals(setOf(Tools.Group.WEB), wake.used)
+        assertTrue(store.admitDelivery(wake))
+        store.finishDelivery(wake)
+        assertNull(store.claimDelivery("tab"))
+    }
+
+    @Test fun deadlineWakesOnceAndShutsOutWhatComesAfter() {
+        val r = cdp("tab")
+        now = r.expiresAt
+        assertTrue(store.enqueueCdp(r.id, listOf(match(1)), now))
+        assertNull(store.claimCheck(r.id, "cdp"))
+        repeat(2) { store.expire() }
+        val wake = store.claimDelivery("tab")!!
+        assertEquals("timeout", wake.reason)
+        assertEquals(1, wake.observations.length())
+        assertTrue(store.admitDelivery(wake))
+        store.finishDelivery(wake)
+        store.expire()
+        assertNull(store.claimDelivery("tab"))
+        assertNull(store.get(r.id))
+    }
+
+    @Test fun aCheckUnderWayAtTheDeadlineIsHeardOut() {
+        for (found in listOf("true", null)) {
+            val chat = "late-$found"
+            val r = install(chat, WatchSpec("Ready", WatchTrigger.Poll(15), check = "return false", timeoutSeconds = 60))
+            val claim = store.claimCheck(r.id)!!
+            now = r.expiresAt + 5_000
+            store.expire()
+            assertNull(store.claimDelivery(chat))
+            assertTrue(store.commitCheck(claim, WatchEvaluation("{}", found, false, false)))
+            val wake = store.claimDelivery(chat)!!
+            assertEquals(if (found == null) "timeout" else "match", wake.reason)
+            assertEquals(1, wake.observations.length())
+        }
+    }
+
+    @Test fun everyQueuedEventIsJudgedBeforeTheTimeout() {
+        val r = cdp("tab", "return false")
+        assertTrue(store.enqueueCdp(r.id, listOf(match(1), match(2), match(2)), now))
+        now = r.expiresAt + 1
+        for (n in listOf(1L, 2L)) {
+            assertNull(store.claimDelivery("tab"))
+            val claim = store.claimCheck(r.id, "cdp")!!
+            assertEquals(n, claim.event.getJSONObject("cdp").getLong("seq"))
+            assertTrue(store.commitCheck(claim, WatchEvaluation("{}", null, true, false)))
+        }
+        assertNull(store.claimCheck(r.id, "cdp"))
+        assertEquals("timeout", store.claimDelivery("tab")!!.reason)
+    }
+
+    @Test fun notificationsFollowTheSameDeadline() {
+        val filter = NotificationFilter.parse(JSONObject("""{"packageName":"org.example.shop"}"""))
+        for (early in listOf(true, false)) {
+            val chat = "mail-$early"
+            val r = install(chat, WatchSpec("Delivery", WatchTrigger.Notification(filter), timeoutSeconds = 60), epoch = 3)
+            store.enqueueInput(JSONObject().put("id", r.subscription).put("epoch", 3).put("packageName", "org.example.shop")
+                .put("observedAt", if (early) r.expiresAt - 1 else r.expiresAt).put("notificationKey", "k")
+                .put("contentHash", "h").put("eventId", "e"))
+            now = r.expiresAt + 10
+            store.expire()
+            if (early) {
+                val claim = store.claimCheck(r.id, "notification")!!
+                assertTrue(store.commitCheck(claim, WatchEvaluation("{}", "true", false, true)))
+            }
+            val wake = store.claimDelivery(chat)!!
+            assertEquals(if (early) "match" else "timeout", wake.reason)
+            assertTrue(wake.privateData)
+            assertNull(wake.watchedTabId)
+        }
+    }
+
+    @Test fun restartEndsBrowserWatchesWithWhatIsKnown() {
+        cdp("nothing")
+        val plain = cdp("plain")
+        val checked = cdp("checked", "return false")
+        for (r in listOf(plain, checked)) assertTrue(store.enqueueCdp(r.id, listOf(match(4)), now))
+        reopen()
+        assertTrue(store.recover().isEmpty())
+        assertEquals("unavailable", store.claimDelivery("nothing")!!.reason)
+        assertEquals("Nobody judged it", "unavailable", store.claimDelivery("checked")!!.reason)
+        val wake = store.claimDelivery("plain")!!
+        assertEquals("match", wake.reason)
+        assertEquals(4L, wake.observations.getJSONObject(0).getJSONObject("value").getLong("seq"))
+        assertTrue("Others go on", store.get(id)!!.active)
+    }
+
+    @Test fun browserWatchEndsOnceAndRollsBackWithItsProgram() {
+        val r = cdp("tab", "return false")
+        assertFalse("Too many", store.enqueueCdp(r.id, List(1_001) { match(it + 1L) }, now))
+        assertTrue(store.conclude(r.id, "error", watchError("Too many")))
+        assertFalse(store.conclude(r.id, "unavailable"))
+        assertEquals(WatchStatus.Failed, store.get(r.id)!!.status)
+        assertEquals("error", store.claimDelivery("tab")!!.reason)
+
+        val staged = store.install("staged", WatchSpec("Export", WatchTrigger.Cdp("t1"), timeoutSeconds = 300), clock.copy(now = now))
+        assertTrue(store.enqueueCdp(staged.id, listOf(match(1)), now))
+        assertNull("Its program isn't over", store.claimCheck(staged.id, "cdp"))
+        store.stop(staged.id)
+        assertNull(store.get(staged.id))
     }
 
     @Test fun stopAndDeleteFenceStaleChecks() {

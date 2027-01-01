@@ -278,7 +278,7 @@ class RunService : Service() {
         }
         agent.watches.foreground.value?.let { w ->
             val ready = w.pending > 0
-            val summary = w.on.everySeconds?.let { "${w.purpose} · every ${it}s" } ?: w.app
+            val summary = w.on.everySeconds?.let { "${w.purpose} · every ${it}s" } ?: w.on.tabName ?: w.app
             if (tasks.isEmpty()) {
                 b.setContentTitle(when {
                     ready -> "Watch update ready"

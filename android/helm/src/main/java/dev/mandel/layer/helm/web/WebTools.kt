@@ -41,16 +41,21 @@ internal enum class WebAction(val mutation: Boolean = false, private val customN
     val jsName: String get() = customName ?: name.lowercase()
 }
 
+/** [watchedTab] is the one tab a browser-event wake goes on using in full, with the sign-ins it has. */
 internal data class BrowserOwner(val chatId: String, val ownerKey: String, val access: BrowserAccess,
+                               val watchedTab: String? = null,
                                val accessCheck: () -> BrowserAccess = { access })
 
 internal fun interface WebBrowserBackend {
     suspend fun execute(owner: BrowserOwner, action: WebAction, args: JSONObject): Any
 }
 
-internal fun BrowserOwner.canAccess(original: BrowserOwner, ephemeral: Boolean) =
-    if (ephemeral) access != BrowserAccess.NONE && ownerKey == original.ownerKey
-    else access == BrowserAccess.PERSISTENT && chatId == original.chatId
+internal fun BrowserOwner.canAccess(original: BrowserOwner, ephemeral: Boolean, tabId: String? = null) = when {
+    access == BrowserAccess.NONE -> false
+    tabId != null && tabId == watchedTab && chatId == original.chatId -> true
+    ephemeral -> ownerKey == original.ownerKey
+    else -> access == BrowserAccess.PERSISTENT && chatId == original.chatId
+}
 
 internal fun openUrls(args: JSONObject): List<String> {
     if (!args.has("urls")) return listOf(validateHttpUrl(args.getString("url")))

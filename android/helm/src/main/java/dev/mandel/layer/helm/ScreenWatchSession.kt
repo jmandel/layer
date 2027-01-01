@@ -39,11 +39,13 @@ internal class ScreenWatchSession(
     private var active: Watch? = null
     private var cleanup: Job? = null
 
+    private fun limitMs(spec: WatchSpec) = (spec.timeoutSeconds ?: 300) * 1000L
+
     private inner class Watch(
         val session: ScreenSession, val spec: WatchSpec, val pkg: String, val off: Set<Tools.Group>,
         var view: WatchView, val runToken: String, val preview: PreviewAvailability,
     ) {
-        val deadline = now() + 300000
+        val deadline = now() + limitMs(spec)
         val id = view.chatId
         val token = view.id
         val installed = CompletableDeferred<Unit>()
@@ -183,7 +185,7 @@ internal class ScreenWatchSession(
             session.retain(token)
             store.change(id) { it.copy(sessionId = session.id) }
             Watch(session, spec, pkg, installationOff(id), WatchView(id, token, spec.purpose, spec.on,
-                spec.check.orEmpty(), System.currentTimeMillis() + 300000, WatchStatus.Installing,
+                spec.check.orEmpty(), System.currentTimeMillis() + limitMs(spec), WatchStatus.Installing,
                 app = label, display = display, shape = run.shape), run.runToken, run.preview).also {
                 dismissNotice(id)
                 store.screenOwner = id

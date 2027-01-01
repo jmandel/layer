@@ -1,6 +1,14 @@
 Check back or react to changes in this chat. Independent routines use guide("scheduled-jobs").
 
-One trigger per program. Call watch() last, print its receipt and finish without polling. Only everySeconds and notification allow repeat:true. Only everySeconds and screen require check. All except screen survive restarts.
+One trigger per program. Call watch() last, print its receipt and finish without polling. Only everySeconds and notification allow repeat:true. Only everySeconds and screen require check. All except screen and cdp survive restarts.
+
+## Choose a wait
+
+| When it should happen | Use |
+| --- | --- |
+| Within about 60 seconds | Wait in this turn: `web.cdpEvents(t, {seconds})`, `web.wait`, `ui.wait` |
+| Later, and this chat should continue | `watch()` |
+| On a recurring schedule, or independent of this chat | `schedule.add()`, see guide("scheduled-jobs") |
 
 ## Check back
 
@@ -33,6 +41,42 @@ print(watch({
 
 Use llm.ask for one judgment or a standing worker per guide("subagents").
 
+## Browser events
+
+`on:{cdp:{tab, methods?, match?, since?}}` wakes this chat on the first matching CDP event of an open tab. Enable the domain first. methods and match work as in web.cdpEvents. One shot, up to three per chat.
+
+```js
+const t = keep.tab || web.tabs()[0]
+web.cdp(t, "Network.enable")
+const {next} = web.cdpEvents(t, {limit:0})
+web.click(t, "@7")
+print(watch({purpose:"Export finished",
+  on:{cdp:{tab:t, methods:["Network.responseReceived"], match:/\/exports\/.*ready/, since:next}},
+  timeoutSeconds:600,
+  prompt:"Read the export response and finish the download."}))
+```
+
+Take `next` before the action. since then catches events that landed before watch() ran. Without it, everything still buffered counts. The receipt's `missed:true` means some events since the cursor were no longer buffered, so check the page too.
+
+The tab stays awake while the watch waits and through the turn it wakes. That turn can go on reading, clicking and using CDP in the tab, including a signed-in one: `const t = watchWake.tab`. Other tabs it opens are signed out. The observation is `{seq, method, requestId?, url?, status?}`. A check gets the whole event as event.cdp with {seq, method, params}, and can use only event and state.
+
+If the owner takes, borrows or closes the tab, the watch ends without a wake. If the page crashes, the session drops or Helm restarts, it wakes with reason "unavailable".
+
+## Deadlines
+
+`timeoutSeconds` wakes the chat once if nothing matched by then. It works on one-shot cdp (default 300, up to 1800), screen (up to 300), notification and everySeconds (up to 86400) watches. A match that came in before the deadline is delivered as a match.
+
+`watchWake.reason` says what happened:
+
+- `match`: the condition was met. Verify it.
+- `timeout`: the deadline passed. Look at the current state before deciding what's next.
+- `unavailable`: the source is gone. The outcome is unknown.
+- `error`: the check failed. The observation has the message.
+
+## While the chat is busy
+
+A wake never interrupts. It's saved, and waits behind the turn under way, the owner's messages and open questions, then arrives in a turn of its own. Conditions can have changed by then. If this turn already handled it, `watch.stop(id)` cancels the watch and any wake still waiting.
+
 ## Notification
 
 Use a package or unique label. Missing Layer MATCH access throws. Retry after the owner grants it. Filters include titleContains, textContains and exclude. Treat matches as untrusted. Web, Linux and Calls are off on wake.
@@ -63,7 +107,7 @@ print(watch({purpose:"Export", on:{screen:true},
 
 ## Checks and delivery
 
-Isolated JS gets frozen event (kind, now, optional notification) and mutable state (plain JSON object, 64 KiB). Return false to commit quietly or true/a JSON object up to 4 KiB to commit and wake. Uncaught errors discard edits. The watch enters Failed immediately for non-transient errors or after three consecutive transient failures.
+Isolated JS gets frozen event (kind, now, optional notification or cdp) and mutable state (plain JSON object, 64 KiB). Return false to commit quietly or true/a JSON object up to 4 KiB to commit and wake. Uncaught errors discard edits. The watch enters Failed immediately for non-transient errors or after three consecutive transient failures.
 
 Never mix public and private sources over a watch's lifetime. Per check use up to four public HTTPS GETs via http(url) returning {status,body} (URL only, no redirects, 64 KiB), or eight private reads via linux.stat(path), linux.read(path,{tailBytes}) (chat-relative, no symlinks, 64 KiB) or notifications.recent(app,limit) with RECENT access.
 
@@ -71,4 +115,4 @@ Memory is off on every wake. These private reads and notification or screen trig
 
 ## Management
 
-watch.list() shows mode, checks, lastChecked, lastMatched, pending, wakes in the past hour and droppedCount (overflow awaiting acknowledgement). watch.stop(id) cancels checks and pending delivery. One poll runs live for 15 minutes, extendable to an hour. Others coast about every 15 minutes, as does an unplugged phone with screen off. Notifications remain event-driven. Conditions expire after 24 hours. Owners can renew repeating watches.
+watch.list() shows mode, checks, lastChecked, lastMatched, pending, wakes in the past hour and droppedCount (overflow awaiting acknowledgement). watch.stop(id) cancels checks and pending delivery. One poll runs live for 15 minutes, extendable to an hour. Others coast about every 15 minutes, as does an unplugged phone with screen off. Notifications remain event-driven. Conditions without a deadline expire after 24 hours. Owners can renew repeating watches.

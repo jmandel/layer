@@ -4,6 +4,11 @@ import android.database.sqlite.SQLiteDatabase
 import org.json.JSONObject
 import org.json.JSONTokener
 
+/** As many as a tab buffers. */
+private const val MAX_CDP_INPUTS = 1_000L
+/** When to look again at a deadline that fell within a check, which takes 40 seconds at most. */
+private const val CHECK_GRACE = 45_000L
+
 internal data class WatchClaim(val row: WatchRecord, val token: String, val event: JSONObject, val input: String?)
 
 internal class WatchStore(private val db: SQLiteDatabase, private val now: () -> Long) {
@@ -119,11 +124,14 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         require(spec.on != WatchTrigger.Screen && spec.on != WatchTrigger.TaskExit)
         val timer = spec.on as? WatchTrigger.Timer
         val phone = spec.on is WatchTrigger.Notification
+        // Browser events keep Web on when they wake the chat. Private data would turn it off.
+        val web = spec.on is WatchTrigger.Cdp
         val id = "w-" + newId()
         sql("""INSERT INTO watches(id,chat,spec,status,state,web,privateData,disabled,used,epoch,expires,due,elapsed,boot,created)
-            VALUES(?,?,?,'Installing',?,0,?,?,?,?,?,?,?,?,?)""", id, chat, spec.encode(), spec.initialState,
-            if (phone) 1 else 0, off.joinToString(","), if (phone) "PHONE" else "", epoch,
-            timer?.due?.plus(300000) ?: (clock.now + 24 * HOUR), timer?.due ?: clock.now.takeIf { spec.on is WatchTrigger.Poll },
+            VALUES(?,?,?,'Installing',?,?,?,?,?,?,?,?,?,?,?)""", id, chat, spec.encode(), spec.initialState,
+            if (web) 1 else 0, if (phone) 1 else 0, off.joinToString(","), if (phone) "PHONE" else if (web) "WEB" else "", epoch,
+            timer?.due?.plus(300000) ?: (clock.now + (spec.timeoutSeconds?.times(1000L) ?: (24 * HOUR))),
+            timer?.due ?: clock.now.takeIf { spec.on is WatchTrigger.Poll },
             timer?.delayMs?.let { clock.elapsed + it }, clock.boot, clock.now)
         get(id)!!
     }
@@ -148,7 +156,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     fun claimCheck(id: String, kind: String = "timer", fast: Boolean = false): WatchClaim? = tx {
         val r = get(id) ?: return@tx null
         val at = now()
-        if (r.spec.on == WatchTrigger.TaskExit || r.checking || at >= r.expiresAt || !(r.active || kind == "start" && r.status == WatchStatus.Installing)) return@tx null
+        if (r.spec.on == WatchTrigger.TaskExit || r.checking || !(r.active || kind == "start" && r.status == WatchStatus.Installing)) return@tx null
         if (fast && r.failures == 0 && r.spec.on is WatchTrigger.Poll && r.lastChecked != null &&
             at < r.lastChecked + r.spec.on.seconds * 1000L) return@tx null
         if (r.spec.on is WatchTrigger.Timer && r.nextDue == null) return@tx null
@@ -157,11 +165,15 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         val input = db.all("SELECT event,data FROM watch_inputs WHERE watch=? ORDER BY observed,rowid LIMIT 1", id) {
             getString(0) to JSONObject(getString(1))
         }.firstOrNull()
-        if (r.spec.on is WatchTrigger.Notification && input == null) return@tx null
+        val cdp = r.spec.on is WatchTrigger.Cdp
+        if ((cdp || r.spec.on is WatchTrigger.Notification) && input == null) return@tx null
+        // Only what came in before the deadline is let in, so it can still be judged after it.
+        if (at >= r.expiresAt && input == null) return@tx null
         val token = newId()
         sql("UPDATE watches SET claim=? WHERE id=?", token, id)
-        WatchClaim(r, token, JSONObject().put("kind", if (input != null) "notification" else kind)
-            .put("now", at).put("notification", input?.second), input?.first)
+        val source = if (cdp) "cdp" else "notification"
+        WatchClaim(r, token, JSONObject().put("kind", if (input != null) source else kind)
+            .put("now", at).put(source, input?.second), input?.first)
     }
 
     private fun valid(c: WatchClaim) = db.count("""SELECT count(*) FROM watches WHERE id=? AND claim=?
@@ -173,7 +185,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     fun authorize(c: WatchClaim, group: Tools.Group) = tx {
         check(valid(c))
         val r = requireNotNull(get(c.row.id))
-        check(now() < r.expiresAt && group !in r.off)
+        check(group !in r.off)
         val web = group == Tools.Group.WEB
         check(if (web) !r.privateData else !r.web)
         sql("UPDATE watches SET web=?,privateData=?,used=? WHERE id=?",
@@ -196,7 +208,6 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         if (!valid(c)) return@tx false
         val r = requireNotNull(get(c.row.id))
         val at = now()
-        if (at >= r.expiresAt) { release(c); return@tx false }
         val used = r.used + result.used
         if (used.any { it in disabled || it in r.off }) { stop(r.id); return@tx false }
         require(result.state.toByteArray().size <= 65536 && (result.observation?.toByteArray()?.size ?: 0) <= 4096)
@@ -213,13 +224,29 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         if (done) sql("DELETE FROM watch_inputs WHERE watch=?", r.id)
         else c.input?.let { sql("DELETE FROM watch_inputs WHERE watch=? AND event=?", r.id, it) }
         if (match) queue(r, "match", result.observation, c.event.optJSONObject("notification")?.optLong("observedAt", at) ?: at)
+        if (!done) expireIfSettled(r.id)
         true
+    }
+
+    /** Past its deadline a watch ends here, unless something that came in before it still waits to be judged. */
+    private fun expireIfSettled(id: String) {
+        val r = get(id) ?: return
+        if (!r.active || now() < r.expiresAt || r.checking ||
+            db.count("SELECT count(*) FROM watch_inputs WHERE watch=?", id) > 0) return
+        if (!r.spec.repeat) queue(r, "timeout", null, now())
+        sql("UPDATE watches SET status='Expired',seq=seq+1,claim=NULL WHERE id=?", id)
     }
 
     fun recordFailure(c: WatchClaim, error: Exception) = tx {
         if (!valid(c)) return@tx
         val r = c.row
         val retry = error is TransientWatchFailure && r.failures < 2
+        if (retry && c.input == null && r.active && now() >= r.expiresAt) {
+            // There's no time left to look again. An event that came in time still gets its tries.
+            release(c)
+            expireIfSettled(r.id)
+            return@tx
+        }
         if (!retry) {
             queue(r, "error", watchError(error), now())
             sql("DELETE FROM watch_inputs WHERE watch=?", r.id)
@@ -234,7 +261,7 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         val r = get(sub.substringAfter('/').substringBefore('/')) ?: return@tx
         val at = event.getLong("observedAt")
         if (sub != r.subscription || r.epoch != event.getLong("epoch") || at <= now() - HOUR ||
-            r.spec.on.notification?.packageName != event.getString("packageName") || now() >= r.expiresAt ||
+            r.spec.on.notification?.packageName != event.getString("packageName") || at >= r.expiresAt ||
             !(r.active || r.status == WatchStatus.Installing)) return@tx
         val key = event.getString("notificationKey")
         val hash = event.getString("contentHash")
@@ -243,6 +270,28 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         sql("INSERT INTO seen(job,rev,key,hash,at) VALUES(?,?,?,?,?)", r.id, r.revision, key, hash, now())
         sql("DELETE FROM seen WHERE rowid IN (SELECT rowid FROM seen WHERE job=? ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 512)", r.id)
         sql("INSERT OR IGNORE INTO watch_inputs VALUES(?,?,?,?)", r.id, event.getString("eventId"), at, event.toString())
+    }
+
+    /** Queues browser events by number. False when more wait than can be judged. */
+    fun enqueueCdp(id: String, events: List<Pair<Long, JSONObject>>, observed: Long): Boolean = tx {
+        val r = get(id) ?: return@tx true
+        if (observed >= r.expiresAt || !(r.active || r.status == WatchStatus.Installing)) return@tx true
+        var room = MAX_CDP_INPUTS - db.count("SELECT count(*) FROM watch_inputs WHERE watch=?", id)
+        for ((seq, event) in events) {
+            if (room-- <= 0) return@tx false
+            sql("INSERT OR IGNORE INTO watch_inputs(watch,event,observed,data) VALUES(?,?,?,?)", id, seq.toString(), observed, event.toString())
+        }
+        true
+    }
+
+    /** Ends an active watch with one wake, whatever still waits. A check under way has to finish first. */
+    fun conclude(id: String, reason: String, value: String? = null): Boolean = tx {
+        val r = get(id) ?: return@tx false
+        if (!r.active || r.checking) return@tx false
+        queue(r, reason, value, now())
+        sql("UPDATE watches SET status=?,seq=seq+1,due=NULL WHERE id=?", if (reason == "error") "Failed" else "Completed", id)
+        sql("DELETE FROM watch_inputs WHERE watch=?", id)
+        true
     }
 
     fun claimDelivery(chat: String): WatchWake? = tx {
@@ -259,7 +308,8 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         }
         val wake = WatchWake(chat, id, r.spec.purpose, events.first().getString("reason"),
             deliveryId = "delivery/" + events.first().getString("id"), prompt = r.spec.prompt,
-            repeat = r.spec.repeat, droppedCount = r.dropped, off = r.off, privateData = r.privateData, used = r.used)
+            repeat = r.spec.repeat, droppedCount = r.dropped, off = r.off, privateData = r.privateData, used = r.used,
+            watchedTabId = (r.spec.on as? WatchTrigger.Cdp)?.tabId)
         for (event in events) {
             wake.observations.put(event)
             if (wake.json().toString().toByteArray().size > 16384) {
@@ -304,11 +354,8 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
     }
 
     fun expire() = tx {
-        rows("status='Watching' AND expires<=?", now().toString()).forEach { r ->
-            if (!r.spec.repeat) queue(r, "timeout", null, now())
-            sql("UPDATE watches SET status='Expired',seq=seq+1,claim=NULL WHERE id=?", r.id)
-            sql("DELETE FROM watch_inputs WHERE watch=?", r.id)
-        }
+        // A check under way, or an event from before the deadline, comes first. It ends the watch when it's done.
+        rows("status='Watching' AND expires<=?", now().toString()).forEach { expireIfSettled(it.id) }
         sql("DELETE FROM watch_starts WHERE at<=?", now() - HOUR)
         // Keep renewable baselines and any in-flight admission until it finishes.
         rows("""status IN ('Stopped','Completed','Failed','Expired') AND
@@ -341,11 +388,19 @@ internal class WatchStore(private val db: SQLiteDatabase, private val now: () ->
         db.execSQL("DELETE FROM watch_events WHERE admitted=1")
         db.execSQL("UPDATE watch_events SET delivery=NULL")
         db.execSQL("UPDATE watches SET claim=NULL,deferred=0")
+        // The tab's events ended with the process. Without a check, one that got here is a match already.
+        for (r in rows("status='Watching'").filter { it.spec.on is WatchTrigger.Cdp }) {
+            val matched = if (r.spec.check != null) null else
+                db.all("SELECT data FROM watch_inputs WHERE watch=? ORDER BY observed,rowid LIMIT 1", r.id) { getString(0) }.firstOrNull()
+            conclude(r.id, if (matched == null) "unavailable" else "match", matched)
+        }
         interrupted
     }
 
     fun nextDue(): Long? = db.all("""SELECT min(deadline) FROM (
-        SELECT expires deadline FROM watches WHERE status='Watching' AND id NOT LIKE 'tasks-%'
+        SELECT CASE WHEN claim IS NULL THEN expires ELSE max(expires,${now() + CHECK_GRACE}) END deadline
+            FROM watches w WHERE status='Watching' AND id NOT LIKE 'tasks-%'
+            AND (claim IS NOT NULL OR NOT EXISTS(SELECT 1 FROM watch_inputs WHERE watch=w.id))
         UNION ALL SELECT coalesce(due,0) FROM watches w WHERE status='Watching' AND claim IS NULL
             AND (due IS NOT NULL OR EXISTS(SELECT 1 FROM watch_inputs WHERE watch=w.id))
         UNION ALL SELECT max(deferred,coalesce((SELECT CASE WHEN count(*)>=6 THEN min(at)+$HOUR END FROM watch_starts WHERE watch=w.id AND at>?),0))

@@ -9,6 +9,8 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import dev.mandel.layer.helm.server.IHelmServer
+import dev.mandel.layer.helm.web.BrowserOwner
+import dev.mandel.layer.helm.web.CdpWatchSource
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,11 +18,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
+private const val MAX_CDP_WATCHES = 3
+
 internal class WatchManager(
     private val app: Context, private val scope: CoroutineScope, private val worker: Worker,
     private val store: Store, private val eligible: (String) -> Boolean,
     private val disabled: (String) -> Set<Tools.Group>, private val linux: Linux,
     private val installationOff: (String) -> Set<Tools.Group> = disabled,
+    private val browser: () -> CdpWatchSource,
+    private val browserOwner: (String) -> BrowserOwner,
 ) {
     private val jobs get() = app.jobs
     private val db get() = jobs.watchStore
@@ -34,6 +40,10 @@ internal class WatchManager(
     private val screen = ScreenWatchSession(app, scope, worker, store, eligible,
         disabled = disabled, installationOff = installationOff, linux = linux, changed = { scope.launch { publish() } })
     val notices = screen.notices
+    private val cdp = CdpWatchHost(scope, browser, { db }, { sample(it, "cdp") }, settled = { chat ->
+        refresh()
+        scope.launch { deliverPending(chat) }
+    }, notice = { chat, message -> screen.notice(chat, message) })
     private val capped = mutableSetOf<String>()
     private val recent = mutableMapOf<String, String>()
     private var sampler: Job? = null
@@ -98,6 +108,7 @@ internal class WatchManager(
         val spec = WatchSpec.parse(args, resolve = jobs::resolve)
         if (spec.on == WatchTrigger.Screen) return screen.start(id, server, spec)
         val off = installationOff(id)
+        if (spec.on is WatchTrigger.Cdp) return startCdp(id, run, spec, spec.on, off)
         val epoch = spec.on.notification?.let {
             check(Tools.Group.PHONE !in off) { "Enable Phone and grant Layer MATCH access" }
             jobs.watchEpoch(it.packageName)
@@ -121,12 +132,41 @@ internal class WatchManager(
         }
     }
 
+    private suspend fun startCdp(id: String, run: Run, spec: WatchSpec, on: WatchTrigger.Cdp, off: Set<Tools.Group>): String {
+        check(Tools.Group.WEB !in off) { "Enable Web to watch browser events" }
+        check(db.list().count { it.chatId == id && it.spec.on is WatchTrigger.Cdp &&
+            (it.active || it.status == WatchStatus.Installing) } < MAX_CDP_WATCHES) {
+            "At most $MAX_CDP_WATCHES browser event watches per chat. Stop one with watch.stop(id)."
+        }
+        val owner = browserOwner(id)
+        check(browser().hasOpenRawCdp(owner, on.tabId)) {
+            "Enable the events on an open tab first, for example web.cdp(t, \"Network.enable\")"
+        }
+        val named = spec.copy(on = on.copy(tabLabel = browser().tabLabel(on.tabId)))
+        val row = db.install(id, named, jobs.clock(), off)
+        try {
+            check(staged.putIfAbsent(id, row.id to run.runToken) == null)
+            val missed = cdp.arm(row, owner)
+            val saved = requireNotNull(db.get(row.id))
+            check(saved.status == WatchStatus.Installing && store.run(id)?.runToken == run.runToken)
+            return saved.view().copy(status = WatchStatus.Watching).json().put("missed", missed).toString()
+        } catch (e: Throwable) {
+            staged.remove(id, row.id to run.runToken)
+            db.stop(row.id)
+            cdp.release(row.id)
+            refresh()
+            throw e
+        }
+    }
+
     fun finishProgram(id: String, success: Boolean): Boolean {
         val (key, token) = staged.remove(id) ?: return screen.finishProgram(id, success)
         if (success && store.run(id)?.runToken == token && db.activate(key)) {
             try {
-                jobs.refreshWatches(true)
                 val r = db.get(key)!!
+                // Browser events need nothing from Layer, so its trouble is no reason to give up on them.
+                jobs.refreshWatches(r.spec.on !is WatchTrigger.Cdp)
+                cdp.activated(key)
                 if (r.active && r.spec.on is WatchTrigger.Poll) accelerate(r, false)
                 publish()
                 return false
@@ -213,7 +253,10 @@ internal class WatchManager(
                     if (admitted) screen.notice(chat, "A watch answer was interrupted. Check for effects before retrying.", WatchNotice.Kind.Interrupted)
                     throw e
                 } finally {
-                    if (admitted) db.finishDelivery(w) else db.defer(w)
+                    if (admitted) {
+                        db.finishDelivery(w)
+                        cdp.release(w.id)
+                    } else db.defer(w)
                     publish()
                 }
             }
@@ -223,7 +266,13 @@ internal class WatchManager(
         }
     }
 
+    private suspend fun deliverPending(chat: String) {
+        if (chat !in db.pendingChats()) return
+        if (worker.foreground || RunService.running) deliver(chat, false) else jobs.requestDispatch()
+    }
+
     suspend fun dispatch() {
+        // What came in before a deadline stays, and is judged below before its watch can end.
         db.expire()
         try {
             for (r in db.list().filter { it.active }) {
@@ -232,7 +281,7 @@ internal class WatchManager(
                     db.stop(r.id)
                     continue
                 }
-                while (sample(r.id, "timer") && r.spec.on is WatchTrigger.Notification)
+                while (sample(r.id, "timer") && (r.spec.on is WatchTrigger.Notification || r.spec.on is WatchTrigger.Cdp))
                     currentCoroutineContext().ensureActive()
             }
             coroutineScope {
@@ -265,7 +314,11 @@ internal class WatchManager(
                 .copy(powerLimited = !powered && active?.watchId == row.id)
         } + screen.watches.value.values
         views.value = items.groupBy { it.chatId }
+        val now = System.currentTimeMillis()
+        // A tab's events only come while the process lives. One that waits behind the owner holds on no longer than it was armed for.
         foregroundWatch.value = items.firstOrNull { it.mode == WatchMode.Live } ?: screen.watches.value.values.firstOrNull()
+            ?: items.firstOrNull { it.mode == WatchMode.Cdp && now < it.expiresAt }
+        cdp.sync()
     }
 
     private fun powerAllowed(): Boolean {
@@ -358,7 +411,7 @@ internal class WatchManager(
         screen.checkNow(id)
         scope.launch {
             val row = db.get(id) ?: return@launch
-            if (row.spec.on is WatchTrigger.Timer) return@launch
+            if (!row.view().checkable) return@launch
             sample(id, "manual")
             refresh()
             if (worker.foreground || RunService.running) deliver(row.chatId, false) else jobs.requestDispatch()

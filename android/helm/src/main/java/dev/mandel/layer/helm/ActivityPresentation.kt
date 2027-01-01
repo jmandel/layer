@@ -63,6 +63,12 @@ internal data class WatchNotice(val message: String, val kind: Kind) {
 internal val WatchView.canPreview get() = on == WatchTrigger.Screen && display != null && !expired
 internal val WatchView.canAccelerate get() = mode == WatchMode.Coasting && status == WatchStatus.Watching
 
+/** How long it goes on waiting, in words. */
+internal fun WatchView.timeLeft(now: Long): String {
+    val left = expiresAt - now
+    return if (left < 60_000) "<1 min left" else "${(left + 59_999) / 60_000} min left"
+}
+
 /** Null unless it checks at intervals. */
 internal val WatchView.wait: Wait? get() {
     if (on !is WatchTrigger.Poll || status != WatchStatus.Watching) return null
@@ -82,6 +88,7 @@ internal fun WatchView.watchSegment(now: Long = System.currentTimeMillis(), is24
         mode == WatchMode.Coasting -> "$purpose · ~15m"
         on is WatchTrigger.Timer -> "Check back at ${formatHumanTime(due ?: on.due, now, zone, is24Hour)}"
         on == WatchTrigger.Screen -> "Watching $app"
+        on is WatchTrigger.Cdp -> "Watching ${on.tabName} · ${timeLeft(now)}"
         else -> "Watching $purpose"
     }
     val presence = when {

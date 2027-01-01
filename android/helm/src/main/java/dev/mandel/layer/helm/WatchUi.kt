@@ -40,6 +40,7 @@ internal fun WatchSheet(
                     } ?: "Coasting · About every 15 minutes"
                     is WatchTrigger.Notification -> "Notifications from ${on.filter.packageName}"
                     is WatchTrigger.Timer -> "Check back at ${formatHumanTime(watch.due ?: on.due, now, is24Hour = clock)}"
+                    is WatchTrigger.Cdp -> "Browser events in ${on.tabName}"
                     WatchTrigger.Screen -> "Screen changes in ${watch.app}"
                     WatchTrigger.TaskExit -> ""
                 }
@@ -48,7 +49,9 @@ internal fun WatchSheet(
                     Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.primary)
                 if (watch.pending > 0) Text(if (watch.expired) "Screen closed. Update saved for this chat."
                     else "Update ready · ${watch.pending} pending")
-                if (watch.on !is WatchTrigger.Timer) {
+                if (watch.on is WatchTrigger.Cdp) {
+                    if (watch.status == WatchStatus.Watching) Text("Waiting for a matching event · ${watch.timeLeft(now)}")
+                } else if (watch.on !is WatchTrigger.Timer) {
                     fun age(at: Long): String {
                         val seconds = ((now - at) / 1000).coerceAtLeast(0)
                         return if (seconds < 60) "${seconds}s ago" else "${seconds / 60}m ago"
@@ -65,7 +68,7 @@ internal fun WatchSheet(
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (watch.renewable) FilledTonalButton({ agent.watches.renew(watch.id) }) { Text("Renew") }
-                    if (watch.status == WatchStatus.Watching && watch.on !is WatchTrigger.Timer)
+                    if (watch.checkable)
                         FilledTonalButton({ agent.watches.checkNow(watch.id) }, enabled = watch.canCheck) { Text("Check now") }
                     if (watch.canAccelerate) OutlinedButton({ agent.watches.goLive(watch.id) }) { Text("Go live") }
                     if (watch.canPreview) {
@@ -85,6 +88,7 @@ internal fun WatchSheet(
                         Text(trigger)
                         Text("Expires ${formatHumanTime(watch.expiresAt, now, is24Hour = clock)}")
                         watch.on.notification?.let { Text(it.json().toString(2).orEmpty()) }
+                        (watch.on as? WatchTrigger.Cdp)?.let { Text(it.json().toString(2).orEmpty()) }
                         if (watch.resources.isNotEmpty()) Text(watch.resources.joinToString("\n"))
                         Text(watch.code, fontFamily = FontFamily.Monospace)
                     }

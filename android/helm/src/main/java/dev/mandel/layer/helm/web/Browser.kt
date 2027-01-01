@@ -60,8 +60,9 @@ internal data class BrowserTabSummary(
     }
 }
 
-internal fun canEvict(ownerControl: Boolean, locked: Boolean, work: Job?, attachedToUi: Boolean, opening: Boolean = false) =
-    !ownerControl && !locked && work == null && !attachedToUi && !opening
+internal fun canEvict(ownerControl: Boolean, locked: Boolean, work: Job?, attachedToUi: Boolean, opening: Boolean = false,
+                      watched: Boolean = false) =
+    !ownerControl && !locked && work == null && !attachedToUi && !opening && !watched
 
 internal suspend fun <T> openBatch(
     items: List<Pair<T, String>>,
@@ -127,7 +128,7 @@ internal fun canOpenPopup(opener: BrowserTabSummary, tabs: Collection<BrowserTab
 }
 
 /** One process-wide host. Tab state and WebViews are confined to Main. */
-internal class Browser private constructor(app: Context) : WebBrowserBackend {
+internal class Browser private constructor(app: Context) : WebBrowserBackend, CdpWatchSource {
     companion object {
         private var instance: Browser? = null
         @Synchronized fun get(context: Context) = instance ?: Browser(context.applicationContext).also { instance = it }
@@ -153,6 +154,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
     /** Tabs of the saved browser that have no WebView now. */
     private val asleep = linkedMapOf<String, Pair<BrowserOwner, BrowserTabSummary>>()
     private var nextPosition = 0
+    /** Where the event count of a tab without a page left off, so old cursors stay good when it wakes. */
+    private val cdpSeqs = linkedMapOf<String, Long>()
     private val chosen = MutableStateFlow<Map<String, String>>(emptyMap())
     /** The tab showing in each chat whose browser is open. */
     val selected = chosen.asStateFlow()
@@ -193,8 +196,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 delay(5 * 60_000L)
                 val cutoff = System.nanoTime() - 20L * 60 * 1_000_000_000L
                 live.values.filter {
-                    it.used < cutoff && !it.info.awaitsReview &&
-                        canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi, it.opening)
+                    it.used < cutoff && !it.info.awaitsReview && it.evictable
                 }.toList().forEach { sleep(it, "Closed after 20 min idle") }
             }
             idleSweeper = null
@@ -230,6 +232,10 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         var targetId: String? = null
         var targetWsPath: String? = null
         var rawCdp: RawCdpSession? = null
+        var nextCdpSeq = cdpSeqs.remove(id) ?: 1L
+        val cdpWatches = mutableMapOf<String, CdpWatch>()
+        /** Watches that need the page to keep running. They stay through the turn a match wakes. */
+        val watchPins = mutableSetOf<String>()
         var work: Job? = null
         var opening = true
         private var parkJob: Job? = null
@@ -238,13 +244,15 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         override val isAttachedToActivity get() = attachedToUi && view.isAttachedToWindow && view.parent === attachedContainer
         override val ownerControl get() = info.ownerControl
         override var ownerChrome: WebChromeClient? = null
+        val evictable get() = canEvict(ownerControl, lock.isLocked, work, attachedToUi, opening, watchPins.isNotEmpty())
 
         fun cancelPark() {
             parkJob?.cancel()
             parkJob = null
         }
 
-        private fun idleHeadless() = live[id] === this && !attachedToUi && work == null && !opening
+        private fun idleHeadless() = live[id] === this && !attachedToUi && work == null && !opening &&
+            watchPins.isEmpty()
 
         fun schedulePark() {
             if (!idleHeadless()) return
@@ -305,6 +313,18 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
 
         override fun close(crashed: Boolean) = dispose(this, if (crashed) "Renderer crashed" else null, crashed)
 
+        /** Closed on purpose, by the owner or a program. */
+        fun shut() = dispose(this, end = CdpWatchEnd.Closed)
+
+        fun endWatches(end: CdpWatchEnd) {
+            val ended = cdpWatches.values.toList()
+            cdpWatches.clear()
+            for (watch in ended) {
+                watch.subscription.close()
+                watch.onEnded(end)
+            }
+        }
+
         suspend fun <T> operate(block: suspend () -> T) = lock.withLock {
             check(live[id] === this) { "Tab closed" }
             check(!ownerControl) { "Owner took control of tab $id" }
@@ -327,6 +347,9 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         fun closeRawCdp() {
             val existing = rawCdp ?: return
             rawCdp = null
+            existing.retire()
+            nextCdpSeq = maxOf(nextCdpSeq, existing.currentSeq)
+            endWatches(CdpWatchEnd.Unavailable)
             scope.launch(Dispatchers.IO) { existing.close() }
         }
 
@@ -348,16 +371,13 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                 CdpConnection(LocalSocketCdpTransport, wsPath, allEvents = true, onClosed = {
                     scope.launch {
                         val s = ref.get()
-                        if (s != null && rawCdp === s) {
-                            rawCdp = null
-                            s.close()
-                        }
+                        if (s != null && rawCdp === s) closeRawCdp()
                     }
                 }) { name, params ->
                     ref.get()?.onEvent(name, params)
                 }
             }
-            val raw = RawCdpSession(socket)
+            val raw = RawCdpSession(socket, nextCdpSeq)
             ref.set(raw)
             check(live[id] === this@Tab && !ownerControl) { raw.close(); "Owner took control of tab $id" }
             rawCdp = raw
@@ -422,6 +442,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         }
     }
 
+    private class CdpWatch(val subscription: CdpSubscription, val onEnded: (CdpWatchEnd) -> Unit)
+
     /** With [kept], that tab again, and as much the owner's as it was before anything loads. */
     private fun create(owner: BrowserOwner, profile: String, bootstrap: String? = null, openerId: String? = null,
                        kept: BrowserTabSummary? = null): Tab {
@@ -448,7 +470,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         }
     }
 
-    private fun dispose(tab: Tab, reason: String? = null, crashed: Boolean = false) {
+    private fun dispose(tab: Tab, reason: String? = null, crashed: Boolean = false,
+                        end: CdpWatchEnd = CdpWatchEnd.Unavailable) {
         if (live.remove(tab.id) == null) return
         tab.cancelPark()
         if (reason != null) {
@@ -459,7 +482,13 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         tab.attachedContainer = null
         tab.ownerChrome = null
         tab.work?.cancel()
+        tab.endWatches(end)
+        tab.watchPins.clear()
         tab.closeRawCdp()
+        if (tab.nextCdpSeq > 1) {
+            cdpSeqs[tab.id] = tab.nextCdpSeq
+            if (cdpSeqs.size > 64) cdpSeqs.remove(cdpSeqs.keys.first())
+        }
         tab.connection?.let { scope.launch(Dispatchers.IO) { it.close() } }
         if (!tab.info.ephemeral) runCatching { host.flushCookies(tab.profile) }
         // A renderer exit is shared by multiple views. Always acknowledge each callback.
@@ -491,11 +520,13 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         return tab
     }
 
-    /** Loads a sleeping tab again for Helm. If that fails it sleeps on. */
-    private suspend fun rouse(id: String, load: Boolean) {
+    /** Loads a sleeping tab again for [requester]. If that fails it sleeps on. */
+    private suspend fun rouse(id: String, load: Boolean, requester: BrowserOwner) {
         val (tab, kept) = lifecycle.withLock {
             val (owner, kept) = asleep[id] ?: return
-            check(!clearing && owner.accessCheck() == BrowserAccess.PERSISTENT) { "Browser access revoked" }
+            val access = owner.accessCheck()
+            check(!clearing && (access == BrowserAccess.PERSISTENT ||
+                access != BrowserAccess.NONE && id == requester.watchedTab)) { "Browser access revoked" }
             create(owner, PERSISTENT_PROFILE, "https://${UUID.randomUUID()}.invalid/", kept = kept) to kept
         }
         try {
@@ -592,11 +623,11 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         if (action == WebAction.OPEN) return@withContext open(owner, args)
         if (action == WebAction.TABS) return@withContext JSONArray(
             (live.values.map { it.owner to it.info } + asleep.values)
-                .filter { (original, info) -> owner.canAccess(original, info.ephemeral) }
+                .filter { (original, info) -> owner.canAccess(original, info.ephemeral, info.id) }
                 .map { it.second }.sortedBy { it.position }.map { it.toJson(redactForAgent = true) }
         )
         val id = args.getString("tab")
-        asleep[id]?.takeIf { owner.canAccess(it.first, false) }?.let { (_, info) ->
+        asleep[id]?.takeIf { owner.canAccess(it.first, false, id) }?.let { (_, info) ->
             check(!info.ownerControl) { "Owner took control of tab $id" }
             when (action) {
                 WebAction.CLOSE -> {
@@ -609,11 +640,12 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                     return@withContext asleep.getValue(id).second.toJson(redactForAgent = true)
                 }
                 // Where it was doesn't matter to a program that's going elsewhere.
-                else -> rouse(id, load = action != WebAction.GOTO || !args.getString("url").startsWith("http", ignoreCase = true))
+                else -> rouse(id, load = action != WebAction.GOTO || !args.getString("url").startsWith("http", ignoreCase = true),
+                    requester = owner)
             }
         }
-        val tab = live[id]?.takeIf { owner.canAccess(it.owner, it.info.ephemeral) } ?: run {
-            val old = history[id]?.takeIf { owner.canAccess(it.first, it.second.ephemeral) }?.second
+        val tab = live[id]?.takeIf { owner.canAccess(it.owner, it.info.ephemeral, id) } ?: run {
+            val old = history[id]?.takeIf { owner.canAccess(it.first, it.second.ephemeral, id) }?.second
             if (old == null) error("Unknown browser tab")
             if (old.ownerControl) error("Owner-controlled tab closed")
             error("${old.error} — reopen ${old.url}")
@@ -626,7 +658,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             }
             if (action == WebAction.CLOSE) {
                 tab.work = null
-                tab.close(false)
+                tab.shut()
                 return@operate true
             }
             val page = tab.connect(null)
@@ -671,6 +703,49 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         }
     }
 
+    // ---- browser-event watches ----
+
+    override suspend fun hasOpenRawCdp(owner: BrowserOwner, tabId: String): Boolean = withContext(main) {
+        live[tabId]?.takeIf { owner.canAccess(it.owner, it.info.ephemeral, tabId) && !it.ownerControl }?.rawCdp?.isOpen == true
+    }
+
+    override suspend fun tabLabel(tabId: String): String = withContext(main) {
+        (live[tabId]?.info ?: asleep[tabId]?.second)?.hostOrTitle?.removePrefix("www.").orEmpty().take(80)
+    }
+
+    override suspend fun subscribeCdp(
+        owner: BrowserOwner, tabId: String, watchId: String, since: Long, methods: List<String>, match: String?,
+        onMatch: (CdpMatchEvent) -> Unit, onEnded: (CdpWatchEnd) -> Unit,
+    ): CdpSubscription = withContext(main) {
+        val tab = live[tabId]?.takeIf { owner.canAccess(it.owner, it.info.ephemeral, tabId) } ?: error("Unknown browser tab")
+        check(!tab.ownerControl) { "Owner took control of tab $tabId" }
+        // If the socket is closing now, its callback waits for Main and still finds this watch.
+        val subscription = checkNotNull(tab.rawCdp) { "CDP session closed" }.subscribe(since, methods, match, onMatch)
+        tab.cdpWatches[watchId] = CdpWatch(subscription, onEnded)
+        pinWatch(tab, watchId)
+        subscription
+    }
+
+    override fun unsubscribeCdp(tabId: String, watchId: String) {
+        scope.launch { live[tabId]?.cdpWatches?.remove(watchId)?.subscription?.close() }
+    }
+
+    /** Keeps the page running with no one looking: no parking, sleep or eviction. */
+    private fun pinWatch(tab: Tab, watchId: String) {
+        tab.watchPins += watchId
+        tab.cancelPark()
+        if (!tab.attachedToUi) display.wake(tab.view)
+    }
+
+    override fun unpinWatch(tabId: String, watchId: String) {
+        scope.launch {
+            val tab = live[tabId] ?: return@launch
+            if (!tab.watchPins.remove(watchId)) return@launch
+            tab.used = System.nanoTime()
+            tab.schedulePark()
+        }
+    }
+
     private fun openTabs() = live.values.map { it.info } + asleep.values.map { it.second }
 
     /** Hands over [id] with what belongs to it, and says whether Helm had asked the owner for any of it. */
@@ -685,9 +760,11 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                     // Taking the page doesn't answer the request. Giving it back does.
                     handoffAt = if (!enabled) 0 else if (handoff && member == id) now else it.handoffAt)
             }
-            if (enabled) {
-                live[member]?.work?.cancel()
-                live[member]?.closeRawCdp()
+            if (enabled) live[member]?.let {
+                it.endWatches(CdpWatchEnd.OwnerControl)
+                it.watchPins.clear()
+                it.work?.cancel()
+                it.closeRawCdp()
             }
         }
         publish()
@@ -716,8 +793,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
 
     /** A tab of [owner]'s, for a card. */
     suspend fun find(owner: BrowserOwner, tabId: String): BrowserTabSummary? = withContext(main) {
-        live[tabId]?.takeIf { owner.canAccess(it.owner, it.info.ephemeral) }?.info
-            ?: asleep[tabId]?.takeIf { owner.canAccess(it.first, false) }?.second
+        live[tabId]?.takeIf { owner.canAccess(it.owner, it.info.ephemeral, tabId) }?.info
+            ?: asleep[tabId]?.takeIf { owner.canAccess(it.first, false, tabId) }?.second
     }
 
     /** What's in it stays until the owner has seen it. */
@@ -851,7 +928,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
 
     suspend fun closeTabs(ids: Collection<String>) = withContext(main) {
         for (id in ids) {
-            live[id]?.close(false)
+            live[id]?.shut()
             asleep.remove(id)
             history.remove(id)
         }
@@ -860,7 +937,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
 
     suspend fun closeTabsForChat(chatId: String) = withContext(main) {
         lifecycle.withLock {
-            live.values.filter { it.owner.chatId == chatId }.forEach { it.close(false) }
+            live.values.filter { it.owner.chatId == chatId }.forEach { it.shut() }
             asleep.entries.removeAll { it.value.first.chatId == chatId }
             history.entries.removeAll { it.value.first.chatId == chatId }
             publish()
@@ -871,7 +948,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         lifecycle.withLock {
             fun matches(key: String) = matchesEphemeralLease(chatId, key, runsOnly)
             val profiles = leases.filterKeys(::matches)
-            live.values.filter { it.info.ephemeral && matches(it.owner.ownerKey) }.forEach { it.close(false) }
+            live.values.filter { it.info.ephemeral && matches(it.owner.ownerKey) }.forEach { it.shut() }
             history.entries.removeAll { matches(it.value.first.ownerKey) && it.value.second.ephemeral }
             leases.keys.removeAll(profiles.keys)
             publish()
@@ -884,7 +961,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         lifecycle.withLock {
             clearing = true
             try {
-                live.values.toList().forEach { it.close(false) }
+                live.values.toList().forEach { it.shut() }
                 asleep.clear()
                 history.clear()
                 leases.clear()
@@ -900,7 +977,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
 
     fun onTrimMemory() {
         scope.launch {
-            live.values.filter { canEvict(it.ownerControl, it.lock.isLocked, it.work, it.attachedToUi, it.opening) }
+            live.values.filter { it.evictable }
                 // A form the owner hasn't seen yet goes last.
                 .minWithOrNull(compareBy({ it.info.awaitsReview }, { it.used }))?.let { sleep(it, "Evicted for low memory") }
         }

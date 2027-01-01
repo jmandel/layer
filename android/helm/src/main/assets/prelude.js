@@ -533,8 +533,16 @@ const routine = (() => {
   };
 })();
 
+// A browser trigger takes a tab object and a RegExp, as the web calls do.
+const _watchSpec = spec => {
+  const cdp = spec?.on?.cdp;
+  if (!cdp || typeof cdp !== 'object') return spec;
+  const named = {...cdp, tab:_tabId(cdp.tab)};
+  if ('match' in cdp) named.match = _normTarget(cdp.match);
+  return {...spec, on:{...spec.on, cdp:named}};
+};
 const watch = !_coordinator ? undefined : Object.freeze(Object.assign(
-  _interactive ? spec => JSON.parse(_op('watch', JSON.parse(_encode(spec)))) : {},
+  _interactive ? spec => JSON.parse(_op('watch', JSON.parse(_encode(_watchSpec(spec))))) : {},
   {
     list: () => JSON.parse(_op('watchList')),
     ...(typeof _routineCoordinator !== 'undefined' && _routineCoordinator ? {} : {stop: id => JSON.parse(_op('watchStop', {id}))}),

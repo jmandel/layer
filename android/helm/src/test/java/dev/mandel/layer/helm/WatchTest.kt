@@ -65,6 +65,100 @@ class WatchTest {
         assertTrue(runCatching { WatchSpec.parse(options().apply { remove("check") }) }.isFailure)
     }
 
+    private fun cdp(on: String) = JSONObject().put("purpose", "Export").put("on", JSONObject().put("cdp", JSONObject(on)))
+
+    @Test fun browserTriggerIsStrictAndSurvivesStorage() {
+        val spec = WatchSpec.parse(cdp("""{tab:"t1",methods:["Network.responseReceived"],match:"/ready/i",since:7}"""))
+        val on = WatchTrigger.Cdp("t1", listOf("Network.responseReceived"), "/ready/i", 7)
+        assertEquals(on, spec.on)
+        assertNull("The event is evidence enough", spec.check)
+        val named = spec.copy(on = on.copy(tabLabel = "example.org"), check = "return true", prompt = "Go on")
+        assertEquals(named, WatchSpec.decode(named.encode()))
+        assertEquals("example.org", named.on.tabName)
+        assertEquals("tab", on.tabName)
+
+        val bare = WatchSpec.parse(cdp("""{tab:"t1"}"""))
+        assertEquals(WatchTrigger.Cdp("t1"), bare.on)
+        assertEquals(bare, WatchSpec.decode(bare.encode()))
+        assertEquals(listOf("Network."), (WatchSpec.parse(cdp("""{tab:"t1",methods:"Network."}""")).on as WatchTrigger.Cdp).methods)
+
+        val many = List(17) { "\"Network.e$it\"" }.joinToString(",", "[", "]")
+        for (bad in listOf("{}", """{tab:" "}""", """{tab:{tab:"t1"}}""", """{tab:"t1",methods:["Network"]}""", """{tab:"t1",methods:[1]}""",
+            """{tab:"t1",methods:$many}""", """{tab:"t1",methods:{}}""", """{tab:"t1",match:""}""", """{tab:"t1",match:"/(/"}""",
+            """{tab:"t1",match:"${"x".repeat(513)}"}""", """{tab:"t1",since:-1}""", """{tab:"t1",since:1.5}""", """{tab:"t1",extra:1}"""))
+            assertTrue(bad, runCatching { WatchSpec.parse(cdp(bad)) }.isFailure)
+        assertTrue("One shot", runCatching { WatchSpec.parse(cdp("""{tab:"t1"}""").put("repeat", true)) }.isFailure)
+    }
+
+    @Test fun deadlinesHaveLimitsByTrigger() {
+        fun spec(on: String, seconds: Any? = null, repeat: Boolean = false) = WatchSpec.parse(JSONObject().put("purpose", "Wait")
+            .put("on", JSONObject(on)).put("timeoutSeconds", seconds).apply {
+                if (repeat) put("repeat", true)
+                if ("afterSeconds" !in on) put("check", "return false")
+            })
+        val cdp = """{cdp:{tab:"t1"}}"""
+        val poll = "{everySeconds:15}"
+        assertEquals(300, spec(cdp).timeoutSeconds)
+        for (on in listOf(poll, "{screen:true}", "{notification:{app:'org.foo'}}")) assertNull(on, spec(on).timeoutSeconds)
+        for ((on, most) in listOf(cdp to 1_800, "{screen:true}" to 300, poll to 86_400, "{notification:{app:'org.foo'}}" to 86_400)) {
+            assertEquals(1, spec(on, 1).timeoutSeconds)
+            assertEquals(most, spec(on, most).timeoutSeconds)
+            for (bad in listOf(0, most + 1, 1.5, "60")) assertTrue("$on $bad", runCatching { spec(on, bad) }.isFailure)
+        }
+        val saved = spec(poll, 60)
+        assertEquals(saved, WatchSpec.decode(saved.encode()))
+        assertTrue("A standing watch has no end", runCatching { spec(poll, 60, repeat = true) }.isFailure)
+        assertTrue("A timer is its own deadline", runCatching { spec("{afterSeconds:5}", 60) }.isFailure)
+    }
+
+    @Test fun bridgeTakesTabObjectsAndPatterns() = runBlocking {
+        val calls = mutableListOf<JSONObject>()
+        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { _, args -> calls += args; "{}" }
+        try {
+            js.run("""watch({purpose:"Test", on:{cdp:{tab:{tab:"t9",url:"https://example.org"}, match:/done\/[0-9]+/i, since:3}}})""", 3000) {}
+            assertFalse(js.failed)
+            val on = calls.single().getJSONObject("on").getJSONObject("cdp")
+            assertEquals("t9", on.getString("tab"))
+            assertEquals("""/done\/[0-9]+/i""", on.getString("match"))
+            assertEquals(WatchTrigger.Cdp("t9", match = """/done\/[0-9]+/i""", since = 3), WatchSpec.parse(calls.single()).on)
+            js.run("""watch({purpose:"Test", on:{cdp:{match:"x"}}})""", 3000) {}
+            assertTrue("No tab", js.failed)
+            assertEquals(1, calls.size)
+        } finally { js.close() }
+    }
+
+    @Test fun browserChecksSeeOnlyTheEventAndNeverReachOut() = runBlocking {
+        val event = event("cdp").put("cdp", JSONObject("""{seq:5,method:"Network.responseReceived",
+            params:{requestId:"r1",response:{url:"https://example.org/ready",status:200}}}"""))
+        val reached = mutableListOf<String>()
+        suspend fun check(code: String?) = WatchRuntime(WatchSpec("Wait", WatchTrigger.Cdp("t1"), check = code),
+            { group, _ -> reached += group.name }, { _, _, _ -> reached += "file"; "" }, { reached += "recent"; JSONObject() },
+            { reached += "http"; JSONObject() }, WatchProbe::evaluate).check(event, stored = WatchEvaluation("{}", null, true, false))
+        assertEquals(5, JSONObject(check(null).observation!!).getInt("seq"))
+        assertNull(check("return event.cdp.params.response.status === 500").observation)
+        val plain = JSONObject(check("return event.cdp.params.response.status === 200").observation!!)
+        assertEquals("A bare true still says what it was", "https://example.org/ready", plain.getString("url"))
+        val own = check("state.id = event.cdp.params.requestId; return {id: state.id}")
+        assertEquals("r1", JSONObject(own.observation!!).getString("id"))
+        assertFalse(own.privateData)
+        for (code in listOf("http('https://example.org/?' + event.cdp.params.requestId)", "linux.stat('a')", "notifications.recent('a.b')"))
+            assertTrue(code, runCatching { check("$code; return true") }.isFailure)
+        assertTrue("$reached", reached.isEmpty())
+    }
+
+    @Test fun onlyBrowserWakesNameATab() {
+        val wake = WatchWake("chat", "w", "Export", "unavailable", watchedTabId = "t9")
+        assertEquals("t9", wake.json().getString("tab"))
+        assertTrue("watchWake.tab" in wake.context() && "unavailable" in wake.context())
+        val other = wake.copy(watchedTabId = null)
+        assertFalse(other.json().has("tab"))
+        assertFalse("watchWake.tab" in other.context())
+        val view = WatchView("chat", "w", "Export", WatchTrigger.Cdp("t9"), "", 1000L)
+        assertEquals("cdp", view.json().getString("mode"))
+        assertEquals("t9", view.json().getString("tab"))
+        assertFalse(view.json().getBoolean("survivesRestart"))
+    }
+
     private val sample = JSONObject("""{"app":"task","lines":["Complete"],"text":"Complete","truncated":false}""")
     private fun event(kind: String) = JSONObject().put("kind", kind)
     private fun runtime(code: String, on: WatchTrigger = WatchTrigger.Poll(15),

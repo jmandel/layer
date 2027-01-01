@@ -2,8 +2,7 @@ package dev.mandel.layer.helm.web
 
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -13,30 +12,43 @@ import org.json.JSONObject
  * Tab-scoped raw CDP session with a bounded event ring buffer for synchronous QuickJS callers.
  * Runs on its own dedicated WebSocket so [WebPage]'s internal DOM/Page state never collides with
  * model-driven CDP inspection or automation, and closes cleanly on owner takeover or tab sleep.
+ * Numbering goes on from [startSeq], so a cursor from before a reconnect never hides newer events.
  */
-internal class RawCdpSession(private val session: CdpSession) : Closeable {
+internal class RawCdpSession(private val session: CdpSession, startSeq: Long = 1L) : Closeable {
     private data class BufferedEvent(val seq: Long, val method: String, val params: JSONObject, val raw: String, val bytes: Int)
+
+    private class Subscriber(val methods: List<String>, val matcher: ((String) -> Boolean)?, val onEvent: (CdpMatchEvent) -> Unit) {
+        fun wants(method: String, raw: String) = named(methods, method) && (matcher == null || matcher.invoke(raw))
+    }
 
     private val lock = Any()
     private val ring = ArrayDeque<BufferedEvent>()
     private var ringBytes = 0
-    private var nextSeq = 1L
+    private var nextSeq = startSeq
     private var dropped = 0L
+    /** The last event that can't be read back: evicted, oversized or from an earlier session. */
+    private var lostThrough = startSeq - 1
+    private val subscribers = mutableListOf<Subscriber>()
     private val closed = AtomicBoolean(false)
-    private val updates = MutableSharedFlow<Long>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    /** Keeps the newest number, so a waiter that comes late still sees what landed before it. */
+    private val latestSeq = MutableStateFlow(startSeq - 1)
 
     val isOpen: Boolean get() = !closed.get() && session.isOpen
 
+    /** The number the next event gets. */
+    val currentSeq: Long get() = synchronized(lock) { nextSeq }
+
     fun onEvent(method: String, params: JSONObject) {
         if (closed.get() || method.isBlank()) return
-        val raw = json("method" to method, "params" to params).toString()
+        // Android writes a slash as \/, and a pattern for a URL wouldn't find it.
+        val raw = json("method" to method, "params" to params).toString().replace("\\/", "/")
         val bytes = raw.toByteArray().size
-        val seq = synchronized(lock) {
+        val (event, interested) = synchronized(lock) {
             if (closed.get()) return
             val id = nextSeq++
             if (bytes > MAX_EVENT_BYTES) {
                 dropped++
-                id
+                lostThrough = id
             } else {
                 ring.addLast(BufferedEvent(id, method, params, raw, bytes))
                 ringBytes += bytes
@@ -44,11 +56,31 @@ internal class RawCdpSession(private val session: CdpSession) : Closeable {
                     val evicted = ring.removeFirst()
                     ringBytes -= evicted.bytes
                     dropped++
+                    lostThrough = maxOf(lostThrough, evicted.seq)
                 }
-                id
             }
+            latestSeq.value = id
+            CdpMatchEvent(id, method, if (bytes > MAX_EVENT_BYTES) trimCdpParams(params) else params) to
+                subscribers.filter { it.wants(method, raw) }
         }
-        updates.tryEmit(seq)
+        interested.forEach { it.onEvent(event) }
+    }
+
+    /**
+     * Reads what's buffered from [since] on and follows what comes next, with nothing lost or repeated in between.
+     * [onEvent] runs on the thread that reads the socket.
+     */
+    fun subscribe(since: Long, methods: List<String>, match: String?, onEvent: (CdpMatchEvent) -> Unit): CdpSubscription {
+        val subscriber = Subscriber(methods, compileMatch(match), onEvent)
+        return synchronized(lock) {
+            check(isOpen) { "CDP session closed" }
+            val initial = ring.filter { it.seq >= since && subscriber.wants(it.method, it.raw) }
+                .map { CdpMatchEvent(it.seq, it.method, it.params) }
+            subscribers += subscriber
+            // A cursor ahead of the count is from before a restart, and says nothing of what came since.
+            val missed = since > 0 && (lostThrough >= since || since > nextSeq)
+            CdpSubscription(initial, missed) { synchronized(lock) { subscribers -= subscriber } }
+        }
     }
 
     suspend fun call(
@@ -85,9 +117,7 @@ internal class RawCdpSession(private val session: CdpSession) : Closeable {
         val matcher = compileMatch(match)
         fun matches(e: BufferedEvent): Boolean {
             if (e.seq < since) return false
-            if (methods.isNotEmpty() && methods.none { m ->
-                    if (m.endsWith(".")) e.method.startsWith(m) else e.method == m
-                }) return false
+            if (!named(methods, e.method)) return false
             return matcher == null || matcher(e.raw)
         }
 
@@ -117,7 +147,7 @@ internal class RawCdpSession(private val session: CdpSession) : Closeable {
                         drop = refreshed.third
                         break
                     }
-                    updates.first { it >= seen || !isOpen }
+                    latestSeq.first { it >= seen || !isOpen }
                     check(isOpen) { "CDP session closed" }
                     val nextSnap = snapshot()
                     picked = nextSnap.first
@@ -133,13 +163,19 @@ internal class RawCdpSession(private val session: CdpSession) : Closeable {
         return json("events" to out, "next" to cursor, "dropped" to drop)
     }
 
-    override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+    /** Takes no more events, without waiting for the socket. [close] still has to follow. */
+    fun retire() {
         synchronized(lock) {
+            if (!closed.compareAndSet(false, true)) return
             ring.clear()
             ringBytes = 0
+            subscribers.clear()
+            latestSeq.value = Long.MAX_VALUE
         }
-        updates.tryEmit(Long.MAX_VALUE)
+    }
+
+    override fun close() {
+        retire()
         runCatching { session.close() }
     }
 
@@ -157,6 +193,10 @@ internal class RawCdpSession(private val session: CdpSession) : Closeable {
         const val MAX_EVENT_BYTES = 512 * 1024
 
         private val REGEX_LITERAL = Regex("^/(.+)/([a-z]*)$", RegexOption.DOT_MATCHES_ALL)
+
+        /** Names are exact, or a domain such as "Network.". None means any. */
+        private fun named(methods: List<String>, method: String) = methods.isEmpty() ||
+            methods.any { if (it.endsWith(".")) method.startsWith(it) else method == it }
 
         internal fun compileMatch(raw: String?): ((String) -> Boolean)? {
             val s = raw?.takeIf { it.isNotEmpty() } ?: return null

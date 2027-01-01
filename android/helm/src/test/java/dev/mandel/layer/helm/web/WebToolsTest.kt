@@ -67,6 +67,21 @@ class WebToolsTest {
         assertFalse(canEvict(false, false, Job(), false))
         assertFalse(canEvict(false, false, null, true))
         assertFalse(canEvict(false, false, null, false, opening = true))
+        assertFalse(canEvict(false, false, null, false, watched = true))
+    }
+
+    @Test fun aWokenTurnReachesTheWatchedTabAndNoOther() {
+        val saved = BrowserOwner("chat", "chat", BrowserAccess.PERSISTENT)
+        val guest = BrowserOwner("chat", "chat:old-run", BrowserAccess.EPHEMERAL)
+        val woken = BrowserOwner("chat", "chat:wake", BrowserAccess.EPHEMERAL, watchedTab = "t1")
+        assertTrue("Signed in", woken.canAccess(saved, false, "t1"))
+        assertTrue("Opened by an earlier run", woken.canAccess(guest, true, "t1"))
+        assertFalse(woken.canAccess(saved, false, "t2"))
+        assertFalse(woken.canAccess(guest, true, "t2"))
+        assertFalse(woken.canAccess(saved, false))
+        assertFalse(woken.canAccess(saved.copy(chatId = "other"), false, "t1"))
+        assertFalse(woken.copy(access = BrowserAccess.NONE).canAccess(saved, false, "t1"))
+        assertFalse(woken.copy(watchedTab = null).canAccess(saved, false, "t1"))
     }
 
     @Test fun staleContainerCannotDetachNewViewport() {
@@ -358,6 +373,60 @@ class BrowserParkingTest {
         advance(5_000)
         assertEquals(View.GONE, view.visibility)
         browser.closeTab(id)
+    }
+
+    private class OpenSocket : CdpSession {
+        override var isOpen = true
+        override suspend fun call(method: String, params: org.json.JSONObject, timeoutMs: Long) = json()
+        override fun close() { isOpen = false }
+    }
+
+    private fun openRaw(id: String) = RawCdpSession(OpenSocket()).also { setField(live.getValue(id), "rawCdp", it) }
+
+    // Here, as on the phone, org.json is Android's own.
+    @Test fun patternsFindUrlsInAndroidJson() = runBlocking {
+        val raw = RawCdpSession(OpenSocket())
+        raw.onEvent("Network.responseReceived", json("response" to json("url" to "https://example.org/api/orders")))
+        for (match in listOf("/\\/api\\//", "https://example.org/api/orders"))
+            assertEquals(match, 1, raw.events(match = match).getJSONArray("events").length())
+    }
+
+    @Test fun watchedTabStaysAwakeUntilItsTurnIsOver() = runBlocking {
+        val (id, view) = tab()
+        assertFalse("Nothing enabled", browser.hasOpenRawCdp(owner, id))
+        val raw = openRaw(id)
+        assertTrue(browser.hasOpenRawCdp(owner, id))
+        val seen = mutableListOf<Long>()
+        browser.subscribeCdp(owner, id, "w", 0, emptyList(), null, { seen += it.seq }) {}
+        advance(20_000)
+        assertEquals(View.VISIBLE, view.visibility)
+        raw.onEvent("Page.loadEventFired", json())
+        browser.unsubscribeCdp(id, "w")
+        advance(20_000)
+        raw.onEvent("Page.loadEventFired", json())
+        assertEquals(listOf(1L), seen)
+        assertEquals("The woken turn may still come", View.VISIBLE, view.visibility)
+        browser.unpinWatch(id, "w")
+        advance(5_000)
+        assertEquals(View.GONE, view.visibility)
+        browser.closeTab(id)
+    }
+
+    @Test fun watchesLearnWhyTheirTabWentAway() = runBlocking {
+        suspend fun end(act: suspend (String) -> Unit): CdpWatchEnd {
+            val (id, _) = tab()
+            val raw = openRaw(id)
+            val ended = mutableListOf<CdpWatchEnd>()
+            browser.subscribeCdp(owner, id, "w", 0, emptyList(), null, {}) { ended += it }
+            act(id)
+            advance(1)
+            assertFalse(raw.isOpen)
+            browser.closeTab(id)
+            return ended.single()
+        }
+        assertEquals(CdpWatchEnd.OwnerControl, end { browser.takeControl(it) })
+        assertEquals(CdpWatchEnd.Closed, end { browser.closeTab(it) })
+        assertEquals(CdpWatchEnd.Unavailable, end { (live.getValue(it) as WebHost.Client).close(true) })
     }
 
     private fun info(id: String) = browser.tabs.value.single { it.id == id }

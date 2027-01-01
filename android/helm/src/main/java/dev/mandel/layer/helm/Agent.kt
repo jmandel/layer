@@ -342,7 +342,9 @@ class Agent(private val app: Context) {
     private fun browserKey(id: String) = if (authority(id).unattendedCoordinator)
         "$id:${store.run(id)?.runToken ?: "run"}" else id
 
-    private fun browserOwner(id: String) = BrowserOwner(id, browserKey(id), browserAccessFor(id)) { browserAccessFor(id) }
+    /** A turn that a browser event woke goes on with that tab, signed in or not. Any other it opens is a guest's. */
+    private fun browserOwner(id: String): BrowserOwner =
+        BrowserOwner(id, browserKey(id), browserAccessFor(id), worker.watchWake(id)?.watchedTabId) { browserAccessFor(id) }
 
     /** Puts a page in the thread, under the step [entry]. Its title and address come from the browser and not from a program. */
     private suspend fun addTabCard(id: String, entry: String, owner: BrowserOwner, tabId: String, kind: TabCard.Kind, note: String): BrowserTabSummary {
@@ -622,7 +624,8 @@ class Agent(private val app: Context) {
 
     private fun interactiveWatch(id: String) = authority(id).manageAutomation
 
-    internal val watches = WatchManager(app, scope, worker, store, ::interactiveWatch, disabled = { chat(it)?.off.orEmpty() }, linux = linux, installationOff = ::without)
+    internal val watches = WatchManager(app, scope, worker, store, ::interactiveWatch, disabled = { chat(it)?.off.orEmpty() }, linux = linux, installationOff = ::without,
+        browser = { browser }, browserOwner = { browserOwner(it) })
     private fun defaultCallModel(chatId: String? = null): ModelChoice? =
         selectCallModel(chatId?.let(::chat)?.model ?: model.value, _models.value, _fastCallModels.value)
 

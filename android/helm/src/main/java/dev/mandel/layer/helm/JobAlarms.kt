@@ -223,21 +223,23 @@ internal class JobAlarms(private val app: Context) {
     @Synchronized
     fun watchAlarm(id: String, revision: Long, due: Long) {
         val r = watchStore.get(id) ?: return
-        if (r.active && r.spec.on is WatchTrigger.Timer && r.revision == revision && r.nextDue == due) wake(due)
+        if (r.active && r.revision == revision && r.alarmAt == due) wake(due)
     }
 
     private val timers = mutableSetOf<String>()
     private fun reconcileTimers() {
-        val desired = watchStore.list().filter { it.active && it.spec.on is WatchTrigger.Timer && it.nextDue != null }
-            .associateBy { "helm-watch://${it.id}/${it.revision}/${it.nextDue}" }
+        val desired = watchStore.list().filter { it.active && it.alarmAt != null }
+            .associateBy { "helm-watch://${it.id}/${it.revision}/${it.alarmAt}" }
         for (uri in timers - desired.keys) {
             intent(Uri.parse(uri), false)?.let { alarms.cancel(it); it.cancel() }
             timers.remove(uri)
         }
         for ((uri, r) in desired) {
-            if (uri in timers || requireNotNull(r.nextDue) <= clock().now) continue
-            requireExact()
-            alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, requireNotNull(r.nextDue),
+            val at = requireNotNull(r.alarmAt)
+            if (uri in timers || at <= clock().now) continue
+            // A timer is nothing without its alarm. A deadline still has the scheduled dispatch.
+            if (r.spec.on is WatchTrigger.Timer) requireExact() else if (!alarms.canScheduleExactAlarms()) continue
+            alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at,
                 requireNotNull(intent(Uri.parse(uri), true)))
             timers += uri
         }

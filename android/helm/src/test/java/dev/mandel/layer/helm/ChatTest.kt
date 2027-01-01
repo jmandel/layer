@@ -25,7 +25,7 @@ class ChatTest {
         fun guide(name: String, limit: Int) = java.io.File("src/main/assets/skills/$name.md").also {
             assertTrue(name, it.length() in 1L..limit.toLong())
         }.readText()
-        val watches = guide("watches", 4096)
+        val watches = guide("watches", 8192)
         val jobs = guide("scheduled-jobs", 6144)
         val caps = Tools.capabilities(emptySet(), true, Linux.State.READY).getJSONArray("tools")
         val methods = (0 until caps.length()).map { caps.getString(it) }
@@ -40,15 +40,21 @@ class ChatTest {
             for (alias in listOf("live.watch", "live.status", "live.stop", "schedule.wait", "schedule.cancelWait", "schedule.watch", "schedule.waitForNotification"))
                 assertFalse(alias in description || alias in jobs || alias in methods)
         }
-        assertEquals(5, watches.split("print(watch(").size - 1)
+        assertEquals(6, watches.split("print(watch(").size - 1)
     }
 
     @Test fun examplesPassWatchParserAndRunChecks() = kotlinx.coroutines.runBlocking {
         val specs = mutableListOf<WatchSpec>()
         val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { op, args ->
-            assertEquals("watch", op)
-            specs += WatchSpec.parse(args)
-            "{}"
+            if (op == "web") when (args.getString("action")) {
+                "tabs" -> """[{"tab":"t"}]"""
+                "cdpEvents" -> """{"events":[],"next":7,"dropped":0}"""
+                else -> "{}"
+            } else {
+                assertEquals("watch", op)
+                specs += WatchSpec.parse(args)
+                "{}"
+            }
         }
         try {
             val guide = java.io.File("src/main/assets/skills/watches.md").readText()
@@ -56,7 +62,10 @@ class ChatTest {
                 val output = js.run(block.groupValues[1], 3000) {}
                 assertFalse(output, js.failed)
             }
-            assertEquals(5, specs.size)
+            assertEquals(6, specs.size)
+            val cdp = specs.single { it.on is WatchTrigger.Cdp }
+            assertEquals(WatchTrigger.Cdp("t", listOf("Network.responseReceived"), """/\/exports\/.*ready/""", 7), cdp.on)
+            assertEquals(600, cdp.timeoutSeconds)
             for (spec in specs.filter { it.check != null }) {
                 val runtime = WatchRuntime(spec, { _, _ -> }, { _,_,_ -> JSONObject().put("exists", true) },
                     { JSONObject() }, { JSONObject().put("status", 200).put("body", "[1,2,3]") }, WatchProbe::evaluate)

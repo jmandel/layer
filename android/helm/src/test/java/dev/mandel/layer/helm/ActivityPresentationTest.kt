@@ -260,6 +260,16 @@ class ActivityPresentationTest {
         assertEquals("Check back at 16:35", segments(listOf(timer)).single().full)
     }
 
+    @Test fun browserWatchCountsDownToItsDeadline() {
+        val browser = watch.copy(on = WatchTrigger.Cdp("t1", tabLabel = "example.org"), expiresAt = now + 300_000)
+        assertEquals("Watching example.org · 5 min left", segments(listOf(browser)).single().full)
+        assertEquals("Watching example.org · 2 min left", segments(listOf(browser.copy(expiresAt = now + 61_000))).single().full)
+        for (left in listOf(59_999L, 0L, -5_000L))
+            assertEquals("<1 min left", browser.copy(expiresAt = now + left).timeLeft(now))
+        assertEquals("Watching tab · 5 min left", segments(listOf(browser.copy(on = WatchTrigger.Cdp("t1")))).single().full)
+        assertFalse("There's nothing to look at in between", browser.canCheck || browser.canAccelerate || browser.canPreview)
+    }
+
     @Test fun theToggleNamesTheMostUrgentOfWhatItHides() {
         val tab = BrowserTabSummary("a", "root", "https://example.org", loading = true)
         fun hidden(tab: BrowserTabSummary, notice: WatchNotice? = null) = activitySegments(listOf(watch), group(MemberState.Working), now, true, zone,

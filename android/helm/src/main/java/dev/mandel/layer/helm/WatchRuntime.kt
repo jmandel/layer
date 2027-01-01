@@ -1,5 +1,6 @@
 package dev.mandel.layer.helm
 
+import dev.mandel.layer.helm.web.summarizeCdpEvent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -24,8 +25,9 @@ internal class WatchRuntime(
             authorize(group, resource)
             used += group
         }
+        val cdp = event.optJSONObject("cdp")
         if (spec.check == null) {
-            val value = event.optJSONObject("notification")?.toString() ?: "true"
+            val value = (event.optJSONObject("notification") ?: cdp)?.toString() ?: "true"
             require(value.toByteArray().size <= 4096) { "Observation exceeds 4 KiB" }
             return WatchEvaluation(stored.state, value, web, privateData, used)
         }
@@ -34,6 +36,8 @@ internal class WatchRuntime(
         val request = JSONObject().put("code", spec.check)
             .put("event", event).put("state", stored.state).put("sample", sample)
         val result = evaluate(request) { args ->
+            // The events can come from a signed-in page, so a check can't send them anywhere or mix in other sources.
+            require(spec.on !is WatchTrigger.Cdp) { CDP_CHECK_LIMITS }
             val op = args.text("op")
             if (op == "http") {
                 require(!privateData) { "http requires a public web-only watch. Separate private observations." }
@@ -77,7 +81,12 @@ internal class WatchRuntime(
                 }
             }
         }
-        return WatchEvaluation(result.getString("state"), result.opt("value") as? String, web, privateData, used)
+        // A bare true says which event it was all the same.
+        val value = (result.opt("value") as? String).let {
+            if (it != "true" || cdp == null) it
+            else summarizeCdpEvent(cdp.getLong("seq"), cdp.getString("method"), cdp.getJSONObject("params")).toString()
+        }
+        return WatchEvaluation(result.getString("state"), value, web, privateData, used)
     }
 
     companion object {

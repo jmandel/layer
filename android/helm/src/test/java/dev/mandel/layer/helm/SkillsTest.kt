@@ -49,7 +49,8 @@ class SkillsTest {
             for (term in terms) assertTrue("$name needs $term", term in text)
         }
         covers("subagents", "swarm.spawnMany", "idle: true", "queued", "working", "waiting", "killed", "spent", "tokensIn", "tokensOut")
-        covers("watches", "checks", "droppedCount", "wakes", "mode", "lastChecked", "lastMatched", "llm.ask", "standing worker")
+        covers("watches", "checks", "droppedCount", "wakes", "mode", "lastChecked", "lastMatched", "llm.ask", "standing worker",
+            "web.cdpEvents", "since:next", "missed:true", "watchWake.tab", "timeoutSeconds", "`timeout`", "`unavailable`", "schedule.add()")
         covers("notifications", "notify(title, body)", "notifications.recent")
         covers("chat-history", "turn_traces", "duration_ms", "agent_deliveries", "delivered_entry_id")
     }
