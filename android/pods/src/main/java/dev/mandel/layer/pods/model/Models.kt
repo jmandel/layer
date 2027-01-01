@@ -929,16 +929,31 @@ data class EpisodeAiScore(
     }
 }
 
+/** One of Layer's configured models, cloud or on-device. */
+data class TasteModelOption(
+    /** Account and model together; what the saved choice stores. */
+    val key: String,
+    val accountId: String,
+    val modelId: String,
+    val label: String,
+    /** Who runs it: "ChatGPT plan", "OpenRouter", "On-device". */
+    val tag: String,
+    val local: Boolean,
+    val includedInPlan: Boolean = false,
+    /** The provider's own model id, when [modelId] names a Layer preset. */
+    val upstreamModelId: String? = null,
+)
+
+/** What Layer offers the Taste Profile right now. */
 data class TasteRouteInfo(
     val layerAvailable: Boolean = false,
     val localAvailable: Boolean = false,
     val localGranted: Boolean = false,
-    val cloudAvailable: Boolean = false,
     val cloudGranted: Boolean = false,
-    val providerLabel: String? = null,
-    val modelId: String? = null,
-    val displayName: String? = null,
-    val includedInPlan: Boolean = false,
+    /** Models that are ready and that Pods is allowed to use. */
+    val models: List<TasteModelOption> = emptyList(),
+    val defaultCloudKey: String? = null,
+    val defaultLocalKey: String? = null,
 )
 
 enum class TastePreviewKind {
@@ -970,9 +985,11 @@ data class TasteProfileProposal(
 
 data class TasteProfileUi(
     val profile: TasteProfile = TasteProfile(),
-    val cloudEnabled: Boolean = false,
+    val cloudEnabled: Boolean = true,
     val includeTranscriptExcerpts: Boolean = false,
     val route: TasteRouteInfo = TasteRouteInfo(),
+    /** The model in use: the user's choice, or the default until they make one. */
+    val selectedModelKey: String? = null,
     val isGeneratingProfile: Boolean = false,
     val isRefreshingScores: Boolean = false,
     val proposal: TasteProfileProposal? = null,
@@ -982,4 +999,7 @@ data class TasteProfileUi(
     val lastError: String? = null,
     val scoredCount: Int = 0,
     val hasPendingRankingUpdate: Boolean = false,
-)
+) {
+    val availableModels: List<TasteModelOption> get() = route.models
+    val selectedModel: TasteModelOption? get() = availableModels.firstOrNull { it.key == selectedModelKey }
+}

@@ -13,7 +13,7 @@ class PodsAppApiService : BaseAppApiService() {
     override fun register(api: AppApiRegistry) = PodsApi(application as PodsApp).register(api)
 }
 
-private const val MAX_BATCH = 25
+private const val MAX_BATCH = 100
 private fun invalid(message: String): Nothing = throw AppApiError("INVALID_ARGUMENT", message)
 private fun missing(): Nothing = throw AppApiError("NOT_FOUND", "Unknown show or episode")
 private fun JSONObject.string(key: String) = (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
@@ -89,10 +89,10 @@ internal class PodsApi(private val app: PodsApp) {
         }
         method("episode", "Episode details and plain text notes. Supply feedId and id, or compound feedId:id.",
             inputSchema(feed, id, required = listOf("id"))) { a ->
-            val ep = if (a.has("feedId")) resolve(a).episode else {
+            val ep = if (a.has("feedId")) resolve(a, requireMedia = false).episode else {
                 val (fid, eid) = Keys.parseQueueId(a.string("id").replaceFirst(':', '.'))
                     ?: invalid("Supply feedId and id")
-                resolve(fid, eid).episode
+                resolve(fid, eid, requireMedia = false).episode
             }
             metadata(ep).put("summary", RssParser.cleanHtml(ep.summary))
                 .put("notes", RssParser.cleanHtml(repo.getShowNotesHtml(ep.feedId, ep.id)))
@@ -101,9 +101,41 @@ internal class PodsApi(private val app: PodsApp) {
                 .put("fileSizeBytes", ep.fileSizeBytes).put("playedAt", ep.playedAt)
                 .put("programmeDurationMs", ep.programmeDurationMs)
         }
-        method("transcript", "Read a local excerpt, up to 16000 characters. Never starts transcription.",
-            inputSchema(feed, id, "startMs" to "integer", "endMs" to "integer", "maxChars" to "integer",
+        method("transcript", "Read a local excerpt, up to 16000 characters. Pass cursor (char offset) to continue. Never starts transcription.",
+            inputSchema(feed, id, "startMs" to "integer", "endMs" to "integer", "maxChars" to "integer", cursor,
                 required = listOf("feedId", "id")), sensitivity = "private", handle = ::excerpt)
+        method("play", "Start or resume playing an episode, or resume current playback if no episode is supplied",
+            inputSchema(feed, id, "positionMs" to "integer"), mutating = true) { a ->
+            if (a.has("feedId") || a.has("id")) {
+                val resolved = resolve(a, requireMedia = true)
+                controller.play(PlayTarget.SpecificEpisode(resolved.episode.feedId, resolved.episode.id))
+                if (a.has("positionMs")) {
+                    val pos = a.getLong("positionMs").coerceAtLeast(0L)
+                    controller.seekTo(pos)
+                }
+                JSONObject().put("playing", true).put("episode", metadata(resolved.episode))
+            } else {
+                controller.play(PlayTarget.Resume)
+                val state = controller.playbackState.value
+                JSONObject().put("playing", true).put("episode", state.episode?.let(::metadata) ?: JSONObject.NULL)
+            }
+        }
+        method("player", "Control playback: action is play, pause, toggle, or seek (with positionMs)",
+            inputSchema("action" to "string", "positionMs" to "integer", required = listOf("action")), mutating = true) { a ->
+            when (a.string("action").lowercase()) {
+                "play" -> controller.play(PlayTarget.Resume)
+                "pause" -> controller.pause()
+                "toggle" -> controller.togglePlayPause()
+                "seek" -> {
+                    if (!a.has("positionMs")) invalid("Expected positionMs")
+                    controller.seekTo(a.getLong("positionMs").coerceAtLeast(0L))
+                }
+                else -> invalid("Use action play, pause, toggle, or seek")
+            }
+            val state = controller.playbackState.value
+            JSONObject().put("playing", state.isPlaying).put("positionMs", state.positionMs)
+                .put("episode", state.episode?.let(::metadata) ?: JSONObject.NULL)
+        }
         method("queue", "List Up Next and the parked episode", inputSchema(limit, cursor)) { a ->
             a.page(controller.queueState.value.drop(a.offset())) { metadata(it.episode) }
                 .put("parked", controller.playbackState.value.episode?.let(::metadata) ?: JSONObject.NULL)
@@ -142,7 +174,7 @@ internal class PodsApi(private val app: PodsApp) {
             show(feed)
         }
 
-        fun batch(name: String, description: String, action: suspend (List<QueuedEpisode>, JSONObject) -> Unit) {
+        fun batch(name: String, description: String, requireMedia: Boolean = true, action: suspend (List<QueuedEpisode>, JSONObject) -> Unit) {
             val fields = mutableListOf("episodes" to "array")
             if (name == "star") fields += starred
             val schema = inputSchema(*fields.toTypedArray(), required = listOf("episodes"))
@@ -152,24 +184,24 @@ internal class PodsApi(private val app: PodsApp) {
             method(name, description, schema, mutating = true, network = name == "download") { a ->
                 val array = a.optJSONArray("episodes") ?: invalid("Expected episodes")
                 if (array.length() !in 1..MAX_BATCH) invalid("Supply 1 to $MAX_BATCH episodes")
-                val rows = List(array.length()) { resolve(array.getJSONObject(it)) }.distinctBy { it.episode.mediaId }
+                val rows = List(array.length()) { resolve(array.getJSONObject(it), requireMedia = requireMedia) }.distinctBy { it.episode.mediaId }
                 action(rows, a)
                 JSONObject().put("count", rows.size)
             }
         }
-        batch("star", "Star episodes, or unstar with starred=false") { rows, a ->
+        batch("star", "Star episodes, or unstar with starred=false", requireMedia = false) { rows, a ->
             controller.setStarred(rows.map { it.episode }, a.flag("starred") ?: true)
         }
         batch("download", "Queue manual downloads, including while offline") { rows, _ ->
             app.downloader.enqueue(rows.map { it.episode.feedId to it.episode.id })
         }
         batch("queueAdd", "Append to Up Next, parking the first if idle") { rows, _ -> controller.editQueue(rows, true) }
-        batch("queueRemove", "Remove from Up Next") { rows, _ -> controller.editQueue(rows, false) }
+        batch("queueRemove", "Remove from Up Next", requireMedia = false) { rows, _ -> controller.editQueue(rows, false) }
     }
 
-    private fun resolve(a: JSONObject) = resolve(a.string("feedId"), a.string("id"))
-    private fun resolve(feedId: String, id: String) = QueuedEpisode(
-        repo.getEpisode(feedId, id)?.takeIf { it.mediaUrl.isNotBlank() } ?: missing(),
+    private fun resolve(a: JSONObject, requireMedia: Boolean = true) = resolve(a.string("feedId"), a.string("id"), requireMedia)
+    private fun resolve(feedId: String, id: String, requireMedia: Boolean = true) = QueuedEpisode(
+        repo.getEpisode(feedId, id)?.takeIf { !requireMedia || it.mediaUrl.isNotBlank() || it.localPath != null } ?: missing(),
         repo.getFeed(feedId) ?: missing(),
     )
 
@@ -191,11 +223,13 @@ internal class PodsApi(private val app: PodsApp) {
         .put("hasTranscript", transcripts.hasTranscript(ep.feedId, ep.id))
 
     private fun excerpt(a: JSONObject): JSONObject {
-        val ep = resolve(a).episode
+        val ep = resolve(a, requireMedia = false).episode
         val start = if (a.has("startMs")) a.getLong("startMs") else 0L
         val end = if (a.has("endMs")) a.getLong("endMs") else Long.MAX_VALUE
         if (start < 0 || end <= start) invalid("Invalid transcript range")
         val max = a.optInt("maxChars", 4000).coerceIn(1, 16000)
+        val offset = a.offset()
+        val need = offset + max + 1
         val text = StringBuilder()
         val available = transcripts.visitSegments(ep.feedId, ep.id) { cue ->
             val time = cue.startMs ?: cue.sortMs
@@ -203,11 +237,19 @@ internal class PodsApi(private val app: PodsApp) {
             if (cue.endMs?.let { it <= start } ?: (time < start)) return@visitSegments true
             if (text.isNotEmpty()) text.append('\n')
             cue.speaker?.let { text.append(it).append(": ") }
-            text.append(cue.text, 0, minOf(cue.text.length, (max + 1 - text.length).coerceAtLeast(0)))
-            text.length <= max
+            val remaining = (need - text.length).coerceAtLeast(0)
+            text.append(cue.text, 0, minOf(cue.text.length, remaining))
+            text.length < need
         }
         if (!available) throw AppApiError("NOT_AVAILABLE", "No local transcript")
-        val size = if (text.length > max && text[max - 1].isHighSurrogate()) max - 1 else minOf(max, text.length)
-        return JSONObject().put("text", text.substring(0, size)).put("truncated", text.length > max)
+        if (offset >= text.length) {
+            return JSONObject().put("text", "").put("truncated", false)
+        }
+        val slice = text.substring(offset)
+        val truncated = slice.length > max
+        val size = if (truncated && slice[max - 1].isHighSurrogate()) max - 1 else minOf(max, slice.length)
+        return JSONObject().put("text", slice.substring(0, size)).put("truncated", truncated).apply {
+            if (truncated) put("nextCursor", (offset + size).toString())
+        }
     }
 }

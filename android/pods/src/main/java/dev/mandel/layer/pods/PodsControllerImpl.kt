@@ -67,6 +67,7 @@ import dev.mandel.layer.pods.model.StarState
 import dev.mandel.layer.pods.playback.speedKey
 import dev.mandel.layer.pods.model.ShowDetailState
 import dev.mandel.layer.pods.model.SleepTimerPresets
+import dev.mandel.layer.pods.model.TasteModelOption
 import dev.mandel.layer.pods.model.TastePayloadPreview
 import dev.mandel.layer.pods.model.TasteProfile
 import dev.mandel.layer.pods.model.TasteProfileUi
@@ -94,7 +95,7 @@ import dev.mandel.layer.pods.taste.RecommendationBlend
 import dev.mandel.layer.pods.taste.ScoreCandidateInput
 import dev.mandel.layer.pods.taste.TasteEvidenceBuilder
 import dev.mandel.layer.pods.taste.TasteInference
-import dev.mandel.layer.pods.taste.TasteScoringMode
+import dev.mandel.layer.pods.taste.TasteModels
 import dev.mandel.layer.pods.transcript.AutoTranscribeScheduler
 import dev.mandel.layer.pods.transcript.TranscriptResolver
 import dev.mandel.layer.pods.transcript.TranscriptTimeline
@@ -2869,13 +2870,18 @@ class PodsControllerImpl(
         }
     }
 
-    override fun setCloudRecommendationsEnabled(enabled: Boolean) {
-        localPrefs.tasteCloudEnabled = enabled
-        _tasteProfileState.update { it.copy(cloudEnabled = enabled, lastError = null) }
-        val filtered = filterVisibleAiScores(tasteRepo.profile.value, tasteRepo.scores.value)
-        _episodeAiScores.value = filtered
-        reapplyTasteBlendToPredictions(annotateOnly = false)
-        if (enabled) refreshTasteRouteInfo()
+    override fun selectTasteModel(key: String) {
+        val model = _tasteProfileState.value.availableModels.firstOrNull { it.key == key } ?: return
+        localPrefs.tasteModelKey = key
+        val turnCloudOn = !model.local && !localPrefs.tasteCloudEnabled
+        if (turnCloudOn) localPrefs.tasteCloudEnabled = true
+        _tasteProfileState.update {
+            it.copy(selectedModelKey = key, cloudEnabled = localPrefs.tasteCloudEnabled, lastError = null)
+        }
+        if (turnCloudOn) {
+            _episodeAiScores.value = filterVisibleAiScores(tasteRepo.profile.value, tasteRepo.scores.value)
+            reapplyTasteBlendToPredictions(annotateOnly = false)
+        }
     }
 
     override fun setIncludeTranscriptExcerpts(enabled: Boolean) {
@@ -2883,80 +2889,59 @@ class PodsControllerImpl(
         _tasteProfileState.update { it.copy(includeTranscriptExcerpts = enabled) }
     }
 
-    override fun approveCloudRoute(routeKey: String) {
-        localPrefs.tasteApprovedRouteKey = routeKey
-    }
-
-    override fun isCurrentCloudRouteApproved(): Boolean {
-        val r = _tasteProfileState.value.route
-        val key = "${r.providerLabel.orEmpty()}:${r.modelId.orEmpty()}"
-        return key.length > 1 && localPrefs.tasteApprovedRouteKey == key
-    }
-
     override fun refreshTasteRouteInfo() {
-        scope.launch {
-            val route = tasteInference.probeRouteInfo()
-            _tasteProfileState.update { it.copy(route = route) }
-        }
+        scope.launch { probeTasteModel() }
     }
 
-    override suspend fun previewTasteProfileUpdate(useLocalOnly: Boolean): TastePayloadPreview? =
+    /** Asks Layer what's available now and returns the model to use, or null if there is none. */
+    private suspend fun probeTasteModel(): TasteModelOption? {
+        val route = tasteInference.probeRouteInfo()
+        val model = TasteModels.resolve(route, localPrefs.tasteModelKey, localPrefs.tasteCloudEnabled)
+        _tasteProfileState.update { it.copy(route = route, selectedModelKey = model?.key) }
+        return model
+    }
+
+    private fun noTasteModelMessage(): String =
+        if (_tasteProfileState.value.route.layerAvailable) "Choose a model first."
+        else "Layer's AI isn't reachable right now. Try again in a moment."
+
+    override suspend fun previewTasteProfileUpdate(): TastePayloadPreview? =
         withContext(Dispatchers.IO) {
-            val profile = tasteRepo.getProfile()
             val evidence = buildEvidenceDigests(includeExcerpts = localPrefs.tasteIncludeExcerpts)
             if (evidence.isEmpty()) return@withContext null
-            val route = tasteInference.probeRouteInfo()
-            _tasteProfileState.update { it.copy(route = route) }
+            val model = probeTasteModel() ?: return@withContext null
             tasteInference.buildProfileUpdatePreview(
-                profile = profile,
+                profile = tasteRepo.getProfile(),
                 evidenceItems = evidence,
-                route = route,
+                model = model,
                 includeExcerpts = localPrefs.tasteIncludeExcerpts,
-                isLocal = useLocalOnly,
             )
         }
 
-    override suspend fun previewTasteRecommendations(useLocalOnly: Boolean): TastePayloadPreview? =
+    override suspend fun previewTasteRecommendations(): TastePayloadPreview? =
         withContext(Dispatchers.IO) {
             val profile = tasteRepo.getProfile()
             if (profile.isEmpty) return@withContext null
             val candidates = buildTop20ScoreCandidates(includeExcerpts = localPrefs.tasteIncludeExcerpts)
             if (candidates.isEmpty()) return@withContext null
-            val route = tasteInference.probeRouteInfo()
-            _tasteProfileState.update { it.copy(route = route) }
+            val model = probeTasteModel() ?: return@withContext null
             tasteInference.buildScoreBatchPreview(
                 profile = profile,
                 candidates = candidates,
-                route = route,
+                model = model,
                 includeExcerpts = localPrefs.tasteIncludeExcerpts,
-                isLocal = useLocalOnly,
             )
         }
 
-    private suspend fun verifyCloudTasteApproved(): String? {
-        if (!localPrefs.tasteCloudEnabled) {
-            return "Enable cloud AI recommendations before sending listening digests."
-        }
-        val probedRoute = tasteInference.probeRouteInfo()
-        _tasteProfileState.update { it.copy(route = probedRoute) }
-        val routeKey = "${probedRoute.providerLabel.orEmpty()}:${probedRoute.modelId.orEmpty()}"
-        if (routeKey.length <= 1 || localPrefs.tasteApprovedRouteKey != routeKey) {
-            return "Review and approve the active cloud model route before sending listening digests."
-        }
-        return null
-    }
-
-    override fun generateTasteUpdate(useLocalOnly: Boolean) {
+    override fun generateTasteUpdate() {
         if (tasteGenerateJob?.isActive == true) return
         tasteGenerateJob = scope.launch {
             _tasteProfileState.update { it.copy(isGeneratingProfile = true, lastError = null) }
             try {
-                if (!useLocalOnly) {
-                    val deniedReason = verifyCloudTasteApproved()
-                    if (deniedReason != null) {
-                        _tasteProfileState.update { it.copy(isGeneratingProfile = false, lastError = deniedReason) }
-                        return@launch
-                    }
+                val model = probeTasteModel()
+                if (model == null) {
+                    _tasteProfileState.update { it.copy(isGeneratingProfile = false, lastError = noTasteModelMessage()) }
+                    return@launch
                 }
                 val profile = tasteRepo.getProfile()
                 val evidence = buildEvidenceDigests(includeExcerpts = localPrefs.tasteIncludeExcerpts)
@@ -2964,7 +2949,7 @@ class PodsControllerImpl(
                     val res = tasteInference.generateProfileProposal(
                         profile = profile,
                         evidenceItems = evidence,
-                        useLocalOnly = useLocalOnly,
+                        model = model,
                     )
                 ) {
                     is ProfileGenerationResult.Success -> {
@@ -2990,17 +2975,15 @@ class PodsControllerImpl(
         }
     }
 
-    override fun refreshTasteRecommendations(useLocalOnly: Boolean) {
+    override fun refreshTasteRecommendations() {
         if (tasteScoreJob?.isActive == true) return
         tasteScoreJob = scope.launch {
             _tasteProfileState.update { it.copy(isRefreshingScores = true, lastError = null) }
             try {
-                if (!useLocalOnly) {
-                    val deniedReason = verifyCloudTasteApproved()
-                    if (deniedReason != null) {
-                        _tasteProfileState.update { it.copy(isRefreshingScores = false, lastError = deniedReason) }
-                        return@launch
-                    }
+                val model = probeTasteModel()
+                if (model == null) {
+                    _tasteProfileState.update { it.copy(isRefreshingScores = false, lastError = noTasteModelMessage()) }
+                    return@launch
                 }
                 val profile = tasteRepo.getProfile()
                 if (profile.isEmpty) {
@@ -3013,12 +2996,10 @@ class PodsControllerImpl(
                     return@launch
                 }
                 val candidates = buildTop20ScoreCandidates(includeExcerpts = localPrefs.tasteIncludeExcerpts)
-                val mode = if (useLocalOnly) TasteScoringMode.LOCAL_OVERNIGHT else TasteScoringMode.CLOUD_BATCH
-                when (val res = tasteInference.scoreEpisodes(profile = profile, candidates = candidates, mode = mode)) {
+                when (val res = tasteInference.scoreEpisodes(profile = profile, candidates = candidates, model = model)) {
                     is BatchScoringResult.Success -> {
                         val now = System.currentTimeMillis()
-                        val providerLabel = res.route?.displayName?.ifBlank { res.route.provider.label }
-                            ?: if (useLocalOnly) "On device" else "Cloud"
+                        val providerLabel = res.route?.displayName?.ifBlank { res.route.provider.label } ?: model.label
                         localPrefs.tasteLastRefreshAtMs = now
                         localPrefs.tasteLastProviderLabel = providerLabel
                         localPrefs.tasteLastCostLabel = res.costLabel

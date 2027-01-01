@@ -135,19 +135,21 @@ class PodsLocalPrefs(context: Context) {
         }
 
     // Device-local AI / Taste preferences (never synced via Layer KV per privacy policy)
+    /** On unless the user turned it off: the key is only there once they've chosen. */
     var tasteCloudEnabled: Boolean
-        get() = sp.getBoolean(KEY_TASTE_CLOUD_ENABLED, false)
+        get() = sp.getBoolean(KEY_TASTE_CLOUD_ENABLED, true)
         set(value) { sp.edit().putBoolean(KEY_TASTE_CLOUD_ENABLED, value).apply() }
 
     var tasteIncludeExcerpts: Boolean
         get() = sp.getBoolean(KEY_TASTE_INCLUDE_EXCERPTS, false)
         set(value) { sp.edit().putBoolean(KEY_TASTE_INCLUDE_EXCERPTS, value).apply() }
 
-    var tasteApprovedRouteKey: String?
-        get() = sp.getString(KEY_TASTE_APPROVED_ROUTE, null)?.takeIf { it.isNotBlank() }
+    /** The model the user picked, or null to follow the default. */
+    var tasteModelKey: String?
+        get() = sp.getString(KEY_TASTE_MODEL, null)?.takeIf { it.isNotBlank() }
         set(value) {
-            if (value.isNullOrBlank()) sp.edit().remove(KEY_TASTE_APPROVED_ROUTE).apply()
-            else sp.edit().putString(KEY_TASTE_APPROVED_ROUTE, value).apply()
+            if (value.isNullOrBlank()) sp.edit().remove(KEY_TASTE_MODEL).apply()
+            else sp.edit().putString(KEY_TASTE_MODEL, value).apply()
         }
 
     var tasteLastRefreshAtMs: Long
@@ -209,7 +211,7 @@ class PodsLocalPrefs(context: Context) {
         private const val KEY_EP_SHOW_AD_CUTS = "ep_display_show_ad_cuts"
         private const val KEY_TASTE_CLOUD_ENABLED = "taste_cloud_enabled"
         private const val KEY_TASTE_INCLUDE_EXCERPTS = "taste_include_excerpts"
-        private const val KEY_TASTE_APPROVED_ROUTE = "taste_approved_route"
+        private const val KEY_TASTE_MODEL = "taste_model"
         private const val KEY_TASTE_LAST_REFRESH_AT = "taste_last_refresh_at"
         private const val KEY_TASTE_LAST_PROVIDER = "taste_last_provider"
         private const val KEY_TASTE_LAST_COST = "taste_last_cost"

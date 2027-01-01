@@ -1,6 +1,5 @@
 package dev.mandel.layer.pods.taste
 
-import dev.mandel.layer.client.inference.Availability
 import dev.mandel.layer.client.inference.Capabilities
 import dev.mandel.layer.client.inference.CostSource
 import dev.mandel.layer.client.inference.InferenceError
@@ -18,6 +17,7 @@ import dev.mandel.layer.client.inference.Usage
 import dev.mandel.layer.pods.model.Episode
 import dev.mandel.layer.pods.model.EpisodeAiScore
 import dev.mandel.layer.pods.model.Feed
+import dev.mandel.layer.pods.model.TasteModelOption
 import dev.mandel.layer.pods.model.TastePayloadPreview
 import dev.mandel.layer.pods.model.TastePreviewKind
 import dev.mandel.layer.pods.model.TasteProfile
@@ -51,22 +51,12 @@ sealed interface BatchScoringResult {
     data class Failure(val message: String, val code: InferenceErrorCode? = null) : BatchScoringResult
 }
 
-enum class TasteScoringMode {
-    /** On-demand batched cloud scoring across top-20 For You candidates (explicit opt-in). */
-    CLOUD_BATCH,
-
-    /** Overnight charging local scoring using Gemma 4 (`Privacy.LOCAL_ONLY`, free / $0). */
-    LOCAL_OVERNIGHT,
-}
-
 /**
- * Provider-agnostic Taste inference engine built on Layer's shared inference SDK (`LayerInference`).
+ * Taste inference on Layer's shared inference SDK (`LayerInference`).
  *
- * - Supports BOTH on-demand batched `SMART_CLOUD` scoring (`Privacy.ALLOW_CLOUD`) and overnight
- *   charging local Gemma 4 scoring (`Privacy.LOCAL_ONLY`, $0) using the exact same Taste Profile
- *   and JSON scoring schema (with `source = "cloud" | "local"` metadata).
- * - Never enforces artificial local cloud dollar blocking caps; keeps 1 batched request, 7-day
- *   caching, strict output validation, and transparent provider/cost metadata.
+ * Requests from the Taste Profile sheet name the exact model selected there, cloud or on-device.
+ * The overnight charging pass names none and runs on Layer's default on-device model. Both use the
+ * same Taste Profile, JSON schema and strict output validation; scores are cached for 7 days.
  */
 class TasteInference(
     private val submitInference: (InferenceRequest) -> Flow<InferenceEvent>,
@@ -80,36 +70,14 @@ class TasteInference(
     suspend fun probeRouteInfo(): TasteRouteInfo {
         val caps = runCatching { fetchCapabilities() }.getOrNull()
             ?: return TasteRouteInfo(layerAvailable = false)
-
-        val smartCloudId = caps.defaults[Tier.SMART_CLOUD]
-        val cloudProfile = caps.profiles.firstOrNull { it.id == smartCloudId && !it.local }
-            ?: caps.profiles.firstOrNull { !it.local && it.availability == Availability.READY }
-            ?: caps.profiles.firstOrNull { !it.local }
-
-        val localProfile = caps.profiles.firstOrNull { it.local && it.availability == Availability.READY }
-            ?: caps.models.firstOrNull { it.provider.local && it.availability == Availability.READY }?.let { null }
-        val localReady = localProfile != null ||
-            caps.models.any { it.provider.local && it.availability == Availability.READY }
-
-        return TasteRouteInfo(
-            layerAvailable = true,
-            localAvailable = localReady,
-            localGranted = caps.localGranted,
-            cloudAvailable = cloudProfile != null && cloudProfile.availability == Availability.READY,
-            cloudGranted = caps.cloudGranted,
-            providerLabel = cloudProfile?.provider?.label,
-            modelId = cloudProfile?.modelId,
-            displayName = cloudProfile?.label,
-            includedInPlan = cloudProfile?.provider == Provider.CHATGPT,
-        )
+        return TasteModels.routeInfo(caps)
     }
 
     fun buildProfileUpdatePreview(
         profile: TasteProfile,
         evidenceItems: List<Pair<TasteEvidenceItem, EpisodeDigest>>,
-        route: TasteRouteInfo,
+        model: TasteModelOption,
         includeExcerpts: Boolean,
-        isLocal: Boolean = false,
     ): TastePayloadPreview {
         val prompt = buildProfilePrompt(profile, evidenceItems)
         val estIn = estimateTokens(prompt)
@@ -117,27 +85,22 @@ class TasteInference(
         return TastePayloadPreview(
             kind = TastePreviewKind.PROFILE_UPDATE,
             prompt = prompt,
-            providerLabel = if (isLocal) "On device (Gemma 4)" else (route.providerLabel ?: "Configured cloud provider"),
-            modelId = if (isLocal) "gemma-4" else (route.modelId ?: "smart-cloud"),
+            providerLabel = "${model.label} · ${model.tag}",
+            modelId = model.modelId,
             episodeCount = evidenceItems.size,
             includeExcerpts = includeExcerpts,
             estimatedInputTokens = estIn,
             estimatedOutputTokens = estOut,
-            costDescription = when {
-                isLocal -> "On device · Free"
-                route.includedInPlan -> "Included in plan · usage limits apply"
-                else -> "Billed by ${route.providerLabel ?: "your AI provider"} (~$estIn input / ~$estOut output tokens)"
-            },
-            isLocal = isLocal,
+            costDescription = previewCost(model, estIn, estOut),
+            isLocal = model.local,
         )
     }
 
     fun buildScoreBatchPreview(
         profile: TasteProfile,
         candidates: List<ScoreCandidateInput>,
-        route: TasteRouteInfo,
+        model: TasteModelOption,
         includeExcerpts: Boolean,
-        isLocal: Boolean = false,
     ): TastePayloadPreview {
         val prompt = buildScoringPrompt(profile, candidates)
         val estIn = estimateTokens(prompt)
@@ -145,18 +108,14 @@ class TasteInference(
         return TastePayloadPreview(
             kind = TastePreviewKind.SCORE_RECOMMENDATIONS,
             prompt = prompt,
-            providerLabel = if (isLocal) "On device (Gemma 4)" else (route.providerLabel ?: "Configured cloud provider"),
-            modelId = if (isLocal) "gemma-4" else (route.modelId ?: "smart-cloud"),
+            providerLabel = "${model.label} · ${model.tag}",
+            modelId = model.modelId,
             episodeCount = candidates.size,
             includeExcerpts = includeExcerpts,
             estimatedInputTokens = estIn,
             estimatedOutputTokens = estOut,
-            costDescription = when {
-                isLocal -> "On device · Free"
-                route.includedInPlan -> "Included in plan · usage limits apply"
-                else -> "Billed by ${route.providerLabel ?: "your AI provider"} (~$estIn input / ~$estOut output tokens)"
-            },
-            isLocal = isLocal,
+            costDescription = previewCost(model, estIn, estOut),
+            isLocal = model.local,
         )
     }
 
@@ -167,7 +126,7 @@ class TasteInference(
     suspend fun generateProfileProposal(
         profile: TasteProfile,
         evidenceItems: List<Pair<TasteEvidenceItem, EpisodeDigest>>,
-        useLocalOnly: Boolean = false,
+        model: TasteModelOption,
         nowMs: Long = System.currentTimeMillis(),
     ): ProfileGenerationResult {
         if (evidenceItems.isEmpty()) {
@@ -175,10 +134,11 @@ class TasteInference(
         }
         val prompt = buildProfilePrompt(profile, evidenceItems)
         val request = InferenceRequest(
-            target = Target.TierTarget(if (useLocalOnly) Tier.FAST_LOCAL else Tier.SMART_CLOUD),
+            target = Target.Model(model.accountId, model.modelId),
             parts = listOf(Part.Text(prompt)),
-            privacy = if (useLocalOnly) Privacy.LOCAL_ONLY else Privacy.ALLOW_CLOUD,
-            maxOutputTokens = 400,
+            privacy = if (model.local) Privacy.LOCAL_ONLY else Privacy.ALLOW_CLOUD,
+            // Cloud models may spend output tokens on reasoning first.
+            maxOutputTokens = if (model.local) 400 else 1600,
             temperature = 0.1f,
         )
         val collected = collectTextResponse(request)
@@ -195,25 +155,21 @@ class TasteInference(
                 proposedLearnedText = learnedText,
                 baseRevision = profile.revision,
                 generatedAt = nowMs,
-                modelId = route?.modelId ?: if (useLocalOnly) "local" else "smart-cloud",
-                providerLabel = route?.displayName?.ifBlank { route.provider.label }
-                    ?: if (useLocalOnly) "On device" else "Cloud",
+                modelId = route?.modelId ?: model.modelId,
+                providerLabel = route?.displayName?.ifBlank { route.provider.label } ?: model.label,
                 costDescription = costLabel,
             ),
         )
     }
 
     /**
-     * Provider-agnostic batched episode scoring routine.
-     * Uses the exact same Taste Profile + JSON scoring schema for both:
-     * - [TasteScoringMode.CLOUD_BATCH]: single `SMART_CLOUD` request over top-20 For You candidates
-     * - [TasteScoringMode.LOCAL_OVERNIGHT]: local Gemma 4 (`Privacy.LOCAL_ONLY`) pass over newly
-     *   transcribed episodes while charging
+     * Scores up to [RecommendationBlend.TOP_N] episodes in one request on [model], or on Layer's
+     * default on-device model when it's null (the overnight pass over new transcripts).
      */
     suspend fun scoreEpisodes(
         profile: TasteProfile,
         candidates: List<ScoreCandidateInput>,
-        mode: TasteScoringMode,
+        model: TasteModelOption?,
         nowMs: Long = System.currentTimeMillis(),
     ): BatchScoringResult {
         if (profile.isEmpty) {
@@ -225,12 +181,13 @@ class TasteInference(
 
         val capped = candidates.take(RecommendationBlend.TOP_N)
         val prompt = buildScoringPrompt(profile, capped)
-        val isLocal = mode == TasteScoringMode.LOCAL_OVERNIGHT
+        val isLocal = model?.local ?: true
         val request = InferenceRequest(
-            target = Target.TierTarget(if (isLocal) Tier.FAST_LOCAL else Tier.SMART_CLOUD),
+            target = if (model != null) Target.Model(model.accountId, model.modelId) else Target.TierTarget(Tier.FAST_LOCAL),
             parts = listOf(Part.Text(prompt)),
             privacy = if (isLocal) Privacy.LOCAL_ONLY else Privacy.ALLOW_CLOUD,
-            maxOutputTokens = if (isLocal) 800 else 1600,
+            // 800 is enough for an overnight batch, but not for a full one.
+            maxOutputTokens = if (isLocal) (capped.size * 60).coerceIn(800, 1600) else 1600,
             temperature = 0.1f,
         )
         val collected = collectTextResponse(request)
@@ -243,7 +200,7 @@ class TasteInference(
             ?: return BatchScoringResult.Failure("Model response failed validation. Previous recommendations kept.")
 
         val route = collected.route
-        val modelId = route?.modelId?.ifBlank { null } ?: if (isLocal) "local-gemma" else "smart-cloud"
+        val modelId = route?.modelId?.ifBlank { null } ?: model?.modelId ?: "local-gemma"
         val source = if (isLocal || route?.local == true) EpisodeAiScore.SOURCE_LOCAL else EpisodeAiScore.SOURCE_CLOUD
         val expiresAt = nowMs + SCORE_TTL_MS
 
@@ -511,6 +468,12 @@ class TasteInference(
                     else "Billed by provider"
                 }
             }
+        }
+
+        private fun previewCost(model: TasteModelOption, estIn: Int, estOut: Int): String = when {
+            model.local -> "On device · Free"
+            model.includedInPlan -> "Included in plan · usage limits apply"
+            else -> "Billed by ${model.tag} (~$estIn input / ~$estOut output tokens)"
         }
 
         private fun estimateTokens(text: String): Int =

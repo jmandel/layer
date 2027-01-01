@@ -96,6 +96,13 @@ class InferenceStore private constructor(context: Context) {
                 return InferenceGrant(principal, localAllowed = local, cloudAllowed = cloud, updatedAtMs = c.getLong(2))
             }
         }
+        if (principal.startsWith("dev.mandel.layer.")) {
+            return InferenceGrant(
+                principal,
+                localAllowed = true,
+                cloudAllowed = !isCloudProhibited(principal),
+            )
+        }
         return InferenceGrant(principal, localAllowed = false, cloudAllowed = false)
     }
 

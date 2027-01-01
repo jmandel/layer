@@ -23,7 +23,6 @@ import dev.mandel.layer.pods.playback.AdCutPlan
 import dev.mandel.layer.pods.taste.EpisodeDigestBuilder
 import dev.mandel.layer.pods.taste.ScoreCandidateInput
 import dev.mandel.layer.pods.taste.BatchScoringResult
-import dev.mandel.layer.pods.taste.TasteScoringMode
 import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.time.ZoneId
@@ -340,7 +339,7 @@ class AutoTranscribeWorker(
             val res = app.tasteInference.scoreEpisodes(
                 profile = profile,
                 candidates = candidates,
-                mode = TasteScoringMode.LOCAL_OVERNIGHT,
+                model = null, // Layer's default on-device model, whatever is chosen for the buttons.
                 nowMs = now,
             )
         ) {

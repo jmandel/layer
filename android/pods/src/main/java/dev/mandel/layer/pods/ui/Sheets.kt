@@ -131,7 +131,6 @@ private fun SheetItem(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Boolean = false) {
-    val ctx = LocalContext.current
     // Live + seeded synchronously, so actions stay right if a download finishes while open (H6, M12).
     val live by remember(opened.mediaId) { a.c.observeEpisode(opened.feedId, opened.id) }
         .collectAsState(initial = remember(opened.mediaId) { a.c.peekEpisode(opened.feedId, opened.id) })
@@ -144,9 +143,10 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
     val current = playback.episode?.let { it.id == ep.id && it.feedId == ep.feedId } == true
     val now = rememberMinute()
     val pair = listOf(ep.feedId to ep.id)
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     fun done(f: () -> Unit) { f(); a.dismiss() }
 
-    ModalBottomSheet(onDismissRequest = { a.dismiss() }) {
+    ModalBottomSheet(onDismissRequest = { a.dismiss() }, sheetState = sheet) {
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp).verticalScroll(rememberScrollState())) {
             Row(Modifier.padding(horizontal = 24.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Artwork(ep.imageUrl, feed?.title ?: ep.showTitle, Modifier.size(48.dp), fallbackUrl = feed?.imageUrl)
@@ -211,9 +211,6 @@ fun EpisodeSheet(a: Actions, opened: Episode, fromShow: Boolean, predicted: Bool
             }
             if (fromShow) SheetItem(PodsIcons.SelectAll, "Select") { done { a.vm.toggleSelect(ep.feedId, ep.id) } }
             else SheetItem(PodsIcons.Podcasts, "Go to ${feed?.title ?: "show"}") { done { a.openShow(ep.feedId) } }
-            if (feed != null) SheetItem(PodsIcons.AddToHomeScreen, "Pin ${feed.title} to home screen", "One tap plays the latest episode") {
-                done { if (!PodsShortcuts.requestPin(ctx, feed)) a.snack("This launcher can't pin shortcuts") }
-            }
         }
     }
 }

@@ -52,8 +52,8 @@ class PodsAppApiServiceTest {
 
     @Test fun schemaAndAccess() {
         val views = setOf("shows", "find", "episodes", "episode", "queue", "status", "transcript")
-        val changes = setOf("subscribe", "configure", "download", "star", "queueAdd", "queueRemove")
-        assertEquals(13, api.describe().getJSONArray("methods").length())
+        val changes = setOf("subscribe", "configure", "download", "star", "queueAdd", "queueRemove", "play", "player")
+        assertEquals(15, api.describe().getJSONArray("methods").length())
         for (name in views + changes) {
             val method = api[name]
             assertEquals(name in changes, method.mutating)
@@ -62,7 +62,7 @@ class PodsAppApiServiceTest {
         }
         val items = api["star"].descriptor.getJSONObject("inputSchema").getJSONObject("properties")
             .getJSONObject("episodes")
-        assertEquals(25, items.getInt("maxItems"))
+        assertEquals(100, items.getInt("maxItems"))
         assertEquals(2, items.getJSONObject("items").getJSONArray("required").length())
     }
 
@@ -113,7 +113,7 @@ class PodsAppApiServiceTest {
 
     @Test fun queueOrderAndBatchValidation() = runBlocking {
         for (name in listOf("star", "queueAdd", "queueRemove", "download")) {
-            val error = runCatching { call(name, batch(*IntArray(26) { 1 })) }.exceptionOrNull()
+            val error = runCatching { call(name, batch(*IntArray(101) { 1 })) }.exceptionOrNull()
             assertEquals("INVALID_ARGUMENT", (error as AppApiError).code)
         }
         assertTrue(runCatching { call("queueAdd", batch(1, 9)) }.isFailure)
@@ -142,6 +142,9 @@ class PodsAppApiServiceTest {
         val excerpt = call("transcript", args.put("maxChars", 3))
         assertEquals("Sec", excerpt.getString("text"))
         assertTrue(excerpt.getBoolean("truncated"))
+        val next = call("transcript", args.put("maxChars", 10).put("cursor", excerpt.getString("nextCursor")))
+        assertEquals("ond", next.getString("text"))
+        assertFalse(next.getBoolean("truncated"))
     }
 
     @Suppress("DEPRECATION")

@@ -209,14 +209,14 @@ interface PodsController {
     /** Resets both manual and learned sections and returns the previous profile for Undo. */
     fun resetAllTaste(): TasteProfile? = null
     fun restoreTasteProfile(snapshot: TasteProfile) {}
-    fun setCloudRecommendationsEnabled(enabled: Boolean) {}
+    /** Uses this model (its `TasteModelOption.key`) from now on. Choosing a cloud model also turns cloud on. */
+    fun selectTasteModel(key: String) {}
     fun setIncludeTranscriptExcerpts(enabled: Boolean) {}
-    fun approveCloudRoute(routeKey: String) {}
-    fun isCurrentCloudRouteApproved(): Boolean = false
-    suspend fun previewTasteProfileUpdate(useLocalOnly: Boolean = false): TastePayloadPreview? = null
-    suspend fun previewTasteRecommendations(useLocalOnly: Boolean = false): TastePayloadPreview? = null
-    fun generateTasteUpdate(useLocalOnly: Boolean = false) {}
-    fun refreshTasteRecommendations(useLocalOnly: Boolean = false) {}
+    suspend fun previewTasteProfileUpdate(): TastePayloadPreview? = null
+    suspend fun previewTasteRecommendations(): TastePayloadPreview? = null
+    /** This and [refreshTasteRecommendations] run right away on the selected model. */
+    fun generateTasteUpdate() {}
+    fun refreshTasteRecommendations() {}
     fun applyPendingTasteRanking() {}
     fun refreshTasteRouteInfo() {}
 
