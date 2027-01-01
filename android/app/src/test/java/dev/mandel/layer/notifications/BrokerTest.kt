@@ -64,6 +64,17 @@ class BrokerTest {
         assertEquals(1, json.getJSONArray("messages").length())
         assertEquals(2, json.getJSONArray("lines").length())
         assertTrue(json.getJSONArray("actions").getJSONObject(0).getBoolean("reply"))
+
+        // Actionable notifications with empty title/text (e.g. Android MetricStyle Clock timers) are preserved.
+        val timerAction = post.copy(
+            pkg = "com.google.android.deskclock",
+            title = "",
+            text = "",
+            ongoing = true,
+            actions = listOf(JSONObject().put("id", "action-0").put("title", "Pause").put("reply", false).put("opensApp", false)),
+        ).safe()
+        assertNotNull("Actionable blank-text timer notification must not be dropped", timerAction)
+        assertFalse(timerAction!!.json(at).getJSONArray("actions").getJSONObject(0).getBoolean("opensApp"))
     }
 
     @Test

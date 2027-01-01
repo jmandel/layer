@@ -29,9 +29,9 @@ if (msg?.actions?.some(a => a.reply)) {
 // notifications.dismiss(msg)
 ```
 
-- `notifications.recent(app, limit)`: limit is 1–20 (default 10).
+- `notifications.recent(app, limit)`: limit is 1–20 (default 10). Includes ongoing notifications (such as active Clock timers or media controls).
 - `notifications.reply(notification, text, {actionId?})`: sends a free-form inline reply via Android `RemoteInput`. Rejects with `state:"stale"` if the notification changed since you read it, or `state:"gone"` if dismissed. Returns `state:"submitted", deliveryVerified:false`.
-- `notifications.act(notification, actionId)`: invokes a non-reply notification action button.
+- `notifications.act(notification, actionId)`: invokes a non-reply notification action button (by id like `"action-0"` or button title). Actions with `opensApp: false` run in the background without opening the app UI (e.g. Clock's `"Pause"` or `"Add 1 min"`, or `"Mark as read"`).
 - `notifications.dismiss(notification)`: dismisses the notification from the shade.
 
 ## Filters

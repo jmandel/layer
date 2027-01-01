@@ -58,7 +58,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 31;
+    public static final int VERSION = 32;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -1930,6 +1930,26 @@ public final class HelmServer extends IHelmServer.Stub {
             });
             t.start();
             frames.postDelayed(p::destroyForcibly, timeoutMs);
+            return pipe[0];
+        } catch (Exception e) {
+            throw new IllegalStateException(e.toString());
+        } finally {
+            Binder.restoreCallingIdentity(me);
+        }
+    }
+
+    @Override public ParcelFileDescriptor contentOp(String op, String requestJson) {
+        checkCaller();
+        long me = Binder.clearCallingIdentity();
+        try {
+            String result = ContentBridge.run(ctx.getAttributionSource(), op, requestJson);
+            ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+            Thread t = new Thread(() -> {
+                try (java.io.OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
+                    out.write(result.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                } catch (Exception ignored) {}
+            });
+            t.start();
             return pipe[0];
         } catch (Exception e) {
             throw new IllegalStateException(e.toString());

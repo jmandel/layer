@@ -2643,12 +2643,22 @@ class Agent(private val app: Context) {
                 }
             }
         }
-        if (what == "snapshot") {
+        if (what == "snapshot" || what == "waitScreen") {
             if (Tools.Group.PHONE in disabled(id)) return "error: the owner turned off phone for this chat"
             val s = server ?: return "error: phone control is off. Start phone control in Layer"
             val display = store.run(id)?.screen ?: error("Open an app on a connected hidden screen first")
             desks[id]?.usedScreen = true
-            return watches.snapshot(s, display).toString()
+            if (what == "snapshot") return watches.snapshot(s, display).toString()
+            val budget = currentCoroutineContext()[ProgramBudget]
+            return ScreenDiff.waitForChange(
+                args = a,
+                budgetLeftMs = { budget?.left() ?: 60_000L },
+                snapshot = {
+                    val curDisplay = store.run(id)?.screen ?: error("Open an app on a connected hidden screen first")
+                    watches.snapshot(s, curDisplay)
+                },
+                sleep = { ms -> delay(ms) },
+            ).toString()
         }
         if (what in setOf("watch", "watchList", "watchStop")) {
             check(worker.working(id) && authority.coordinator)
@@ -3070,6 +3080,22 @@ class Agent(private val app: Context) {
             "shs" -> coroutineScope {
                 val c = a.getJSONArray("commands")
                 JSONArray(List(c.length()) { async(Dispatchers.IO) { runInterruptible { output(c.getString(it)) }.trimEnd() } }.awaitAll()).toString()
+            }
+            "shRun" -> runInterruptible(Dispatchers.IO) {
+                val arr = a.getJSONArray("argv")
+                require(arr.length() > 0) { "sh.run requires a non-empty command array" }
+                val cmd = (0 until arr.length()).joinToString(" ") { quoted(arr.getString(it)) }
+                val sentinel = "__HELM_EXIT_${java.util.UUID.randomUUID().toString().replace("-", "")}__"
+                val raw = output("$cmd\nprintf '\\n$sentinel%d' \"\$?\"")
+                val idx = raw.lastIndexOf("\n$sentinel")
+                if (idx < 0) return@runInterruptible "error: command ended without exit status: ${raw.trimEnd()}"
+                val body = raw.substring(0, idx).trimEnd()
+                val code = raw.substring(idx + 1 + sentinel.length).trim().toIntOrNull() ?: 1
+                if (code != 0) "error: exit $code${if (body.isNotEmpty()) ": $body" else ""}" else body
+            }
+            "contentQuery", "contentInsert", "contentUpdate", "contentDelete" -> runInterruptible(Dispatchers.IO) {
+                val op = what.removePrefix("content").lowercase()
+                ParcelFileDescriptor.AutoCloseInputStream(server.contentOp(op, a.toString())).use { String(it.readAllBytes()) }
             }
             "read" -> if (server.shell(null, "[ -r ${quoted(path)} ] && echo yes", 10_000).trim() == "yes") output("cat ${quoted(path)}") else "error: can't read $path"
             "write" -> {
@@ -3543,7 +3569,7 @@ class Agent(private val app: Context) {
         internal fun notePackageReplaced() { packageReplaced = true }
         /** Calls that work without phone control, and the tools that don't. */
         private val NO_PHONE = Tools.Group.APPS.calls + setOf("http", "web", "webSearch", "apps", "guide", "guideInfo", "scratch", "learn", "note", "db", "sideChat", "sideChats", "routine", "routineLinux", "routineImport", "modelSearch", "modelAdd", "modelRemove") + Tools.LINUX_COMMANDS.keys
-        private val EXTERNAL_TRIAL_OPS = setOf("appApiCall", "llmAsk", "llmAskAll", "http", "web", "sh", "shs", "read", "write", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS + Tools.LINUX_COMMANDS.keys
+        private val EXTERNAL_TRIAL_OPS = setOf("appApiCall", "llmAsk", "llmAskAll", "http", "web", "sh", "shs", "shRun", "contentQuery", "contentInsert", "contentUpdate", "contentDelete", "waitScreen", "read", "write", "routineLinux", "routineImport", "copy", "lookAt", "db", "recent") + Tools.SCREEN_CALLS + Tools.LINUX_COMMANDS.keys
         private val SCREEN_ACTIONS = setOf("act", "tapAt", "point", "drag", "scroll", "keys", "key", "setText", "paste", "back")
         private val NEED_PHONE = setOf(Tools.Group.PHONE)
         private const val TOO_LONG = "This chat seems to have grown too long for the model, even with old results left out. Choose one that takes more, or go on in a new chat. What it said: "

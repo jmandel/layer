@@ -241,6 +241,21 @@ const notify = (title, body) => { _op('notify', {title, body}); };
 const ask = (prompt, data) => { _op('ask', {prompt, data}); };
 
 const sh = c => Array.isArray(c) ? JSON.parse(_op('shs', { commands: c.map(String) })) : _op('sh', { command: String(c) });
+sh.run = (cmd, ...rest) => {
+  const argv = Array.isArray(cmd) ? cmd.map(String) : [cmd, ...rest].map(String);
+  if (!argv.length || !argv[0]) throw new TypeError('sh.run expects a non-empty command array or arguments');
+  return _op('shRun', { argv });
+};
+const content = Object.freeze({
+  query: (uri, opts = {}) => {
+    const r = JSON.parse(_op('contentQuery', { uri: String(uri), ...opts }));
+    if (r.note) print(r.note);
+    return r.rows;
+  },
+  insert: (uri, values) => JSON.parse(_op('contentInsert', { uri: String(uri), values })),
+  update: (uri, values, opts = {}) => JSON.parse(_op('contentUpdate', { uri: String(uri), values, ...opts })),
+  delete: (uri, opts = {}) => JSON.parse(_op('contentDelete', { uri: String(uri), ...opts })),
+});
 const read = path => _op('read', { path });
 const write = (path, text) => { _op('write', { path, text: _str(text) }); };
 const http = (url, more = {}) => {
@@ -732,147 +747,21 @@ const ui = (() => {
     const rank = e => (typeof q === 'string' && low(e.label) === low(q) ? 0 : typeof q === 'string' && !/\s/.test(q) && e.id === q ? 1 : 4) + (e.usable ? 0 : 2) + (e.place ? 1 : 0);
     return findAll(q).sort((a, b) => rank(a) - rank(b) || a.label.length - b.label.length)[0] ?? null;
   };
-  const _noiseRes = [
-    /^(?:\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?)$/i,
-    /^(?:just now|now|\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\s*(?:ago|left|remaining))$/i,
-    /^(?:typing\.{0,3}|is typing\.{0,3}|.{1,48}\s+is\s+typing\.{0,3}|agent\s+is\s+(?:typing|responding)\.{0,3}|waiting\s+for\s+(?:an?\s+)?agent\.{0,3}|connecting\.{0,3}|loading\.{0,3})$/i,
-  ];
-  const _compileIgnore = ignore => {
-    if (ignore === undefined) return _noiseRes.map(re => s => re.test(s));
-    if (!Array.isArray(ignore)) throw new TypeError('ignore must be an array of strings or RegExps');
-    return ignore.map(p => {
-      if (p instanceof RegExp) return s => { p.lastIndex = 0; return p.test(s); };
-      if (typeof p === 'string') { const pl = p.toLowerCase(); return s => s.toLowerCase().includes(pl); }
-      throw new TypeError('ignore entries must be strings or RegExps');
-    });
-  };
-  const _filterLines = (lines, matchers) => matchers.length ? lines.filter(l => !matchers.some(fn => fn(l))) : lines;
-  const _diffLines = (before, after) => {
-    let prefix = 0;
-    const minLen = Math.min(before.length, after.length);
-    while (prefix < minLen && before[prefix] === after[prefix]) prefix++;
-    let bEnd = before.length, aEnd = after.length;
-    while (bEnd > prefix && aEnd > prefix && before[bEnd - 1] === after[aEnd - 1]) { bEnd--; aEnd--; }
-    if (prefix === bEnd && prefix === aEnd) return { added: [], removed: [] };
-    if (prefix === bEnd) return { added: after.slice(prefix, aEnd), removed: [] };
-    if (prefix === aEnd) return { added: [], removed: before.slice(prefix, bEnd) };
-    const b = before.slice(prefix, bEnd), a = after.slice(prefix, aEnd);
-    const n = b.length, m = a.length;
-    const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
-    for (let i = n - 1; i >= 0; i--) {
-      for (let j = m - 1; j >= 0; j--) {
-        dp[i][j] = b[i] === a[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-      }
-    }
-    const added = [], removed = [];
-    let i = 0, j = 0;
-    while (i < n && j < m) {
-      if (b[i] === a[j]) { i++; j++; }
-      else if (dp[i + 1][j] >= dp[i][j + 1]) removed.push(b[i++]);
-      else added.push(a[j++]);
-    }
-    while (i < n) removed.push(b[i++]);
-    while (j < m) added.push(a[j++]);
-    return { added, removed };
-  };
-  const _sameLines = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
-  const _snapSafe = () => {
-    let tries = 0;
-    for (;;) {
-      try { return JSON.parse(_op('snapshot')); } catch (e) {
-        const msg = String(e?.message ?? e);
-        if (/phone control is off|turned off phone|Open an app on a connected hidden screen/i.test(msg) || ++tries >= 3) throw e;
-        _sleep(Math.min(250, Math.max(0, timeLeft() - 2000)));
-      }
-    }
-  };
-  const _waitResult = (changed, snap, diff, waitedMs) => {
-    const out = {
-      changed,
-      app: snap?.app ?? '',
-      added: diff.added,
-      removed: diff.removed,
-      truncated: !!snap?.truncated,
-      waitedMs,
-    };
-    Object.defineProperty(out, 'screen', { value: snap, enumerable: false });
-    return out;
-  };
   const waitChange = (opts = {}) => {
     if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new TypeError('ui.wait options must be an object');
-    for (const k of Object.keys(opts)) {
-      if (!['seconds', 'since', 'stableMs', 'ignore'].includes(k)) throw new TypeError('ui.wait: unknown option ' + k);
+    const req = { ...opts };
+    if (opts.since && typeof opts.since === 'object') {
+      req.since = {
+        ...(typeof opts.since.app === 'string' ? { app: opts.since.app } : {}),
+        lines: Array.isArray(opts.since.lines) ? opts.since.lines.map(String) : opts.since.lines,
+      };
     }
-    const seconds = opts.seconds === undefined ? 10 : opts.seconds;
-    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) throw new TypeError('seconds must be a finite nonnegative number');
-    const stableMs = opts.stableMs === undefined ? 600 : opts.stableMs;
-    if (typeof stableMs !== 'number' || !Number.isFinite(stableMs) || stableMs < 0) throw new TypeError('stableMs must be a finite nonnegative number');
-    const matchers = _compileIgnore(opts.ignore);
-    const reserveMs = 3500;
-    const startLeft = timeLeft();
-    const maxWaitMs = Math.max(0, Math.min(Math.round(seconds * 1000), Math.floor(startLeft - reserveMs)));
-    const deadlineLeft = startLeft - maxWaitMs;
-    const maxChurnMs = Math.min(3000, Math.max(stableMs * 5, 1500));
-
-    let base = opts.since;
-    if (base !== undefined) {
-      if (!base || typeof base !== 'object' || !Array.isArray(base.lines))
-        throw new TypeError('since must be a snapshot from ui.snapshot() or a prior ui.wait().screen');
-    } else {
-      base = _snapSafe();
-    }
-    const baseApp = base.app ?? '';
-    const baseFiltered = _filterLines(base.lines.map(String), matchers);
-
-    let last = base;
-    let candidate = null;
-    let candidateFiltered = null;
-    let candidateAt = 0;
-    let firstChangeAt = 0;
-    let sampledOnce = false;
-
-    for (;;) {
-      const cur = !sampledOnce && opts.since === undefined && maxWaitMs === 0 ? base : _snapSafe();
-      sampledOnce = true;
-      last = cur;
-      const elapsed = Math.max(0, Math.round(startLeft - timeLeft()));
-      const curLines = Array.isArray(cur.lines) ? cur.lines.map(String) : [];
-      const curFiltered = _filterLines(curLines, matchers);
-      const diff = _diffLines(baseFiltered, curFiltered);
-      const changed = diff.added.length > 0 || diff.removed.length > 0 || (baseApp !== '' && cur.app !== baseApp);
-
-      if (changed) {
-        if (!candidate) {
-          candidate = cur;
-          candidateFiltered = curFiltered;
-          candidateAt = elapsed;
-          firstChangeAt = elapsed;
-        } else if (!_sameLines(candidateFiltered, curFiltered) || candidate.app !== cur.app) {
-          candidate = cur;
-          candidateFiltered = curFiltered;
-          candidateAt = elapsed;
-        }
-        const settled = stableMs === 0 || (elapsed - candidateAt) >= stableMs || (elapsed - firstChangeAt) >= maxChurnMs;
-        if (settled || timeLeft() <= deadlineLeft) {
-          return _waitResult(true, cur, diff, elapsed);
-        }
-      } else {
-        candidate = null;
-        candidateFiltered = null;
-        if (timeLeft() <= deadlineLeft) {
-          return _waitResult(false, cur, { added: [], removed: [] }, elapsed);
-        }
-      }
-      const nap = Math.min(250, Math.max(0, Math.floor(timeLeft() - deadlineLeft)));
-      if (nap <= 0) {
-        if (candidate) {
-          const cf = _filterLines(candidate.lines.map(String), matchers);
-          return _waitResult(true, candidate, _diffLines(baseFiltered, cf), Math.max(0, Math.round(startLeft - timeLeft())));
-        }
-        return _waitResult(false, last, { added: [], removed: [] }, Math.max(0, Math.round(startLeft - timeLeft())));
-      }
-      _sleep(nap);
-    }
+    if ('ignore' in opts) req.ignore = _normTarget(opts.ignore);
+    const res = JSON.parse(_op('waitScreen', req));
+    const screen = res.screen;
+    delete res.screen;
+    Object.defineProperty(res, 'screen', { value: screen, enumerable: false });
+    return res;
   };
   const waitEl = (q, seconds = 10) => {
     const startLeft = timeLeft();

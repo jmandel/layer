@@ -427,9 +427,18 @@ class WatchTest {
             """{"app":"com.shop","lines":["You said","Hello","12:05 PM","Abhishek is typing..."],"text":"...","truncated":false}""",
             """{"app":"com.shop","lines":["You said","Hello","Agent said","Credit applied!"],"text":"...","truncated":false}""",
         )
-        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { op, _ ->
+        val js = JsSession({ java.io.File("src/main/assets/prelude.js").readText() }) { op, args ->
             when (op) {
                 "snapshot" -> snaps[(calls++).coerceAtMost(snaps.lastIndex)]
+                "waitScreen" -> {
+                    var budgetLeft = 6_000L
+                    ScreenDiff.waitForChange(
+                        args = args,
+                        budgetLeftMs = { budgetLeft },
+                        snapshot = { JSONObject(snaps[(calls++).coerceAtMost(snaps.lastIndex)]) },
+                        sleep = { ms -> budgetLeft -= ms },
+                    ).toString()
+                }
                 "nodes" -> "[]"
                 else -> "{}"
             }

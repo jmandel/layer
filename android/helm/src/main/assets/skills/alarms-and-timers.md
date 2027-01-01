@@ -2,42 +2,49 @@ Android Clock alarms and countdown timers. Chat reminders and delays use guide("
 
 For recurring background jobs see guide("scheduled-jobs"). For dated events and calendar reminders see guide("calendar-and-people").
 
-## Check timers
+## Set timer (headless first)
+
+Start a timer headlessly with `sh.run(...)` and `SKIP_UI true` — no need to open the Clock UI just to create a timer. Include `--es android.intent.extra.alarm.MESSAGE` when the owner names the timer.
 
 ```js
-ui.open("android.intent.action.SHOW_TIMERS")
+sh.run(["am", "start", "-a", "android.intent.action.SET_TIMER",
+  "--ei", "android.intent.extra.alarm.LENGTH", "300",
+  "--es", "android.intent.extra.alarm.MESSAGE", "Tea",
+  "--ez", "android.intent.extra.alarm.SKIP_UI", "true"])
 ```
 
-Read the matching timer and answer immediately. Pause means running, Start means inactive. “45m Timer” is the original duration. “18:38” means about 18 minutes left when checked. If the intent fails, find Clock with `print(apps("Clock"))` and open Timers.
-
-For a running timer only, compare `whenElapsed` in milliseconds with the first uptime number in seconds × 1000. An empty match is inconclusive.
+Verify a running timer headlessly via Clock's live notification or `dumpsys alarm` (compare `whenElapsed` ms with the first number in `/proc/uptime` × 1000). Fall back to `ui.open("android.intent.action.SHOW_TIMERS")` only if neither confirms it.
 
 ```js
+print(notifications.recent("com.google.android.deskclock", 5))
 print(sh(["dumpsys alarm | grep -i -C 3 TIMER_EXPIRED", "cat /proc/uptime"]))
 ```
 
-## Set timer
+## Check, pause, or adjust timers
 
-Check existing timers and confirm the requested duration in seconds. This example starts five minutes.
+- **Running timers (no UI needed):** Check `notifications.recent("com.google.android.deskclock", 5)` first. Active Google Clock timers expose background actions (`opensApp: false`) such as `"Pause"` and `"Add 1 min"` that can be triggered directly with `notifications.act(item, "Pause")` or `notifications.act(item, "Add 1 min")`.
+- **Paused timers, deleting, or multiple timers:** Android has no headless API to list paused timers or delete a specific timer by ID. Open Clock on the hidden screen:
 
 ```js
-print(sh("am start -a android.intent.action.SET_TIMER --ei android.intent.extra.alarm.LENGTH 300 --ez android.intent.extra.alarm.SKIP_UI true"))
 ui.open("android.intent.action.SHOW_TIMERS")
 ```
 
-Verify the running countdown before reporting success or retrying.
+Pause means running, Start means inactive. "45m Timer" is the original duration; "18:38" is time left. If the intent fails, find Clock with `print(apps("Clock"))` and open Timers.
 
 ## Alarms
 
-Check Clock first for duplicates, local time and repeat days. Match the label and time before changing, disabling or deleting an alarm. The system alarm dump may show only the next one.
+Create a new alarm headlessly with `sh.run(...)` and `SKIP_UI true`. For weekdays add `--eial android.intent.extra.alarm.DAYS 2,3,4,5,6` (Sunday is 1).
 
 ```js
-ui.open("android.intent.action.SHOW_ALARMS")
+sh.run(["am", "start", "-a", "android.intent.action.SET_ALARM",
+  "--ei", "android.intent.extra.alarm.HOUR", "6",
+  "--ei", "android.intent.extra.alarm.MINUTES", "40",
+  "--es", "android.intent.extra.alarm.MESSAGE", "Train",
+  "--ez", "android.intent.extra.alarm.SKIP_UI", "true"])
 ```
 
-For the next 06:40, use the example below. For weekdays add `--eial android.intent.extra.alarm.DAYS 2,3,4,5,6` (Sunday is 1). Verify the enabled alarm and its next occurrence in Clock before retrying.
+To inspect, toggle, or delete existing alarms (or verify against duplicates/repeat days — `dumpsys alarm` only shows the next firing alarm), open Clock on the hidden screen:
 
 ```js
-print(sh("am start -a android.intent.action.SET_ALARM --ei android.intent.extra.alarm.HOUR 6 --ei android.intent.extra.alarm.MINUTES 40 --ez android.intent.extra.alarm.SKIP_UI true --es android.intent.extra.alarm.MESSAGE 'Train'"))
 ui.open("android.intent.action.SHOW_ALARMS")
 ```

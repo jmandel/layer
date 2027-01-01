@@ -54,7 +54,7 @@ internal data class Post(
         val t = normalized(title).cap(256)
         val body = normalized(text).cap(2048)
         val safeLines = lines.map { normalized(it).cap(256) }.filter { it.isNotEmpty() }.take(16)
-        if (t.isEmpty() && body.isEmpty() && messages.isEmpty() && safeLines.isEmpty()) return null
+        if (t.isEmpty() && body.isEmpty() && messages.isEmpty() && safeLines.isEmpty() && actions.isEmpty()) return null
         return copy(title = t, text = body, lines = safeLines)
     }
 

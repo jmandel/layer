@@ -2,11 +2,11 @@ Phone settings, display, volume, Do Not Disturb, radios and default apps.
 
 ## Inspect
 
-Verify the intended profile, read and retain the old value, change only the requested setting and read it back. Report the before and after values and how to restore them.
+Verify the intended profile, read and retain the old value, change only the requested setting with `sh.run(...)` (which throws on nonzero exit), and read it back. Note that `settings get` returns the literal string `"null"` when a key is unset. Report before/after values and how to restore them.
 
 ```js
 print(sh("settings list system | grep -i bright"))
-print(sh("settings get system screen_brightness_mode"))
+print(sh.run(["settings", "get", "system", "screen_brightness_mode"]))
 ```
 
 Use the key's own namespace (system, secure or global). If a command is unsupported, open Settings and search there. For permissions, AppOps and crashes see guide("app-permissions-and-health").
@@ -59,15 +59,25 @@ Use the same read, change and verify sequence for these keys.
 
 ## Volume
 
-Verify the route, range and old level before setting volume. Stream 3 is media, 2 ring and 4 alarm. For playback controls see guide("playing-things").
+Verify the route, range and old level before setting volume. Streams: `0` voice call, `2` ring, `3` media, `4` alarm, `5` notification. For playback controls see guide("playing-things").
 
 ```js
-print(sh("cmd media_session volume --stream 3 --get"))
+print(sh.run(["cmd", "media_session", "volume", "--stream", "3", "--get"]))
 ```
 
 ```js
-print(sh("cmd media_session volume --stream 3 --set 4"))
-print(sh("cmd media_session volume --stream 3 --get"))
+sh.run(["cmd", "media_session", "volume", "--stream", "3", "--set", "4"])
+print(sh.run(["cmd", "media_session", "volume", "--stream", "3", "--get"]))
+```
+
+## Battery saver & location
+
+Read back after changing. Battery saver (`1` on, `0` off) and location master switch:
+
+```js
+print(sh.run(["settings", "get", "global", "low_power"]))
+sh.run(["cmd", "power", "set-mode", "1"]) // 0 to turn off
+print(sh.run(["cmd", "location", "is-location-enabled"]))
 ```
 
 ## Do Not Disturb
@@ -88,11 +98,11 @@ Check the active route and prior state first. Disabling connectivity can end a c
 print(sh("cmd wifi status"))
 ```
 
-For a requested Wi-Fi enablement, verify the result afterward.
+For a requested Wi-Fi change, verify the result afterward (`cmd wifi set-wifi-enabled enabled|disabled` is preferred on modern Android; `svc wifi enable|disable` also works).
 
 ```js
-print(sh("svc wifi enable"))
-print(sh("cmd wifi status"))
+sh.run(["cmd", "wifi", "set-wifi-enabled", "enabled"])
+print(sh.run(["cmd", "wifi", "status"]))
 ```
 
 For Bluetooth use `svc bluetooth enable` and verify in Bluetooth settings. For mobile data use `svc data enable` and verify connectivity. Substitute `disable` only for an intended shutdown.

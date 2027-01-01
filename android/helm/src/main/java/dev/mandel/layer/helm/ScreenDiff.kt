@@ -224,4 +224,129 @@ internal object ScreenDiff {
         }
         return encode(keptAdded, keptRemoved, true)
     }
+
+    /**
+     * In-turn screen-change wait shared by `ui.wait(...)`, using the exact same LCS diff and
+     * whole-line noise filter as default screen watches. Never throws on timeout.
+     */
+    internal suspend fun waitForChange(
+        args: JSONObject,
+        budgetLeftMs: () -> Long,
+        snapshot: suspend () -> JSONObject,
+        sleep: suspend (Long) -> Unit,
+    ): JSONObject {
+        args.only("seconds", "since", "stableMs", "ignore")
+        val seconds = if (args.has("seconds")) {
+            val raw = args.get("seconds")
+            require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() >= 0.0) { "seconds must be a finite nonnegative number" }
+            raw.toDouble()
+        } else 10.0
+        val stableMs = if (args.has("stableMs")) {
+            val raw = args.get("stableMs")
+            require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() >= 0.0) { "stableMs must be a finite nonnegative number" }
+            raw.toLong().coerceIn(0L, 3_000L)
+        } else 600L
+        val ignorePatterns = if (args.has("ignore")) {
+            val arr = args.optJSONArray("ignore") ?: error("ignore must be an array of strings or regexes")
+            List(arr.length()) { arr.opt(it) as? String ?: error("ignore entries must be strings or regexes") }
+                .also(::validateIgnore)
+        } else null
+        val matchers = compileIgnore(ignorePatterns)
+
+        val reserveMs = 3_500L
+        val startLeft = budgetLeftMs()
+        val maxWaitMs = minOf(Math.round(seconds * 1000.0), maxOf(0L, startLeft - reserveMs)).coerceAtLeast(0L)
+        val deadlineLeft = startLeft - maxWaitMs
+        val maxChurnMs = minOf(3_000L, maxOf(stableMs * 5, 1_500L))
+
+        suspend fun snapSafe(): JSONObject {
+            var tries = 0
+            while (true) {
+                try {
+                    return snapshot()
+                } catch (e: Exception) {
+                    val msg = e.message.orEmpty()
+                    if (msg.contains("phone control is off", true) ||
+                        msg.contains("turned off phone", true) ||
+                        msg.contains("Open an app on a connected hidden screen", true) ||
+                        ++tries >= 3
+                    ) throw e
+                    val nap = minOf(250L, maxOf(0L, budgetLeftMs() - 2_000L))
+                    if (nap > 0) sleep(nap)
+                }
+            }
+        }
+
+        val hasSince = args.has("since")
+        val base = if (hasSince) {
+            val s = args.optJSONObject("since") ?: error("since must be a snapshot from ui.snapshot() or a prior ui.wait().screen")
+            require(s.optJSONArray("lines") != null) { "since must include a lines array" }
+            s
+        } else snapSafe()
+
+        val baseApp = base.optString("app")
+        val baseFiltered = filterLines(linesOf(base), matchers)
+
+        var last = base
+        var candidate: JSONObject? = null
+        var candidateFiltered: List<String>? = null
+        var candidateAt = 0L
+        var firstChangeAt = 0L
+        var sampledOnce = false
+
+        fun result(changed: Boolean, snap: JSONObject, d: Diff, waitedMs: Long): JSONObject =
+            JSONObject()
+                .put("changed", changed)
+                .put("app", snap.optString("app"))
+                .put("added", JSONArray(d.added))
+                .put("removed", JSONArray(d.removed))
+                .put("truncated", snap.optBoolean("truncated", false))
+                .put("waitedMs", waitedMs)
+                .put("screen", snap)
+
+        while (true) {
+            val cur = if (!sampledOnce && !hasSince && maxWaitMs == 0L) base else snapSafe()
+            sampledOnce = true
+            last = cur
+            val elapsed = maxOf(0L, startLeft - budgetLeftMs())
+            val curFiltered = filterLines(linesOf(cur), matchers)
+            val d = diff(baseFiltered, curFiltered)
+            val changed = d.changed || (baseApp.isNotEmpty() && cur.optString("app") != baseApp)
+
+            if (changed) {
+                if (candidate == null) {
+                    candidate = cur
+                    candidateFiltered = curFiltered
+                    candidateAt = elapsed
+                    firstChangeAt = elapsed
+                } else if (candidateFiltered != curFiltered || candidate.optString("app") != cur.optString("app")) {
+                    candidate = cur
+                    candidateFiltered = curFiltered
+                    candidateAt = elapsed
+                }
+                val settled = stableMs == 0L || (elapsed - candidateAt) >= stableMs || (elapsed - firstChangeAt) >= maxChurnMs
+                if (settled || budgetLeftMs() <= deadlineLeft) {
+                    return result(true, cur, d, elapsed)
+                }
+            } else {
+                candidate = null
+                candidateFiltered = null
+                if (budgetLeftMs() <= deadlineLeft) {
+                    return result(false, cur, Diff(emptyList(), emptyList()), elapsed)
+                }
+            }
+            val nap = minOf(250L, maxOf(0L, budgetLeftMs() - deadlineLeft))
+            if (nap <= 0L) {
+                val c = candidate
+                val waited = maxOf(0L, startLeft - budgetLeftMs())
+                return if (c != null) {
+                    val cf = filterLines(linesOf(c), matchers)
+                    result(true, c, diff(baseFiltered, cf), waited)
+                } else {
+                    result(false, last, Diff(emptyList(), emptyList()), waited)
+                }
+            }
+            sleep(nap)
+        }
+    }
 }

@@ -98,4 +98,6 @@ interface IHelmServer {
 
     void parkScreen(int id, long ttlMs);
     boolean unparkScreen(int id);
+    /** Structured ContentProvider query/insert/update/delete under shell identity. */
+    ParcelFileDescriptor contentOp(String op, String requestJson);
 }

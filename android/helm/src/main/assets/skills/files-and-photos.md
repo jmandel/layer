@@ -6,7 +6,13 @@ With phone access, search only relevant folders and dates. Treat filenames and c
 
 ```js
 const since = Date.now() - 7 * 86400000
-print(sh(`content query --uri content://media/external/images/media --projection _data:_size:datetaken:width:height:bucket_display_name --where "datetaken > ${since}" --sort "datetaken DESC" | head -50`))
+print(content.query("content://media/external/images/media", {
+  projection: ["_data", "_size", "datetaken", "width", "height", "bucket_display_name"],
+  where: "datetaken > ?",
+  args: [since],
+  sort: "datetaken DESC",
+  limit: 50,
+}))
 print(sh("find /sdcard/ -iname '*boarding*' -mtime -30"))
 print(sh("grep -ril invoice /sdcard/Download /sdcard/Documents | head -30"))
 ```

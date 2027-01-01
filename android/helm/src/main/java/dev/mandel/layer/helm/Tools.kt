@@ -36,7 +36,7 @@ object Tools {
     /** What the owner can turn off in a chat, and the calls behind each. */
     enum class Group(val label: String, val about: String, val calls: Set<String>, val needsLayer: Boolean = false) {
         APPS("Apps", "Use app APIs and Layer synced collections with access granted in Layer", setOf("appApiList", "appApiDescribe", "appApiCall", "layerCollections", "layerSchema", "layerList", "layerGet", "layerSearch")),
-        PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("snapshot", "recent", "notifReply", "notifAct", "notifDismiss", "sh", "shs", "read", "write") + SCREEN_CALLS, needsLayer = true),
+        PHONE("Phone", "Run shell commands, access shared files, and control apps via Layer", setOf("snapshot", "waitScreen", "recent", "notifReply", "notifAct", "notifDismiss", "sh", "shs", "shRun", "contentQuery", "contentInsert", "contentUpdate", "contentDelete", "read", "write") + SCREEN_CALLS, needsLayer = true),
         CALLS("Calls", "Place and supervise voice calls (always asks you before dialing)", CALL_CALLS, needsLayer = true),
         WEB("Web", "Search the web, browse websites and send direct HTTP requests", setOf("http", "web", "webSearch")),
         LINUX("Linux", "Run commands in Layer's shared Debian container, isolated from Android", LINUX_COMMANDS.keys + TASK_CALLS + setOf("exposePort", "ports", "closePort", "copy", "routineLinux", "routineImport"), needsLayer = true),
@@ -164,7 +164,7 @@ llm.ask(model,prompt,options?).text and llm.askAll(requests,options?) consult mo
                 if (phone && Group.PHONE !in off) add("http.saveTo")
             }
             if (phone && Group.PHONE !in off) {
-                if (!privateData) addAll(listOf("sh", "read", "write"))
+                if (!privateData) addAll(listOf("sh", "sh.run", "content.query", "content.insert", "content.update", "content.delete", "read", "write"))
                 addAll(listOf("look", "ui"))
             }
             if (Group.LINUX !in off && linux == Linux.State.READY) {
@@ -211,7 +211,7 @@ schedule.add(spec) creates a routine. Live agents coordinate workers. THIS_CHAT 
     private const val PHONE = """
 
 The phone:
-sh("script") runs as the adb shell user and returns the output. sh([a, b]) runs several at the same time and returns an array, so only for reading. It reaches dumpsys, settings, cmd, pm, am, appops, content, logcat and /sdcard. No root, so other apps' private files can't be read. It has awk and the toybox tools; no python, sqlite3, curl or jq. It starts in /data/local/tmp/helm, which is yours and is kept. It can't touch, open or capture any screen; ui does that on yours. Dates and numbers in JS have no locale or time zone support: use sh("date") for that.
+sh("script") runs as the adb shell user and returns stdout+stderr (for pipelines where grep exit 1 is normal). sh([a, b]) runs several reads in parallel. sh.run([cmd, ...args]) quotes every argument safely and throws on nonzero exit—prefer it for mutations and dynamic values. content.query(uri, {projection?, where?, args?, sort?, limit?}) returns typed row objects from Android ContentProviders (Calendar, Contacts, SMS, Call Log, MediaStore); content.insert(uri, values) returns {uri, id}; content.update(uri, values, {where?, args?}) and content.delete(uri, {where?, args?}) return counts. No root, so other apps' private files can't be read. Shell starts in /data/local/tmp/helm with awk/toybox (no python, sqlite3, curl or jq). Dates/zones: use sh("date") or getprop persist.sys.timezone.
 read(path) and write(path, text) for files.
 look(path, page) shows you a picture or a page of a PDF from the phone.
 

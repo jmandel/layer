@@ -75,7 +75,7 @@ private fun StatusBarNotification.extract(): Post? =
                         .put("id", "action-$idx")
                         .put("title", title)
                         .put("reply", hasReply)
-                        .put("opensApp", !hasReply)
+                        .put("opensApp", if (hasReply) false else a.actionIntent.isActivity)
                 }
             val body = large.ifBlank { small }.ifBlank { rawMessages.lastOrNull()?.optString("text").orEmpty() }
                 .ifBlank { rawLines.joinToString("\n") }
