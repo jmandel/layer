@@ -33,6 +33,8 @@ class WebContractTest {
                 print(web.eval(t.tab, "null") === null, web.eval(t, x => x.n + 1, {n:41}));
                 web.click(t, /Specs/i); web.click(t, {name:/Specs/i});
                 web.find(t, {name:/Price/i}); web.see(t, {within:/Specs/i, nested:[/A/]});
+                web.cdp(t, "Network.enable", {maxTotalBufferSize: 1024});
+                web.cdpEvents(t, {methods:["Network.responseReceived"], match:/api/i, seconds:2});
                 web.look(b); web.handoff(t, "Sign in"); print(web.close(a.tab));
             """, 5000) {}
             assertEquals("true error: literal\ntrue 42\ntrue", printed)
@@ -59,7 +61,9 @@ class WebContractTest {
             assertEquals("/Price/i", calls[15].getJSONObject("query").getString("name"))
             assertEquals("/Specs/i", calls[16].getString("within"))
             assertEquals("/A/", calls[16].getJSONArray("nested").getString(0))
-            assertEquals("Sign in", calls[18].getString("reason"))
+            assertEquals("Network.enable", calls[17].getString("method"))
+            assertEquals("/api/i", calls[18].getString("match"))
+            assertEquals("Sign in", calls[20].getString("reason"))
             assertEquals("a", calls.last().getString("tab"))
         } finally { js.close() }
     }

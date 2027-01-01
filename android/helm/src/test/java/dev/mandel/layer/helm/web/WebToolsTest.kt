@@ -125,14 +125,20 @@ class WebToolsTest {
     }
 
     @Test fun labelsAndAuthorizationForEveryOperation() = runBlocking {
-        val mutations = "open goto click type key scroll eval handoff close".split(" ")
-        val reads = "tabs see find wait look".split(" ")
+        val mutations = "open goto click type key scroll eval cdp handoff close".split(" ")
+        val reads = "tabs see find wait cdpEvents look".split(" ")
         assertEquals((reads + mutations).toSet(), WebTools.actions.keys)
         var count = 0
-        val backend = WebBrowserBackend { _, action, _ -> count++; action.name.lowercase() }
+        val backend = WebBrowserBackend { _, action, _ -> count++; action.jsName }
         for (name in WebTools.actions.keys) {
-            val args = json("action" to name, "text" to "secret", "url" to "https://secret.test/", "reason" to "Sign in")
-            assertEquals(if (name in mutations) "web.$name" else null, WebTools.stepLabel(args))
+            val args = json("action" to name, "text" to "secret", "url" to "https://secret.test/",
+                "reason" to "Sign in", "method" to "Network.enable")
+            val expectedLabel = when (name) {
+                "cdp" -> "web.cdp(Network.enable)"
+                in mutations -> "web.$name"
+                else -> null
+            }
+            assertEquals(expectedLabel, WebTools.stepLabel(args))
             assertEquals(WebTools.stepLabel(args), dev.mandel.layer.helm.Told.step("web", args))
             for (access in BrowserAccess.entries) {
                 val before = count

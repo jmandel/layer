@@ -110,8 +110,13 @@ internal interface CdpSession : Closeable {
 
 internal class CdpError(message: String) : IOException(message)
 
+private val PAGE_EVENTS = setOf(
+    "Page.frameNavigated", "Page.domContentEventFired", "Page.loadEventFired", "Page.navigatedWithinDocument",
+)
+
 internal class CdpConnection(
     transport: CdpTransport, wsPath: String,
+    private val allEvents: Boolean = false,
     private val onClosed: () -> Unit = {},
     private val onEvent: (String, JSONObject) -> Unit = { _, _ -> }
 ) : CdpSession {
@@ -262,9 +267,11 @@ internal class CdpConnection(
                 val reply = pending.remove(packet.getLong("id")) ?: continue
                 if (packet.has("error")) reply.completeExceptionally(CdpError(packet.optString("error")))
                 else reply.complete(packet.optJSONObject("result") ?: JSONObject())
-            } else when (val name = packet.optString("method")) {
-                "Page.frameNavigated", "Page.domContentEventFired", "Page.loadEventFired",
-                "Page.navigatedWithinDocument" -> onEvent(name, packet.optJSONObject("params") ?: JSONObject())
+            } else {
+                val name = packet.optString("method")
+                if (name.isNotEmpty() && (allEvents || name in PAGE_EVENTS)) {
+                    onEvent(name, packet.optJSONObject("params") ?: JSONObject())
+                }
             }
         }
     }

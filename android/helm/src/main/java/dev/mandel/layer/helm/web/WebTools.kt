@@ -34,9 +34,11 @@ internal fun validateHttpUrl(raw: String): String {
     return raw
 }
 
-internal enum class WebAction(val mutation: Boolean = false) {
+internal enum class WebAction(val mutation: Boolean = false, private val customName: String? = null) {
     OPEN(true), TABS, GOTO(true), SEE, FIND, WAIT, CLICK(true), TYPE(true), KEY(true), SCROLL(true),
-    EVAL(true), LOOK, HANDOFF(true), CLOSE(true)
+    EVAL(true), CDP(true, "cdp"), CDP_EVENTS(false, "cdpEvents"), LOOK, HANDOFF(true), CLOSE(true);
+
+    val jsName: String get() = customName ?: name.lowercase()
 }
 
 internal data class BrowserOwner(val chatId: String, val ownerKey: String, val access: BrowserAccess,
@@ -76,13 +78,18 @@ internal suspend fun <T> openParallel(
 }
 
 internal object WebTools {
-    val actions = WebAction.entries.associateBy { it.name.lowercase() }
+    val actions = WebAction.entries.associateBy { it.jsName }
 
     val jsNames = actions.keys.map { "web.$it" }
 
     fun stepLabel(args: JSONObject): String? {
         val action = args.optString("action")
-        return if (actions[action]?.mutation == true) "web.$action" else null
+        val resolved = actions[action] ?: return null
+        if (!resolved.mutation) return null
+        return if (resolved == WebAction.CDP) {
+            val method = args.optString("method").trim()
+            if (method.isNotEmpty()) "web.cdp($method)" else "web.cdp"
+        } else "web.$action"
     }
 
     suspend fun dispatch(backend: WebBrowserBackend, owner: BrowserOwner, args: JSONObject): Any {
@@ -92,6 +99,10 @@ internal object WebTools {
         if (action == WebAction.OPEN) openUrls(args)
         if (action == WebAction.GOTO && args.getString("url") !in setOf("back", "forward", "reload"))
             validateHttpUrl(args.getString("url"))
+        if (action == WebAction.CDP) {
+            val method = args.optString("method").trim()
+            require(method.isNotEmpty() && '.' in method) { "Expected CDP method like Domain.command" }
+        }
         if (action == WebAction.HANDOFF) require(args.optString("reason").isNotBlank()) { HANDOFF_NEEDS_REASON }
         return backend.execute(owner, action, args)
     }

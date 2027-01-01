@@ -280,6 +280,8 @@ const web = Object.freeze({
   scroll: (t, dy, target) => _web({action:'scroll', tab:_tabId(t), dy, target:_normTarget(target)}),
   eval: (t, expression, arg, opts = {}) => _web({action:'eval', tab:_tabId(t),
     expression:String(expression), isFunction:typeof expression === 'function', arg, ..._normTarget(opts)}),
+  cdp: (t, method, params = {}, opts = {}) => _web({action:'cdp', tab:_tabId(t), method:String(method), params, ..._normTarget(opts)}),
+  cdpEvents: (t, opts = {}) => _web({action:'cdpEvents', tab:_tabId(t), ..._normTarget(opts)}),
   look: (t, opts = {}) => _op('web', {action:'look', tab:_tabId(t), ..._normTarget(opts)}),
   handoff: (t, reason) => {
     if (typeof reason !== 'string' || !reason.trim()) throw new Error('Say what the owner should do');

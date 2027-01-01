@@ -236,7 +236,7 @@ ui.ocr() reads text off the picture, for what an app draws without saying: [{tex
         else "Isolated signed-out browser (no owner sessions)."
         return """
 $profile See guide("web").
-web.open(url|[urls],{ephemeral?}), web.tabs(), web.goto(t,url|"back"|"forward"|"reload"), web.see(t,{within?,around?,maxChars?}), web.find(t,query), web.wait(t,query,seconds?), web.click(t,target), web.type(t,target,text), web.key(t,key), web.scroll(t,dy,target?), web.eval(t,exprOrFn,arg?), web.look(t), web.handoff(t,reason), web.close(t)."""
+web.open(url|[urls],{ephemeral?}), web.tabs(), web.goto(t,url|"back"|"forward"|"reload"), web.see(t,{within?,around?,maxChars?}), web.find(t,query), web.wait(t,query,seconds?), web.click(t,target), web.type(t,target,text), web.key(t,key), web.scroll(t,dy,target?), web.eval(t,exprOrFn,arg?), web.cdp(t,method,params?,opts?), web.cdpEvents(t,opts?), web.look(t), web.handoff(t,reason), web.close(t)."""
     }
 
     private const val TAB_CARDS = """

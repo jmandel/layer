@@ -228,6 +228,8 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         var connection: CdpConnection? = null
         var page: WebPage? = null
         var targetId: String? = null
+        var targetWsPath: String? = null
+        var rawCdp: RawCdpSession? = null
         var work: Job? = null
         var opening = true
         private var parkJob: Job? = null
@@ -322,10 +324,44 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
             }
         }
 
+        fun closeRawCdp() {
+            val existing = rawCdp ?: return
+            rawCdp = null
+            scope.launch(Dispatchers.IO) { existing.close() }
+        }
+
         private fun disconnected() {
+            closeRawCdp()
             connection = null
             page = null
             targetId = null
+            targetWsPath = null
+        }
+
+        suspend fun connectRaw(): RawCdpSession {
+            connect(null)
+            rawCdp?.takeIf { it.isOpen }?.let { return it }
+            closeRawCdp()
+            val wsPath = checkNotNull(targetWsPath) { "CDP target path unavailable" }
+            val ref = java.util.concurrent.atomic.AtomicReference<RawCdpSession>()
+            val socket = withContext(Dispatchers.IO) {
+                CdpConnection(LocalSocketCdpTransport, wsPath, allEvents = true, onClosed = {
+                    scope.launch {
+                        val s = ref.get()
+                        if (s != null && rawCdp === s) {
+                            rawCdp = null
+                            s.close()
+                        }
+                    }
+                }) { name, params ->
+                    ref.get()?.onEvent(name, params)
+                }
+            }
+            val raw = RawCdpSession(socket)
+            ref.set(raw)
+            check(live[id] === this@Tab && !ownerControl) { raw.close(); "Owner took control of tab $id" }
+            rawCdp = raw
+            return raw
         }
 
         suspend fun connect(bootstrap: String?): WebPage {
@@ -369,6 +405,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                             if (!socket.isOpen) continue
                             check(live[id] === this@Tab)
                             targetId = target.id
+                            targetWsPath = target.wsPath
                             connection = socket
                             page = attached
                             break
@@ -422,6 +459,7 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
         tab.attachedContainer = null
         tab.ownerChrome = null
         tab.work?.cancel()
+        tab.closeRawCdp()
         tab.connection?.let { scope.launch(Dispatchers.IO) { it.close() } }
         if (!tab.info.ephemeral) runCatching { host.flushCookies(tab.profile) }
         // A renderer exit is shared by multiple views. Always acknowledge each callback.
@@ -604,6 +642,29 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                     WebAction.SCROLL -> page.scroll(args.getInt("dy"), args.opt("target"))
                     WebAction.EVAL -> page.eval(args.getString("expression"), args.opt("arg"), args.optBoolean("isFunction"),
                         args.optLong("timeoutMs", 10_000).coerceIn(1, 60_000))
+                    WebAction.CDP -> {
+                        val raw = withContext(main) { tab.connectRaw() }
+                        val method = args.getString("method").trim()
+                        val params = args.optJSONObject("params") ?: JSONObject()
+                        if (method == "Page.navigate") page.navigationStarted()
+                        raw.call(method, params, args.optLong("timeoutMs", RawCdpSession.DEFAULT_TIMEOUT_MS),
+                            args.optInt("maxBytes", RawCdpSession.DEFAULT_MAX_BYTES))
+                    }
+                    WebAction.CDP_EVENTS -> {
+                        val raw = withContext(main) { tab.connectRaw() }
+                        val methods = when (val rawMethods = args.opt("methods")) {
+                            is JSONArray -> List(rawMethods.length()) { rawMethods.getString(it) }.filter { it.isNotBlank() }
+                            is String -> listOf(rawMethods).filter { it.isNotBlank() }
+                            else -> emptyList()
+                        }
+                        raw.events(
+                            methods = methods,
+                            since = args.optLong("since", 0L),
+                            match = args.optString("match").ifEmpty { null },
+                            seconds = args.optDouble("seconds", 0.0),
+                            limit = args.optInt("limit", RawCdpSession.DEFAULT_EVENT_LIMIT),
+                        )
+                    }
                     WebAction.LOOK -> page.screenshot(args.optBoolean("fullPage"))
                 }
             }
@@ -624,7 +685,10 @@ internal class Browser private constructor(app: Context) : WebBrowserBackend {
                     // Taking the page doesn't answer the request. Giving it back does.
                     handoffAt = if (!enabled) 0 else if (handoff && member == id) now else it.handoffAt)
             }
-            if (enabled) live[member]?.work?.cancel()
+            if (enabled) {
+                live[member]?.work?.cancel()
+                live[member]?.closeRawCdp()
+            }
         }
         publish()
         return asked
