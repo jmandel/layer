@@ -222,9 +222,12 @@ fun ReedAppUi(
         val profileListState = remember(profile?.actorKey) { LazyListState() }
 
         val context = LocalContext.current
-        val touchExploration = remember(context) {
-            val am = context.getSystemService(AccessibilityManager::class.java)
-            am?.isTouchExplorationEnabled == true
+        val accessibility = remember(context) { context.getSystemService(AccessibilityManager::class.java) }
+        var touchExploration by remember(accessibility) { mutableStateOf(accessibility?.isTouchExplorationEnabled == true) }
+        DisposableEffect(accessibility) {
+            val listener = AccessibilityManager.TouchExplorationStateChangeListener { touchExploration = it }
+            accessibility?.addTouchExplorationStateChangeListener(listener)
+            onDispose { accessibility?.removeTouchExplorationStateChangeListener(listener) }
         }
         val barHeightDp = 56.dp
         val barHeightPx = with(LocalDensity.current) { barHeightDp.toPx() }

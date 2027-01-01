@@ -208,34 +208,4 @@ class UiGrammarTest {
         for (name in listOf("Ui", "WorkspaceUi")) assertFalse(name, "AnimatedContent" in source(name))
         assertTrue(Regex("""SaveableStateProvider\(""").findAll(source("WorkspaceUi")).count() == 1)
     }
-
-    /**
-     * Kotlin's FunctionReferenceImpl.equals() ignores captured local variables, so passing ::localFn into a
-     * Composable or rememberUpdatedState causes Compose to treat stale closures as unchanged across recompositions.
-     */
-    @Test fun composablesDoNotPassCapturingFunctionReferences() {
-        val classesDir = File("build/tmp/kotlin-classes/debug")
-        assertTrue("Expected compiled debug classes at ${classesDir.absolutePath}", classesDir.isDirectory)
-        val loader = UiGrammarTest::class.java.classLoader!!
-        val composer = androidx.compose.runtime.Composer::class.java
-        val offenders = mutableListOf<String>()
-        for (file in classesDir.walkTopDown().filter { it.extension == "class" && '$' in it.name }) {
-            val bytes = file.readBytes().toString(Charsets.ISO_8859_1)
-            if ("kotlin/jvm/internal/FunctionReferenceImpl" !in bytes &&
-                "kotlin/jvm/internal/AdaptedFunctionReference" !in bytes) continue
-            val className = file.relativeTo(classesDir).path.removeSuffix(".class").replace(File.separatorChar, '.')
-            val cls = Class.forName(className, false, loader)
-            val captures = cls.declaredFields.map { it.name }.filter { it.startsWith("$") }
-            if (captures.isEmpty()) continue
-            val outerName = className.substringBefore('$')
-            val outer = Class.forName(outerName, false, loader)
-            val isComposableFile = outer.declaredMethods.any { m -> composer in m.parameterTypes }
-            if (isComposableFile) offenders += "$className captures $captures"
-        }
-        assertTrue(
-            "Capturing ::localFn references in Composables freeze stale state under Compose equals() — use { fn(...) }:\n" +
-                offenders.joinToString("\n"),
-            offenders.isEmpty(),
-        )
-    }
 }

@@ -17,6 +17,7 @@ plugins {
     id("com.android.library") version "8.5.2" apply false
     id("org.jetbrains.kotlin.android") version "2.3.21" apply false
     id("org.jetbrains.kotlin.plugin.compose") version "2.3.21" apply false
+    id("dev.mandel.compose-guard") apply false
 }
 
 // Shared release shrinking, ABI filtering, locale trimming, and packaging
@@ -27,7 +28,18 @@ plugins {
 // debug builds keep all ABIs for local emulator + device workflows.
 val releaseAbiSpec = (providers.gradleProperty("abi").orNull ?: "arm64-v8a").trim()
 
+val checkComposeReferences = tasks.register("checkComposeReferences") {
+    group = "verification"
+    description = "Checks every Compose module's debug bytecode for capturing ::localFn references."
+}
+
 subprojects {
+    pluginManager.withPlugin("org.jetbrains.kotlin.plugin.compose") {
+        apply(plugin = "dev.mandel.compose-guard")
+        checkComposeReferences.configure {
+            dependsOn(tasks.matching { it.name == "checkDebugComposeReferences" })
+        }
+    }
     pluginManager.withPlugin("com.android.application") {
         extensions.configure<ApplicationExtension> {
             defaultConfig {

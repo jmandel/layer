@@ -391,7 +391,7 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                             scrub?.let { jump(Target(r.positions[it.toInt()])) }
                             scrub = null
                         }
-                        if (!plan.table) Tools(::tool)
+                        if (!plan.table) Tools { tool(it) }
                         if (touch) Row {
                             TextButton({ r.turn(-1) }) { Text("Previous") }
                             TextButton({ r.turn(1) }) { Text("Next") }
@@ -415,10 +415,10 @@ private fun ReadingSurface(activity: MainActivity, c: LeafController, current: O
                         LayerIconButton(LayerIcons.Close, "Close", { show(null) })
                     })
                     when (active) {
-                        null -> Tools(::tool)
+                        null -> Tools { tool(it) }
                         Panel.Appearance -> Appearance(c, look, r, updateLook)
-                        Panel.Contents -> Contents(toc, entries, ::jump, { show(Panel.Mark, it) })
-                        Panel.Search -> Search(r, query, { query = it }, hits, { hits = it }, ::jump)
+                        Panel.Contents -> Contents(toc, entries, { jump(it) }, { show(Panel.Mark, it) })
+                        Panel.Search -> Search(r, query, { query = it }, hits, { hits = it }) { jump(it) }
                         Panel.Mark -> chosen?.let { target ->
                             EditMark(activity, c, current, target, { show(null) }, { jump(target) })
                         }

@@ -805,7 +805,7 @@ private fun Home(
     }
     val today = LocalDate.now(zone)
     val byId = remember(results) { results.orEmpty().associateBy { it.id } }
-    val groups = settled(state.isScrollInProgress, listOf(tab, shownTerm, chatFilter), remember(tab, results, statuses, held, narrowed, chatFilter, today, zone) {
+    val groups = settled(state.isScrollInProgress, listOf(tab, shownTerm, chatFilter), remember(tab, results, statuses, liveStates, held, narrowed, shownTerm, chatFilter, today, zone) {
         val filter = chatFilter
         when {
             tab != HomeTab.CHATS -> emptyList()

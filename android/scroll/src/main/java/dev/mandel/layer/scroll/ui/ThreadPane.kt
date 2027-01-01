@@ -57,14 +57,15 @@ internal fun ThreadPane(
         val first = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == list.firstVisibleItemIndex }
         actions.drill(post, ReadingPosition(first?.key as? String, list.firstVisibleItemScrollOffset, mode, folded.toSet()))
     }
+    val latestLoadMoreX by rememberUpdatedState(onLoadMoreX)
     val focus = state.focus
     if (focus?.network == Network.X) {
-        LaunchedEffect(list, state.replies.size) {
+        LaunchedEffect(list, state.replies.size, actions.bridge != null) {
             snapshotFlow {
                 val last = list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
                 last to list.layoutInfo.totalItemsCount
             }.collect { (last, total) ->
-                if (total > 0 && last >= total - 4) onLoadMoreX()
+                if (total > 0 && last >= total - 4) latestLoadMoreX()
             }
         }
     }
@@ -130,7 +131,7 @@ internal fun ThreadPane(
                             showReplyContext = i == 0,
                             article = essay,
                             hideHeader = essay && i > reading.selfStart,
-                            open = ::drill,
+                            open = { drill(it) },
                         )
                         if (i == reading.stream.lastIndex && node.truncated) {
                             ContinueThread(gutter) { drill(post) }
@@ -183,7 +184,7 @@ internal fun ThreadPane(
                                 showReplyContext = false,
                                 showDivider = node.children.isEmpty() && !row.more,
                                 toggleBranch = if (node.children.isEmpty()) null else toggle,
-                                open = ::drill,
+                                open = { drill(it) },
                             )
                         }
                         if (row.collapsed) {

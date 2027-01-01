@@ -36,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -171,6 +172,7 @@ internal fun InlineZoomTriggerImage(
         }
     }
 
+    val latestOpenZoom by rememberUpdatedState(onOpenZoom)
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -185,7 +187,7 @@ internal fun InlineZoomTriggerImage(
                         val ev = awaitPointerEvent()
                         if (ev.changes.count { it.pressed } >= 2) {
                             ev.changes.forEach { it.consume() }
-                            onOpenZoom()
+                            latestOpenZoom()
                             break
                         }
                     } while (ev.changes.any { it.pressed })

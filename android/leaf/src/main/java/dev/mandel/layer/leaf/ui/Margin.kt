@@ -192,7 +192,7 @@ fun Margin(activity: MainActivity, c: LeafController, open: Open, cut: Boundary,
                 prefs.value.edit().putString("model", choice.id).putString("account", choice.accountId).apply()
             }, access = { runCatching { activity.startActivity(client.requestAccessIntent()) } },
                 settings = { runCatching { activity.startActivity(client.settingsIntent()) } })
-            CloudPreference(route, confirm, ::confirmation)
+            CloudPreference(route, confirm) { confirmation(it) }
         }
     }
 }
@@ -275,7 +275,7 @@ internal fun MarginForm(session: MarginSession, model: ModelInfo?, confirm: Bool
                 style = MaterialTheme.typography.bodySmall)
             controls()
         }
-        Button(::ask, Modifier.fillMaxWidth(), enabled = ready) { Text("Ask") }
+        Button({ ask() }, Modifier.fillMaxWidth(), enabled = ready) { Text("Ask") }
     }
 }
 

@@ -135,7 +135,7 @@ internal fun ListPane(
                 }
                 shown.groups.all { it.entries.isEmpty() } && shown.term == term -> item("none") {
                     Notice(LayerIcons.Search, "No matching entries", "Try another name, folder or website.",
-                        Modifier.fillParentMaxHeight(0.65f), "Clear search" to ::clear)
+                        Modifier.fillParentMaxHeight(0.65f), "Clear search" to { clear() })
                 }
                 else -> for (folder in shown.groups) {
                     if (folder.name.isNotEmpty()) item("folder-" + folder.name) {

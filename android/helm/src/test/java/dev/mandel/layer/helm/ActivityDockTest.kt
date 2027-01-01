@@ -52,7 +52,14 @@ import java.time.Duration
 @RunWith(RobolectricTestRunner::class)
 @Config(application = HelmApp::class, qualifiers = "w411dp-h800dp-mdpi")
 class ActivityDockTest {
+    private var activeActivity: ComponentActivity? = null
+
     @After fun cleanup() {
+        activeActivity?.let {
+            it.setContent {}
+            pump(it, 5)
+        }
+        activeActivity = null
         ShadowChoreographer.reset()
     }
 
@@ -112,6 +119,7 @@ class ActivityDockTest {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).apply {
             get().setTheme(android.R.style.Theme_Material_NoActionBar)
         }.setup().get()
+        activeActivity = activity
         val uiContext = StubDrawableContext(activity)
         activity.setContent {
             CompositionLocalProvider(LocalContext provides uiContext) {

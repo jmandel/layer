@@ -201,7 +201,7 @@ fun PillSearch(
         modifier = modifier.fillMaxWidth().heightIn(min = 56.dp),
         placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         leadingIcon = {
-            if (onSearch != null && query.isNotBlank()) LayerIconButton(LayerIcons.Search, "Search", ::submit,
+            if (onSearch != null && query.isNotBlank()) LayerIconButton(LayerIcons.Search, "Search", { submit() },
                 tint = scheme.primary)
             else Icon(painterResource(LayerIcons.Search), contentDescription = null, modifier = Modifier.size(24.dp))
         },

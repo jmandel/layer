@@ -126,8 +126,8 @@ fun Artwork(
     val cache = remember { ArtworkCache.get(ctx) }
     val first = url?.takeIf { it.isNotBlank() } ?: fallbackUrl
     // Large art starts from the row-sized copy (already in memory) and sharpens when the big one lands.
-    var bmp by remember(first, size) { mutableStateOf<Bitmap?>(cache.peek(first, size) ?: if (size != ArtworkCache.SIZE) cache.peek(first) else null) }
-    val hadIt = remember(first, size) { bmp != null }
+    var bmp by remember(first, fallbackUrl, size) { mutableStateOf<Bitmap?>(cache.peek(first, size) ?: if (size != ArtworkCache.SIZE) cache.peek(first) else null) }
+    val hadIt = remember(first, fallbackUrl, size) { bmp != null }
     LaunchedEffect(first, fallbackUrl, size) {
         if (size != ArtworkCache.SIZE && cache.peek(first, size) == null) {
             if (bmp == null) bmp = cache.load(first) ?: if (first != fallbackUrl) cache.load(fallbackUrl) else null

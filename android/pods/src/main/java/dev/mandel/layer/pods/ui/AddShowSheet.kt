@@ -274,7 +274,7 @@ fun AddShowSheet(a: Actions, o: Overlay.AddShow) {
                         if (known != null) KnownShowRow(known) { open(known) }
                         else AddressCard(input.displayUrl, enabled = m.checking == null) { submitAddress(input.normalizedUrl) }
                     }
-                    is AddShowInput.Search -> SearchBody(a, m, input.query, library, ::open)
+                    is AddShowInput.Search -> SearchBody(a, m, input.query, library) { open(it) }
                     else -> PaneState(
                         "Find a show", "Search by name, or paste its feed or web address.", Modifier.fillMaxSize(),
                     )

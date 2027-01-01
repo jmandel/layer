@@ -674,7 +674,7 @@ private enum class ChartMode { Interactive, Data, Spec }
 @Composable
 private fun ExpandedChart(agent: Agent, host: Host, chat: Chat, entry: Entry, raw: String, gutter: Dp, close: () -> Unit) {
     val context = LocalContext.current
-    val resolved by produceState<Result<ResolvedChartSpec>?>(null) {
+    val resolved by produceState<Result<ResolvedChartSpec>?>(null, agent, chat.id, entry.id, raw) {
         value = withContext(Dispatchers.IO) { agent.resolveChart(chat, entry, raw) }
     }
     val chart = resolved?.getOrNull()
@@ -713,7 +713,7 @@ private fun ExpandedChart(agent: Agent, host: Host, chat: Chat, entry: Entry, ra
                 else {
                     val page = remember { ChartPage(context) { error = it } }
                     AndroidView(factory = { page.view }, modifier = Modifier.fillMaxSize(), onRelease = { page.destroy() })
-                    LaunchedEffect(style) {
+                    LaunchedEffect(page, chart, style) {
                         delay(100)
                         runCatching {
                             page.interactive(withContext(Dispatchers.Default) { style.payload(chart) })

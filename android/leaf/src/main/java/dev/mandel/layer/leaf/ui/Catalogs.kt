@@ -92,7 +92,7 @@ fun Catalogs(c: LeafController, close: () -> Unit) {
         val entry = selected
         Column(Modifier.fillMaxSize()) {
             LayerTopBar(screen?.page?.title ?: source?.name ?: "Catalogs", gutter,
-                leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = ::back, trailing = {
+                leadingIcon = LayerIcons.Back, leadingDescription = "Back", onLeadingClick = { back() }, trailing = {
                     if (source == null) LayerIconButton(LayerIcons.Add, "Add catalog", {
                         current = Source(UUID.randomUUID().toString(), "", "")
                         setup = true
@@ -104,7 +104,7 @@ fun Catalogs(c: LeafController, close: () -> Unit) {
                 })
             BusyLine(task != null)
             if (issue.isNotBlank() && !setup) Text(issue, Modifier.padding(gutter))
-            if (task != null) TextButton(::back) { Text("Cancel") }
+            if (task != null) TextButton({ back() }) { Text("Cancel") }
             if (source == null) {
                 LazyColumn(Modifier.fillMaxWidth()) {
                     items(sources) { item ->
@@ -189,7 +189,7 @@ fun Catalogs(c: LeafController, close: () -> Unit) {
             issue = ""
             if (screen == null) { current = null; connection = null }
         }
-        Sheet(if (source.name.isEmpty()) "Add catalog" else "Connect this catalog", ::dismiss) {
+        Sheet(if (source.name.isEmpty()) "Add catalog" else "Connect this catalog", { dismiss() }) {
             if (issue.isNotBlank()) Text(issue)
             if (source.id == "standard") {
                 Text("Use your eligible email address and leave the password empty.")

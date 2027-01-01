@@ -179,9 +179,35 @@ class PolishTest {
         ui.runOnIdle { assertEquals(emptyList<String>(), queries) }
         input.performImeAction()
         ui.onNodeWithContentDescription("Clear search").performClick()
-        input.performTextInput("Austen")
+        // Type incrementally so the Search button mounts on the first character and recomposes as the query grows.
+        input.performTextInput("A")
+        ui.waitForIdle()
+        input.performTextInput("usten")
         ui.onNodeWithContentDescription("Search").performClick()
         ui.runOnIdle { assertEquals(listOf("Alice", "Austen"), queries) }
+    }
+
+    @Test fun marginAskUsesLatestConfirmationAndModel() {
+        val cloud = ModelInfo("openrouter/gpt", Provider.OPENROUTER, "acct", "GPT", setOf(InputModality.TEXT))
+        val caps = Capabilities(1, listOf(cloud), emptyList(), emptyMap(), true, false)
+        val book = Book("one", "Rhymes", "", "EPUB", 0, true, false, emptySet(), emptyList())
+        val sent = mutableListOf<InferenceRequest>()
+        val session = MarginSession(scope, Mutex(), book, Boundary(8), { true }, { emptyList() }, { caps }) {
+            sent += it
+            flowOf(InferenceEvent.Delta("Answer."), InferenceEvent.Completed(Usage(), FinishReason.STOP))
+        }
+        var confirm by mutableStateOf(false)
+        ui.setContent {
+            LayerTheme { Column { MarginForm(session, cloud, confirm, {}, {}) {} } }
+        }
+        ui.onNode(hasSetTextAction()).performScrollTo().performTextReplacement("Explain this line")
+        ui.waitForIdle()
+        // Turning review back on while Ask is already enabled must not send with stale confirm = false.
+        ui.runOnIdle { confirm = true }
+        ui.waitForIdle()
+        ui.onNodeWithText("Ask").performScrollTo().performClick()
+        ui.onNodeWithText("Review prompt for OpenRouter").assertExists()
+        ui.runOnIdle { assertEquals(0, sent.size) }
     }
 
     @Test fun narrowMarginScrollsBothWaysAndKeepsModelActionsInline() {

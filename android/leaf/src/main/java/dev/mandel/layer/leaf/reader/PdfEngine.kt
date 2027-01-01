@@ -245,7 +245,7 @@ private suspend fun <T> background(block: () -> T) = withContext(Dispatchers.IO)
             .graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = pan.x; translationY = pan.y }
             .onGloballyPositioned { coordinates = it }
             .transformable(transform, canPan = { zoom > 1f })
-            .pointerInput(active, boxes) {
+            .pointerInput(active, boxes, base, bitmap, layout.paired, index) {
                 pdfTaps(tap = { point ->
                     if (selection != null) {
                         selection = null

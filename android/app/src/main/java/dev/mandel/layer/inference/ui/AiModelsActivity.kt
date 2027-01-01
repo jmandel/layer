@@ -2256,7 +2256,12 @@ private fun ModelPickerSheet(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Model for apps", style = MaterialTheme.typography.titleLarge)
-                    val nowMs = remember(catalog.updatedAtMs) { System.currentTimeMillis() }
+                    val nowMs by produceState(System.currentTimeMillis(), catalog.updatedAtMs) {
+                        while (true) {
+                            value = System.currentTimeMillis()
+                            kotlinx.coroutines.delay(60_000L)
+                        }
+                    }
                     Text(
                         text = buildString {
                             append(providerTitle)
@@ -2630,7 +2635,12 @@ private fun AppAccessSection(
 @Composable
 private fun UsageSection(usage: List<UsageRecord>, grants: List<AppGrantRow>, cloudModels: Map<String, CloudModelsUi>) {
     val scheme = MaterialTheme.colorScheme
-    val nowMs = remember(usage) { System.currentTimeMillis() }
+    val nowMs by produceState(System.currentTimeMillis(), usage) {
+        while (true) {
+            value = System.currentTimeMillis()
+            kotlinx.coroutines.delay(60_000L)
+        }
+    }
     val labels = remember(grants) { grants.associate { it.pkg to it.label } }
     val modelLabels = remember(cloudModels) {
         HashMap<String, String>().apply {

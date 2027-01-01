@@ -358,11 +358,12 @@ fun Composer(
     val ready = draft.text.isNotBlank() || draft.files.isNotEmpty()
     /** Sent with nothing more said. */
     val usual = draft.editing?.ask?.how ?: DEFAULT_ENQUEUED_HOW
+    val latestOnSend by rememberUpdatedState(onSend)
     fun send(how: How? = null) {
         host.voice.stop()
         if (drafts[chat].let { it.text.isBlank() && it.files.isEmpty() }) return
         val d = drafts.take(chat)
-        onSend(d, how ?: d.editing?.ask?.how ?: DEFAULT_ENQUEUED_HOW)
+        latestOnSend(d, how ?: d.editing?.ask?.how ?: DEFAULT_ENQUEUED_HOW)
     }
     fun listen() {
         val before = drafts[chat].text.trimEnd()

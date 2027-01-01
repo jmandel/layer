@@ -486,7 +486,7 @@ private fun ParagraphItem(m: TranscriptModel, p: TranscriptParagraph, pIdx: Int)
     val cueStyle = SpanStyle(background = scheme.primary.copy(alpha = 0.16f))
     val hitStyle = SpanStyle(background = scheme.tertiaryContainer, color = scheme.onTertiaryContainer)
     val focusStyle = SpanStyle(background = scheme.tertiary, color = scheme.onTertiary)
-    val text = remember(p.text, activeCue, hits, focus, cueStyle, hitStyle, focusStyle) {
+    val text = remember(p.text, p.cues, activeCue, hits, focus, cueStyle, hitStyle, focusStyle) {
         buildAnnotatedString {
             append(p.text)
             p.cues.getOrNull(activeCue)?.let { c ->

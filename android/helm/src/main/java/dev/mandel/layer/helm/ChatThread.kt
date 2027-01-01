@@ -223,11 +223,16 @@ internal fun ChatPane(
         if (entry.kind == Entry.Kind.THINKING) 0
         else entry.text.length + (entry.tool?.let { t -> t.args.length + t.output.length } ?: 0)
     } ?: 0
+    val navigation = LocalNavigation.current
     /** A link and not a toggle: a page that's there already stays. */
     fun openTab(card: TabCard) {
         scrollScope.launch {
             runCatching { agent.openTabCard(card) }.onSuccess {
-                if ((selected as? ChatDetail.Browser)?.sourceChatId != chat.id) onDetail(ChatDetail.Browser(chat.id))
+                val activeChat = navigation.nav.open?.active as? ActiveDest.Chat
+                if (activeChat != null && (activeChat.rootId == chat.id || activeChat.detail?.source(activeChat.rootId) == chat.id)) {
+                    val currentDetail = activeChat.chain.lastOrNull { it !is ChatDetail.Files }
+                    if ((currentDetail as? ChatDetail.Browser)?.sourceChatId != chat.id) onDetail(ChatDetail.Browser(chat.id))
+                }
             }.onFailure {
                 if (it !is java.util.concurrent.CancellationException)
                     android.widget.Toast.makeText(context, "Couldn’t open page", android.widget.Toast.LENGTH_SHORT).show()

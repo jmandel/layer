@@ -23,7 +23,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,13 +63,14 @@ internal fun ProfilePane(
     val avatarAuthor = remember(p) {
         Author(network = p.network, id = p.id, handle = p.handle, name = p.name, avatarUrl = p.avatarUrl)
     }
-    LaunchedEffect(listState, state.posts.size, state.cursor) {
+    val latestLoadMore by rememberUpdatedState(onLoadMore)
+    LaunchedEffect(listState, state.posts.size, state.cursor, actions.bridge != null) {
         snapshotFlow {
             val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             last to listState.layoutInfo.totalItemsCount
         }.collect { (last, total) ->
             if (total > 1 && last >= total - 5 && (state.cursor != null || p.network == Network.X)) {
-                onLoadMore()
+                latestLoadMore()
             }
         }
     }

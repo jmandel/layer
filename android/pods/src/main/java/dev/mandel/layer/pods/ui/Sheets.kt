@@ -250,8 +250,8 @@ private fun SettingsSheet(a: Actions, page: Overlay.SettingsPage, child: Boolean
             when (page) {
                 is Overlay.ShowSettings -> ShowSettingsPage(a, page.feedId)
                 is Overlay.AppSettings -> AppSettingsPage(a, page.focusSmartCache)
-                is Overlay.GlobalDefaults -> GlobalDefaultsPage(a, page.fromFeedId, ::back)
-                Overlay.ExportLibrary -> ExportLibraryPage(a, ::back)
+                is Overlay.GlobalDefaults -> GlobalDefaultsPage(a, page.fromFeedId) { back() }
+                Overlay.ExportLibrary -> ExportLibraryPage(a) { back() }
             }
         }
     }
@@ -728,7 +728,7 @@ private fun AllShowsDefaultsContent(a: Actions, sample: Episode? = null, feedArt
         )
         if (defaults.autoDownload) KeepStepper(defaults.autoDownloadKeep) { n -> set { it.copy(autoDownloadKeep = n) } }
         SettingHeader("Delete after playing", Fmt.defaultsReach(reach.autoDeleteFollowCount, reach.autoDeleteCustomCount), Scope.PLAIN)
-        DeletePolicyButtons(defaults.autoDeletePolicy, Scope.PLAIN, ::pickDelete)
+        DeletePolicyButtons(defaults.autoDeletePolicy, Scope.PLAIN) { pickDelete(it) }
         SwitchRow(
             "Remove ads", Fmt.defaultsReach(reach.removeAdsFollowCount, reach.removeAdsCustomCount), defaults.removeAds,
             { on -> set { it.copy(removeAds = on) } },

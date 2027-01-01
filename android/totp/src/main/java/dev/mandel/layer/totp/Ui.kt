@@ -481,7 +481,7 @@ private fun CodeRow(
     } else a.title to a.subtitle
     // Without the secret (this phone isn't in the vault yet) the row keeps its shape with dots for the code.
     val readable = a.readable
-    val code = remember(a.id, readable, now / 1000 / a.period) { if (readable) Otp.code(a, now) else "•".repeat(a.digits) }
+    val code = remember(a, readable, now / 1000 / a.period) { if (readable) Otp.code(a, now) else "•".repeat(a.digits) }
     val left = Otp.remaining(a, now)
     Row(
         Modifier.fillMaxWidth()

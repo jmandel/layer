@@ -159,6 +159,8 @@ internal fun FeedList(
     }
 
     var lastAttempt by remember { mutableStateOf<String?>(null) }
+    val latestLoadMoreBluesky by rememberUpdatedState(onLoadMoreBluesky)
+    val latestLoadMoreX by rememberUpdatedState(onLoadMoreX)
     // Proactive read-ahead for both Bluesky and X: stay ~25 posts ahead of the user's viewport
     // and re-check whenever a prior fetch settles while still near the bottom.
     LaunchedEffect(listState, cachedMore, canLoadMoreBsky, canLoadMoreX, loadingMore, displayedPosts.size) {
@@ -169,8 +171,8 @@ internal fun FeedList(
             val tail = displayedPosts.lastOrNull()?.postKey
             if (total > 0 && lastVisible >= total - 25 && !loadingMore && !cachedMore && lastAttempt != tail) {
                 if (canLoadMoreBsky || canLoadMoreX) lastAttempt = tail
-                if (canLoadMoreBsky) onLoadMoreBluesky()
-                if (canLoadMoreX) onLoadMoreX(false)
+                if (canLoadMoreBsky) latestLoadMoreBluesky()
+                if (canLoadMoreX) latestLoadMoreX(false)
             }
         }
     }

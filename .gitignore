@@ -4,6 +4,8 @@ android/app/libs/*.aar
 android/vault/libs/*.aar
 tools/layer-signing/build/
 tools/layer-signing/.gradle/
+tools/compose-guard/build/
+tools/compose-guard/.gradle/
 # Signing secrets live in ~/.config/layer-signing (docs/signing.md), never here.
 *.p12
 *.jks

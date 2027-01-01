@@ -135,12 +135,12 @@ internal fun ReadingWindow(controller: ScrollController, images: ImageCache, act
                                 val handle = person.profile.handle.removePrefix("@")
                                 actions.showRoute(handle, "https://x.com/$handle")
                             },
-                            onLoadMore = { controller.detail.loadMoreProfilePosts { bridge?.scrollRouteMore() } },
+                            onLoadMore = { controller.detail.loadMoreProfilePosts { actions.bridge?.scrollRouteMore() } },
                             actions = actions,
                         )
                         conversation != null -> ThreadPane(
                             conversation, savedKeys, images, gutter, now, !wide || conversation.previous != null,
-                            actions::backDetail, { bridge?.scrollRouteMore() }, actions,
+                            actions::backDetail, { actions.bridge?.scrollRouteMore() }, actions,
                         )
                         else -> EmptyDetailPane(xState != XBridgeState.SIGNED_OUT) { actions.openX() }
                     }

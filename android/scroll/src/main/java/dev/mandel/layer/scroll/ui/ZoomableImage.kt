@@ -21,6 +21,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,11 +101,18 @@ internal fun ZoomableImagePage(
     val dismissRangePx = with(density) { 600.dp.toPx() }
     val touchSlopPx = with(density) { 8.dp.toPx() }
 
+    val latestPagerMidSwipe by rememberUpdatedState(pagerMidSwipe)
+    val latestOnScaleChanged by rememberUpdatedState(onScaleChanged)
+    val latestOnDismissFraction by rememberUpdatedState(onDismissFraction)
+    val latestOnTap by rememberUpdatedState(onTap)
+    val latestOnSwipeDismiss by rememberUpdatedState(onSwipeDismiss)
+    val latestDismissible by rememberUpdatedState(dismissible)
+
     LaunchedEffect(isCurrentPage) {
         if (!isCurrentPage && zs.scale != 1f) {
             zs.reset()
-            onScaleChanged(1f)
-            onDismissFraction(0f)
+            latestOnScaleChanged(1f)
+            latestOnDismissFraction(0f)
         }
     }
 
@@ -124,7 +132,7 @@ internal fun ZoomableImagePage(
                         val imgW = bmp?.width ?: 0
                         val imgH = bmp?.height ?: 0
                         when {
-                            pressed >= 2 && !pagerMidSwipe() -> {
+                            pressed >= 2 && !latestPagerMidSwipe() -> {
                                 val zoomChange = ev.calculateZoom()
                                 val panChange = ev.calculatePan()
                                 val centroid = ev.calculateCentroid(useCurrent = false)
@@ -136,7 +144,7 @@ internal fun ZoomableImagePage(
                                     (centroid - center) * (1f - ratio)
                                 zs.scale = newScale
                                 zs.offset = zs.clampOffset(shifted, newScale, containerSize, imgW, imgH)
-                                onScaleChanged(newScale)
+                                latestOnScaleChanged(newScale)
                                 ev.changes.forEach { it.consume() }
                             }
                             zs.scale > 1.01f -> {
@@ -155,12 +163,12 @@ internal fun ZoomableImagePage(
                             else -> {
                                 val panChange = ev.calculatePan()
                                 dragAccum += panChange
-                                if (dismissible && (verticalDismiss ||
+                                if (latestDismissible && (verticalDismiss ||
                                     (abs(dragAccum.y) > abs(dragAccum.x) * 1.5f && abs(dragAccum.y) > touchSlopPx))
                                 ) {
                                     verticalDismiss = true
                                     zs.dismissDrag += panChange.y
-                                    onDismissFraction((abs(zs.dismissDrag) / dismissRangePx).coerceIn(0f, 1f))
+                                    latestOnDismissFraction((abs(zs.dismissDrag) / dismissRangePx).coerceIn(0f, 1f))
                                     ev.changes.forEach { it.consume() }
                                 }
                             }
@@ -170,17 +178,17 @@ internal fun ZoomableImagePage(
                     if (zs.scale < 1f) {
                         zs.scale = 1f
                         zs.offset = Offset.Zero
-                        onScaleChanged(1f)
+                        latestOnScaleChanged(1f)
                     }
                     if (verticalDismiss) {
                         if (abs(zs.dismissDrag) > dismissThresholdPx) {
-                            onSwipeDismiss()
+                            latestOnSwipeDismiss()
                         } else {
                             scope.launch {
                                 val anim = Animatable(zs.dismissDrag)
                                 anim.animateTo(0f, tween(160)) {
                                     zs.dismissDrag = value
-                                    onDismissFraction((abs(value) / dismissRangePx).coerceIn(0f, 1f))
+                                    latestOnDismissFraction((abs(value) / dismissRangePx).coerceIn(0f, 1f))
                                 }
                             }
                         }
@@ -189,7 +197,7 @@ internal fun ZoomableImagePage(
             }
             .pointerInput(item.url, bmp) {
                 detectTapGestures(
-                    onTap = { onTap() },
+                    onTap = { latestOnTap() },
                     onDoubleTap = { tapPos ->
                         val imgW = bmp?.width ?: 0
                         val imgH = bmp?.height ?: 0
@@ -227,7 +235,7 @@ internal fun ZoomableImagePage(
                                     startOffset.x + (targetOffset.x - startOffset.x) * t,
                                     startOffset.y + (targetOffset.y - startOffset.y) * t,
                                 )
-                                onScaleChanged(zs.scale)
+                                latestOnScaleChanged(zs.scale)
                             }
                         }
                     },

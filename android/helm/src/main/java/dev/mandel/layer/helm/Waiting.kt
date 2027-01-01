@@ -211,7 +211,7 @@ private suspend fun ScrollState.reveal(i: Int, row: Int) {
 private fun FollowDrag(scroll: ScrollState, room: Int, row: Int, top: () -> Float, onScrolled: (Float) -> Unit) {
     val at by rememberUpdatedState(top)
     val moved by rememberUpdatedState(onScrolled)
-    LaunchedEffect(Unit) {
+    LaunchedEffect(scroll, room, row) {
         while (true) {
             withFrameNanos {}
             val y = at() - scroll.value

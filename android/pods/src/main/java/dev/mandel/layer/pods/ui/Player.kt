@@ -128,6 +128,7 @@ private class LivePosRef { var lastMs: Long = 0L }
 @Composable
 fun rememberLivePosition(p: PlaybackStateUi): State<Long> {
     val ref = remember(p.episode?.mediaId) { LivePosRef().also { it.lastMs = p.positionMs } }
+    val latestDurationMs by rememberUpdatedState(p.durationMs)
     return produceState(p.positionMs, p.positionMs, p.isPlaying, p.isBuffering, p.speed, p.episode?.mediaId) {
         val reported = p.positionMs
         // Ignore small (<550 ms) poll jitter behind our extrapolated position while playing; honor real seeks immediately.
@@ -142,7 +143,8 @@ fun rememberLivePosition(p: PlaybackStateUi): State<Long> {
         if (!p.isPlaying || p.isBuffering) return@produceState
         while (true) withFrameMillis {
             val v = base + ((SystemClock.elapsedRealtime() - t0) * p.speed).toLong()
-            val clamped = if (p.durationMs > 0) v.coerceAtMost(p.durationMs) else v
+            val dur = latestDurationMs
+            val clamped = if (dur > 0) v.coerceAtMost(dur) else v
             ref.lastMs = clamped
             value = clamped
         }

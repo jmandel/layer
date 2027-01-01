@@ -299,7 +299,7 @@ private fun Body(
                             a.c.deleteQuote(q.quoteId)
                             a.snack("Quote deleted", "Undo") { a.c.restoreQuote(q.quoteId) }
                         },
-                        onRevealItem = ::revealItem,
+                        onRevealItem = { revealItem(it) },
                         onOpenLayerAi = {
                             val intent = if (t.layerReadiness == dev.mandel.layer.pods.model.TranscriptLayerReadiness.ACCESS_REQUIRED) {
                                 a.c.openLayerAiAccessIntent()

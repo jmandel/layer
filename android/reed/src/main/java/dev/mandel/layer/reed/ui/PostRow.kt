@@ -404,7 +404,7 @@ private fun PostBodyText(
 ) {
     val scheme = MaterialTheme.colorScheme
     val linkColor = scheme.primary
-    val annotated = remember(post.text, post.spans, linkColor) {
+    val annotated = remember(post.text, post.spans, post.network, linkColor) {
         buildAnnotatedString {
             append(post.text)
             for (s in post.spans) {

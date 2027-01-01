@@ -1,6 +1,7 @@
 pluginManagement {
     // Signs every app with the layer key + lineage (docs/signing.md).
     includeBuild("../tools/layer-signing")
+    includeBuild("../tools/compose-guard")
     repositories {
         google()
         mavenCentral()

@@ -878,7 +878,7 @@ fun PairingCodeDialog(
             }
         },
         confirmButton = {
-            TextButton(::submit, Modifier.heightIn(min = 48.dp), enabled = valid) { Text("Pair") }
+            TextButton({ submit() }, Modifier.heightIn(min = 48.dp), enabled = valid) { Text("Pair") }
         },
         dismissButton = { TextButton(onDismiss, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
     )

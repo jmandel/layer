@@ -217,6 +217,10 @@ private fun UpNextList(a: Actions, queue: List<QueuedEpisode>) {
         }
     }
 
+    val latestLift by rememberUpdatedState({ targetId: String -> lift(targetId) })
+    val latestDragBy by rememberUpdatedState({ dy: Float -> dragBy(dy) })
+    val latestDrop by rememberUpdatedState({ keep: Boolean -> drop(keep) })
+
     Column(Modifier.fillMaxWidth()) {
         shown.forEachIndexed { index, item ->
             val id = item.episode.mediaId
@@ -259,15 +263,15 @@ private fun UpNextList(a: Actions, queue: List<QueuedEpisode>) {
                                 if (drag.held) return@awaitEachGesture
                                 // Everything from the first touch on is ours, so neither the list nor the sheet scrolls away with it.
                                 down.consume()
-                                lift(id)
+                                latestLift(id)
                                 var finished = false
                                 try {
                                     finished = drag(down.id) { change ->
-                                        dragBy(change.positionChange().y)
+                                        latestDragBy(change.positionChange().y)
                                         change.consume()
                                     }
                                 } finally {
-                                    drop(keep = finished)
+                                    latestDrop(finished)
                                 }
                             }
                         },

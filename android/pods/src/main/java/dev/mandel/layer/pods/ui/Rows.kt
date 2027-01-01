@@ -222,7 +222,7 @@ private fun DownloadBadge(@DrawableRes icon: Int, description: String, tint: Col
 @Composable
 fun LiveRowPlayButton(a: Actions, ep: Episode, playing: Boolean, loading: Boolean) {
     val pb = a.c.playbackState.collectAsState()
-    val fraction by remember(pb, ep.mediaId, ep.effectiveDurationMs) {
+    val fraction by remember(pb, ep.mediaId, ep.effectiveDurationMs, ep.positionMs) {
         derivedStateOf {
             val p = pb.value
             if (p.episode?.mediaId == ep.mediaId) {
