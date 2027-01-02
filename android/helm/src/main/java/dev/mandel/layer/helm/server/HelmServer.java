@@ -7,6 +7,8 @@ import android.content.ClipData;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
@@ -58,7 +60,7 @@ import java.util.concurrent.TimeUnit;
  */
 @SuppressLint({"PrivateApi", "SoonBlockedPrivateApi", "BlockedPrivateApi"})
 public final class HelmServer extends IHelmServer.Stub {
-    public static final int VERSION = 33;
+    public static final int VERSION = 34;
     public static final int PORT = 28417;
     static final String PKG = "dev.mandel.layer.helm";
     static final String AUTHORITY = PKG + ".server";
@@ -76,7 +78,8 @@ public final class HelmServer extends IHelmServer.Stub {
     private final DisplayManager displays;
     private final Handler frames;
     private final SparseArray<Screen> screens = new SparseArray<>();
-    private final SparseArray<VirtualDisplay> mirrors = new SparseArray<>();
+    private final SparseArray<Mirror> mirrors = new SparseArray<>();
+    private final Paint blitPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private int nextMirror = 1;
     private int helmUid = -1;
     private volatile IHelmListener listener;
@@ -96,7 +99,10 @@ public final class HelmServer extends IHelmServer.Stub {
         VirtualDisplay display;
         ImageReader reader;
         Image last;
+        Bitmap blitBitmap;
         long lastFrameAt;
+        long lastBlitAt;
+        boolean blitPending;
         long parkedUntil; // uptime, guarded by ownership; zero while active
         volatile Reading reading = new Reading(List.of());
         final List<Integer> taskIds = new ArrayList<>();
@@ -568,6 +574,28 @@ public final class HelmServer extends IHelmServer.Stub {
                     IHelmListener l = listener;
                     if (l != null) try { l.onPreview(s.id, preview); } catch (android.os.RemoteException ignored) {}
                 }
+                List<Mirror> active = mirrorsFor(s.id);
+                if (!active.isEmpty()) {
+                    long elapsed = s.lastFrameAt - s.lastBlitAt;
+                    if (elapsed >= 33L) {
+                        s.lastBlitAt = s.lastFrameAt;
+                        s.blitPending = false;
+                        blitToMirrors(s, i, active);
+                    } else if (!s.blitPending) {
+                        s.blitPending = true;
+                        frames.postDelayed(() -> {
+                            synchronized (s) {
+                                s.blitPending = false;
+                                if (s.last == null) return;
+                                List<Mirror> pending = mirrorsFor(s.id);
+                                if (!pending.isEmpty()) {
+                                    s.lastBlitAt = SystemClock.uptimeMillis();
+                                    blitToMirrors(s, s.last, pending);
+                                }
+                            }
+                        }, 33L - elapsed);
+                    }
+                }
             }
         }, frames);
         try {
@@ -658,12 +686,15 @@ public final class HelmServer extends IHelmServer.Stub {
 
     private void close(Screen s) {
         clearWatch(s, null);
+        releaseMirrorsFor(s.id);
         long me = Binder.clearCallingIdentity();
         try {
             s.display.release();
             synchronized (s) {
                 if (s.last != null) s.last.close();
                 s.last = null;
+                if (s.blitBitmap != null) s.blitBitmap.recycle();
+                s.blitBitmap = null;
                 s.reader.close();
             }
             synchronized (screens) { if (screens.size() == 0) reader(false); }
@@ -736,31 +767,107 @@ public final class HelmServer extends IHelmServer.Stub {
         }
     }
 
-    @Override public int mirror(int id, Surface surface, int width, int height) {
-        screen(id);
-        long me = Binder.clearCallingIdentity();
-        try {
-            VirtualDisplay v = (VirtualDisplay) DisplayManager.class
-                    .getMethod("createVirtualDisplay", String.class, int.class, int.class, int.class, Surface.class)
-                    .invoke(null, "helm-view", width, height, id, surface);
-            synchronized (mirrors) {
-                mirrors.put(nextMirror, v);
-                return nextMirror++;
-            }
-        } catch (Exception e) {
-            throw new IllegalStateException("mirror: " + e);
-        } finally {
-            Binder.restoreCallingIdentity(me);
+    private static final class Mirror {
+        final int screenId;
+        final Surface surface;
+        final int width, height;
+        volatile boolean closed;
+
+        Mirror(int screenId, Surface surface, int width, int height) {
+            this.screenId = screenId;
+            this.surface = surface;
+            this.width = width;
+            this.height = height;
         }
+
+        synchronized void release() {
+            if (closed) return;
+            closed = true;
+            try { surface.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private List<Mirror> mirrorsFor(int screenId) {
+        List<Mirror> out = new ArrayList<>();
+        synchronized (mirrors) {
+            for (int i = 0; i < mirrors.size(); i++) {
+                Mirror m = mirrors.valueAt(i);
+                if (m.screenId == screenId && !m.closed) out.add(m);
+            }
+        }
+        return out;
+    }
+
+    private void releaseMirrorsFor(int screenId) {
+        List<Mirror> dead = new ArrayList<>();
+        synchronized (mirrors) {
+            for (int i = mirrors.size() - 1; i >= 0; i--) {
+                Mirror m = mirrors.valueAt(i);
+                if (m.screenId == screenId) {
+                    mirrors.removeAt(i);
+                    dead.add(m);
+                }
+            }
+        }
+        for (Mirror m : dead) m.release();
+    }
+
+    /** Caller holds `synchronized (s)`. Reuses one ARGB bitmap and blits onto every attached preview Surface. */
+    private void blitToMirrors(Screen s, Image img, List<Mirror> targets) {
+        if (img == null || targets.isEmpty()) return;
+        Image.Plane p = img.getPlanes()[0];
+        int rowWidth = p.getRowStride() / p.getPixelStride();
+        if (rowWidth <= 0 || s.height <= 0) return;
+        if (s.blitBitmap == null || s.blitBitmap.isRecycled() ||
+                s.blitBitmap.getWidth() != rowWidth || s.blitBitmap.getHeight() != s.height) {
+            if (s.blitBitmap != null) s.blitBitmap.recycle();
+            s.blitBitmap = Bitmap.createBitmap(rowWidth, s.height, Bitmap.Config.ARGB_8888);
+        }
+        p.getBuffer().rewind();
+        s.blitBitmap.copyPixelsFromBuffer(p.getBuffer());
+        Rect src = new Rect(0, 0, s.width, s.height);
+        for (Mirror m : targets) {
+            synchronized (m) {
+                if (m.closed || !m.surface.isValid()) continue;
+                try {
+                    Canvas c = m.surface.lockCanvas(null);
+                    try {
+                        c.drawBitmap(s.blitBitmap, src, new Rect(0, 0, m.width, m.height), blitPaint);
+                    } finally {
+                        m.surface.unlockCanvasAndPost(c);
+                    }
+                } catch (IllegalArgumentException | IllegalStateException e) {
+                    m.release();
+                }
+            }
+        }
+    }
+
+    @Override public int mirror(int id, Surface surface, int width, int height) {
+        Screen s = screen(id);
+        Mirror m = new Mirror(id, surface, Math.max(1, width), Math.max(1, height));
+        int token;
+        synchronized (mirrors) {
+            token = nextMirror++;
+            mirrors.put(token, m);
+        }
+        // Paint the latest captured frame immediately so static hidden screens appear without waiting.
+        frames.post(() -> {
+            synchronized (s) {
+                if (s.last != null && !m.closed) blitToMirrors(s, s.last, List.of(m));
+            }
+        });
+        return token;
     }
 
     @Override public void unmirror(int token) {
         checkCaller();
+        Mirror m;
         synchronized (mirrors) {
-            VirtualDisplay v = mirrors.get(token);
+            m = mirrors.get(token);
             mirrors.remove(token);
-            if (v != null) v.release();
         }
+        if (m != null) m.release();
     }
 
     // ---- apps ----

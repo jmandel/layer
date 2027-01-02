@@ -102,15 +102,15 @@ class WorkRunsTest {
 
     @Test fun labels() {
         fun label(vararg path: Entry) = workRuns(path.toList(), false).firstNotNullOf { it }.label.let { it.first + it.second }
-        assertEquals("Check inbox + 1 more · 12s", label(tool("Open mail", at = 0), tool("Check inbox", at = 5_000), say(at = 12_000)))
-        assertEquals("Check inbox · 12s", label(thought(at = 0), tool("Check inbox", at = 5_000), say(at = 12_000)))
-        assertEquals("Step 4 + 4 more · 1m", label(*Array(5) { tool("Step $it", at = it * 20_000L) }))
-        assertEquals("Thought for 9s", label(thought(at = 0), thought(at = 1_000), say(at = 9_000)))
-        assertEquals("The owner's time to answer isn't work", "Check inbox + 1 more · 5s",
+        assertEquals("Check inbox + 1 more", label(tool("Open mail", at = 0), tool("Check inbox", at = 5_000), say(at = 12_000)))
+        assertEquals("Check inbox", label(thought(at = 0), tool("Check inbox", at = 5_000), say(at = 12_000)))
+        assertEquals("Step 4 + 4 more", label(*Array(5) { tool("Step $it", at = it * 20_000L) }))
+        assertEquals("Thought about it", label(thought(at = 0), thought(at = 1_000), say(at = 9_000)))
+        assertEquals("Check inbox + 1 more",
             label(tool("Open", at = 0), tool("Check inbox", at = 5_000), entry(Entry.Kind.OWNER, "Thanks", at = 90_000_000)))
         assertEquals("Worked · 2 steps", label(tool("", at = 0), tool("", at = 0)))
-        assertEquals("Named for what worked", "Check inbox + 1 more · 12s", label(tool("Check inbox", at = 0), failed("Open mail", at = 5_000), say(at = 12_000)))
-        assertEquals("Worked for 12s · 1 step", label(thought(at = 0), failed("Open mail", at = 5_000), say(at = 12_000)))
+        assertEquals("Named for what worked", "Check inbox + 1 more", label(tool("Check inbox", at = 0), failed("Open mail", at = 5_000), say(at = 12_000)))
+        assertEquals("Worked · 1 step", label(thought(at = 0), failed("Open mail", at = 5_000), say(at = 12_000)))
         assertNull(workDuration(999))
         assertEquals("1h 5m", workDuration(3_900_000))
 
@@ -121,6 +121,6 @@ class WorkRunsTest {
             """{"about":"Read notes","code":"guide('calls')"}""", "", ToolRun.State.DONE))
         val run = workRuns(listOf(callStep, guideStep, say(at = 15_000)), false).first()!!
         assertEquals(ToolIcon.CALL, run.headlineIcon)
-        assertEquals("Call Muramoto Hilldale + 1 more · 15s", run.label.first + run.label.second)
+        assertEquals("Call Muramoto Hilldale + 1 more", run.label.first + run.label.second)
     }
 }

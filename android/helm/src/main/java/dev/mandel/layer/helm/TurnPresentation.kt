@@ -1,7 +1,12 @@
 package dev.mandel.layer.helm
 
+import java.text.NumberFormat
+import java.util.Locale
+import kotlin.math.roundToInt
+
 /**
- * Pure presentation projections for folded thinking blocks and after-the-fact turn/step timings.
+ * Pure presentation projections for folded thinking blocks, per-turn time & cost accounting,
+ * and after-the-fact ledger formatting.
  *
  * Keeps `LazyColumn` at one item per [Entry] while folding intermediate [Entry.Kind.THINKING]
  * rows into the [Entry.Kind.TOOL] or turn-terminal entry they belong to — eliminating repeated
@@ -17,60 +22,159 @@ internal data class ThinkingFold(
     val hiddenThinkingIds: Set<String> = emptySet(),
     /** Folded thinking attached to a TOOL entry (by tool Entry.id), shown inside its expanded drawer. */
     val forTool: Map<String, List<AttachedThought>> = emptyMap(),
-    /** Folded thinking attached to a turn's terminal entry (by terminal Entry.id), shown from AnswerActions. */
+    /** Folded thinking attached to a turn's terminal entry (by terminal Entry.id), shown in the Turn Ledger. */
     val forTurnEnd: Map<String, List<AttachedThought>> = emptyMap(),
 )
 
-internal data class TurnTimingSummary(
-    val thinkMs: Long,
+internal data class TurnAccounting(
+    val modelMs: Long,
+    val hasModel: Boolean,
+    /** True when the turn produced visible reasoning text ("think"), false otherwise ("model"). */
+    val hasReasoning: Boolean,
     val toolMs: Long,
-    val hasThink: Boolean,
-    val hasTools: Boolean,
+    val toolCalls: Int,
+    val retryMs: Long,
+    val retries: Int,
+    val costMicrosUsd: Long?,
+    val inputTokens: Long?,
+    val outputTokens: Long?,
+    val cachedTokens: Long?,
+    val identity: String?,
 ) {
-    /** Compact muted timing summary placed beside a finished turn (e.g. `16s think · 2s tools`). */
-    val label: String? get() {
+    val modelLabel: String get() = if (hasReasoning) "think" else "model"
+    val showWait: Boolean get() = retries > 0 && retryMs >= 1_000L
+    val totalMs: Long get() = modelMs + toolMs + if (showWait) retryMs else 0L
+    val categoryCount: Int get() = (if (hasModel) 1 else 0) + (if (toolCalls > 0) 1 else 0) + (if (showWait) 1 else 0)
+
+    /** Compact integer-second time portion of the collapsed footer receipt (e.g. `14s model · 4s tools`). */
+    val footerTimeLabel: String? get() {
         val parts = ArrayList<String>(2)
-        if (hasThink) parts += "${formatStepDuration(thinkMs)} think"
-        if (hasTools) parts += "${formatStepDuration(toolMs)} tools"
+        if (hasModel) parts += "${formatStepDuration(modelMs)} $modelLabel"
+        if (toolCalls > 0) parts += "${formatStepDuration(toolMs)} tools"
         return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
     }
+
+    /** Formatted cost (`<1¢`, `14¢`, `$1.23`), or null when unknown/subscription. */
+    val costLabel: String? get() = formatCost(costMicrosUsd)
+
+    /** Rounded cache-hit percentage when cached tokens are present and input tokens > 0. */
+    val cacheHitPercent: Int? get() {
+        val inp = inputTokens ?: return null
+        val cached = cachedTokens ?: return null
+        if (inp <= 0L || cached <= 0L) return null
+        return ((cached.toDouble() / inp.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
+    }
+
+    val hasTokens: Boolean get() = (inputTokens != null && inputTokens > 0L) || (outputTokens != null && outputTokens > 0L)
 }
 
 internal data class TurnTimings(
     /** Monotonic tool execution duration (ms) keyed by tool Entry.id from `turn_traces`. */
     val toolMsByEntryId: Map<String, Long> = emptyMap(),
-    /** Summed monotonic model turn duration (ms) keyed by Entry.turn from `turn_traces`. */
+    /** Summed monotonic model duration (ms) keyed by Entry.turn (successful + retry attempts). */
     val modelMsByTurnId: Map<String, Long> = emptyMap(),
+    /** Raw model traces grouped by turnId for rich per-turn ledger accounting. */
+    val modelTracesByTurnId: Map<String, List<TurnTrace>> = emptyMap(),
 ) {
-    fun toolLabel(entryId: String): String? = toolMsByEntryId[entryId]?.let(::formatStepDuration)
+    fun toolDurationMs(entryId: String): Long? = toolMsByEntryId[entryId]
 
-    fun turnSummary(path: List<Entry>, ownerIndex: Int, endInclusive: Int): TurnTimingSummary? {
+    fun toolDrawerHeader(entryId: String): String? =
+        toolMsByEntryId[entryId]?.let { "Ran ${formatLedgerSeconds(it)}" }
+
+    fun turnAccounting(
+        path: List<Entry>,
+        ownerIndex: Int,
+        endInclusive: Int,
+        modelDisplayName: String = "",
+        fallbackCostMicros: Long? = null,
+    ): TurnAccounting? {
         if (endInclusive < 0 || endInclusive >= path.size) return null
         val from = (ownerIndex + 1).coerceAtLeast(0)
         if (from > endInclusive) return null
+
         val turns = LinkedHashSet<String>()
+        var hasReasoning = false
         var toolTotal = 0L
-        var anyTool = false
+        var toolCalls = 0
         for (i in from..endInclusive) {
             val e = path[i]
             if (e.turn.isNotEmpty()) turns += e.turn
+            if (e.kind == Entry.Kind.THINKING && e.text.isNotBlank()) hasReasoning = true
             if (e.kind == Entry.Kind.TOOL && e.tool?.name != Compactor.NAME && e.tool?.name != Questions.NAME) {
                 toolMsByEntryId[e.id]?.let {
                     toolTotal += it
-                    anyTool = true
+                    toolCalls++
                 }
             }
         }
-        var modelTotal = 0L
-        var anyModel = false
+
+        var modelMs = 0L
+        var hasModel = false
+        var retryMs = 0L
+        var retries = 0
+        var costSum = 0L
+        var anyCost = false
+        var inSum = 0L
+        var outSum = 0L
+        var cachedSum = 0L
+        var anyIn = false
+        var anyOut = false
+        var anyCached = false
+        var lastModelId: String? = null
+        var lastProvider: String? = null
+
         for (t in turns) {
-            modelMsByTurnId[t]?.let {
-                modelTotal += it
-                anyModel = true
+            val list = modelTracesByTurnId[t].orEmpty()
+            for (tr in list) {
+                val ms = tr.durationMs?.takeIf { it >= 0L }
+                val isRetry = tr.outcome != "ok" && list.size > 1
+                if (ms != null) {
+                    if (isRetry) {
+                        retryMs += ms
+                        retries++
+                    } else {
+                        modelMs += ms
+                        hasModel = true
+                    }
+                }
+                tr.costMicrosUsd?.takeIf { it > 0L }?.let { costSum += it; anyCost = true }
+                tr.inputTokens?.takeIf { it > 0L }?.let { inSum += it; anyIn = true }
+                tr.outputTokens?.takeIf { it > 0L }?.let { outSum += it; anyOut = true }
+                tr.cachedTokens?.takeIf { it > 0L }?.let { cachedSum += it; anyCached = true }
+                tr.modelId?.takeIf { it.isNotBlank() }?.let { lastModelId = it }
+                tr.provider?.takeIf { it.isNotBlank() }?.let { lastProvider = it }
             }
         }
-        if (!anyModel && !anyTool) return null
-        return TurnTimingSummary(modelTotal, toolTotal, hasThink = anyModel, hasTools = anyTool)
+        if (!hasModel && retries > 0) {
+            modelMs = retryMs
+            hasModel = true
+            retryMs = 0L
+            retries = 0
+        }
+
+        val cost = when {
+            anyCost -> costSum
+            fallbackCostMicros != null && fallbackCostMicros > 0L -> fallbackCostMicros
+            else -> null
+        }
+
+        if (!hasModel && toolCalls == 0 && cost == null) return null
+
+        val identity = buildIdentity(modelDisplayName, lastModelId, lastProvider)
+        return TurnAccounting(
+            modelMs = modelMs,
+            hasModel = hasModel,
+            hasReasoning = hasReasoning,
+            toolMs = toolTotal,
+            toolCalls = toolCalls,
+            retryMs = retryMs,
+            retries = retries,
+            costMicrosUsd = cost,
+            inputTokens = if (anyIn) inSum else null,
+            outputTokens = if (anyOut) outSum else null,
+            cachedTokens = if (anyCached) cachedSum else null,
+            identity = identity,
+        )
     }
 
     companion object {
@@ -80,19 +184,37 @@ internal data class TurnTimings(
             if (traces.isEmpty()) return EMPTY
             val tools = HashMap<String, Long>()
             val models = HashMap<String, Long>()
+            val byTurn = HashMap<String, MutableList<TurnTrace>>()
             for (tr in traces) {
-                val ms = tr.durationMs?.takeIf { it >= 0L } ?: continue
+                val ms = tr.durationMs?.takeIf { it >= 0L }
                 when (tr.kind) {
-                    "tool" -> if (tr.entryId.isNotEmpty()) tools[tr.entryId] = ms
-                    "model" -> if (tr.turnId.isNotEmpty()) models[tr.turnId] = (models[tr.turnId] ?: 0L) + ms
+                    "tool" -> if (ms != null && tr.entryId.isNotEmpty()) tools[tr.entryId] = ms
+                    "model" -> if (tr.turnId.isNotEmpty()) {
+                        byTurn.getOrPut(tr.turnId) { ArrayList(1) }.add(tr)
+                        if (ms != null) models[tr.turnId] = (models[tr.turnId] ?: 0L) + ms
+                    }
                 }
             }
-            return TurnTimings(tools, models)
+            return TurnTimings(tools, models, byTurn)
         }
     }
 }
 
-/** Compact tabular duration for individual steps and turn footers (`<1s`, `2s`, `1m 04s`). */
+private fun buildIdentity(displayName: String, modelId: String?, provider: String?): String? {
+    val modelPart = displayName.ifBlank { modelId?.substringAfterLast('/') ?: "" }.trim()
+    val providerPart = when (provider?.lowercase()) {
+        null, "" -> ""
+        "openrouter" -> "OpenRouter"
+        "openai", "chatgpt", "codex" -> "ChatGPT"
+        "anthropic" -> "Anthropic"
+        "google", "gemini" -> "Google"
+        "local", "on-device", "litert", "llamacpp" -> "on-device"
+        else -> provider
+    }
+    return listOf(modelPart, providerPart).filter { it.isNotEmpty() }.distinct().joinToString(" · ").takeIf { it.isNotEmpty() }
+}
+
+/** Compact integer-second duration for the collapsed footer receipt (`<1s`, `4s`, `1m 04s`). */
 internal fun formatStepDuration(ms: Long): String {
     val safe = ms.coerceAtLeast(0L)
     if (safe < 1_000L) return "<1s"
@@ -104,6 +226,21 @@ internal fun formatStepDuration(ms: Long): String {
     val hours = mins / 60L
     return "${hours}h ${mins % 60L}m"
 }
+
+/** Instrument-honest one-decimal seconds for the expanded Turn Ledger and ToolRow drawer (`0.4s`, `14.2s`, `134.2s`). */
+internal fun formatLedgerSeconds(ms: Long): String =
+    String.format(Locale.US, "%.1fs", ms.coerceAtLeast(0L) / 1000.0)
+
+/** Compact cost formatting from micro-USD (`null`/`0` omitted, `<1¢`, `14¢`, `$1.23`). */
+internal fun formatCost(micros: Long?): String? {
+    if (micros == null || micros <= 0L) return null
+    if (micros < 5_000L) return "<1¢"
+    if (micros < 995_000L) return "${(micros + 5_000L) / 10_000L}¢"
+    return String.format(Locale.US, "$%.2f", micros / 1_000_000.0)
+}
+
+internal fun formatTokenCount(count: Long): String =
+    NumberFormat.getIntegerInstance(Locale.US).format(count)
 
 /**
  * Folds finished [Entry.Kind.THINKING] entries into their following [Entry.Kind.TOOL] (same turn)
@@ -130,10 +267,8 @@ internal fun foldThinking(
     for (i in path.indices) {
         val e = path[i]
         if (e.kind != Entry.Kind.THINKING || e.text.isBlank()) continue
-        // Live thinking at the tail stays visible so the user sees the streaming 2-line preview.
         if (live && i == path.lastIndex) continue
 
-        // Find the first non-silent destination entry within this owner-turn.
         var j = i + 1
         var targetTool: Entry? = null
         var sawSay = false
@@ -156,7 +291,6 @@ internal fun foldThinking(
                     break
                 }
                 Entry.Kind.THINKING -> {
-                    // Another thinking block follows; keep scanning within the same owner-turn.
                     j++
                     continue
                 }
@@ -175,7 +309,6 @@ internal fun foldThinking(
             }
             sawSay -> {
                 val endEntry = path[turnEndIndex(i)]
-                // If the turn is still live and not finished with a visible AnswerActions footer, keep visible until SAY arrives.
                 hidden += e.id
                 forTurnEnd.getOrPut(endEntry.id) { ArrayList(1) }.add(attached)
             }

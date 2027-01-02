@@ -141,8 +141,8 @@ class ChatDb(val file: File, private val old: File) {
         val d = SQLiteDatabase.openDatabase(f, how.build())
         try {
             if (d.version == 0 && f == file && made.exists()) throw SQLiteDatabaseCorruptException("the chats are gone from it")
-            check(d.version in 0..19) { "Unsupported chat database" }
-            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 19 }
+            check(d.version in 0..20) { "Unsupported chat database" }
+            if (d.version == 0) d.transact { tables.forEach(::execSQL); version = 20 }
             if (d.version < 3) d.transact {
                 if ("shown" !in all("pragma table_info(entries)") { getString(1) }) execSQL("alter table entries add column shown text")
                 for (column in listOf("origin_routine_id text", "origin_run_id text")) {
@@ -275,6 +275,13 @@ class ChatDb(val file: File, private val old: File) {
                     execSQL("alter table voice_calls add column attached integer not null default 0")
                 }
                 version = 19
+            }
+            if (d.version < 20) d.transact {
+                val traces = all("pragma table_info(turn_traces)") { getString(1) }
+                if (traces.isNotEmpty() && "cost_micros_usd" !in traces) {
+                    execSQL("alter table turn_traces add column cost_micros_usd integer")
+                }
+                version = 20
             }
             d.count("select count(*) from chats")
         } catch (e: Exception) { d.close(); throw e }
@@ -702,7 +709,7 @@ class ChatDb(val file: File, private val old: File) {
                 load_ms integer, prefill_ms integer, ttft_ms integer, total_ms integer,
                 prefill_tokens integer, prefill_tps real, decode_tps real, backend text,
                 kv_cache_hit integer, context_tokens_after integer, cache_miss_reason text,
-                offer_id text, upstream text, served_tier text,
+                offer_id text, upstream text, served_tier text, cost_micros_usd integer,
                 primary key(chat_id, turn_id, attempt, kind, entry_id)
             ) without rowid""",
             "create index if not exists turn_traces_time on turn_traces(chat_id, started_at)",
@@ -923,6 +930,7 @@ internal fun SQLiteDatabase.recordTrace(t: TurnTrace) {
         put("offer_id", t.offerId)
         put("upstream", t.upstream)
         put("served_tier", t.servedTier)
+        if (t.costMicrosUsd != null) put("cost_micros_usd", t.costMicrosUsd) else putNull("cost_micros_usd")
     }
     insertWithOnConflict("turn_traces", null, v, SQLiteDatabase.CONFLICT_REPLACE)
 }
@@ -931,7 +939,7 @@ internal fun SQLiteDatabase.traces(chatId: String): List<TurnTrace> = all(
     """select chat_id, turn_id, attempt, kind, entry_id, started_at, duration_ms, outcome, provider, model_id, finish_reason,
               input_tokens, output_tokens, cached_tokens, load_ms, prefill_ms, ttft_ms, total_ms, prefill_tokens,
               prefill_tps, decode_tps, backend, kv_cache_hit, context_tokens_after, cache_miss_reason,
-              offer_id, upstream, served_tier
+              offer_id, upstream, served_tier, cost_micros_usd
        from turn_traces where chat_id = ? order by started_at asc, attempt asc, kind asc, entry_id asc""",
     chatId,
 ) {
@@ -964,6 +972,7 @@ internal fun SQLiteDatabase.traces(chatId: String): List<TurnTrace> = all(
         offerId = getString(25),
         upstream = getString(26),
         servedTier = getString(27),
+        costMicrosUsd = if (isNull(28)) null else getLong(28),
     )
 }
 

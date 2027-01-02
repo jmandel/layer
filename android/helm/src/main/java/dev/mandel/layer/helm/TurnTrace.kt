@@ -38,6 +38,7 @@ data class TurnTrace(
     val offerId: String? = null,
     val upstream: String? = null,
     val servedTier: String? = null,
+    val costMicrosUsd: Long? = null,
 ) {
     fun encode(): JSONObject = JSONObject().apply {
         put("turnId", turnId)
@@ -67,6 +68,7 @@ data class TurnTrace(
         offerId?.let { put("offerId", it) }
         upstream?.let { put("upstream", it) }
         servedTier?.let { put("servedTier", it) }
+        costMicrosUsd?.let { put("costMicrosUsd", it) }
     }
 
     companion object {
@@ -114,6 +116,7 @@ data class TurnTrace(
                 offerId = offerId,
                 upstream = upstream,
                 servedTier = servedTier,
+                costMicrosUsd = usage?.costMicrosUsd,
             )
         }
 

@@ -11,15 +11,11 @@ internal data class WorkRun(
     val headlineIcon: ToolIcon? = null,
     val tools: Int, val ms: Long,
 ) {
-    /** The part that may be cut short, and the part that may not. */
-    val label: Pair<String, String> get() {
-        val time = workDuration(ms)
-        return when {
-            title != null && tools > 0 -> title to
-                listOfNotNull((" + ${tools - 1} more").takeIf { tools > 1 }, time?.let { " · $it" }).joinToString("")
-            tools > 0 -> (time?.let { "Worked for $it" } ?: "Worked") to " · ${pluralize(tools, "step")}"
-            else -> (time?.let { "Thought for $it" } ?: "Thought about it") to ""
-        }
+    /** The part that may be cut short, and the part that may not. Timing lives in one place on the turn footer. */
+    val label: Pair<String, String> get() = when {
+        title != null && tools > 0 -> title to (if (tools > 1) " + ${tools - 1} more" else "")
+        tools > 0 -> "Worked" to " · ${pluralize(tools, "step")}"
+        else -> "Thought about it" to ""
     }
 }
 

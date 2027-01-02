@@ -4,6 +4,7 @@ import android.text.format.DateFormat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
@@ -38,9 +39,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -85,8 +88,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
@@ -347,7 +354,7 @@ internal fun ChatPane(
                                                     else -> ToolRow(
                                                         agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView,
                                                         thoughts = thinkingFold.forTool[e.id].orEmpty(),
-                                                        durationLabel = timings.toolLabel(e.id),
+                                                        drawerHeader = timings.toolDrawerHeader(e.id),
                                                     )
                                                 }
                                                 Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
@@ -374,10 +381,13 @@ internal fun ChatPane(
                                     if (ends && e.kind != Entry.Kind.OWNER && (idle || i < lastQuestion)) {
                                         val qIndex = path.subList(0, i + 1).indexOfLast { it.kind == Entry.Kind.OWNER }
                                         val first = path.getOrNull(qIndex + 1) ?: e
+                                        val ownerTurns = path.count { it.kind == Entry.Kind.OWNER }
+                                        val turnModel = shortModel(e.model.ifEmpty { first.model })
+                                        val fallbackCost = if (ownerTurns == 1 && chat.spent > 0L) chat.spent else null
                                         AnswerActions(
                                             e, chat.versions(first), first, chat.model.label, idle, { TurnSlice.from(path, qIndex, i) }, readOnly = link != null, latest = next == null, is24Hour,
                                             Modifier.reading(),
-                                            timingLabel = timings.turnSummary(path, qIndex, i)?.label,
+                                            accounting = timings.turnAccounting(path, qIndex, i, turnModel, fallbackCost),
                                             thoughts = thinkingFold.forTurnEnd[e.id].orEmpty(),
                                             onCopy = host.copy,
                                             onMenuOpen = clearSelection,
@@ -647,11 +657,13 @@ private fun SmallAction(icon: Int, description: String, enabled: Boolean = true,
 private fun AnswerActions(
     e: Entry, versions: List<Entry>, first: Entry, chatModel: String, idle: Boolean, slice: () -> TurnSlice, readOnly: Boolean, latest: Boolean, is24Hour: Boolean,
     modifier: Modifier,
-    timingLabel: String? = null,
+    accounting: TurnAccounting? = null,
     thoughts: List<AttachedThought> = emptyList(),
     onCopy: (String) -> Unit, onMenuOpen: () -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
 ) {
-    var showThought by rememberSaveable(e.id) { mutableStateOf(false) }
+    var showLedger by rememberSaveable(e.id) { mutableStateOf(false) }
+    val ink3 = HelmTheme.signals.ink3
+    val hasLedger = accounting != null || thoughts.isNotEmpty()
     Column(modifier) {
         androidx.compose.foundation.layout.FlowRow(Modifier.offset(x = (-14).dp)) {
             if (!readOnly && versions.size > 1) Versions(versions, first, idle, onShow = onShow)
@@ -676,6 +688,15 @@ private fun AnswerActions(
                     Text(name.ifEmpty { "Another model" }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     Icon(painterResource(R.drawable.ic_helm_down), "Answer again with another model", Modifier.padding(start = 2.dp).size(16.dp))
                 }
+                if (hasLedger) {
+                    TurnReceiptChip(
+                        prefix = null,
+                        accounting = accounting,
+                        hasThoughts = thoughts.isNotEmpty(),
+                        expanded = showLedger,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    ) { showLedger = !showLedger }
+                }
             } else {
                 if (!readOnly) Box {
                     var more by remember(e.id) { mutableStateOf(false) }
@@ -687,37 +708,181 @@ private fun AnswerActions(
                     }
                 }
                 val other = name.takeIf { it.isNotEmpty() && it != shortModel(chatModel) }
-                Text(listOfNotNull(formatHumanTime(e.at, is24Hour = is24Hour), other).joinToString(" · "), Modifier.align(Alignment.CenterVertically).padding(horizontal = 6.dp),
-                    style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3, maxLines = 1)
-            }
-            val meta = timingLabel ?: if (thoughts.isNotEmpty()) "Reasoning" else null
-            if (meta != null) {
-                if (thoughts.isNotEmpty()) {
-                    Row(
-                        Modifier.align(Alignment.CenterVertically).heightIn(min = TouchMin)
-                            .clip(TileShape)
-                            .clickable(role = Role.Button, onClickLabel = if (showThought) "Hide reasoning" else "Show reasoning") { showThought = !showThought }
-                            .padding(horizontal = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(meta, style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3, maxLines = 1)
-                        Icon(
-                            painterResource(R.drawable.ic_helm_next), null,
-                            Modifier.padding(start = 2.dp).size(14.dp).rotate(if (showThought) 90f else 0f),
-                            tint = HelmTheme.signals.ink3,
-                        )
-                    }
+                val prefix = listOfNotNull(formatHumanTime(e.at, is24Hour = is24Hour), other).joinToString(" · ")
+                if (hasLedger) {
+                    TurnReceiptChip(
+                        prefix = prefix,
+                        accounting = accounting,
+                        hasThoughts = thoughts.isNotEmpty(),
+                        expanded = showLedger,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    ) { showLedger = !showLedger }
                 } else {
-                    Text(meta, Modifier.align(Alignment.CenterVertically).padding(horizontal = 6.dp),
-                        style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3, maxLines = 1)
+                    Text(prefix, Modifier.align(Alignment.CenterVertically).padding(horizontal = 6.dp),
+                        style = MaterialTheme.typography.labelSmall.tabular, color = ink3, maxLines = 1)
                 }
             }
         }
-        if (showThought && thoughts.isNotEmpty()) {
+        AnimatedVisibility(visible = showLedger && hasLedger) {
             SelectableChatContent(e) {
-                FoldedThoughtsBox(thoughts, Modifier.fillMaxWidth().padding(bottom = 8.dp))
+                TurnLedgerCard(
+                    accounting = accounting,
+                    thoughts = thoughts,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun TurnReceiptChip(
+    prefix: String?,
+    accounting: TurnAccounting?,
+    hasThoughts: Boolean,
+    expanded: Boolean,
+    modifier: Modifier = Modifier,
+    onToggle: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val ink3 = HelmTheme.signals.ink3
+    val timeText = accounting?.footerTimeLabel
+    val costText = accounting?.costLabel
+    val fallbackText = if (timeText == null && costText == null && hasThoughts) "Reasoning" else null
+    val text = buildAnnotatedString {
+        if (!prefix.isNullOrEmpty()) {
+            withStyle(SpanStyle(color = ink3)) { append(prefix) }
+            if (timeText != null || costText != null || fallbackText != null) {
+                withStyle(SpanStyle(color = ink3)) { append(" · ") }
+            }
+        }
+        if (timeText != null) {
+            withStyle(SpanStyle(color = ink3)) { append(timeText) }
+        } else if (fallbackText != null) {
+            withStyle(SpanStyle(color = ink3)) { append(fallbackText) }
+        }
+        if (costText != null) {
+            if (timeText != null || fallbackText != null) withStyle(SpanStyle(color = ink3)) { append(" · ") }
+            withStyle(SpanStyle(color = scheme.onSurface)) { append(costText) }
+        }
+    }
+    Box(
+        modifier.heightIn(min = TouchMin)
+            .clip(TileShape)
+            .clickable(role = Role.Button, onClickLabel = if (expanded) "Hide turn breakdown" else "Show turn breakdown", onClick = onToggle)
+            .padding(horizontal = 6.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(text, style = MaterialTheme.typography.labelSmall.tabular, maxLines = 1)
+    }
+}
+
+@Composable
+private fun TurnLedgerCard(
+    accounting: TurnAccounting?,
+    thoughts: List<AttachedThought>,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val ink3 = HelmTheme.signals.ink3
+    var showThinking by remember { mutableStateOf(accounting == null && thoughts.isNotEmpty()) }
+    Surface(modifier, shape = TileShape, color = scheme.surfaceContainerLow) {
+        Column(Modifier.padding(12.dp)) {
+            if (accounting != null) {
+                val multiCategory = accounting.categoryCount >= 2
+                if (accounting.hasModel) {
+                    LedgerRow(
+                        label = accounting.modelLabel,
+                        value = formatLedgerSeconds(accounting.modelMs),
+                        meta = if (!multiCategory) accounting.costLabel else null,
+                        metaBright = !multiCategory && accounting.costLabel != null,
+                    )
+                }
+                if (accounting.toolCalls > 0) {
+                    LedgerRow(
+                        label = "tools",
+                        value = formatLedgerSeconds(accounting.toolMs),
+                        meta = pluralize(accounting.toolCalls, "call"),
+                    )
+                }
+                if (accounting.showWait) {
+                    LedgerRow(
+                        label = "wait",
+                        value = formatLedgerSeconds(accounting.retryMs),
+                        meta = pluralize(accounting.retries, "retry"),
+                    )
+                }
+                if (multiCategory) {
+                    LedgerRow(
+                        label = "total",
+                        value = formatLedgerSeconds(accounting.totalMs),
+                        meta = accounting.costLabel,
+                        metaBright = accounting.costLabel != null,
+                    )
+                } else if (!accounting.hasModel && accounting.costLabel != null) {
+                    LedgerRow(label = "cost", value = accounting.costLabel!!, meta = null)
+                }
+                if (accounting.hasTokens) {
+                    Spacer(Modifier.height(8.dp))
+                    accounting.inputTokens?.let { inp ->
+                        LedgerRow(
+                            label = "in",
+                            value = formatTokenCount(inp),
+                            meta = accounting.cacheHitPercent?.let { "$it% cached" },
+                        )
+                    }
+                    accounting.outputTokens?.let { out ->
+                        LedgerRow(label = "out", value = formatTokenCount(out), meta = null)
+                    }
+                }
+                accounting.identity?.let { id ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(id, style = MaterialTheme.typography.labelSmall, color = ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (thoughts.isNotEmpty()) {
+                if (accounting != null) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp), thickness = 0.5.dp, color = scheme.outlineVariant)
+                }
+                val chevronAngle by animateFloatAsState(if (showThinking) 90f else 0f, label = "ledgerThinking")
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 36.dp)
+                        .clip(TileShape)
+                        .clickable(role = Role.Button, onClickLabel = if (showThinking) "Hide thinking" else "Show thinking") { showThinking = !showThinking },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.size(16.dp).rotate(chevronAngle), tint = ink3)
+                    Text("Thinking", style = MaterialTheme.typography.labelSmall, color = ink3)
+                }
+                AnimatedVisibility(visible = showThinking) {
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()).padding(top = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        thoughts.forEach { th ->
+                            Text(th.text.replace("**", ""), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LedgerRow(label: String, value: String, meta: String?, metaBright: Boolean = false) {
+    val scheme = MaterialTheme.colorScheme
+    val ink3 = HelmTheme.signals.ink3
+    val style = MaterialTheme.typography.labelSmall.tabular
+    Row(Modifier.fillMaxWidth().padding(vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.width(48.dp), style = style, color = ink3, maxLines = 1)
+        Text(value, Modifier.width(72.dp), style = style, color = scheme.onSurface, textAlign = TextAlign.End, maxLines = 1)
+        Text(
+            meta.orEmpty(),
+            Modifier.weight(1f).padding(start = 8.dp),
+            style = style, color = if (metaBright) scheme.onSurface else ink3, textAlign = TextAlign.End, maxLines = 1,
+        )
     }
 }
 
@@ -727,8 +892,7 @@ private fun FoldedThoughtsBox(thoughts: List<AttachedThought>, modifier: Modifie
     Surface(modifier, shape = TileShape, color = scheme.surfaceContainerLow) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             thoughts.forEachIndexed { idx, th ->
-                val header = th.durationMs?.let { "Thinking · ${formatStepDuration(it)}" } ?: "Thinking"
-                Text(header, style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3)
+                Text("Thinking", style = MaterialTheme.typography.labelSmall, color = HelmTheme.signals.ink3)
                 Text(th.text.replace("**", ""), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
                 if (idx < thoughts.lastIndex) Spacer(Modifier.height(2.dp))
             }
@@ -898,7 +1062,7 @@ internal fun toolNote(t: ToolRun): String? = ToolLogPresentation.present(t).note
 private fun ToolRow(
     agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, onView: (Viewing) -> Unit,
     thoughts: List<AttachedThought> = emptyList(),
-    durationLabel: String? = null,
+    drawerHeader: String? = null,
 ) {
     val t = e.tool ?: return
     var open by rememberSaveable(e.id) { mutableStateOf(false) }
@@ -906,20 +1070,28 @@ private fun ToolRow(
     val line = remember(t.args, t.output, t.state, t.pictures.size) { ToolLogPresentation.present(t) }
     val busy = t.state == ToolRun.State.FORMING || t.state == ToolRun.State.RUNNING
     val elapsed = if (current && busy && phaseAt != null) rememberElapsedLabel(e.id, phaseAt) else null
-    val trailing = elapsed ?: if (!busy) durationLabel else null
     Column(Modifier.fillMaxWidth().clickable { open = !open }) {
         StepLine(
             if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else line.icon.res,
             line.title,
             when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
             note = line.note,
-            trailing = trailing,
+            trailing = elapsed,
             moving = current,
         )
         val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
         if (open) {
             SelectableChatContent(e) {
                 Column(pad, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (drawerHeader != null) {
+                        Text(
+                            drawerHeader,
+                            Modifier.fillMaxWidth(),
+                            style = MaterialTheme.typography.labelSmall.tabular,
+                            color = HelmTheme.signals.ink3,
+                            textAlign = TextAlign.End,
+                        )
+                    }
                     if (thoughts.isNotEmpty()) FoldedThoughtsBox(thoughts, Modifier.fillMaxWidth())
                     CodeBox(body)
                     CodeBox(t.output.take(6_000))
