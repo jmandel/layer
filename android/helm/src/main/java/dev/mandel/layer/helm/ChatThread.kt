@@ -685,7 +685,7 @@ private fun WorkSummary(run: WorkRun, open: Boolean, modifier: Modifier, toggle:
             .clickable(role = Role.Button, onClickLabel = if (open) "Hide steps" else "Show steps", onClick = toggle),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(painterResource(LayerIcons.Check), null, Modifier.padding(end = 12.dp).size(18.dp), tint = HelmTheme.signals.ink3)
+        Icon(painterResource(run.headlineIcon?.res ?: LayerIcons.Check), null, Modifier.padding(end = 12.dp).size(18.dp), tint = HelmTheme.signals.ink3)
         Text(text, Modifier.weight(1f, fill = false), style = HelmText.trace.tabular, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (tail.isNotEmpty()) Text(tail, style = HelmText.trace.tabular, color = scheme.onSurfaceVariant, maxLines = 1, softWrap = false)
         Icon(painterResource(R.drawable.ic_helm_next), null, Modifier.padding(start = 4.dp).size(18.dp).rotate(if (open) 90f else 0f), tint = scheme.onSurfaceVariant)
@@ -829,24 +829,8 @@ private fun Thought(e: Entry, live: Boolean, phaseAt: Long? = null) {
     }
 }
 
-/** Says only that a command failed. What it printed about why is on the lines after. */
-private val BARE_FAILURE = Regex("""(?:Error: )?(Linux command failed \(exit -?\d+\))""")
-
-/** Where in a program an error was thrown, like "at q (<input>:4:105)". */
-private val JS_FRAME = Regex("""at (?:.*<(?:input|eval|anonymous)>.*|\S+ \((?:native|\S+:\d+)\))""")
-
-/** What went wrong or cut a step short. Success says nothing: its raw output is one tap away. */
-internal fun toolNote(t: ToolRun): String? = when (t.state) {
-    ToolRun.State.FAILED -> {
-        val lines = t.output.removePrefix("error: ").lineSequence().map { it.trim() }.filter { it.isNotEmpty() && it != PRINTED_NOTHING }
-        val first = lines.firstOrNull()
-        val bare = first?.let(BARE_FAILURE::matchEntire)?.groupValues?.get(1)
-        val note = if (bare == null) first else lines.drop(1).takeWhile { !JS_FRAME.matches(it) }.firstOrNull() ?: bare
-        note?.take(120) ?: "Didn't finish"
-    }
-    ToolRun.State.STOPPED -> cutShort(t.output)
-    else -> null
-}
+/** What went wrong, cut a step short, or came back concisely before the user taps to expand. */
+internal fun toolNote(t: ToolRun): String? = ToolLogPresentation.present(t).note
 
 /** One tool call: what it's for, and on a tap the code as it's written and its output as it comes. */
 @Composable
@@ -854,16 +838,15 @@ private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, on
     val t = e.tool ?: return
     var open by rememberSaveable(e.id) { mutableStateOf(false) }
     val body = remember(t.args) { Tools.body(t) }
+    val line = remember(t.args, t.output, t.state, t.pictures.size) { ToolLogPresentation.present(t) }
     val busy = t.state == ToolRun.State.FORMING || t.state == ToolRun.State.RUNNING
     val elapsed = if (current && busy && phaseAt != null) rememberElapsedLabel(e.id, phaseAt) else null
-    val scheme = MaterialTheme.colorScheme
-    val icon = if ("ui." in body) R.drawable.ic_helm_app else if ("guide(" in body || "learn(" in body || "note(" in body) R.drawable.ic_helm_guide else R.drawable.ic_helm_shell
     Column(Modifier.fillMaxWidth().clickable { open = !open }) {
         StepLine(
-            if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else icon,
-            remember(t.args) { Tools.title(t) },
+            if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else line.icon.res,
+            line.title,
             when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
-            note = toolNote(t),
+            note = line.note,
             trailing = elapsed,
             moving = current,
         )

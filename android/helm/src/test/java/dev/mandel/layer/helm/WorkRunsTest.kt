@@ -104,14 +104,23 @@ class WorkRunsTest {
         fun label(vararg path: Entry) = workRuns(path.toList(), false).firstNotNullOf { it }.label.let { it.first + it.second }
         assertEquals("Check inbox + 1 more · 12s", label(tool("Open mail", at = 0), tool("Check inbox", at = 5_000), say(at = 12_000)))
         assertEquals("Check inbox · 12s", label(thought(at = 0), tool("Check inbox", at = 5_000), say(at = 12_000)))
-        assertEquals("Worked for 1m · 5 tools", label(*Array(5) { tool("Step $it", at = it * 20_000L) }))
+        assertEquals("Step 4 + 4 more · 1m", label(*Array(5) { tool("Step $it", at = it * 20_000L) }))
         assertEquals("Thought for 9s", label(thought(at = 0), thought(at = 1_000), say(at = 9_000)))
         assertEquals("The owner's time to answer isn't work", "Check inbox + 1 more · 5s",
             label(tool("Open", at = 0), tool("Check inbox", at = 5_000), entry(Entry.Kind.OWNER, "Thanks", at = 90_000_000)))
-        assertEquals("Worked · 2 tools", label(tool("", at = 0), tool("", at = 0)))
+        assertEquals("Worked · 2 steps", label(tool("", at = 0), tool("", at = 0)))
         assertEquals("Named for what worked", "Check inbox + 1 more · 12s", label(tool("Check inbox", at = 0), failed("Open mail", at = 5_000), say(at = 12_000)))
-        assertEquals("Worked for 12s · 1 tool", label(thought(at = 0), failed("Open mail", at = 5_000), say(at = 12_000)))
+        assertEquals("Worked for 12s · 1 step", label(thought(at = 0), failed("Open mail", at = 5_000), say(at = 12_000)))
         assertNull(workDuration(999))
         assertEquals("1h 5m", workDuration(3_900_000))
+
+        // Priority picks CALL over later SHELL/GUIDE steps in the same collapsed run.
+        val callStep = entry(Entry.Kind.TOOL, at = 0, tool = ToolRun("c100", "js",
+            """{"about":"Call Muramoto Hilldale","code":"call.dial({displayLabel:'Muramoto Hilldale'})"}""", "", ToolRun.State.DONE))
+        val guideStep = entry(Entry.Kind.TOOL, at = 5_000, tool = ToolRun("c101", "js",
+            """{"about":"Read notes","code":"guide('calls')"}""", "", ToolRun.State.DONE))
+        val run = workRuns(listOf(callStep, guideStep, say(at = 15_000)), false).first()!!
+        assertEquals(ToolIcon.CALL, run.headlineIcon)
+        assertEquals("Call Muramoto Hilldale + 1 more · 15s", run.label.first + run.label.second)
     }
 }

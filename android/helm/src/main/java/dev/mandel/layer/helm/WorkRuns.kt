@@ -6,17 +6,18 @@ package dev.mandel.layer.helm
  */
 internal data class WorkRun(
     val first: Int, val last: Int, val key: String,
-    /** What its last tool step that worked was for, when that says something. */
+    /** What its highest-priority finished tool step was for, when that says something. */
     val title: String?,
+    val headlineIcon: ToolIcon? = null,
     val tools: Int, val ms: Long,
 ) {
     /** The part that may be cut short, and the part that may not. */
     val label: Pair<String, String> get() {
         val time = workDuration(ms)
         return when {
-            title != null && tools <= 3 -> title to
+            title != null && tools > 0 -> title to
                 listOfNotNull((" + ${tools - 1} more").takeIf { tools > 1 }, time?.let { " · $it" }).joinToString("")
-            tools > 0 -> (time?.let { "Worked for $it" } ?: "Worked") to " · ${pluralize(tools, "tool")}"
+            tools > 0 -> (time?.let { "Worked for $it" } ?: "Worked") to " · ${pluralize(tools, "step")}"
             else -> (time?.let { "Thought for $it" } ?: "Thought about it") to ""
         }
     }
@@ -81,8 +82,20 @@ internal fun workRuns(path: List<Entry>, live: Boolean): List<WorkRun?> {
             val last = steps.last()
             val next = path.getOrNull(last + 1)?.takeUnless { it.kind == Entry.Kind.OWNER || it.kind == Entry.Kind.MESSAGE }
             val tools = steps.mapNotNull { path[it].tool }
+            // Highest-priority finished tool step wins; within equal priority, pick the last one (the conclusion).
+            val headline = tools.filter { it.state == ToolRun.State.DONE }
+                .mapNotNull { t ->
+                    val name = Tools.title(t).replace('\n', ' ').trim().takeUnless { it.isEmpty() || it == Tools.UNTITLED }
+                        ?: return@mapNotNull null
+                    val icon = ToolLogPresentation.classify(Tools.body(t), t.output, t.pictures.size)
+                    Triple(icon.headlineRank, icon, name)
+                }
+                .fold(null as Triple<Int, ToolIcon, String>?) { best, cur ->
+                    if (best == null || cur.first <= best.first) cur else best
+                }
             val run = WorkRun(first, last, path[first].id,
-                tools.lastOrNull { it.state == ToolRun.State.DONE }?.let(Tools::title)?.replace('\n', ' ')?.trim()?.takeUnless { it.isEmpty() || it == Tools.UNTITLED },
+                headline?.third,
+                headline?.second,
                 tools.size, ((next ?: path[last]).at - path[first].at).coerceAtLeast(0))
             for (i in first..last) runs[i] = run
         }
