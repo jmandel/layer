@@ -145,7 +145,11 @@ abstract class HelmActivity : ComponentActivity() {
             usePowerButton = ::takePowerButton,
             openApp = { app -> packageManager.getLaunchIntentForPackage(app)?.let { runCatching { startActivity(it) } } },
             dictate = { onText ->
-                val go = { voice.start(onText) }
+                val go = {
+                    if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                        voice.start(onText)
+                    }
+                }
                 if (granted(Manifest.permission.RECORD_AUDIO)) go() else {
                     afterMic = go
                     askMic.launch(Manifest.permission.RECORD_AUDIO)
@@ -176,9 +180,19 @@ abstract class HelmActivity : ComponentActivity() {
 
     protected fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
+    override fun onPause() {
+        voice.stop()
+        super.onPause()
+    }
+
     override fun onStop() {
         voice.stop()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        voice.release()
+        super.onDestroy()
     }
 }
 
@@ -443,7 +457,7 @@ class AssistActivity : HelmActivity() {
                                 host,
                                 Drafts.SHEET,
                                 "What do you want done?",
-                                listenAtOnce = true,
+                                listenAtOnce = savedInstanceState == null,
                                 model = activeModel.label,
                                 onModel = { pickingModel = true },
                             ) { d, _ ->

@@ -62,7 +62,10 @@ internal object ToolLogPresentation {
     private val BARE_FAILURE = Regex("""(?:Error:\s*)?(Linux command failed \(exit -?\d+\))""")
     private val JS_FRAME = Regex("""at (?:.*<(?:input|eval|anonymous)>.*|\S+ \((?:native|\S+:\d+)\))""")
     private val WS = Regex("""\s+""")
-    private val URL_RE = Regex("""https?://[^\s'"`<>)\]]+""")
+    private val URL_RE = Regex("""https?://[^\s'"`<>)\]\\]+""")
+    private val JSON_URL_RE = Regex(""""url"\s*:\s*"(https?://[^"\\]+)"""")
+    private val RESULTS_ARRAY_RE = Regex(""""results"\s*:\s*\[""")
+    private val MULTI_PART_TLDS = setOf("co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au", "co.jp", "co.nz", "com.br")
     private val SECRET_KEY_RE = Regex(
         """password|passcode|passphrase|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cvv|cvc|\b(?:pin|otp|ssn)\b|bearer\s+\S+|sk-[a-z0-9_-]{8,}""",
         RegexOption.IGNORE_CASE,
@@ -226,10 +229,11 @@ internal object ToolLogPresentation {
             action in GENERIC_ACTIONS || isRedundant(outcome, action)
         )
         if (action != null && !dropActionForOutcome && !isRedundant(title, action)) parts += action
-        if (outcome != null && !isRedundant(title, outcome) &&
-            (parts.isEmpty() || !isRedundant(parts[0], outcome))
+        val filteredOutcome = outcome?.let { filterRedundantOutcomeParts(title, parts.firstOrNull(), it) }
+        if (filteredOutcome != null && !isRedundant(title, filteredOutcome) &&
+            (parts.isEmpty() || !isRedundant(parts[0], filteredOutcome))
         ) {
-            parts += outcome
+            parts += filteredOutcome
         }
         if (parts.isEmpty()) return null
         return sanitize(parts.joinToString(" · "), maxChars = 84)
@@ -347,7 +351,7 @@ internal object ToolLogPresentation {
 
         // 6. Browser & HTTP
         if (hasCall(code, "web.open(") || hasCall(code, "web.goto(")) {
-            val urls = URL_RE.findAll(code).map { shortUrl(it.value) }.distinct().toList()
+            val urls = URL_RE.findAll(code).mapNotNull { shortUrl(it.value) }.distinct().toList()
             if (urls.isNotEmpty()) {
                 val extra = if (urls.size > 1) " (+${urls.size - 1})" else ""
                 return "Open ${urls.first()}$extra"
@@ -369,7 +373,7 @@ internal object ToolLogPresentation {
             if (method != null) return "CDP $method"
         }
         if (hasCall(code, "http(")) {
-            val urls = URL_RE.findAll(code).map { shortUrl(it.value) }.distinct().toList()
+            val urls = URL_RE.findAll(code).mapNotNull { shortUrl(it.value) }.distinct().toList()
             if (urls.isNotEmpty()) {
                 val extra = if (urls.size > 1) " (+${urls.size - 1})" else ""
                 return "Fetch ${urls.first()}$extra"
@@ -384,7 +388,7 @@ internal object ToolLogPresentation {
             val target = firstStringArg(code, "ui.open")
             if (target != null) {
                 return when {
-                    target.startsWith("http://") || target.startsWith("https://") -> "Open ${shortUrl(target)}"
+                    target.startsWith("http://") || target.startsWith("https://") -> shortUrl(target)?.let { "Open $it" }
                     target.startsWith("android.settings.") ->
                         "Settings: " + target.substringAfterLast('.').removeSuffix("_SETTINGS").replace('_', ' ').lowercase()
                     else -> "Open ${shortApp(target)}"
@@ -558,20 +562,28 @@ internal object ToolLogPresentation {
         val noResultsFor = Regex("""No results for "([^"]{1,40})"""", RegexOption.IGNORE_CASE).find(out)?.groupValues?.get(1)
         if (noResultsFor != null) return "No results for \"${clip(noResultsFor, 30)}\""
         if (Regex("""Sorry, we couldn't find any products|No result found\.?""", RegexOption.IGNORE_CASE).containsMatchIn(out)) {
-            val hostUrl = URL_RE.find(out)?.value?.let(::shortUrl)
+            val hostUrl = extractStructuredPageUrl(out)?.let(::shortUrl)
             return if (hostUrl != null) "$hostUrl · No results" else "No results"
         }
         if (out == "{}" || out == "[]" || out == "null" || out == "undefined") return "No results"
 
-        // 8. Web search / browser URLs
-        val urls = URL_RE.findAll(out).map { it.value }.toList()
-        if (hasCall(code, "web.search(") && urls.isNotEmpty()) {
-            val topHost = urls.firstNotNullOfOrNull(::hostOf)
-            val count = urls.distinct().size
-            return if (topHost != null) "${pluralize(count, "result")} · $topHost" else pluralize(count, "result")
+        // 8. Web search / browser URLs (strict provenance: never scrape CDN/asset URLs from raw HTML)
+        if (hasCall(code, "web.search(")) {
+            parseWebSearchOutcome(out)?.let { return it }
+            // Only fall back to scanning stdout URLs if this snippet wasn't mixing local DB/layer search blobs.
+            if (!hasCall(code, "layer.search(") && !hasCall(code, "db(")) {
+                val urls = URL_RE.findAll(out).map { it.value }.distinct().toList()
+                if (urls.isNotEmpty()) {
+                    val topHost = urls.firstNotNullOfOrNull(::hostOf)
+                    return if (topHost != null) "${pluralize(urls.size, "result")} · $topHost" else pluralize(urls.size, "result")
+                }
+            }
         }
-        if (hasWeb(code) && urls.isNotEmpty()) {
-            return shortUrl(urls.first())
+        // Only surface a page URL from output when code didn't already name the opened/fetched URL(s).
+        val codeHasExplicitUrl = (hasCall(code, "web.open(") || hasCall(code, "web.goto(") || hasCall(code, "http(")) &&
+            URL_RE.containsMatchIn(code)
+        if (hasWeb(code) && !codeHasExplicitUrl) {
+            extractStructuredPageUrl(out)?.let(::shortUrl)?.let { return it }
         }
 
         // 9. UI landmarks & spin detection
@@ -625,6 +637,7 @@ internal object ToolLogPresentation {
         val ref = normalize(reference)
         val cand = normalize(candidate)
         if (cand.isEmpty() || cand in ref) return true
+        if (isBareHost(candidate) && isHostRedundant(reference, candidate)) return true
         val refWords = ref.split(' ').toSet()
         val tokens = cand.split(' ').filter {
             (it.length > 2 || it in SIGNIFICANT_SHORT_WORDS || it.any(Char::isDigit)) && it !in STOP_WORDS
@@ -632,6 +645,45 @@ internal object ToolLogPresentation {
         return tokens.isNotEmpty() && tokens.all { tok ->
             if (tok in SIGNIFICANT_SHORT_WORDS || tok.all(Char::isDigit)) tok in refWords else tok in ref
         }
+    }
+
+    /** Drops individual host-only segments (e.g. `originbreads.com`) when the title already names that brand. */
+    private fun filterRedundantOutcomeParts(title: String, action: String?, outcome: String): String? {
+        if (" · " !in outcome) return outcome
+        val kept = outcome.split(" · ").filter { part ->
+            if (!isBareHost(part)) true
+            else !isHostRedundant(title, part) && (action == null || !isHostRedundant(action, part))
+        }
+        return kept.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    }
+
+    private fun isBareHost(s: String): Boolean {
+        val t = s.trim()
+        return ' ' !in t && '/' !in t && '.' in t && t.length in 4..60
+    }
+
+    internal fun isHostRedundant(reference: String, hostOrUrl: String): Boolean {
+        val host = hostOrUrl.trim().substringBefore('/').lowercase().removePrefix("www.")
+        val brand = brandLabel(host) ?: return false
+        if (brand.length < 4) return false
+        val words = normalize(reference).split(' ').filter { it.isNotEmpty() }
+        if (words.isEmpty()) return false
+        for (start in words.indices) {
+            val sb = StringBuilder()
+            for (end in start until minOf(words.size, start + 3)) {
+                sb.append(words[end])
+                if (sb.toString() == brand) return true
+            }
+        }
+        return false
+    }
+
+    private fun brandLabel(host: String): String? {
+        val parts = host.split('.').filter { it.isNotEmpty() }
+        if (parts.size < 2) return null
+        val tail2 = parts.takeLast(2).joinToString(".")
+        val drop = if (tail2 in MULTI_PART_TLDS && parts.size >= 3) 2 else 1
+        return parts.dropLast(drop).lastOrNull()?.replace(Regex("""[^a-z0-9]"""), "")?.takeIf { it.isNotEmpty() }
     }
 
     internal fun sanitize(text: String, maxChars: Int): String? {
@@ -747,13 +799,70 @@ internal object ToolLogPresentation {
         return trimmed
     }
 
+    /** Extracts a page URL only from explicit provenance (line 1 URL or structured `"url"` field), never HTML body links. */
+    private fun extractStructuredPageUrl(out: String): String? {
+        val firstLine = out.lineSequence().firstOrNull()?.trim().orEmpty()
+        if (firstLine.startsWith("http://") || firstLine.startsWith("https://")) {
+            return URL_RE.find(firstLine)?.value
+        }
+        return JSON_URL_RE.find(out)?.groupValues?.get(1)
+    }
+
+    /** Parses `web.search()`'s `{provider, kind, results: [...]}` payload directly so unrelated stdout URLs don't inflate counts. */
+    private fun parseWebSearchOutcome(out: String): String? {
+        val match = RESULTS_ARRAY_RE.find(out) ?: return null
+        val arrayStart = out.indexOf('[', match.range.first)
+        if (arrayStart < 0) return null
+        val arr = extractBalancedJsonArray(out, arrayStart) ?: return null
+        val parsed = runCatching { org.json.JSONArray(arr) }.getOrNull() ?: return null
+        val count = parsed.length()
+        if (count == 0) return "No results"
+        var firstHost: String? = null
+        for (i in 0 until count) {
+            val obj = parsed.optJSONObject(i) ?: continue
+            val u = obj.optString("url", "")
+            firstHost = hostOf(u)
+            if (firstHost != null) break
+        }
+        return if (firstHost != null) "${pluralize(count, "result")} · $firstHost" else pluralize(count, "result")
+    }
+
+    private fun extractBalancedJsonArray(s: String, start: Int): String? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until s.length) {
+            val c = s[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') inString = false
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '[' -> depth++
+                    ']' -> {
+                        depth--
+                        if (depth == 0) return s.substring(start, i + 1)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     private fun hostOf(url: String): String? = runCatching {
-        URI(url).host?.lowercase()?.removePrefix("www.")?.takeIf { it.isNotBlank() }
+        val uri = URI(url)
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        uri.host?.lowercase()?.removePrefix("www.")?.takeIf { '.' in it && it.isNotBlank() }
     }.getOrNull()
 
-    private fun shortUrl(url: String): String {
-        val uri = runCatching { URI(url) }.getOrNull() ?: return clip(url, 44)
-        val host = uri.host?.lowercase()?.removePrefix("www.") ?: return clip(url, 44)
+    private fun shortUrl(url: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        val host = uri.host?.lowercase()?.removePrefix("www.")?.takeIf { '.' in it && it.isNotBlank() } ?: return null
         val segs = uri.path.orEmpty().split('/').filter { it.isNotEmpty() }
         if (segs.isEmpty()) return host
         val tail = "/" + segs.take(2).joinToString("/")

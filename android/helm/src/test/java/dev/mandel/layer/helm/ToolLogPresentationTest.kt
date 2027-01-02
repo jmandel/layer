@@ -46,14 +46,14 @@ class ToolLogPresentationTest {
     }
 
     @Test fun extractsConcreteActionAndOutcomeAndDeduplicatesAgainstAbout() {
-        // Search query + result count + top host
+        // Search query + result count (redundant host hilldale.com dropped because title/query already name Hilldale)
         val search = ToolLogPresentation.present(run(
             about = "Looking for Sweetgreen on Hilldale site",
             code = """web.search("site:hilldale.com sweetgreen", {count: 5})""",
             output = """[{"url":"https://hilldale.com/tenants/sweetgreen/"},{"url":"https://hilldale.com/dining/"}]""",
         ))
         assertEquals(ToolIcon.SEARCH, search.icon)
-        assertEquals("""Search "site:hilldale.com sweetgreen" · 2 results · hilldale.com""", search.note)
+        assertEquals("""Search "site:hilldale.com sweetgreen" · 2 results""", search.note)
 
         // Redundant "Open Spotify" suppressed when about already says "Opening Spotify"
         val openRedundant = ToolLogPresentation.present(run(
@@ -145,6 +145,47 @@ class ToolLogPresentationTest {
         ))
         assertEquals(ToolIcon.DATA, smsQuery.icon)
         assertEquals("Query SMS · 1 row", smsQuery.note)
+
+        // Never scrape CDN/asset URLs from raw HTML/JSON bodies when web.open/http already named URLs
+        val cdnLeakGuard = ToolLogPresentation.present(run(
+            about = "Verifying Origin Breads at Metcalfe's",
+            code = """var t=web.open("https://www.originbreads.com/"); var h=http("https://www.shopmetcalfes.com/online/metcalfeswesttowne"); print(JSON.stringify({shop: h}));""",
+            output = """{"shop":"<img src=\"https://d13jicmd7uan86.cloudfront.net/logo.png\" />"}""",
+        ))
+        assertEquals(ToolIcon.WEB, cdnLeakGuard.icon)
+        assertEquals("Open originbreads.com (+1)", cdnLeakGuard.note)
+
+        // Space-insensitive host dedupe drops redundant bare host ("originbreads.com" vs "Origin Breads")
+        val hostSpaceDedupe = ToolLogPresentation.present(run(
+            about = "Checking Origin Breads stockist list for Metcalfe's",
+            code = """var tabs=web.tabs(); print(JSON.stringify(tabs));""",
+            output = """[{"tab":"t1","url":"https://www.originbreads.com/","title":"ORiGIN Breads"}]""",
+        ))
+        assertEquals(ToolIcon.WEB, hostSpaceDedupe.icon)
+        assertNull(hostSpaceDedupe.note)
+
+        // Non-matching domain acronym is still kept ("New York Times" != "nytimes")
+        assertFalse(ToolLogPresentation.isHostRedundant("Opening New York Times", "nytimes.com"))
+        assertTrue(ToolLogPresentation.isHostRedundant("Reading Origin Breads' store finder", "originbreads.com"))
+
+        // Mixed layer.search + web.search parses web.search's results array instead of counting old-chat URLs
+        val mixedSearch = ToolLogPresentation.present(run(
+            about = "Searching for Metcalf and origin bread",
+            code = """layer.search("Metcalf"); web.search("Metcalf origin bread", {count: 8});""",
+            output = """{"ok":true,"items":[{"url":"https://oldchat.example/1"},{"url":"https://oldchat.example/2"}]}
+
+{"provider":"brave","kind":"web","results":[{"url":"https://www.originbreads.com/"},{"url":"https://www.shopmetcalfes.com/"}]}""",
+        ))
+        assertEquals(ToolIcon.SEARCH, mixedSearch.icon)
+        assertEquals("2 results · originbreads.com", mixedSearch.note)
+
+        // When host is already in title, per-part dedupe keeps result count ("2 results")
+        val hostPartDedupe = ToolLogPresentation.present(run(
+            about = "Searching Origin Breads store list",
+            code = """web.search("Origin Breads stores")""",
+            output = """{"provider":"brave","kind":"web","results":[{"url":"https://www.originbreads.com/a"},{"url":"https://www.originbreads.com/b"}]}""",
+        ))
+        assertEquals("""Search "Origin Breads stores" · 2 results""", hostPartDedupe.note)
     }
 
     @Test fun cleansFailuresAndRedactsSecretsAndPii() {

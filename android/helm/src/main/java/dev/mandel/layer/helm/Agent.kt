@@ -2327,7 +2327,7 @@ class Agent(private val app: Context) {
         val t = e.tool!!
         if (t.name != "js") {
             val example = if (server != null && Tools.Group.PHONE !in disabled(id))
-                " Example: js({\"about\":\"Checking date\",\"code\":\"print(sh('date'))\"})"
+                " Example: js({\"about\":\"Reading current date\",\"code\":\"print(sh('date'))\"})"
             else
                 " Example: js({\"about\":\"Listing guides\",\"code\":\"print(capabilities())\"})"
             return "error: there's no tool called ${t.name}; the only tool is js.$example"

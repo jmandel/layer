@@ -144,6 +144,12 @@ internal fun ChatPane(
     var expandedCompactions by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
     val idle = run == null
     val runs = remember(path, idle) { workRuns(path, live = !idle) }
+    val timings by produceState(TurnTimings.EMPTY, chat.id, chat.updatedAt, idle) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { TurnTimings.from(agent.chats.db.traces(chat.id)) }.getOrDefault(TurnTimings.EMPTY)
+        }
+    }
+    val thinkingFold = remember(path, idle, timings) { foldThinking(path, live = !idle, timings = timings) }
     var openRuns by rememberSaveable(chat.id) { mutableStateOf(emptyList<String>()) }
     // Of steps asked for together, the one being done now. Only it moves.
     val current = if (idle) null else (path.lastOrNull { it.tool?.state == ToolRun.State.RUNNING } ?: path.lastOrNull { it.tool?.state == ToolRun.State.FORMING })?.id
@@ -323,7 +329,7 @@ internal fun ChatPane(
                                                     onMenuOpen = clearSelection,
                                                     // The list's own padding does for the first.
                                                     Modifier.padding(top = if (i == 0) 0.dp else if (path[i - 1].kind == Entry.Kind.OWNER) 8.dp else 24.dp)) { rewriting = e.id }
-                                                Entry.Kind.THINKING -> Thought(
+                                                Entry.Kind.THINKING -> if (e.id !in thinkingFold.hiddenThinkingIds) Thought(
                                                     e = e,
                                                     live = run != null && next == null,
                                                     phaseAt = run?.takeIf { next == null && e.turn == run.turnId }?.statusAt,
@@ -338,7 +344,11 @@ internal fun ChatPane(
                                                 Entry.Kind.TOOL -> when (e.tool?.name) {
                                                     Questions.NAME -> if (e.id != active?.id) SelectableChatContent(e) { QuestionRow(e) }
                                                     Compactor.NAME -> Unit
-                                                    else -> ToolRow(agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView)
+                                                    else -> ToolRow(
+                                                        agent, e, e.id == current, run?.takeIf { e.id == current }?.statusAt, onView,
+                                                        thoughts = thinkingFold.forTool[e.id].orEmpty(),
+                                                        durationLabel = timings.toolLabel(e.id),
+                                                    )
                                                 }
                                                 Entry.Kind.PROBLEM -> if (e.text == Agent.STOPPED) {
                                                     // The step that was cut off already says so.
@@ -367,6 +377,8 @@ internal fun ChatPane(
                                         AnswerActions(
                                             e, chat.versions(first), first, chat.model.label, idle, { TurnSlice.from(path, qIndex, i) }, readOnly = link != null, latest = next == null, is24Hour,
                                             Modifier.reading(),
+                                            timingLabel = timings.turnSummary(path, qIndex, i)?.label,
+                                            thoughts = thinkingFold.forTurnEnd[e.id].orEmpty(),
                                             onCopy = host.copy,
                                             onMenuOpen = clearSelection,
                                             onRerun = { follow = true; agent.rerun(chat.id, e.id) },
@@ -635,43 +647,92 @@ private fun SmallAction(icon: Int, description: String, enabled: Boolean = true,
 private fun AnswerActions(
     e: Entry, versions: List<Entry>, first: Entry, chatModel: String, idle: Boolean, slice: () -> TurnSlice, readOnly: Boolean, latest: Boolean, is24Hour: Boolean,
     modifier: Modifier,
+    timingLabel: String? = null,
+    thoughts: List<AttachedThought> = emptyList(),
     onCopy: (String) -> Unit, onMenuOpen: () -> Unit, onRerun: () -> Unit, onRerunWith: () -> Unit, onBranch: () -> Unit, onShow: (String) -> Unit,
-) = androidx.compose.foundation.layout.FlowRow(modifier.offset(x = (-14).dp)) {
-    if (!readOnly && versions.size > 1) Versions(versions, first, idle, onShow = onShow)
-    var copyMenu by remember(e.id) { mutableStateOf(false) }
-    Box {
-        SmallAction(LayerIcons.Copy, "Copy") {
-            onMenuOpen()
-            // Put together on the tap: a turn's steps can be long, and this row is made while the list is moving.
-            val turn = slice()
-            if (turn.answer.isNotBlank() && turn.available.size > 1) copyMenu = true else if (!turn.isEmpty) onCopy(turn.wholeTurn())
-        }
-        DropdownMenu(copyMenu, { copyMenu = false }) {
-            DropdownMenuItem(text = { Text("Copy answer") }, onClick = { copyMenu = false; onCopy(slice().answer) })
-            DropdownMenuItem(text = { Text("Copy whole turn") }, onClick = { copyMenu = false; onCopy(slice().wholeTurn()) })
-        }
-    }
-    val name = shortModel(e.model.ifEmpty { first.model })
-    if (latest && !readOnly) {
-        SmallAction(LayerIcons.Refresh, "Answer again", idle, onRerun)
-        SmallAction(R.drawable.ic_helm_branch, "Branch into a new chat", onClick = onBranch)
-        TextButton(onRerunWith, Modifier.heightIn(min = TouchMin), enabled = idle) {
-            Text(name.ifEmpty { "Another model" }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
-            Icon(painterResource(R.drawable.ic_helm_down), "Answer again with another model", Modifier.padding(start = 2.dp).size(16.dp))
-        }
-    } else {
-        if (!readOnly) Box {
-            var more by remember(e.id) { mutableStateOf(false) }
-            SmallAction(LayerIcons.More, "More for this answer") { onMenuOpen(); more = true }
-            DropdownMenu(more, { more = false }) {
-                DropdownMenuItem({ Text("Answer again") }, { more = false; onRerun() }, enabled = idle)
-                DropdownMenuItem({ Text("Answer again with…") }, { more = false; onRerunWith() }, enabled = idle)
-                DropdownMenuItem({ Text("Branch into a new chat") }, { more = false; onBranch() })
+) {
+    var showThought by rememberSaveable(e.id) { mutableStateOf(false) }
+    Column(modifier) {
+        androidx.compose.foundation.layout.FlowRow(Modifier.offset(x = (-14).dp)) {
+            if (!readOnly && versions.size > 1) Versions(versions, first, idle, onShow = onShow)
+            var copyMenu by remember(e.id) { mutableStateOf(false) }
+            Box {
+                SmallAction(LayerIcons.Copy, "Copy") {
+                    onMenuOpen()
+                    // Put together on the tap: a turn's steps can be long, and this row is made while the list is moving.
+                    val turn = slice()
+                    if (turn.answer.isNotBlank() && turn.available.size > 1) copyMenu = true else if (!turn.isEmpty) onCopy(turn.wholeTurn())
+                }
+                DropdownMenu(copyMenu, { copyMenu = false }) {
+                    DropdownMenuItem(text = { Text("Copy answer") }, onClick = { copyMenu = false; onCopy(slice().answer) })
+                    DropdownMenuItem(text = { Text("Copy whole turn") }, onClick = { copyMenu = false; onCopy(slice().wholeTurn()) })
+                }
+            }
+            val name = shortModel(e.model.ifEmpty { first.model })
+            if (latest && !readOnly) {
+                SmallAction(LayerIcons.Refresh, "Answer again", idle, onRerun)
+                SmallAction(R.drawable.ic_helm_branch, "Branch into a new chat", onClick = onBranch)
+                TextButton(onRerunWith, Modifier.heightIn(min = TouchMin), enabled = idle) {
+                    Text(name.ifEmpty { "Another model" }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    Icon(painterResource(R.drawable.ic_helm_down), "Answer again with another model", Modifier.padding(start = 2.dp).size(16.dp))
+                }
+            } else {
+                if (!readOnly) Box {
+                    var more by remember(e.id) { mutableStateOf(false) }
+                    SmallAction(LayerIcons.More, "More for this answer") { onMenuOpen(); more = true }
+                    DropdownMenu(more, { more = false }) {
+                        DropdownMenuItem({ Text("Answer again") }, { more = false; onRerun() }, enabled = idle)
+                        DropdownMenuItem({ Text("Answer again with…") }, { more = false; onRerunWith() }, enabled = idle)
+                        DropdownMenuItem({ Text("Branch into a new chat") }, { more = false; onBranch() })
+                    }
+                }
+                val other = name.takeIf { it.isNotEmpty() && it != shortModel(chatModel) }
+                Text(listOfNotNull(formatHumanTime(e.at, is24Hour = is24Hour), other).joinToString(" · "), Modifier.align(Alignment.CenterVertically).padding(horizontal = 6.dp),
+                    style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3, maxLines = 1)
+            }
+            val meta = timingLabel ?: if (thoughts.isNotEmpty()) "Reasoning" else null
+            if (meta != null) {
+                if (thoughts.isNotEmpty()) {
+                    Row(
+                        Modifier.align(Alignment.CenterVertically).heightIn(min = TouchMin)
+                            .clip(TileShape)
+                            .clickable(role = Role.Button, onClickLabel = if (showThought) "Hide reasoning" else "Show reasoning") { showThought = !showThought }
+                            .padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(meta, style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3, maxLines = 1)
+                        Icon(
+                            painterResource(R.drawable.ic_helm_next), null,
+                            Modifier.padding(start = 2.dp).size(14.dp).rotate(if (showThought) 90f else 0f),
+                            tint = HelmTheme.signals.ink3,
+                        )
+                    }
+                } else {
+                    Text(meta, Modifier.align(Alignment.CenterVertically).padding(horizontal = 6.dp),
+                        style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3, maxLines = 1)
+                }
             }
         }
-        val other = name.takeIf { it.isNotEmpty() && it != shortModel(chatModel) }
-        Text(listOfNotNull(formatHumanTime(e.at, is24Hour = is24Hour), other).joinToString(" · "), Modifier.align(Alignment.CenterVertically).padding(horizontal = 6.dp),
-            style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3, maxLines = 1)
+        if (showThought && thoughts.isNotEmpty()) {
+            SelectableChatContent(e) {
+                FoldedThoughtsBox(thoughts, Modifier.fillMaxWidth().padding(bottom = 8.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun FoldedThoughtsBox(thoughts: List<AttachedThought>, modifier: Modifier = Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(modifier, shape = TileShape, color = scheme.surfaceContainerLow) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            thoughts.forEachIndexed { idx, th ->
+                val header = th.durationMs?.let { "Thinking · ${formatStepDuration(it)}" } ?: "Thinking"
+                Text(header, style = MaterialTheme.typography.labelSmall.tabular, color = HelmTheme.signals.ink3)
+                Text(th.text.replace("**", ""), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                if (idx < thoughts.lastIndex) Spacer(Modifier.height(2.dp))
+            }
+        }
     }
 }
 
@@ -834,26 +895,32 @@ internal fun toolNote(t: ToolRun): String? = ToolLogPresentation.present(t).note
 
 /** One tool call: what it's for, and on a tap the code as it's written and its output as it comes. */
 @Composable
-private fun ToolRow(agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, onView: (Viewing) -> Unit) {
+private fun ToolRow(
+    agent: Agent, e: Entry, current: Boolean, phaseAt: Long?, onView: (Viewing) -> Unit,
+    thoughts: List<AttachedThought> = emptyList(),
+    durationLabel: String? = null,
+) {
     val t = e.tool ?: return
     var open by rememberSaveable(e.id) { mutableStateOf(false) }
     val body = remember(t.args) { Tools.body(t) }
     val line = remember(t.args, t.output, t.state, t.pictures.size) { ToolLogPresentation.present(t) }
     val busy = t.state == ToolRun.State.FORMING || t.state == ToolRun.State.RUNNING
     val elapsed = if (current && busy && phaseAt != null) rememberElapsedLabel(e.id, phaseAt) else null
+    val trailing = elapsed ?: if (!busy) durationLabel else null
     Column(Modifier.fillMaxWidth().clickable { open = !open }) {
         StepLine(
             if (t.state == ToolRun.State.STOPPED) R.drawable.ic_helm_stop else line.icon.res,
             line.title,
             when { t.state == ToolRun.State.FAILED -> Tone.FAILED; current || t.state == ToolRun.State.RUNNING -> Tone.NOW; else -> Tone.PAST },
             note = line.note,
-            trailing = elapsed,
+            trailing = trailing,
             moving = current,
         )
         val pad = Modifier.padding(start = 30.dp, bottom = 8.dp)
         if (open) {
             SelectableChatContent(e) {
                 Column(pad, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (thoughts.isNotEmpty()) FoldedThoughtsBox(thoughts, Modifier.fillMaxWidth())
                     CodeBox(body)
                     CodeBox(t.output.take(6_000))
                 }

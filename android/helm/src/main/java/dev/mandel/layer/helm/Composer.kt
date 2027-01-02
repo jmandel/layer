@@ -50,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -373,7 +374,26 @@ fun Composer(
         val before = drafts[chat].text.trimEnd()
         host.dictate { t, last -> drafts.write(chat, if (before.isEmpty()) t else "$before $t"); if (last && listenAtOnce) send() }
     }
-    LaunchedEffect(Unit) { if (listenAtOnce) listen() }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var autoListened by rememberSaveable(chat) { mutableStateOf(false) }
+    DisposableEffect(lifecycleOwner, listenAtOnce) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (listenAtOnce && !autoListened && event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                autoListened = true
+                listen()
+            }
+        }
+        if (listenAtOnce && !autoListened && lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+            autoListened = true
+            listen()
+        } else if (listenAtOnce && !autoListened) {
+            lifecycleOwner.lifecycle.addObserver(observer)
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            host.voice.stop()
+        }
+    }
     val cursor = remember { FocusRequester() }
     LaunchedEffect(focus) { if (focus > 0) cursor.requestFocus() }
     var focused by remember { mutableStateOf(false) }
