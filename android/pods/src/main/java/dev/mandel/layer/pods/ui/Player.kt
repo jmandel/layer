@@ -523,6 +523,12 @@ fun PlayerSheet(a: Actions) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val twoPane = Fmt.playerTwoPane(maxWidth.value, maxHeight.value)
                 val artSize = Fmt.playerArtSizeDp(maxWidth.value, maxHeight.value, twoPane).dp
+                val playing = p.isPlaying || p.isLoading
+                val artShape = RoundedCornerShape(10)
+                val artModifier = Modifier
+                    .size(artSize)
+                    .clip(artShape)
+                    .clickable(onClickLabel = if (playing) "Pause" else "Play", role = Role.Button) { a.togglePlayPause() }
                 if (twoPane) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -533,7 +539,7 @@ fun PlayerSheet(a: Actions) {
                             contentAlignment = Alignment.Center,
                         ) {
                             Artwork(
-                                ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.size(artSize), RoundedCornerShape(10),
+                                ep.imageUrl, p.feed?.title ?: ep.showTitle, artModifier, artShape,
                                 fallbackUrl = p.feed?.imageUrl, size = dev.mandel.layer.pods.art.ArtworkCache.LARGE,
                             )
                         }
@@ -563,7 +569,7 @@ fun PlayerSheet(a: Actions) {
                         item(key = "art") {
                             Box(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 12.dp), contentAlignment = Alignment.Center) {
                                 Artwork(
-                                    ep.imageUrl, p.feed?.title ?: ep.showTitle, Modifier.size(artSize), RoundedCornerShape(10),
+                                    ep.imageUrl, p.feed?.title ?: ep.showTitle, artModifier, artShape,
                                     fallbackUrl = p.feed?.imageUrl, size = dev.mandel.layer.pods.art.ArtworkCache.LARGE,
                                 )
                             }
@@ -602,10 +608,13 @@ fun PlayerSheet(a: Actions) {
 
 @Composable
 private fun PlayerTitles(a: Actions, p: PlaybackStateUi, ep: Episode) {
+    val playing = p.isPlaying || p.isLoading
     Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             ep.title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Open episode") { a.openEpisode(ep) }.padding(4.dp),
+            modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                .clickable(onClickLabel = if (playing) "Pause" else "Play", role = Role.Button) { a.togglePlayPause() }
+                .padding(4.dp),
         )
         Text(
             p.feed?.title ?: ep.showTitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary,
